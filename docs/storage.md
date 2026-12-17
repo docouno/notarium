@@ -555,10 +555,13 @@ Irreversible erasure executes as a crash-recoverable 3-phase protocol:
    `spaces.erasure_batch_seq` before permitting delivery.
 2. Physically erase owned rows and blobs across `revisions`, `note_aliases`,
    `collab_sessions`, `collab_update_log`, note-derived `content_jobs`,
-   `materialized_observations`, `change_payloads` (`erased_by_purge = 1`, which
-   surfaces `PurgeResync` to lagging consumers without breaking `change_log`
-   continuity), sanitize `command_receipts`, and complete local unlink +
-   `secure_delete = ON` overwrite or S3 retirement fencing.
+   `change_payloads` (`erased_by_purge = 1`, which surfaces `PurgeResync` to
+   lagging consumers without breaking `change_log` continuity), move any
+   `vault_observations` witnesses for the purged note into `vault_handoffs`
+   (preserving only the minimal file/path evidence needed for withdrawal or
+   encrypted-successor handoff without retaining carrier bytes), sanitize
+   `command_receipts`, and complete local unlink + `secure_delete = ON`
+   overwrite or S3 retirement fencing.
 3. Mark `pending_purges` completed (`revision_purge_fences` remain permanently
    enforced ahead of historical reads, cold seeds and card hydration).
    SQLite startup resumes pending purges and standalone blob retirements. For an

@@ -3,7 +3,7 @@ import type { IpcMainInvokeEvent } from 'electron';
 import { join, resolve } from 'node:path';
 import type { DesktopCapabilities } from '../bridge.js';
 import { requestGreeting } from '../greeting.js';
-import { parseComposeTarget } from './api.js';
+import { selectComposeTarget } from './api.js';
 import {
   contentSecurityPolicy,
   createMainFrameGuard,
@@ -27,7 +27,9 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let sidecar: SidecarChild | undefined;
+let sidecarReady = false;
 let quitting = false;
+let stoppingSidecar = false;
 let shutdownComplete = false;
 
 function exitWithError(error: unknown): void {
@@ -37,7 +39,10 @@ function exitWithError(error: unknown): void {
 }
 
 async function createWindow(): Promise<void> {
-  const target = parseComposeTarget(process.env.DEVKIT_API_TARGET);
+  if (quitting) {
+    return;
+  }
+  const target = selectComposeTarget(app.isPackaged, process.env.DEVKIT_API_TARGET);
   const {
     url: rendererURL,
     development,
@@ -45,6 +50,9 @@ async function createWindow(): Promise<void> {
   } = selectRenderer(app.isPackaged, process.env.ELECTRON_RENDERER_URL, target !== undefined);
   const appSession = session.fromPartition('notarium-desktop', { cache: false });
   await appSession.setProxy({ mode: 'direct' });
+  if (quitting) {
+    return;
+  }
   let endpoint: string | undefined;
   if (!target) {
     const executable = sidecarExecutable({
@@ -56,14 +64,18 @@ async function createWindow(): Promise<void> {
     });
     sidecar = launchSidecar(executable, nativeOrigin);
     endpoint = await sidecar.ready;
+    sidecarReady = true;
+    if (quitting) {
+      return;
+    }
   }
 
   const policy = contentSecurityPolicy(development, endpoint);
   if (!development) {
     await registerRendererProtocol(appSession, resolve(import.meta.dirname, '../renderer'), policy);
-  }
-  if (quitting) {
-    return;
+    if (quitting) {
+      return;
+    }
   }
   const window = new BrowserWindow({
     width: 1000,
@@ -120,16 +132,17 @@ async function createWindow(): Promise<void> {
 }
 
 app.on('before-quit', (event) => {
+  quitting = true;
   if (shutdownComplete || !sidecar) {
     return;
   }
   event.preventDefault();
-  if (quitting) {
+  if (stoppingSidecar) {
     return;
   }
-  quitting = true;
+  stoppingSidecar = true;
   sidecar.stop().then(({ code, signal }) => {
-    if (code !== 0) {
+    if (sidecarReady && code !== 0) {
       exitWithError(new Error(`Sidecar shutdown ended with ${signal ?? `exit code ${code}`}.`));
       return;
     }
@@ -145,6 +158,8 @@ app
     if (quitting) {
       return;
     }
+    quitting = true;
+    stoppingSidecar = true;
     const cleanup = sidecar?.stop() ?? Promise.resolve();
     cleanup.then(() => exitWithError(error), exitWithError);
   });

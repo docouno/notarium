@@ -524,7 +524,7 @@ async fn replay_after_rebind(publish: bool) {
             .unwrap();
         (committed, source, ConversionPublication::Pending)
     };
-    let other = fixture._temp.path().join("other");
+    let other = fixture.base.join("other");
     fs::create_dir(&other).unwrap();
     let roots = ValidatedRoots::open(fixture.roots.data_root(), Some(&other)).unwrap();
     let worker = VaultSupervisor::start(

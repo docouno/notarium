@@ -588,7 +588,7 @@ CREATE TABLE IF NOT EXISTS change_payloads (
 
 CREATE TABLE IF NOT EXISTS payload_owners (
     space_id TEXT NOT NULL,
-    payload_kind TEXT NOT NULL CHECK (payload_kind IN ('change_payload', 'command_receipt', 'content_job', 'materialized_observation')),
+    payload_kind TEXT NOT NULL CHECK (payload_kind IN ('change_payload', 'command_receipt', 'content_job')),
     payload_id TEXT NOT NULL,
     note_id TEXT NOT NULL,
     PRIMARY KEY (space_id, note_id, payload_kind, payload_id)
@@ -964,22 +964,6 @@ CREATE TABLE IF NOT EXISTS space_job_progress_versions (
     progress_version BIGINT NOT NULL DEFAULT 0 CHECK (progress_version >= 0),
     PRIMARY KEY (space_id, required_classes_mask),
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
-);
-
-CREATE TABLE IF NOT EXISTS materialized_observations (
-    space_id TEXT NOT NULL,
-    note_id TEXT NOT NULL,
-    rel_path_blake3 BYTEA NOT NULL CHECK (octet_length(rel_path_blake3) = 32),
-    rel_path TEXT NOT NULL,
-    inode BIGINT,
-    mtime_ns BIGINT,
-    byte_size BIGINT NOT NULL CHECK (byte_size >= 0),
-    blake3_hash BYTEA NOT NULL CHECK (octet_length(blake3_hash) = 32),
-    disk_identity BYTEA NOT NULL CHECK (octet_length(disk_identity) = 32),
-    observed_revision TEXT NOT NULL,
-    applied_seq BIGINT NOT NULL CHECK (applied_seq >= 1),
-    PRIMARY KEY (space_id, note_id, rel_path_blake3),
-    FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
 );
 
 CREATE TABLE IF NOT EXISTS pending_purges (

@@ -4,13 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, OpenOptions};
+use cap_std::fs::Dir;
 
 use super::{
-    EntryKind, FileStamp, VaultDir, conflict, entry_kind, open_child_dir, path_error, platform,
-    present, read_matching_stamp, roots, split_target, stamp_from_file, sync_dir,
-    validate_slot_name,
+    EntryKind, FileIdentity, FileStamp, VaultDir, conflict, create_private_file, entry_kind,
+    open_child_dir, path_error, platform, present, read_matching_stamp, roots, split_target,
+    stamp_from_file, sync_dir, validate_slot_name,
 };
 
 const RECOVERY_DIR: &str = "vault-recovery";
@@ -90,14 +89,7 @@ impl RecoveryRoot {
         platform::probe_conversion(&probe, OsStr::new(&id), OsStr::new(&format!("{id}-to")))?;
 
         let marker = OsString::from(format!("{id}-probe"));
-        let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No);
-        platform::set_stage_options(&mut options);
-        let file = probe.open_with(&marker, &options)?;
+        let file = create_private_file(&probe, &marker, true)?;
         file.sync_all()?;
         let expected = stamp_from_file(&file, b"")?;
         drop(file);
@@ -215,7 +207,7 @@ impl VaultDir {
         before_park: impl FnOnce(),
         before_unlink: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<CaptureCleanup> {
-        match self.park(slot, already_parked, before_park)? {
+        match self.park(slot, &expected.identity, already_parked, before_park)? {
             Parked::Absent => Ok(CaptureCleanup::Absent),
             Parked::Shared(path) => Ok(CaptureCleanup::Retained {
                 path,
@@ -244,7 +236,17 @@ impl VaultDir {
                     return Ok(CaptureCleanup::Removed);
                 }
                 match present(dir.symlink_metadata(name)) {
-                    Ok(Some(_)) => Ok(CaptureCleanup::Retained { path, parked: true }),
+                    Ok(Some(_)) => {
+                        // Confirm that private recovery actually holds the expected
+                        // inode. A raced substitute or non-file must stay preserved
+                        // without letting a purge handoff conclude prematurely.
+                        let matched =
+                            platform::matches_capture_identity(&dir, name, &expected.identity)?;
+                        Ok(CaptureCleanup::Retained {
+                            path,
+                            parked: matched,
+                        })
+                    }
                     Ok(None) => {
                         // A pending disposal can settle once the missing name is durable.
                         sync_dir(&dir)?;
@@ -300,6 +302,7 @@ impl VaultDir {
     fn park(
         &self,
         slot: &Path,
+        expected: &FileIdentity,
         already_parked: bool,
         before_park: impl FnOnce(),
     ) -> io::Result<Parked> {
@@ -377,7 +380,7 @@ impl VaultDir {
             result => result?,
         }
         before_park();
-        match platform::park_private_capture(&parent, name, &recovery, name) {
+        match platform::park_private_capture(&parent, name, &recovery, name, expected) {
             Err(error)
                 if matches!(
                     error.kind(),

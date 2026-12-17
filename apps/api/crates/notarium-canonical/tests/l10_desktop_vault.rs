@@ -3,11 +3,11 @@
 mod support;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -16,27 +16,73 @@ use notarium_canonical::{
     CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateSpaceSpec, OpenCollabSession,
     RoomCommandSettlement, SqlBackendConfig,
     vault::{VaultBinding, VaultFileStamp, VaultImport, VaultObservation, VaultPath},
+    writer::{ActiveSqlPauseGate, PlannedObservationPause, TestPauseGate},
 };
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+    auth::{
+        AuthenticatedCredential, EngineAuthContext, ProposalHumanAccess, SpaceGrant, SpaceKind,
+        SpaceRole, VerifiedHuman,
+    },
     classes::DocClass,
-    error::{PortError, ValidationReason},
-    ids::{CommandKey, ContentDigest, GrantId, LeaseEpoch, NoteId, RequestId, SpaceSeq},
+    error::{CommitEffect, PortError, ValidationReason},
+    ids::{
+        ChatThreadId, CommandKey, ContentDigest, GrantId, LeaseEpoch, NoteId, RequestId,
+        RevisionId, SpaceId, SpaceSeq, ThreadEntrySeq,
+    },
     ports::{
-        CallBudget, CreateNote, DeleteDisposition, DeleteNote, ExternalObservation,
-        ExternalObservationResult, FilenamePin, InterceptedMutation, InterceptedPayload,
-        InterceptionResult, LiveCollabInterceptor, MintAndPurge, MoveNote, Mutation, NoteRevision,
-        NoteWritePort, ObservedContent, PortFuture, RenameFolder, RollbackReservation,
-        ServicePurpose, SpaceContext, VaultObservationCommit,
+        AccountContext, AuthorityGuard, CallBudget, Cancellation, ChatProposalEntryWitness,
+        ChatProposalWitness, ConfirmedEffectKind, CreateNote, DeleteDisposition, DeleteNote,
+        ExternalObservation, ExternalObservationResult, FilenamePin, InterceptedMutation,
+        InterceptedPayload, InterceptionResult, LiveCollabInterceptor, MintAndPurge, MoveNote,
+        Mutation, NoteRevision, NoteWritePort, ObservedContent, PortFuture, RenameFolder,
+        RevocationLease, RollbackReservation, ServicePurpose, SpaceContext, VaultObservationCommit,
     },
     receipt::CommandIdentity,
+    span::ByteSpan,
 };
 use support::{
     StorageTestFixtures, TempDataRoot, assert_validation_err, maintenance_ctx, random_bytes_16,
     sample_folder_id, sample_incarnation, sample_installation_id, sample_note_id,
     sample_principal_id, sample_space_id,
 };
+
+fn verified_human(space_id: SpaceId) -> VerifiedHuman {
+    VerifiedHuman::attest(
+        sample_principal_id(31),
+        GrantId::from_bytes([31; 16]),
+        BTreeMap::from([(
+            space_id,
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        )]),
+        true,
+    )
+    .with_human_management(true)
+    .with_credential(AuthenticatedCredential::TrustedNone)
+}
+
+struct FlagLease(Arc<AtomicBool>);
+
+impl RevocationLease for FlagLease {
+    fn check(&self) -> Result<(), PortError> {
+        if self.0.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(DomainError::validation(ValidationReason::InvalidAuthority).into())
+        }
+    }
+}
+
+fn with_guard(ctx: &SpaceContext, active: Arc<AtomicBool>) -> SpaceContext {
+    let account = AccountContext::new(ctx.auth().clone(), ctx.budget.clone());
+    let guard = AuthorityGuard::new(Cancellation::default(), None, Arc::new(FlagLease(active)));
+    ctx.clone().with_canonical_effect(&account, guard).unwrap()
+}
 
 async fn seed_space(store: &CanonicalStore) -> SpaceContext {
     let owner = sample_principal_id(31);
@@ -47,28 +93,14 @@ async fn seed_space(store: &CanonicalStore) -> SpaceContext {
             root_folder_id: sample_folder_id(1),
             slug: "vault-test".into(),
             kind: SpaceKind::Personal,
-            owner: owner.clone(),
+            owner,
             active_epoch: LeaseEpoch::new(1).unwrap(),
             initial_last_seq: SpaceSeq::ZERO,
             created_at: None,
         })
         .await
         .unwrap();
-    let human = VerifiedHuman::attest(
-        owner,
-        GrantId::from_bytes([31; 16]),
-        BTreeMap::from([(
-            rec.scope.space_id.clone(),
-            SpaceGrant {
-                role: SpaceRole::Owner,
-                read_classes: DocClass::all(),
-                write_classes: DocClass::all(),
-                project_root: None,
-            },
-        )]),
-        true,
-    )
-    .with_human_management(true);
+    let human = verified_human(rec.scope.space_id.clone());
     SpaceContext::new(
         EngineAuthContext::for_human(human),
         rec.scope,
@@ -1890,5 +1922,1088 @@ async fn watcher_fence_invalidated_at_commit_rolls_back_trash_receipt_and_stamp(
             .unwrap()
             .is_none()
     );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn trash_vault_note_with_fence_preserves_unknown_commit_and_isolates_coalesced_batch() {
+    let root = TempDataRoot::new("vault-watch-fence-unknown-and-batch");
+    let mut config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    config.writer.max_batch_items = 3;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. A lost commit acknowledgement must stay CommitEffect::Unknown even if
+    //    the watcher fence flips immediately after commit.
+    let first = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(51, None, "lost-ack", "body one")),
+        )
+        .await
+        .unwrap();
+    let first_obs = store
+        .vault_observation_for(&ctx, &binding, &first.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let checks = Arc::new(AtomicUsize::new(0));
+    let writer_checks = Arc::clone(&checks);
+    store
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, Ordering::SeqCst);
+    let unknown = store
+        .trash_vault_note_with_fence(
+            ctx.clone(),
+            &binding,
+            first_obs,
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: first.value.note.clone(),
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+            move || writer_checks.fetch_add(1, Ordering::SeqCst) < 3,
+        )
+        .await;
+    assert!(
+        matches!(
+            unknown,
+            Err(PortError::Unavailable(ref failure)) if failure.effect() == CommitEffect::Unknown
+        ),
+        "lost commit acknowledgement must stay Unknown, got {unknown:?}"
+    );
+    assert_eq!(checks.load(Ordering::SeqCst), 3);
+    assert!(
+        store
+            .read_vault_note(&ctx, &first.value.note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. When a coalesced batch rolls back on `before_commit`, the fenced slot
+    //    gets CursorStale, a peer with a revoked AuthorityGuard keeps its
+    //    InvalidAuthority error, and an innocent peer gets retryable NotCommitted.
+    let second = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(52, None, "coalesced-fenced", "body two")),
+        )
+        .await
+        .unwrap();
+    let second_obs = store
+        .vault_observation_for(&ctx, &binding, &second.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let peer_lease_active = Arc::new(AtomicBool::new(true));
+    let peer_guard_ctx = with_guard(&ctx, Arc::clone(&peer_lease_active));
+    let peer_guard_note = sample_note_id(53);
+    let peer_normal_note = sample_note_id(54);
+
+    let safe_point = store.acquire_writer_safe_point().await.unwrap();
+    let cursor = tokio::spawn({
+        let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
+        let target_seq = second.receipt.seq();
+        async move {
+            store
+                .advance_vault_cursor(ctx, &binding, binding.cursor, target_seq)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        store.wait_for_writer_safe_point_block_for_test(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let faults = store.writer_faults().unwrap();
+    let batch_checks = Arc::new(AtomicUsize::new(0));
+    let batch_checks_cl = Arc::clone(&batch_checks);
+    let peer_lease_flip = Arc::clone(&peer_lease_active);
+
+    let (enqueued0, queued0) = tokio::sync::oneshot::channel();
+    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued0);
+    let slot0 = tokio::spawn({
+        let (store, ctx, binding, obs) = (
+            store.clone(),
+            ctx.clone(),
+            binding.clone(),
+            second_obs.clone(),
+        );
+        async move {
+            store
+                .trash_vault_note_with_fence(
+                    ctx.clone(),
+                    &binding,
+                    obs,
+                    mutation(
+                        &ctx,
+                        DeleteNote {
+                            note: second.value.note,
+                            disposition: DeleteDisposition::Trash,
+                        },
+                    ),
+                    move || {
+                        let n = batch_checks_cl.fetch_add(1, Ordering::SeqCst);
+                        if n == 1 {
+                            peer_lease_flip.store(false, Ordering::SeqCst);
+                        }
+                        n < 2
+                    },
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), queued0)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (enqueued1, queued1) = tokio::sync::oneshot::channel();
+    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued1);
+    let slot1 = tokio::spawn({
+        let (store, ctx) = (store.clone(), peer_guard_ctx);
+        async move {
+            store
+                .create_note(
+                    ctx.clone(),
+                    mutation(&ctx, candidate(53, None, "peer-guard", "peer one").create),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), queued1)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (enqueued2, queued2) = tokio::sync::oneshot::channel();
+    *faults.single_enqueued_once.lock().unwrap() = Some(enqueued2);
+    let slot2 = tokio::spawn({
+        let (store, ctx) = (store.clone(), ctx.clone());
+        async move {
+            store
+                .create_note(
+                    ctx.clone(),
+                    mutation(&ctx, candidate(54, None, "peer-normal", "peer two").create),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), queued2)
+        .await
+        .unwrap()
+        .unwrap();
+
+    drop(safe_point);
+    cursor.await.unwrap().unwrap();
+    let res0 = slot0.await.unwrap();
+    let res1 = slot1.await.unwrap();
+    let res2 = slot2.await.unwrap();
+
+    assert_validation_err(&res0, ValidationReason::CursorStale);
+    assert_validation_err(&res1, ValidationReason::InvalidAuthority);
+    assert!(
+        matches!(
+            res2,
+            Err(PortError::Unavailable(ref failure))
+                if failure.effect() == CommitEffect::NotCommitted
+        ),
+        "innocent peer must receive retryable NotCommitted, got {res2:?}"
+    );
+    assert_eq!(batch_checks.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        store
+            .vault_observation_for(&ctx, &binding, &second_obs.note)
+            .await
+            .unwrap(),
+        Some(second_obs),
+    );
+    assert!(
+        store
+            .read_vault_note(&ctx, &peer_guard_note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .read_vault_note(&ctx, &peer_normal_note)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn guarded_candidate_handoff_digest_is_scoped_to_root_and_sqlite_path_index_uses_digest() {
+    let root = TempDataRoot::new("vault-handoff-digest-root-scope");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let root_a = ContentDigest::from_bytes([1; 32]);
+    let root_b = ContentDigest::from_bytes([9; 32]);
+    let gen_a1 = store
+        .bind_vault(
+            ctx.clone(),
+            root_a,
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let shared_body = "identical headerless template";
+    let mut notes = Vec::new();
+    for serial in 60u8..80u8 {
+        let input = candidate(serial, None, &format!("tpl-{serial}"), shared_body);
+        let note = input.create.note.clone();
+        store
+            .import_vault_note(ctx.clone(), &gen_a1, mutation(&ctx, input))
+            .await
+            .unwrap();
+        notes.push(note);
+    }
+    for note in notes {
+        store
+            .delete_note(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    DeleteNote {
+                        note,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    let copy_path = path("brand-new-copy.md");
+    let copy_file = stamp(shared_body, 99);
+    // Same root (same generation and rebound generation): headerless digest match is quarantined.
+    assert!(
+        store
+            .vault_candidate_is_quarantined(&ctx, &gen_a1, &copy_path, &copy_file, None)
+            .await
+            .unwrap()
+    );
+    let gen_a2 = store
+        .bind_vault(
+            ctx.clone(),
+            root_a,
+            ContentDigest::from_bytes([3; 32]),
+            Some(gen_a1.generation),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .vault_candidate_is_quarantined(&ctx, &gen_a2, &copy_path, &copy_file, None)
+            .await
+            .unwrap()
+    );
+    // Claimed candidate is not quarantined by digest alone.
+    assert!(
+        !store
+            .vault_candidate_is_quarantined(
+                &ctx,
+                &gen_a2,
+                &copy_path,
+                &copy_file,
+                Some(&sample_note_id(100)),
+            )
+            .await
+            .unwrap()
+    );
+    // Different root: handoffs from root A do not quarantine root B by digest.
+    let gen_b1 = store
+        .bind_vault(
+            ctx.clone(),
+            root_b,
+            ContentDigest::from_bytes([4; 32]),
+            Some(gen_a2.generation),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .vault_candidate_is_quarantined(&ctx, &gen_b1, &copy_path, &copy_file, None)
+            .await
+            .unwrap()
+    );
+
+    // Verify SQLite idx_vault_handoffs_path matches PostgreSQL (path_key_blake3).
+    let mut db = root.open_raw_sqlite().await;
+    let index_cols: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_index_info('idx_vault_handoffs_path') ORDER BY seqno",
+    )
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(
+        index_cols,
+        ["space_id", "path_key_blake3", "binding_generation"]
+    );
+    drop(db);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vault_observation_no_change_and_put_observation_enforce_handoff_quarantine() {
+    let root = TempDataRoot::new("vault-no-change-and-put-quarantine");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let note_a = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(70, None, "purged-a", "body a")),
+        )
+        .await
+        .unwrap();
+    let obs_a = store
+        .vault_observation_for(&ctx, &binding, &note_a.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let note_b = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(71, None, "target-b", "body b")),
+        )
+        .await
+        .unwrap();
+    let obs_b = store
+        .vault_observation_for(&ctx, &binding, &note_b.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let note_c = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(72, None, "race-c", "body c")),
+        )
+        .await
+        .unwrap();
+    let obs_c = store
+        .vault_observation_for(&ctx, &binding, &note_c.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+
+    store
+        .delete_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: note_a.value.note,
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 1. Carrier NoChange with a quarantined disk_identity must be rejected.
+    let quarantined_no_change = VaultFileStamp {
+        identity: obs_a.file.identity,
+        ..stamp("body b", 73)
+    };
+    let carrier_req = observation_request(&ctx, &obs_b, &quarantined_no_change, "body b");
+    assert!(matches!(
+        store
+            .accept_vault_observation(
+                ctx.clone(),
+                &binding,
+                obs_b.clone(),
+                quarantined_no_change,
+                Some(obs_b.note.clone()),
+                carrier_req,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+
+    // 2. Planned NoChange racing with a concurrent purge of note C must reject
+    //    on the atomic re-check instead of returning NoChange.
+    let racing_stamp = VaultFileStamp {
+        identity: obs_c.file.identity,
+        ..stamp("body b", 74)
+    };
+    let noop_plan = notarium_syntax::patch::plan(
+        "body b",
+        ByteSpan::new(0, "body b".len()).unwrap(),
+        Vec::new(),
+    )
+    .unwrap();
+    let planned_req = mutation(
+        &ctx,
+        ExternalObservation {
+            note: obs_b.note.clone(),
+            base_revision: obs_b.revision.clone(),
+            disk_identity: racing_stamp.identity,
+            observed_digest: racing_stamp.digest,
+            content: ObservedContent::Planned(noop_plan),
+        },
+    );
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *store
+        .writer_faults()
+        .unwrap()
+        .planned_observation_pause_once
+        .lock()
+        .unwrap() = Some(PlannedObservationPause {
+        entered,
+        release: resume,
+    });
+    let observing = tokio::spawn({
+        let (store, ctx, binding, obs_b) =
+            (store.clone(), ctx.clone(), binding.clone(), obs_b.clone());
+        async move {
+            store
+                .accept_vault_observation(
+                    ctx,
+                    &binding,
+                    obs_b.clone(),
+                    racing_stamp,
+                    Some(obs_b.note),
+                    planned_req,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .delete_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: note_c.value.note,
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let raced = observing.await.unwrap();
+    assert!(matches!(
+        raced,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+
+    // 3. A clean NoChange still succeeds.
+    let clean_stamp = stamp("body b", 75);
+    let clean_req = observation_request(&ctx, &obs_b, &clean_stamp, "body b");
+    assert!(matches!(
+        store
+            .accept_vault_observation(
+                ctx.clone(),
+                &binding,
+                obs_b.clone(),
+                clean_stamp,
+                Some(obs_b.note.clone()),
+                clean_req,
+            )
+            .await
+            .unwrap(),
+        ExternalObservationResult::NoChange { revision } if revision == obs_b.revision
+    ));
+
+    // 4. put_vault_observation must reject an active-generation quarantined disk_identity.
+    let mut poisoned_put = obs_b.clone();
+    poisoned_put.file.identity = obs_a.file.identity;
+    assert_validation_err(
+        &store
+            .put_vault_observation(ctx.clone(), &binding, Some(obs_b.clone()), poisoned_put)
+            .await,
+        ValidationReason::CursorStale,
+    );
+    assert_eq!(
+        store
+            .vault_observation_for(&ctx, &binding, &obs_b.note)
+            .await
+            .unwrap(),
+        Some(obs_b),
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn write_vault_state_enforces_canonical_effect_guard_and_rejects_confirmed_chat_step() {
+    let root = TempDataRoot::new("vault-state-authority-guard");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+
+    // 1. Pre-revoked AuthorityGuard is rejected before mutating vault state.
+    let revoked_ctx = with_guard(&ctx, Arc::new(AtomicBool::new(false)));
+    assert_validation_err(
+        &store
+            .bind_vault(
+                revoked_ctx,
+                ContentDigest::from_bytes([1; 32]),
+                ContentDigest::from_bytes([2; 32]),
+                None,
+            )
+            .await,
+        ValidationReason::InvalidAuthority,
+    );
+    assert!(store.vault_binding(&ctx).await.unwrap().is_none());
+
+    // 2. Confirmed chat step is rejected by write_vault_state.
+    let reader = EngineAuthContext::for_proposal_human(
+        ctx.auth(),
+        verified_human(ctx.scope().space_id.clone()),
+        ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let witness = ChatProposalWitness::attest_canonical(
+        ctx.scope().clone(),
+        &reader,
+        ChatThreadId::from_bytes([7; 16]),
+        CommandKey::from_bytes([8; 16]),
+        "create_note".into(),
+        ConfirmedEffectKind::CreateNote,
+        ContentDigest::from_bytes([9; 32]),
+        ChatProposalEntryWitness {
+            seq: ThreadEntrySeq::new(1).unwrap(),
+            revision: RevisionId::from_bytes([10; 16]),
+            digest: ContentDigest::from_bytes([11; 32]),
+        },
+        ChatProposalEntryWitness {
+            seq: ThreadEntrySeq::new(2).unwrap(),
+            revision: RevisionId::from_bytes([12; 16]),
+            digest: ContentDigest::from_bytes([13; 32]),
+        },
+    )
+    .unwrap();
+    let confirmed_ctx = ctx
+        .clone()
+        .with_confirmed_chat_step(witness, &identity(&ctx))
+        .unwrap();
+    assert_validation_err(
+        &store
+            .bind_vault(
+                confirmed_ctx.clone(),
+                ContentDigest::from_bytes([1; 32]),
+                ContentDigest::from_bytes([2; 32]),
+                None,
+            )
+            .await,
+        ValidationReason::InvalidAuthority,
+    );
+
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let created = store
+        .create_note(
+            ctx.clone(),
+            mutation(&ctx, candidate(80, None, "cursor-note", "body").create),
+        )
+        .await
+        .unwrap();
+    assert_validation_err(
+        &store
+            .advance_vault_cursor(
+                confirmed_ctx,
+                &binding,
+                SpaceSeq::ZERO,
+                created.receipt.seq(),
+            )
+            .await,
+        ValidationReason::InvalidAuthority,
+    );
+
+    // 3. Mid-flight AuthorityGuard revocation inside standalone write_vault_state
+    //    rolls back before COMMIT.
+    let active = Arc::new(AtomicBool::new(true));
+    let guarded_ctx = with_guard(&ctx, Arc::clone(&active));
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *store
+        .writer_faults()
+        .unwrap()
+        .active_sql_pause_once
+        .lock()
+        .unwrap() = Some(ActiveSqlPauseGate {
+        entered,
+        release: resume,
+    });
+    let advancing = tokio::spawn({
+        let (store, binding) = (store.clone(), binding.clone());
+        let next_seq = created.receipt.seq();
+        async move {
+            store
+                .advance_vault_cursor(guarded_ctx, &binding, SpaceSeq::ZERO, next_seq)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    active.store(false, Ordering::SeqCst);
+    release.send(()).unwrap();
+    assert_validation_err(
+        &advancing.await.unwrap(),
+        ValidationReason::InvalidAuthority,
+    );
+    assert_eq!(
+        store.vault_binding(&ctx).await.unwrap().unwrap().cursor,
+        SpaceSeq::ZERO
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
+    let root = TempDataRoot::new("vault-command-replay-rebind");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let root_id = ContentDigest::from_bytes([1; 32]);
+    let g1 = store
+        .bind_vault(
+            ctx.clone(),
+            root_id,
+            ContentDigest::from_bytes([11; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let live_guard = Arc::new(AtomicBool::new(true));
+
+    // 1. import_vault_note TOCTOU: inflight call passes pre-flight under G1,
+    //    original commits under G1, vault rebinds G1 -> G2 in same incarnation,
+    //    and the queued replay MUST fail with GenerationMismatch.
+    let import_cmd = mutation(&ctx, candidate(90, None, "rebind-import", "import body"));
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *store
+        .writer_faults()
+        .unwrap()
+        .guarded_admission_pause_once
+        .lock()
+        .unwrap() = Some(TestPauseGate {
+        entered,
+        release: resume,
+    });
+    let inflight_import = tokio::spawn({
+        let (store, binding, cmd) = (store.clone(), g1.clone(), import_cmd.clone());
+        let guarded = with_guard(&ctx, Arc::clone(&live_guard));
+        async move { store.import_vault_note(guarded, &binding, cmd).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    let first_import = store
+        .import_vault_note(ctx.clone(), &g1, import_cmd)
+        .await
+        .unwrap();
+    let g2 = store
+        .bind_vault(
+            ctx.clone(),
+            root_id,
+            ContentDigest::from_bytes([12; 32]),
+            Some(g1.generation),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g2.scope, g1.scope);
+    release.send(()).unwrap();
+    assert_validation_err(
+        &inflight_import.await.unwrap(),
+        ValidationReason::GenerationMismatch,
+    );
+    assert!(!first_import.replayed);
+
+    // 2. move_vault_note TOCTOU: legitimate replay works under active G2, but
+    //    an inflight replay queued before rebind G2 -> G3 is rejected atomically.
+    let move_seed = store
+        .import_vault_note(
+            ctx.clone(),
+            &g2,
+            mutation(&ctx, candidate(91, None, "rebind-move-src", "move body")),
+        )
+        .await
+        .unwrap();
+    let move_obs = store
+        .vault_observation_for(&ctx, &g2, &move_seed.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let move_cmd = mutation(
+        &ctx,
+        MoveNote {
+            note: move_seed.value.note,
+            parent: None,
+            slug: "rebind-move-dst".into(),
+        },
+    );
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *store
+        .writer_faults()
+        .unwrap()
+        .guarded_admission_pause_once
+        .lock()
+        .unwrap() = Some(TestPauseGate {
+        entered,
+        release: resume,
+    });
+    let inflight_move = tokio::spawn({
+        let (store, binding, obs, cmd) = (
+            store.clone(),
+            g2.clone(),
+            move_obs.clone(),
+            move_cmd.clone(),
+        );
+        let guarded = with_guard(&ctx, Arc::clone(&live_guard));
+        async move {
+            store
+                .move_vault_note(guarded, &binding, obs, path("rebind-move-dst.md"), cmd)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    let first_move = store
+        .move_vault_note(
+            ctx.clone(),
+            &g2,
+            move_obs.clone(),
+            path("rebind-move-dst.md"),
+            move_cmd.clone(),
+        )
+        .await
+        .unwrap();
+    let replayed_move = store
+        .move_vault_note(
+            ctx.clone(),
+            &g2,
+            move_obs,
+            path("rebind-move-dst.md"),
+            move_cmd,
+        )
+        .await
+        .unwrap();
+    assert!(replayed_move.replayed);
+    assert_eq!(replayed_move.receipt, first_move.receipt);
+    let g3 = store
+        .bind_vault(
+            ctx.clone(),
+            root_id,
+            ContentDigest::from_bytes([13; 32]),
+            Some(g2.generation),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g3.scope, g2.scope);
+    release.send(()).unwrap();
+    assert_validation_err(
+        &inflight_move.await.unwrap(),
+        ValidationReason::GenerationMismatch,
+    );
+
+    // 3. trash_vault_note_with_fence TOCTOU: legitimate replay works under G3,
+    //    but an inflight replay queued before rebind G3 -> G4 is rejected.
+    let trash_seed = store
+        .import_vault_note(
+            ctx.clone(),
+            &g3,
+            mutation(&ctx, candidate(92, None, "rebind-trash", "trash body")),
+        )
+        .await
+        .unwrap();
+    let trash_obs = store
+        .vault_observation_for(&ctx, &g3, &trash_seed.value.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let trash_cmd = mutation(
+        &ctx,
+        DeleteNote {
+            note: trash_seed.value.note,
+            disposition: DeleteDisposition::Trash,
+        },
+    );
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *store
+        .writer_faults()
+        .unwrap()
+        .guarded_admission_pause_once
+        .lock()
+        .unwrap() = Some(TestPauseGate {
+        entered,
+        release: resume,
+    });
+    let inflight_trash = tokio::spawn({
+        let (store, binding, obs, cmd) = (
+            store.clone(),
+            g3.clone(),
+            trash_obs.clone(),
+            trash_cmd.clone(),
+        );
+        let guarded = with_guard(&ctx, Arc::clone(&live_guard));
+        async move {
+            store
+                .trash_vault_note_with_fence(guarded, &binding, obs, cmd, || true)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    let first_trash = store
+        .trash_vault_note_with_fence(
+            ctx.clone(),
+            &g3,
+            trash_obs.clone(),
+            trash_cmd.clone(),
+            || true,
+        )
+        .await
+        .unwrap();
+    let replayed_trash = store
+        .trash_vault_note_with_fence(ctx.clone(), &g3, trash_obs, trash_cmd, || true)
+        .await
+        .unwrap();
+    assert!(replayed_trash.replayed);
+    assert_eq!(replayed_trash.receipt, first_trash.receipt);
+    let g4 = store
+        .bind_vault(
+            ctx.clone(),
+            root_id,
+            ContentDigest::from_bytes([14; 32]),
+            Some(g3.generation),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g4.scope, g3.scope);
+    release.send(()).unwrap();
+    assert_validation_err(
+        &inflight_trash.await.unwrap(),
+        ValidationReason::GenerationMismatch,
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn vault_publication_ids_paginates_bounded_union_and_ignores_tombstones() {
+    let root = TempDataRoot::new("vault-publication-ids-union");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Seed purged and unobserved-trashed tombstones that must never appear.
+    for serial in 100u8..125u8 {
+        let created = store
+            .create_note(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    candidate(serial, None, &format!("tomb-{serial}"), "tomb body").create,
+                ),
+            )
+            .await
+            .unwrap();
+        let disposition = if serial < 120 {
+            DeleteDisposition::Purge
+        } else {
+            DeleteDisposition::Trash
+        };
+        store
+            .delete_note(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    DeleteNote {
+                        note: created.value.note,
+                        disposition,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Active observed, active unobserved, and trashed observed notes.
+    let active_obs_1 = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(130, None, "active-obs-1", "a1")),
+        )
+        .await
+        .unwrap()
+        .value
+        .note;
+    let active_obs_2 = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(131, None, "active-obs-2", "a2")),
+        )
+        .await
+        .unwrap()
+        .value
+        .note;
+    let active_unobs_1 = store
+        .create_note(
+            ctx.clone(),
+            mutation(&ctx, candidate(132, None, "active-unobs-1", "u1").create),
+        )
+        .await
+        .unwrap()
+        .value
+        .note;
+    let active_unobs_2 = store
+        .create_note(
+            ctx.clone(),
+            mutation(&ctx, candidate(133, None, "active-unobs-2", "u2").create),
+        )
+        .await
+        .unwrap()
+        .value
+        .note;
+    let trashed_obs_1 = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(134, None, "trashed-obs-1", "t1")),
+        )
+        .await
+        .unwrap()
+        .value
+        .note;
+    let trashed_obs_2 = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(&ctx, candidate(135, None, "trashed-obs-2", "t2")),
+        )
+        .await
+        .unwrap()
+        .value
+        .note;
+    for note in [&trashed_obs_1, &trashed_obs_2] {
+        store
+            .delete_note(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    DeleteNote {
+                        note: note.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    let collect_all = |query_ctx: SpaceContext| {
+        let (store, binding) = (store.clone(), binding.clone());
+        async move {
+            let mut all = Vec::new();
+            let mut after: Option<NoteId> = None;
+            loop {
+                let page = store
+                    .vault_publication_ids(&query_ctx, &binding, after.as_ref(), 2)
+                    .await
+                    .unwrap();
+                assert!(page.len() <= 2);
+                if page.is_empty() {
+                    break;
+                }
+                after = page.last().cloned();
+                all.extend(page);
+            }
+            all
+        }
+    };
+
+    let mut expected_all = vec![
+        active_obs_1.clone(),
+        active_obs_2.clone(),
+        active_unobs_1,
+        active_unobs_2,
+        trashed_obs_1.clone(),
+        trashed_obs_2.clone(),
+    ];
+    expected_all.sort();
+    assert_eq!(collect_all(ctx.clone()).await, expected_all);
+
+    // When read classes hide UserDoc and EncryptedNote, only previously observed
+    // notes are returned so the vault can withdraw them.
+    let hidden = ctx
+        .restrict_read_classes(&BTreeSet::from([DocClass::Skill]))
+        .unwrap();
+    let mut expected_observed = vec![active_obs_1, active_obs_2, trashed_obs_1, trashed_obs_2];
+    expected_observed.sort();
+    assert_eq!(collect_all(hidden).await, expected_observed);
+
     runtime.shutdown().await.unwrap();
 }

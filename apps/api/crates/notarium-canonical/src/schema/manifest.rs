@@ -883,25 +883,6 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         history_incarnation: HistoryIncarnationPolicy::None,
     },
     TableSpec {
-        name: "materialized_observations",
-        primary_key: &["space_id", "note_id", "rel_path_blake3"],
-        columns: &[
-            col("space_id", Text, false),
-            col("note_id", Text, false),
-            col("rel_path_blake3", Bytes, false),
-            col("rel_path", Text, false),
-            col("inode", Int, true),
-            col("mtime_ns", Int, true),
-            col("byte_size", Int, false),
-            col("blake3_hash", Bytes, false),
-            col("disk_identity", Bytes, false),
-            col("observed_revision", Text, false),
-            col("applied_seq", Int, false),
-        ],
-        indexes: &[],
-        history_incarnation: HistoryIncarnationPolicy::None,
-    },
-    TableSpec {
         name: "pending_purges",
         primary_key: &["space_id", "purge_id"],
         columns: &[

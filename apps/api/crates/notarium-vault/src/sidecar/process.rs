@@ -1,5 +1,5 @@
 use std::{
-    io::{self, BufRead, Read as _},
+    io::{self, Read},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -39,7 +39,10 @@ impl ProcessInput {
         std::thread::Builder::new()
             .name("sidecar-stdin".into())
             .spawn(move || {
-                let mut input = io::stdin().lock();
+                #[cfg(unix)]
+                let mut input = FdReader(io::stdin());
+                #[cfg(not(unix))]
+                let mut input = io::stdin();
                 let launch = read_token(&mut input);
                 #[cfg(unix)]
                 let launch = launch.and_then(|token| {
@@ -53,11 +56,7 @@ impl ProcessInput {
                 if token_tx.send(launch).is_err() || !accepted {
                     return;
                 }
-                let result = match input.fill_buf() {
-                    Ok([]) => Ok(()),
-                    Ok(_) => Err(SidecarError::LifecyclePipe),
-                    Err(error) => Err(error.into()),
-                };
+                let result = wait_for_eof(&mut input);
                 let _ = closed_tx.send(result);
             })?;
         let watch = tokio::spawn(async move {
@@ -111,38 +110,76 @@ impl Drop for ProcessInput {
     }
 }
 
-fn read_token(input: &mut impl BufRead) -> Result<LaunchToken, SidecarError> {
+#[cfg(unix)]
+struct FdReader<F>(F);
+
+#[cfg(unix)]
+impl<F: std::os::fd::AsFd> Read for FdReader<F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        rustix::io::read(&self.0, buf).map_err(io::Error::from)
+    }
+}
+
+fn read_token(input: &mut impl Read) -> Result<LaunchToken, SidecarError> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct LaunchFrame<'a> {
         token: &'a str,
     }
 
-    let mut line = Zeroizing::new(Vec::new());
-    input
-        .take(MAX_LAUNCH_FRAME as u64)
-        .read_until(b'\n', &mut line)?;
-    if line.last() != Some(&b'\n') {
-        return Err(SidecarError::LaunchFrame);
+    let mut frame = Zeroizing::new([0u8; MAX_LAUNCH_FRAME]);
+    let mut len = 0;
+    loop {
+        if len == MAX_LAUNCH_FRAME {
+            return Err(SidecarError::LaunchFrame);
+        }
+        match input.read(&mut frame[len..len + 1]) {
+            Ok(0) => return Err(SidecarError::LaunchFrame),
+            Ok(_) => {
+                let byte = frame[len];
+                len += 1;
+                if byte == b'\n' {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
-    let frame: LaunchFrame<'_> =
-        serde_json::from_slice(&line).map_err(|_| SidecarError::LaunchFrame)?;
-    LaunchToken::parse(frame.token)
+    let parsed: LaunchFrame<'_> =
+        serde_json::from_slice(&frame[..len]).map_err(|_| SidecarError::LaunchFrame)?;
+    LaunchToken::parse(parsed.token)
+}
+
+fn wait_for_eof(input: &mut impl Read) -> Result<(), SidecarError> {
+    let mut byte = [0u8; 1];
+    loop {
+        match input.read(&mut byte) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(SidecarError::LifecyclePipe),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 #[cfg(unix)]
 fn stdin_peer_open() -> io::Result<bool> {
+    use std::os::fd::AsFd as _;
+    peer_open(io::stdin().as_fd())
+}
+
+#[cfg(unix)]
+fn peer_open(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<bool> {
     use rustix::{
         event::{PollFd, PollFlags, Timespec, poll},
         fs::{FileType, fstat},
+        io::retry_on_intr,
     };
 
-    let stdin = io::stdin();
     // libuv implements its Unix stdio pipes with a socket pair.
-    if !matches!(
-        FileType::from_raw_mode(fstat(&stdin)?.st_mode),
-        FileType::Fifo | FileType::Socket
-    ) {
+    let file_type = FileType::from_raw_mode(fstat(fd)?.st_mode);
+    if !matches!(file_type, FileType::Fifo | FileType::Socket) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a sidecar lifecycle pipe",
@@ -152,9 +189,36 @@ fn stdin_peer_open() -> io::Result<bool> {
     let closed = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
     #[cfg(target_os = "linux")]
     let (requested, closed) = (requested | PollFlags::RDHUP, closed | PollFlags::RDHUP);
-    let mut fd = [PollFd::new(&stdin, requested)];
-    poll(&mut fd, Some(&Timespec::default()))?;
-    Ok(!fd[0].revents().intersects(closed))
+    let mut fds = [PollFd::new(&fd, requested)];
+    let zero = Timespec::default();
+    retry_on_intr(|| poll(&mut fds, Some(&zero)))?;
+    if fds[0].revents().intersects(closed) {
+        return Ok(false);
+    }
+    if file_type == FileType::Socket {
+        return socket_peer_open(fd);
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn socket_peer_open(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<bool> {
+    use rustix::{
+        io::retry_on_intr,
+        net::{RecvFlags, recv},
+    };
+
+    // Non-Linux Unix (such as macOS) does not expose POLLRDHUP on AF_UNIX
+    // socket pairs, so probe with a non-blocking peek to detect peer SHUT_WR.
+    match retry_on_intr(|| {
+        let mut peek = Zeroizing::new([0u8; 1]);
+        recv(fd, &mut *peek, RecvFlags::PEEK | RecvFlags::DONTWAIT)
+    }) {
+        Ok((0, _)) => Ok(false),
+        Ok((_, _)) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(true),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(unix)]
@@ -222,7 +286,9 @@ mod tests {
         let mut input =
             Cursor::new(&b"{\"token\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}\nnext"[..]);
         assert!(read_token(&mut input).is_ok());
-        assert_eq!(input.fill_buf().unwrap(), b"next");
+        let mut remaining = Vec::new();
+        input.read_to_end(&mut remaining).unwrap();
+        assert_eq!(remaining, b"next");
         for invalid in [
             &b""[..],
             &b"{\"token\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}"[..],
@@ -246,5 +312,89 @@ mod tests {
             Err(SidecarError::LaunchFrame)
         ));
         assert_eq!(input.position(), MAX_LAUNCH_FRAME as u64);
+    }
+
+    #[test]
+    fn read_token_and_wait_for_eof_retry_on_eintr() {
+        struct InterruptedReader<R> {
+            inner: R,
+            interrupt_next: bool,
+        }
+
+        impl<R> InterruptedReader<R> {
+            fn new(inner: R) -> Self {
+                Self {
+                    inner,
+                    interrupt_next: true,
+                }
+            }
+        }
+
+        impl<R: Read> Read for InterruptedReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.interrupt_next {
+                    self.interrupt_next = false;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                self.interrupt_next = true;
+                self.inner.read(buf)
+            }
+        }
+
+        let mut input = InterruptedReader::new(Cursor::new(
+            &b"{\"token\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}\n"[..],
+        ));
+        assert!(read_token(&mut input).is_ok());
+        assert!(wait_for_eof(&mut input).is_ok());
+
+        let mut unexpected = InterruptedReader::new(Cursor::new(&b"x"[..]));
+        assert!(matches!(
+            wait_for_eof(&mut unexpected),
+            Err(SidecarError::LifecyclePipe)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_reader_and_socketpair_peer_open_detect_half_close_without_buffering() {
+        use std::{
+            io::Write as _,
+            net::Shutdown,
+            os::{fd::AsFd as _, unix::net::UnixStream},
+        };
+
+        let (child, mut parent) = UnixStream::pair().unwrap();
+        parent
+            .write_all(b"{\"token\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}\n")
+            .unwrap();
+        let mut reader = FdReader(&child);
+        assert!(read_token(&mut reader).is_ok());
+        assert!(peer_open(child.as_fd()).unwrap());
+        assert!(socket_peer_open(child.as_fd()).unwrap());
+
+        parent.write_all(b"x").unwrap();
+        assert!(peer_open(child.as_fd()).unwrap());
+        assert!(socket_peer_open(child.as_fd()).unwrap());
+        // The peek probe must leave the unexpected byte in the socket buffer for wait_for_eof.
+        assert!(matches!(
+            wait_for_eof(&mut reader),
+            Err(SidecarError::LifecyclePipe)
+        ));
+
+        parent.shutdown(Shutdown::Write).unwrap();
+        assert!(!socket_peer_open(child.as_fd()).unwrap());
+        assert!(!peer_open(child.as_fd()).unwrap());
+        assert!(wait_for_eof(&mut reader).is_ok());
+
+        let (pipe_read, pipe_write) = io::pipe().unwrap();
+        assert!(peer_open(pipe_read.as_fd()).unwrap());
+        drop(pipe_write);
+        assert!(!peer_open(pipe_read.as_fd()).unwrap());
+
+        let regular = tempfile::tempfile().unwrap();
+        assert_eq!(
+            peer_open(regular.as_fd()).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+        );
     }
 }

@@ -58,6 +58,8 @@ pub fn verify_private_dir(dir: &Dir) -> io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     apple::verify_private_acl(dir, false)?;
+    #[cfg(target_os = "linux")]
+    linux::verify_private_acl(dir)?;
     Ok(())
 }
 
@@ -83,14 +85,16 @@ pub fn verify_private_ancestor(dir: &Dir) -> io::Result<()> {
 pub fn verify_storage_dir(dir: &Dir) -> io::Result<()> {
     use cap_std::fs::MetadataExt as _;
     let info = dir.dir_metadata()?;
-    if info.uid() != rustix::process::geteuid().as_raw() || info.mode() & 0o022 != 0 {
+    if info.uid() != rustix::process::geteuid().as_raw() || info.mode() & 0o7777 != 0o700 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "the private SQLite directory must be owned and writable only by the current user",
+            "the private SQLite directory must be owned by the current user and have mode 0700",
         ));
     }
     #[cfg(target_os = "macos")]
-    apple::verify_private_acl(dir, true)?;
+    apple::verify_private_acl(dir, false)?;
+    #[cfg(target_os = "linux")]
+    linux::verify_private_acl(dir)?;
     Ok(())
 }
 
@@ -350,15 +354,46 @@ pub fn rename_no_replace_between(
     renameat_with(source, from, target, to, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
+pub fn ensure_private_file_mode(file: &File, allow_unsupported: bool) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use cap_std::fs::MetadataExt as _;
+        match rustix::fs::fchmod(file, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR) {
+            Ok(()) => Ok(()),
+            Err(
+                rustix::io::Errno::PERM | rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS,
+            ) if allow_unsupported && file.metadata()?.mode() & 0o600 == 0o600 => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, allow_unsupported);
+        Ok(())
+    }
+}
+
+pub fn matches_capture_identity(
+    dir: &Dir,
+    name: &OsStr,
+    expected: &FileIdentity,
+) -> io::Result<bool> {
+    let Some(info) = super::present(dir.symlink_metadata(name))? else {
+        return Ok(false);
+    };
+    Ok(info.is_file() && info.nlink() == 1 && identity(&info) == *expected)
+}
+
 pub fn park_private_capture(
     source: &Dir,
     from: &OsStr,
     target: &Dir,
     to: &OsStr,
+    expected: &FileIdentity,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        use rustix::fs::{Mode, OFlags, openat};
+        use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
         let fd = openat(
             source,
             from,
@@ -369,6 +404,19 @@ pub fn park_private_capture(
         if !exact_name(&fd, from)? {
             return Err(conflict(
                 "the requested vault path aliases another filename",
+            ));
+        }
+        let info = fstat(&fd).map_err(io::Error::from)?;
+        let actual = FileIdentity {
+            volume: info.st_dev,
+            file: u128::from(info.st_ino),
+        };
+        if FileType::from_raw_mode(info.st_mode) != FileType::RegularFile
+            || info.st_nlink != 1
+            || actual != *expected
+        {
+            return Err(conflict(
+                "the shared capture slot no longer holds the displaced file",
             ));
         }
     }
@@ -385,6 +433,12 @@ pub fn park_private_capture(
             source.symlink_metadata(from)?;
             return Err(conflict(
                 "the requested vault path aliases another filename",
+            ));
+        }
+        let info = source.symlink_metadata(from)?;
+        if !info.is_file() || info.nlink() != 1 || identity(&info) != *expected {
+            return Err(conflict(
+                "the shared capture slot no longer holds the displaced file",
             ));
         }
     }
@@ -447,8 +501,21 @@ pub fn probe_conversion(parent: &Dir, from: &OsStr, to: &OsStr) -> io::Result<()
         .follow(FollowSymlinks::No);
     set_stage_options(&mut options);
     let first = parent.open_with(from, &options)?;
+    ensure_private_file_mode(&first, false)?;
     let second = match parent.open_with(to, &options) {
-        Ok(file) => file,
+        Ok(file) => {
+            if let Err(error) = ensure_private_file_mode(&file, false) {
+                if still_names(parent, from, &first)? {
+                    let _ = parent.remove_file(from);
+                }
+                if still_names(parent, to, &file)? {
+                    let _ = parent.remove_file(to);
+                }
+                let _ = sync_dir(parent);
+                return Err(error);
+            }
+            file
+        }
         Err(error) => {
             if still_names(parent, from, &first)? {
                 parent.remove_file(from)?;
@@ -664,7 +731,17 @@ mod linux {
             // SAFETY: The live descriptor and initialized repr(C) buffer
             // are valid for this ioctl. The payload capacity is in size.
             if unsafe { libc::ioctl(file.as_raw_fd(), GET, &mut policy) } < 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::EOVERFLOW)
+                ) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "filesystem encryption policy cannot be inspected",
+                    ));
+                }
+                return Err(error);
             }
             Ok(Some(policy))
         }
@@ -719,6 +796,140 @@ mod linux {
             }
         }
         Ok(())
+    }
+
+    pub(in crate::filesystem) fn verify_private_acl(dir: &Dir) -> io::Result<()> {
+        let handle = dir.open_with(".", OpenOptions::new().read(true).maybe_dir(true))?;
+        for attr in [c"system.posix_acl_access", c"system.posix_acl_default"] {
+            if let Some(bytes) = read_xattr(&handle, attr)? {
+                check_posix_acl_bytes(&bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_xattr(file: &File, name: &std::ffi::CStr) -> io::Result<Option<Vec<u8>>> {
+        use rustix::fs::{fgetxattr, fgetxattr_query};
+        use rustix::io::Errno;
+
+        const MAX_ACL_BYTES: usize = 64 * 1024;
+        for _ in 0..4 {
+            let len = match fgetxattr_query(file, name) {
+                Ok(0) => return Ok(None),
+                Ok(len) if len > MAX_ACL_BYTES => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "private directory POSIX ACL exceeds inspection limit",
+                    ));
+                }
+                Ok(len) => len,
+                Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::NOSYS) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let mut buf = vec![0u8; len];
+            match fgetxattr(file, name, &mut buf) {
+                Ok(used) => {
+                    buf.truncate(used);
+                    return Ok(Some(buf));
+                }
+                Err(Errno::RANGE) => continue,
+                Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::NOSYS) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private directory POSIX ACL changed during inspection",
+        ))
+    }
+
+    fn check_posix_acl_bytes(bytes: &[u8]) -> io::Result<()> {
+        const ACL_EA_VERSION: u32 = 2;
+        const ACL_USER_OBJ: u16 = 0x01;
+        const ACL_USER: u16 = 0x02;
+        const ACL_GROUP_OBJ: u16 = 0x04;
+        const ACL_GROUP: u16 = 0x08;
+        const ACL_MASK: u16 = 0x10;
+        const ACL_OTHER: u16 = 0x20;
+        const OWNER_RWX: u16 = 0x07;
+
+        let reject = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private directory carries a non-owner or restrictive POSIX ACL",
+            )
+        };
+        if bytes.len() < 4 || !(bytes.len() - 4).is_multiple_of(8) {
+            return Err(reject());
+        }
+        let version = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+        if version != ACL_EA_VERSION {
+            return Err(reject());
+        }
+        let mut saw_owner = false;
+        for entry in bytes[4..].as_chunks::<8>().0 {
+            let tag = u16::from_ne_bytes(entry[0..2].try_into().unwrap());
+            let perm = u16::from_ne_bytes(entry[2..4].try_into().unwrap());
+            match tag {
+                ACL_USER_OBJ => {
+                    saw_owner = true;
+                    if perm != OWNER_RWX {
+                        return Err(reject());
+                    }
+                }
+                ACL_USER | ACL_GROUP_OBJ | ACL_GROUP | ACL_MASK | ACL_OTHER => {
+                    if perm != 0 {
+                        return Err(reject());
+                    }
+                }
+                _ => return Err(reject()),
+            }
+        }
+        if !saw_owner {
+            return Err(reject());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn posix_acl_parser_accepts_owner_only_and_rejects_other_or_restricted_entries() {
+        let encode = |entries: &[(u16, u16, u32)]| -> Vec<u8> {
+            let mut out = 2u32.to_ne_bytes().to_vec();
+            for &(tag, perm, id) in entries {
+                out.extend_from_slice(&tag.to_ne_bytes());
+                out.extend_from_slice(&perm.to_ne_bytes());
+                out.extend_from_slice(&id.to_ne_bytes());
+            }
+            out
+        };
+        assert!(
+            check_posix_acl_bytes(&encode(&[
+                (0x01, 7, u32::MAX),
+                (0x04, 0, u32::MAX),
+                (0x20, 0, u32::MAX),
+            ]))
+            .is_ok()
+        );
+        // Restrictive owner entry (u::-w-) must be rejected.
+        assert!(
+            check_posix_acl_bytes(&encode(&[
+                (0x01, 2, u32::MAX),
+                (0x04, 0, u32::MAX),
+                (0x20, 0, u32::MAX),
+            ]))
+            .is_err()
+        );
+        // Named user entry granting access must be rejected.
+        assert!(
+            check_posix_acl_bytes(&encode(&[
+                (0x01, 7, u32::MAX),
+                (0x02, 4, 1001),
+                (0x04, 0, u32::MAX),
+                (0x10, 4, u32::MAX),
+                (0x20, 0, u32::MAX),
+            ]))
+            .is_err()
+        );
     }
 
     pub fn mount_id(descriptor: impl AsFd) -> io::Result<u64> {

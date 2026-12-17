@@ -531,7 +531,7 @@ impl CanonicalStore {
                 identity: request.identity,
                 preconditions: request.preconditions,
             },
-            Some(guard),
+            Some(Box::new(guard)),
         )
         .await
     }
@@ -556,7 +556,7 @@ impl CanonicalStore {
             self,
             ctx,
             request,
-            Some(VaultWrite {
+            Some(Box::new(VaultWrite {
                 binding: binding.clone(),
                 watch_fence: None,
                 change: VaultChange::Move {
@@ -564,7 +564,7 @@ impl CanonicalStore {
                     destination,
                     path: new_path,
                 },
-            }),
+            })),
         )
         .await
     }
@@ -586,21 +586,17 @@ impl CanonicalStore {
         let target = request.input.note.clone();
         set_expected_revision(&mut request, &expected, &target)?;
         let fence: WatchFence = Arc::new(still_safe);
-        match notes::delete_note_with_vault(
+        notes::delete_note_with_vault(
             self,
             ctx,
             request,
-            Some(VaultWrite {
+            Some(Box::new(VaultWrite {
                 binding: binding.clone(),
-                watch_fence: Some(fence.clone()),
+                watch_fence: Some(fence),
                 change: VaultChange::Trash { expected },
-            }),
+            })),
         )
         .await
-        {
-            Err(PortError::Unavailable(_)) if !fence() => Err(observation_changed()),
-            result => result,
-        }
     }
 
     pub async fn accept_vault_observation(
@@ -620,18 +616,28 @@ impl CanonicalStore {
         {
             return Err(observation_changed());
         }
+        let claimed_note = claimed.is_some();
         let guard = VaultWrite {
             binding: binding.clone(),
-            change: VaultChange::Edit { expected },
+            change: VaultChange::Edit {
+                expected,
+                observed: observed.clone(),
+                claimed_note,
+            },
             watch_fence: None,
         };
         let commit = VaultObservationCommit {
             prior: guard.observation_witness()?,
             observed,
-            claimed_note: claimed.is_some(),
+            claimed_note,
         };
-        notes::accept_external_observation_with_vault(self, ctx, request, Some((guard, commit)))
-            .await
+        notes::accept_external_observation_with_vault(
+            self,
+            ctx,
+            request,
+            Some(Box::new((guard, commit))),
+        )
+        .await
     }
 
     pub async fn vault_is_purge_fenced(
@@ -697,6 +703,8 @@ enum VaultChange {
     },
     Edit {
         expected: VaultObservation,
+        observed: VaultFileStamp,
+        claimed_note: bool,
     },
 }
 
@@ -764,6 +772,8 @@ impl VaultWrite {
             binding: binding.clone(),
             change: VaultChange::Edit {
                 expected: expected.clone(),
+                observed: commit.observed.clone(),
+                claimed_note: commit.claimed_note,
             },
             watch_fence: None,
         };
@@ -786,6 +796,10 @@ impl VaultWrite {
         Ok((binding, expected))
     }
 
+    pub(crate) fn binding(&self) -> &VaultBinding {
+        &self.binding
+    }
+
     pub(crate) async fn require_current_binding(
         &self,
         store: &CanonicalStore,
@@ -796,21 +810,7 @@ impl VaultWrite {
             .await
     }
 
-    pub(crate) async fn require_current_observation(
-        &self,
-        store: &CanonicalStore,
-        ctx: &SpaceContext,
-    ) -> Result<(), PortError> {
-        store
-            .with_read_tx_budget(Some(&ctx.budget), |tx| {
-                let ctx = ctx.clone();
-                let guard = self.clone();
-                Box::pin(async move { guard.check(tx, &ctx).await })
-            })
-            .await
-    }
-
-    pub(crate) fn fingerprint(&self, idemp: &mut CommandIdentitySpec) -> Result<(), PortError> {
+    pub(crate) fn bind_command(&self, idemp: &mut CommandIdentitySpec) -> Result<(), PortError> {
         let witness = CanonicalStore::encode_command_outcome(&(
             self.binding.generation,
             self.binding.root_identity,
@@ -821,7 +821,7 @@ impl VaultWrite {
         hash.update(idemp.command_hash.as_bytes());
         hash.update(&witness);
         idemp.command_hash = ContentDigest::from_bytes(*hash.finalize().as_bytes());
-        Ok(())
+        idemp.require_vault_binding(&self.binding)
     }
 
     pub(crate) fn wrap(
@@ -846,15 +846,7 @@ impl VaultWrite {
                         return Err(observation_changed());
                     }
                     item.require_before_commit(move || {
-                        if fence() {
-                            Ok(())
-                        } else {
-                            Err(unavailable_retryable(
-                                "vault_watch_cut_changed",
-                                "filesystem observation changed before writer commit",
-                                Duration::from_millis(25),
-                            ))
-                        }
+                        fence().then_some(()).ok_or_else(observation_changed)
                     });
                 }
                 Ok(result)
@@ -863,7 +855,11 @@ impl VaultWrite {
         intent
     }
 
-    async fn check(&self, tx: &mut BackendConn<'_>, ctx: &SpaceContext) -> Result<(), PortError> {
+    pub(crate) async fn check(
+        &self,
+        tx: &mut BackendConn<'_>,
+        ctx: &SpaceContext,
+    ) -> Result<(), PortError> {
         let space = load_space_record(tx, &ctx.scope().space_id).await?;
         require_binding_tx(tx, ctx, &space, &self.binding).await?;
         match &self.change {
@@ -907,7 +903,7 @@ impl VaultWrite {
             }
             VaultChange::Move { expected, .. }
             | VaultChange::Trash { expected }
-            | VaultChange::Edit { expected } => {
+            | VaultChange::Edit { expected, .. } => {
                 if observation_for_note_tx(tx, &self.binding, &expected.note)
                     .await?
                     .as_ref()
@@ -921,21 +917,39 @@ impl VaultWrite {
                 {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                if let VaultChange::Move {
-                    destination, path, ..
-                } = &self.change
-                {
-                    destination.require_path(tx, &space, path).await?;
-                    guarded_candidate_tx(
-                        tx,
-                        &self.binding,
-                        path,
-                        destination.key_digest,
-                        &expected.file,
-                        Some(&expected.note),
-                        false,
-                    )
-                    .await?;
+                match &self.change {
+                    VaultChange::Move {
+                        destination, path, ..
+                    } => {
+                        destination.require_path(tx, &space, path).await?;
+                        guarded_candidate_tx(
+                            tx,
+                            &self.binding,
+                            path,
+                            destination.key_digest,
+                            &expected.file,
+                            Some(&expected.note),
+                            false,
+                        )
+                        .await?;
+                    }
+                    VaultChange::Edit {
+                        expected,
+                        observed,
+                        claimed_note,
+                    } => {
+                        guarded_candidate_tx(
+                            tx,
+                            &self.binding,
+                            &expected.path,
+                            path_digest(&expected.path.key),
+                            observed,
+                            claimed_note.then_some(&expected.note),
+                            true,
+                        )
+                        .await?;
+                    }
+                    VaultChange::Trash { .. } | VaultChange::Import { .. } => {}
                 }
                 Ok(())
             }

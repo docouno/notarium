@@ -1443,3 +1443,95 @@ async fn schema_survives_carrier_trash_until_purge() {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renaming_a_skill_to_an_internal_stage_slug_withdraws_the_old_file() {
+    use notarium_vault::ConflictReason;
+
+    for invalid_slug in [".notarium-stage-audit", ".NOTARIUM-STAGE-audit"] {
+        let fixture = Fixture::open().await;
+        let skill = create_skill(&fixture, None).await;
+        let old = fixture.root.join(".abilities/audit.md");
+        let invalid_relative = format!(".abilities/{invalid_slug}.md");
+        let invalid_path = fixture.root.join(&invalid_relative);
+        let worker = start_with_skill(&fixture, &skill).await;
+        let mut status = worker.status();
+        ready(&mut status, |_| old.is_file()).await;
+        assert_eq!(fs::read_to_string(&old).unwrap(), SKILL);
+
+        let through = fixture
+            .store
+            .rename_note(
+                human_context(&fixture.scope, true),
+                Mutation {
+                    identity: identity(&fixture.scope, 74),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::RenameNote {
+                        plan: None,
+                        note: skill.clone(),
+                        slug: invalid_slug.into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .receipt
+            .seq();
+        let state = ready(&mut status, |state| state.cursor >= through).await;
+        assert!(!old.exists(), "{invalid_slug}");
+        assert!(!invalid_path.exists(), "{invalid_slug}");
+        assert!(
+            state.conflicts.iter().any(|issue| {
+                issue.path == invalid_relative && issue.reason == ConflictReason::ReservedMaterial
+            }),
+            "expected reserved conflict for {invalid_slug}: {state:?}"
+        );
+        assert!(
+            state
+                .conflicts
+                .iter()
+                .all(|issue| issue.path != ".abilities/audit.md"),
+            "old skill path must not remain conflicted: {state:?}"
+        );
+
+        wait_for_quiet(&mut status).await;
+        let binding = fixture
+            .store
+            .vault_binding(&context(&fixture.scope))
+            .await
+            .unwrap()
+            .unwrap();
+        let journal_dir = fixture
+            .roots
+            .data_root()
+            .root()
+            .join(format!("vault-materials-{}", binding.scope.space_id))
+            .join(binding.generation.to_hex());
+        let ability_records: Vec<_> = fs::read_dir(&journal_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .as_encoded_bytes()
+                    .starts_with(b"ability-")
+            })
+            .collect();
+        assert!(
+            ability_records.is_empty(),
+            "unexpected ability journal records for {invalid_slug}: {ability_records:?}"
+        );
+        let stage_files: Vec<_> = fs::read_dir(fixture.root.join(".abilities"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            stage_files.is_empty(),
+            "unexpected files left in .abilities for {invalid_slug}: {stage_files:?}"
+        );
+
+        worker.shutdown().await.unwrap();
+        fixture.runtime.shutdown().await.unwrap();
+    }
+}

@@ -1262,15 +1262,32 @@ async fn check_room_command_commit(store: &CanonicalStore, ctx: &SpaceContext, r
     );
     assert_eq!(checkpoint.carrier_rev_id, applied.value.revision);
     assert_eq!(checkpoint.updated_seq, applied.receipt.seq());
-    let rows = store.execute_diagnostic_read_sql_for_test(None, &format!(
-        "SELECT count(*) FROM materialized_observations o
-         JOIN revisions base ON base.space_id=o.space_id AND base.rev_id='{}'
-         JOIN revisions observed ON observed.space_id=o.space_id AND observed.rev_id=o.observed_revision
-         WHERE o.space_id='{}' AND o.note_id='{}' AND o.rel_path='room-carrier-command.md'
-           AND o.observed_revision='{}' AND o.applied_seq={} AND o.disk_identity=base.content_blake3
-           AND o.blake3_hash=observed.content_blake3",
-        created.value.revision.as_str(), scope.space_id.as_str(),note.as_str(),applied.value.revision.as_str(),applied.receipt.seq().get()
-    )).await.unwrap();
+    let rows = store
+        .execute_diagnostic_read_sql_for_test(
+            None,
+            &format!(
+                "SELECT count(*) FROM note_heads h
+         JOIN revisions base ON base.space_id=h.space_id AND base.rev_id='{}'
+         JOIN revisions observed ON observed.space_id=h.space_id
+           AND observed.entity_type='note' AND observed.entity_key=h.note_id
+           AND observed.rev_id=h.head_rev_id
+         JOIN change_commands c ON c.space_id=h.space_id AND c.last_seq=h.updated_seq
+         JOIN command_receipts r ON r.space_id=c.space_id
+           AND r.history_incarnation=c.history_incarnation AND r.canonical_seq=c.last_seq
+         WHERE h.space_id='{}' AND h.note_id='{}' AND h.slug='room-carrier-command'
+           AND h.head_rev_id='{}' AND h.updated_seq={} AND h.byte_size={}
+           AND observed.space_seq=h.updated_seq AND observed.content_blake3=h.content_blake3
+           AND observed.content_blake3<>base.content_blake3",
+                created.value.revision.as_str(),
+                scope.space_id.as_str(),
+                note.as_str(),
+                applied.value.revision.as_str(),
+                applied.receipt.seq().get(),
+                new_file.len(),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(rows, 1);
     let later = store
         .close_collab_session(

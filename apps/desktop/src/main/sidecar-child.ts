@@ -180,11 +180,15 @@ export function supervise(
   child.on('error', () => fail(new Error('Sidecar process failed.')));
   child.stdin.on('error', () => fail(new Error('Sidecar startup pipe failed.')));
   child.stdout.on('error', () => fail(new Error('Sidecar readiness pipe failed.')));
-  child.stdout.once('end', () => {
-    if (!receivedFrame) {
+  const handleStdoutClosed = () => {
+    if (receivedFrame) {
+      revoke();
+    } else if (!stopping && !exited) {
       fail(new Error('Sidecar closed stdout before reporting readiness.'));
     }
-  });
+  };
+  child.stdout.once('end', handleStdoutClosed);
+  child.stdout.once('close', handleStdoutClosed);
   child.stdout.on('data', (chunk: Buffer) => {
     if (stopping || exited) {
       return;

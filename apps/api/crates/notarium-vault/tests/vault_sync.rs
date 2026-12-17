@@ -49,6 +49,7 @@ mod spelling_cases;
 
 struct Fixture {
     _temp: TempDir,
+    base: PathBuf,
     root: PathBuf,
     roots: Arc<ValidatedRoots>,
     scope: HistoryScope,
@@ -59,9 +60,10 @@ struct Fixture {
 impl Fixture {
     async fn open() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("markdown");
+        let base = fs::canonicalize(temp.path()).unwrap();
+        let root = base.join("markdown");
         fs::create_dir(&root).unwrap();
-        let data = DataRoot::new(temp.path().join("private"));
+        let data = DataRoot::new(base.join("private"));
         let roots = Arc::new(ValidatedRoots::open(&data, Some(&root)).unwrap());
         let mut config = CanonicalConfig::local_default(InstallationId::from_bytes([10; 16]), data);
         if let SqlBackendConfig::Sqlite {
@@ -92,6 +94,7 @@ impl Fixture {
             .unwrap();
         Self {
             _temp: temp,
+            base,
             root,
             roots,
             scope: record.scope,
@@ -2679,10 +2682,9 @@ fn real_checkout(fixture: &Fixture, folder: &Path, notes: u64) {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_DIR");
         if let Some(stage) = alternate {
-            command.env("GIT_WORK_TREE", stage).env(
-                "GIT_INDEX_FILE",
-                fixture._temp.path().join("alternate.index"),
-            );
+            command
+                .env("GIT_WORK_TREE", stage)
+                .env("GIT_INDEX_FILE", fixture.base.join("alternate.index"));
         }
         let output = command.args(args).output().unwrap();
         assert!(
@@ -2695,7 +2697,7 @@ fn real_checkout(fixture: &Fixture, folder: &Path, notes: u64) {
     git(None, &["init", "--initial-branch=original"]);
     git(None, &["add", "--", "before"]);
     git(None, &["commit", "-m", "Original Markdown paths"]);
-    let alternate = fixture._temp.path().join("branch-files");
+    let alternate = fixture.base.join("branch-files");
     fs::create_dir_all(alternate.join("after")).unwrap();
     for index in 0..notes {
         let name = format!("doc-{index}.md");
@@ -3711,6 +3713,251 @@ async fn a_full_batch_sized_file_can_grow_an_identity_header_and_reopen() {
     let settled = ready(&mut worker.status(), |_| true).await;
     assert!(settled.conflicts.is_empty(), "{settled:?}");
     assert_eq!(disk_id(&path), Some(id));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_move_over_bound_note_does_not_overwrite_or_trash_displaced_note() {
+    use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let same_body = "# Shared body\n";
+    let note_a = fixture.create_with_carrier("a", 121, same_body).await;
+    let note_b = fixture.create_with_carrier("b", 122, same_body).await;
+    let path_a = fixture.root.join("a.md");
+    let path_b = fixture.root.join("b.md");
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&path_a) == Some(note_a.clone()) && disk_id(&path_b) == Some(note_b.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Update A in canonical while B is moved on top of a.md offline.
+    let ctx = context(&fixture.scope);
+    let before_a = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+    let updated_a = "# Updated A\n";
+    let update = fixture
+        .store
+        .accept_external_observation(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 123),
+                preconditions: Preconditions::default(),
+                input: ExternalObservation {
+                    note: note_a.clone(),
+                    observed_digest: ContentDigest::from_bytes(
+                        *blake3::hash(updated_a.as_bytes()).as_bytes(),
+                    ),
+                    base_revision: before_a.note.revision,
+                    disk_identity: ContentDigest::from_bytes([123; 32]),
+                    content: ObservedContent::Carrier(updated_a.into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(update, ExternalObservationResult::Committed(_)));
+
+    fs::rename(&path_b, &path_a).unwrap();
+    for _ in 0..2 {
+        let worker = fixture.start().await;
+        let settled = ready(&mut worker.status(), |_| true).await;
+        assert!(
+            settled
+                .conflicts
+                .iter()
+                .any(|issue| issue.path == "a.md" && issue.reason == ConflictReason::NameCollision),
+            "a.md must retain NameCollision: {settled:?}"
+        );
+        assert_eq!(disk_id(&path_a), Some(note_b.clone()));
+        assert!(
+            fixture
+                .store
+                .read_vault_note(&ctx, &note_b)
+                .await
+                .unwrap()
+                .is_some(),
+            "displaced note B must not be sent to Trash"
+        );
+        worker.shutdown().await.unwrap();
+    }
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reformatted_id_on_plain_base_updates_when_canonical_head_adds_frontmatter() {
+    use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
+    let fixture = Fixture::open().await;
+    let base = "# Body\n";
+    let note = fixture.create_with_carrier("reformat", 124, base).await;
+    let path = fixture.root.join("reformat.md");
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&path) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Canonical head advances from headerless r1 to frontmatter-bearing r2.
+    let ctx = context(&fixture.scope);
+    let before = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    let head_r2 = "---\ntags: [work]\n---\n# Body\n";
+    let update = fixture
+        .store
+        .accept_external_observation(
+            ctx,
+            Mutation {
+                identity: identity(&fixture.scope, 125),
+                preconditions: Preconditions::default(),
+                input: ExternalObservation {
+                    note: note.clone(),
+                    observed_digest: ContentDigest::from_bytes(
+                        *blake3::hash(head_r2.as_bytes()).as_bytes(),
+                    ),
+                    base_revision: before.note.revision,
+                    disk_identity: ContentDigest::from_bytes([125; 32]),
+                    content: ObservedContent::Carrier(head_r2.into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(update, ExternalObservationResult::Committed(_)));
+
+    // Editor reformatted the YAML identity line without quotes on disk (still base r1).
+    fs::write(&path, format!("---\nnotarium-id: {note}\n---\n# Body\n")).unwrap();
+
+    let worker = fixture.start().await;
+    let settled = ready(&mut worker.status(), |_| {
+        fs::read_to_string(&path).is_ok_and(|text| text.contains("tags: [work]"))
+    })
+    .await;
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    assert_eq!(disk_id(&path), Some(note));
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn excessive_folder_depth_is_bounded_without_creating_canonical_folders() {
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let mut deep = fixture.root.clone();
+    for index in 0..(notarium_core::model::MAX_FOLDER_DEPTH + 2) {
+        deep.push(format!("d{index}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("leaf.md"), "# Too deep\n").unwrap();
+
+    let worker = fixture.start().await;
+    let settled = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        settled
+            .conflicts
+            .iter()
+            .any(|issue| issue.reason == ConflictReason::UnsafePath),
+        "expected UnsafePath for directory beyond MAX_FOLDER_DEPTH: {settled:?}"
+    );
+    let folder_count = fixture
+        .store
+        .execute_diagnostic_read_sql_for_test(
+            None,
+            &format!(
+                "SELECT COUNT(*) FROM folder_heads WHERE space_id = '{}' AND is_root = 0",
+                fixture.scope.space_id.as_str()
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        folder_count, 0,
+        "directories exceeding MAX_FOLDER_DEPTH must not commit empty canonical folders"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_with_opaque_frontmatter_edit_retains_known_binding_and_wakes_waiters() {
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let note1 = fixture.create("a", 141).await;
+    let note2 = fixture.create("c", 142).await;
+    let path_a = fixture.root.join("a.md");
+    let path_b = fixture.root.join("b.md");
+    let path_c = fixture.root.join("c.md");
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&path_a) == Some(note1.clone()) && disk_id(&path_c) == Some(note2.clone())
+    })
+    .await;
+
+    // Move a.md -> b.md with explicit YAML key syntax (`? status`) that passes
+    // carrier::inspect so move_vault_note commits, then prepare_edit rejects
+    // rewriting with FmNotWritable -> InvalidCarrier and returns Ok(None).
+    fs::rename(&path_a, &path_b).unwrap();
+    fs::write(
+        &path_b,
+        format!("---\nnotarium-id: {note1}\n? status\n: draft\n---\n# Edited\n"),
+    )
+    .unwrap();
+    let settled = ready(&mut status, |s| {
+        s.conflicts
+            .iter()
+            .any(|issue| issue.path == "b.md" && issue.reason == ConflictReason::InvalidCarrier)
+    })
+    .await;
+    assert!(
+        settled
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "b.md" && issue.reason == ConflictReason::InvalidCarrier),
+        "{settled:?}"
+    );
+
+    // Move note1 away to d and note2 onto b in canonical. Because b.md stayed
+    // tracked in self.known, note2 waits cleanly without clobbering note1's
+    // diagnostic on b.md with NameCollision.
+    let seq1 = fixture.rename(&note1, "d", 143).await;
+    let seq2 = fixture.rename(&note2, "b", 144).await;
+    let settled = ready(&mut status, |s| s.cursor >= seq1.max(seq2)).await;
+    assert!(
+        !settled
+            .conflicts
+            .iter()
+            .any(|issue| issue.path == "b.md" && issue.reason == ConflictReason::NameCollision),
+        "note2 must wait behind note1's binding instead of clobbering b.md with NameCollision: {settled:?}"
+    );
+
+    // Restoring note1's base content lets note1 publish to d.md and wakes note2 onto b.md.
+    fs::write(
+        &path_b,
+        format!("---\n\"notarium-id\": \"{note1}\"\n---\n# Start\n\nInitial words.\n"),
+    )
+    .unwrap();
+    let path_d = fixture.root.join("d.md");
+    ready(&mut status, |_| {
+        disk_id(&path_d) == Some(note1.clone()) && disk_id(&path_b) == Some(note2.clone())
+    })
+    .await;
+    assert_eq!(disk_id(&path_d), Some(note1));
+    assert_eq!(disk_id(&path_b), Some(note2));
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

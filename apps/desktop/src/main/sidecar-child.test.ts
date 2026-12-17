@@ -123,9 +123,10 @@ function startFakeSidecar(shutdownTimeout: number, platform: NodeJS.Platform) {
     stdout: new PassThrough(),
     kill: vi.fn(),
   });
+  const token = Buffer.alloc(32, 19);
   const sidecar = supervise(
     child as unknown as Parameters<typeof supervise>[0],
-    Buffer.alloc(32),
+    token,
     platform,
     2000,
     shutdownTimeout,
@@ -133,7 +134,7 @@ function startFakeSidecar(shutdownTimeout: number, platform: NodeJS.Platform) {
   child.stdout.write(
     '{"schemaVersion":1,"status":"ready","pid":42,"port":43981,"baseUrl":"http://127.0.0.1:43981"}\n',
   );
-  return { child, sidecar };
+  return { child, sidecar, token };
 }
 
 it('allows a graceful exit at 2950 ms', async () => {
@@ -263,3 +264,27 @@ it('revokes the endpoint on an unexpected child exit after startup', async () =>
     await sidecar.stop();
   }
 });
+
+it.each(['end', 'close'] as const)(
+  'revokes the endpoint and zeroes the token when stdout emits %s after readiness',
+  async (event) => {
+    const { child, sidecar, token } = startFakeSidecar(250, 'linux');
+    await sidecar.ready;
+    expect(sidecar.connection()).toBeDefined();
+    expect(token.some((byte) => byte !== 0)).toBe(true);
+
+    const closed = new Promise<void>((resolve) => child.stdout.once(event, () => resolve()));
+    if (event === 'end') {
+      child.stdout.end();
+    } else {
+      child.stdout.destroy();
+    }
+    await closed;
+
+    expect(sidecar.connection()).toBeUndefined();
+    expect(token.every((byte) => byte === 0)).toBe(true);
+    const stopping = sidecar.stop();
+    child.emit('exit', 0, null);
+    await stopping;
+  },
+);

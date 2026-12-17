@@ -5,12 +5,21 @@ pub mod fixture;
 mod perimeter;
 mod process;
 
-use std::{future::Future, io, net::Ipv4Addr, sync::Arc};
+use std::{future::Future, io, net::Ipv4Addr, pin::pin, sync::Arc, time::Duration};
 
 use axum::Router;
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use notarium_core::{error::PortError, ports::Cancellation};
 use serde::Serialize;
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    task::JoinSet,
+};
 
 use crate::filesystem::ValidatedRoots;
 use process::ProcessInput;
@@ -23,6 +32,11 @@ pub use perimeter::{
 
 pub const TOKEN_STDIN_FLAG: &str = "--token-stdin";
 pub const ALLOWED_ORIGIN_FLAG: &str = "--allowed-origin";
+
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_CONNECTIONS: usize = 128;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SidecarError {
@@ -119,7 +133,7 @@ where
         .map_err(SidecarError::Filesystem)?;
     let mut process = ProcessInput::open()?;
     let token = process.take_token().await?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let listener = Arc::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?);
     let port = listener.local_addr()?.port();
 
     roots.verify_current().map_err(SidecarError::Filesystem)?;
@@ -144,11 +158,8 @@ where
 
     let outcome = if readiness.is_ok() {
         let stopped = process.stop.clone();
-        let mut server = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move { stopped.cancelled().await })
-                .await
-        });
+        let server_listener = Arc::clone(&listener);
+        let mut server = tokio::spawn(serve_sidecar(server_listener, router, stopped));
         let (exit, serve) = tokio::select! {
             exit = process.wait() => (Some(exit), None),
             serve = &mut server => (None, Some(serve)),
@@ -162,13 +173,10 @@ where
         let drained = match serve {
             Some(serve) => serve,
             None => server.await,
-        };
-        let drained = drained
-            .map_err(SidecarError::from)
-            .and_then(|result| result.map_err(Into::into));
+        }
+        .map_err(SidecarError::from);
         exit.and(stopped_intake).and(drained)
     } else {
-        drop(listener);
         drop(router);
         process.stop.cancel();
         let stopped_intake = lifecycle.stop_event_intake().await;
@@ -177,7 +185,100 @@ where
 
     let checkpoint = lifecycle.checkpoint_rooms().await;
     let closed = lifecycle.close().await;
+    // Keep the loopback listener bound through checkpointing and WAL close so no
+    // local peer can reclaim the announced port while shutdown is still running.
+    drop(listener);
     outcome.and(checkpoint).and(closed)
+}
+
+async fn serve_sidecar(listener: Arc<TcpListener>, router: Router, stopped: Cancellation) {
+    let router: Router = router.with_state(());
+    let mut http1 = http1::Builder::new();
+    http1
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .keep_alive(true);
+
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections = JoinSet::new();
+    let (signal_tx, signal_rx) = watch::channel(());
+
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            () = stopped.cancelled() => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, _) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                if is_connection_error(&error) {
+                    continue;
+                }
+                tracing::debug!(?error, "sidecar listener accept failed");
+                tokio::select! {
+                    biased;
+                    () = stopped.cancelled() => break,
+                    () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                }
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            tracing::debug!("sidecar connection limit reached; rejecting incoming socket");
+            drop(stream);
+            continue;
+        };
+
+        let http1 = http1.clone();
+        let service = TowerToHyperService::new(router.clone());
+        let signal_tx = signal_tx.clone();
+        connections.spawn(async move {
+            let _permit = permit;
+            let io = TokioIo::new(stream);
+            let mut conn = pin!(http1.serve_connection(io, service).with_upgrades());
+            let mut graceful_sent = false;
+            loop {
+                tokio::select! {
+                    result = conn.as_mut() => {
+                        if let Err(error) = result {
+                            tracing::debug!(?error, "sidecar HTTP/1 connection ended");
+                        }
+                        break;
+                    }
+                    () = signal_tx.closed(), if !graceful_sent => {
+                        conn.as_mut().graceful_shutdown();
+                        graceful_sent = true;
+                    }
+                }
+            }
+        });
+    }
+
+    drop(signal_rx);
+    let drain = async { while connections.join_next().await.is_some() {} };
+    if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
+        .await
+        .is_err()
+    {
+        tracing::debug!(
+            remaining = connections.len(),
+            "sidecar connection drain timed out; aborting stalled connections",
+        );
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+    }
+}
+
+fn is_connection_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+    )
 }
 
 fn publish_ready(port: u16) -> Result<(), SidecarError> {

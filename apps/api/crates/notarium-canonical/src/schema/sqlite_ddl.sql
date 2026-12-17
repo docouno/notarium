@@ -588,7 +588,7 @@ CREATE TABLE IF NOT EXISTS change_payloads (
 
 CREATE TABLE IF NOT EXISTS payload_owners (
     space_id TEXT NOT NULL,
-    payload_kind TEXT NOT NULL CHECK (payload_kind IN ('change_payload', 'command_receipt', 'content_job', 'materialized_observation')),
+    payload_kind TEXT NOT NULL CHECK (payload_kind IN ('change_payload', 'command_receipt', 'content_job')),
     payload_id TEXT NOT NULL,
     note_id TEXT NOT NULL,
     PRIMARY KEY (space_id, note_id, payload_kind, payload_id)
@@ -970,22 +970,6 @@ CREATE TABLE IF NOT EXISTS space_job_progress_versions (
     FOREIGN KEY (space_id) REFERENCES spaces (space_id)
 ) WITHOUT ROWID;
 
-CREATE TABLE IF NOT EXISTS materialized_observations (
-    space_id TEXT NOT NULL,
-    note_id TEXT NOT NULL,
-    rel_path_blake3 BLOB NOT NULL CHECK (typeof(rel_path_blake3) = 'blob' AND length(rel_path_blake3) = 32),
-    rel_path TEXT NOT NULL,
-    inode INTEGER,
-    mtime_ns INTEGER,
-    byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
-    blake3_hash BLOB NOT NULL CHECK (typeof(blake3_hash) = 'blob' AND length(blake3_hash) = 32),
-    disk_identity BLOB NOT NULL CHECK (typeof(disk_identity) = 'blob' AND length(disk_identity) = 32),
-    observed_revision TEXT NOT NULL,
-    applied_seq INTEGER NOT NULL CHECK (applied_seq >= 1),
-    PRIMARY KEY (space_id, note_id, rel_path_blake3),
-    FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
-);
-
 CREATE TABLE IF NOT EXISTS pending_purges (
     space_id TEXT NOT NULL,
     purge_id TEXT NOT NULL,
@@ -1118,7 +1102,7 @@ CREATE INDEX IF NOT EXISTS idx_vault_handoffs_successor
     ON vault_handoffs (space_id, successor_note_id, binding_generation);
 
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_path
-    ON vault_handoffs (space_id, path_key, binding_generation);
+    ON vault_handoffs (space_id, path_key_blake3, binding_generation);
 
 CREATE INDEX IF NOT EXISTS idx_vault_handoffs_identity
     ON vault_handoffs (space_id, disk_identity, binding_generation);

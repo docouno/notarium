@@ -13,7 +13,7 @@ use axum::{
             ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
             ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE,
             ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION,
-            CONNECTION, HOST, ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
+            CACHE_CONTROL, CONNECTION, HOST, ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
             SEC_WEBSOCKET_VERSION, UPGRADE, VARY,
         },
     },
@@ -193,8 +193,10 @@ where
             if request.method() == Method::OPTIONS {
                 return Ok(rules.preflight(&request));
             }
+            let is_ws_ticket =
+                request.method() == Method::POST && request.uri().path() == WS_TICKET_PATH;
 
-            let response = if is_upgrade(&request) {
+            let mut response = if is_upgrade(&request) {
                 let authority = match (&rules.tickets, ticket(&request)) {
                     (Some(verifier), Some(ticket)) => verifier.consume(ticket).await,
                     _ => None,
@@ -218,12 +220,23 @@ where
                 response
             } else {
                 if !rules.token.matches_bearer(request.headers()) {
-                    return Ok(rules.with_origin(StatusCode::UNAUTHORIZED.into_response()));
+                    let mut response = StatusCode::UNAUTHORIZED.into_response();
+                    if is_ws_ticket {
+                        response
+                            .headers_mut()
+                            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    }
+                    return Ok(rules.with_origin(response));
                 }
                 // The local bearer is separate from the application's authority.
                 request.headers_mut().remove(AUTHORIZATION);
                 inner.call(request).await?
             };
+            if is_ws_ticket {
+                response
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
             Ok(rules.with_origin(response))
         })
     }
@@ -238,6 +251,7 @@ impl Rules {
                 authority.as_str().as_bytes() == self.authority.as_bytes()
                     && request.uri().scheme_str() == Some("http")
             })
+            && !has_proxy_headers(request.headers())
     }
 
     fn with_origin(&self, mut response: Response) -> Response {
@@ -306,6 +320,13 @@ impl Rules {
         );
         response
     }
+}
+
+fn has_proxy_headers(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        let name = name.as_str();
+        name == "forwarded" || name.starts_with("x-forwarded-") || name == "x-real-ip"
+    })
 }
 
 fn single(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
@@ -624,5 +645,220 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn proxy_headers_are_rejected_before_options_upgrade_and_auth() {
+        struct CountingVerifier(AtomicUsize);
+
+        impl WsTicketVerifier for CountingVerifier {
+            fn consume(
+                &self,
+                _request: WsTicketRequest,
+            ) -> Pin<Box<dyn Future<Output = Option<Extensions>> + Send + '_>> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    Some(Extensions::new())
+                })
+            }
+        }
+
+        let handler_calls = Arc::new(AtomicUsize::new(0));
+        let count = handler_calls.clone();
+        let verifier = Arc::new(CountingVerifier(AtomicUsize::new(0)));
+        let protected = Router::new()
+            .route(
+                "/api/greeting",
+                any({
+                    let count = count.clone();
+                    move || {
+                        let count = count.clone();
+                        async move {
+                            count.fetch_add(1, Ordering::Relaxed);
+                            StatusCode::OK
+                        }
+                    }
+                }),
+            )
+            .route(
+                WS_COLLAB_PATH,
+                any(move || {
+                    let count = count.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .layer(SidecarPerimeter::new(
+                42157,
+                SidecarOrigin::App,
+                LaunchToken::parse(TOKEN).unwrap(),
+                vec![PreflightRule::new(
+                    "/api/greeting",
+                    Method::GET,
+                    &[AUTHORIZATION],
+                )],
+                Some(verifier.clone()),
+            ));
+
+        let proxy_headers = [
+            ("Forwarded", "for=127.0.0.1;proto=https"),
+            ("X-Forwarded-Host", "evil.example"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Forwarded-For", "10.0.0.1"),
+            ("X-Forwarded-Port", "443"),
+            ("X-Real-Ip", "10.0.0.1"),
+        ];
+        for (name, value) in proxy_headers {
+            let http_req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/greeting")
+                .header(HOST, AUTHORITY)
+                .header(ORIGIN, SidecarOrigin::App.as_str())
+                .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .header(name, value)
+                .body(Body::empty())
+                .unwrap();
+            let http_res = protected.clone().oneshot(http_req).await.unwrap();
+            assert_eq!(http_res.status(), StatusCode::FORBIDDEN, "HTTP {name}");
+            assert!(
+                !http_res.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN),
+                "HTTP {name}",
+            );
+
+            let options_req = Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/greeting")
+                .header(HOST, AUTHORITY)
+                .header(ORIGIN, SidecarOrigin::App.as_str())
+                .header(ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+                .header(name, value)
+                .body(Body::empty())
+                .unwrap();
+            let options_res = protected.clone().oneshot(options_req).await.unwrap();
+            assert_eq!(
+                options_res.status(),
+                StatusCode::FORBIDDEN,
+                "OPTIONS {name}",
+            );
+            assert!(
+                !options_res
+                    .headers()
+                    .contains_key(ACCESS_CONTROL_ALLOW_ORIGIN),
+                "OPTIONS {name}",
+            );
+
+            let ws_req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/spaces/Az09_-bcDE12/notes/0123456789abCDef/collab")
+                .header(HOST, AUTHORITY)
+                .header(ORIGIN, SidecarOrigin::App.as_str())
+                .header(CONNECTION, "Upgrade")
+                .header(UPGRADE, "websocket")
+                .header(SEC_WEBSOCKET_VERSION, "13")
+                .header(SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+                .header(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    format!(
+                        "{COLLAB_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+                        "A".repeat(22),
+                    ),
+                )
+                .header(name, value)
+                .body(Body::empty())
+                .unwrap();
+            let ws_res = protected.clone().oneshot(ws_req).await.unwrap();
+            assert_eq!(ws_res.status(), StatusCode::FORBIDDEN, "WS {name}");
+            assert!(
+                !ws_res.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN),
+                "WS {name}",
+            );
+        }
+        assert_eq!(handler_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(verifier.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn ws_ticket_responses_always_enforce_no_store_cache_control() {
+        let without_header = Router::new()
+            .route(WS_TICKET_PATH, any(|| async { StatusCode::OK }))
+            .route("/api/greeting", any(|| async { StatusCode::OK }))
+            .layer(SidecarPerimeter::new(
+                42157,
+                SidecarOrigin::App,
+                LaunchToken::parse(TOKEN).unwrap(),
+                vec![],
+                None,
+            ));
+
+        let with_public_header = Router::new()
+            .route(
+                WS_TICKET_PATH,
+                any(|| async {
+                    let mut response = StatusCode::OK.into_response();
+                    response
+                        .headers_mut()
+                        .append(CACHE_CONTROL, HeaderValue::from_static("public"));
+                    response
+                        .headers_mut()
+                        .append(CACHE_CONTROL, HeaderValue::from_static("max-age=3600"));
+                    response
+                }),
+            )
+            .layer(SidecarPerimeter::new(
+                42157,
+                SidecarOrigin::App,
+                LaunchToken::parse(TOKEN).unwrap(),
+                vec![],
+                None,
+            ));
+
+        for router in [&without_header, &with_public_header] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(WS_TICKET_PATH)
+                .header(HOST, AUTHORITY)
+                .header(ORIGIN, SidecarOrigin::App.as_str())
+                .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let values: Vec<&str> = response
+                .headers()
+                .get_all(CACHE_CONTROL)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect();
+            assert_eq!(values, vec!["no-store"]);
+        }
+
+        let unauthorized = Request::builder()
+            .method(Method::POST)
+            .uri(WS_TICKET_PATH)
+            .header(HOST, AUTHORITY)
+            .header(ORIGIN, SidecarOrigin::App.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let unauthorized_response = without_header.clone().oneshot(unauthorized).await.unwrap();
+        assert_eq!(unauthorized_response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauthorized_response.headers().get(CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store")),
+        );
+
+        let greeting = Request::builder()
+            .method(Method::GET)
+            .uri("/api/greeting")
+            .header(HOST, AUTHORITY)
+            .header(ORIGIN, SidecarOrigin::App.as_str())
+            .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let greeting_response = without_header.oneshot(greeting).await.unwrap();
+        assert_eq!(greeting_response.status(), StatusCode::OK);
+        assert!(!greeting_response.headers().contains_key(CACHE_CONTROL));
     }
 }

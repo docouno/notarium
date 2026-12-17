@@ -2,13 +2,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::OsStr,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
-use notarium_canonical::vault::VaultBinding;
+use notarium_canonical::vault::{VaultBinding, VaultObservation};
 use notarium_core::{
     ids::{CommandKey, ContentDigest, NoteId, RevisionId},
     model::HistoryScope,
@@ -17,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     filesystem::{
-        FileIdentity, FileStamp, open_existing_private_state_dir, open_private_state_dir,
-        random_digest, sync_dir,
+        FileIdentity, FileStamp, create_private_file, open_existing_private_state_dir,
+        open_private_state_dir, random_digest, sync_dir,
     },
     paths::{digest, file_identity, watcher_key},
     sync::PendingMint,
@@ -247,6 +248,7 @@ pub(crate) struct Journal {
     captures_by_path: HashMap<PathBuf, BTreeSet<ContentDigest>>,
     captures_by_note: HashMap<NoteId, BTreeSet<ContentDigest>>,
     conflicts: BTreeMap<String, DiskConflict>,
+    conflicts_by_key: BTreeMap<PathBuf, BTreeSet<String>>,
     pending_moves: HashMap<NoteId, BTreeMap<String, PendingMove>>,
     moves_by_path: HashMap<PathBuf, BTreeSet<NoteId>>,
     copies: BTreeMap<PathBuf, (PathBuf, DesiredFile)>,
@@ -321,6 +323,7 @@ impl Journal {
             captures_by_path: HashMap::new(),
             captures_by_note: HashMap::new(),
             conflicts: BTreeMap::new(),
+            conflicts_by_key: BTreeMap::new(),
             pending_moves: HashMap::new(),
             moves_by_path: HashMap::new(),
             copies: BTreeMap::new(),
@@ -349,7 +352,13 @@ impl Journal {
             journal.captures.insert(capture.operation, capture);
         }
         for (_, issue) in read_records::<DiskConflict>(&journal.dir, "conflict", MAX_ENTRY_BYTES)? {
-            journal.conflicts.insert(issue.key().to_owned(), issue);
+            let path = issue.key().to_owned();
+            journal
+                .conflicts_by_key
+                .entry(watcher_key(Path::new(&path)))
+                .or_default()
+                .insert(path.clone());
+            journal.conflicts.insert(path, issue);
         }
         for (name, record) in read_records::<PendingMove>(&journal.dir, "move", MAX_ENTRY_BYTES)? {
             if name != record.name() {
@@ -630,7 +639,12 @@ impl Journal {
     pub fn set_conflict(&mut self, issue: DiskConflict) -> io::Result<()> {
         if self.conflicts.get(issue.key()) != Some(&issue) {
             self.write(&entry_name(issue.key(), "conflict"), &issue)?;
-            self.conflicts.insert(issue.key().to_owned(), issue);
+            let path = issue.key().to_owned();
+            self.conflicts_by_key
+                .entry(watcher_key(Path::new(&path)))
+                .or_default()
+                .insert(path.clone());
+            self.conflicts.insert(path, issue);
         }
         Ok(())
     }
@@ -641,6 +655,13 @@ impl Journal {
         }
         self.remove(&entry_name(path, "conflict"))?;
         self.conflicts.remove(path);
+        let key = watcher_key(Path::new(path));
+        if let Some(paths) = self.conflicts_by_key.get_mut(&key) {
+            paths.remove(path);
+            if paths.is_empty() {
+                self.conflicts_by_key.remove(&key);
+            }
+        }
         Ok(true)
     }
 
@@ -648,16 +669,24 @@ impl Journal {
         &self.conflicts
     }
 
-    pub fn conflicts_under(&self, directory: &Path) -> impl Iterator<Item = &DiskConflict> {
-        let prefix = if directory.as_os_str().is_empty() {
-            String::new()
-        } else {
-            format!("{}/", directory.to_string_lossy())
-        };
-        self.conflicts
+    pub fn conflicts_in_subtree(&self, path: &Path) -> impl Iterator<Item = &DiskConflict> {
+        let prefix = watcher_key(path);
+        self.conflicts_by_key
             .range(prefix.clone()..)
             .take_while(move |(key, _)| key.starts_with(&prefix))
-            .map(|(_, issue)| issue)
+            .flat_map(|(_, paths)| paths.iter())
+            .filter_map(|raw| self.conflicts.get(raw))
+    }
+
+    pub fn conflicts_under(&self, directory: &Path) -> impl Iterator<Item = &DiskConflict> {
+        let prefix = watcher_key(directory);
+        let match_prefix = prefix.clone();
+        self.conflicts_by_key
+            .range(prefix.clone()..)
+            .take_while(move |(key, _)| key.starts_with(&match_prefix))
+            .filter(move |(key, _)| prefix.as_os_str().is_empty() || **key != prefix)
+            .flat_map(|(_, paths)| paths.iter())
+            .filter_map(|raw| self.conflicts.get(raw))
     }
 
     pub fn has_conflict_under(&self, directory: &Path) -> bool {
@@ -732,9 +761,9 @@ impl Journal {
     // seed has all bindings, even when some disk paths are unreadable.
     pub fn prune_detached_paths<'a>(
         &mut self,
-        owners: impl Iterator<Item = &'a NoteId>,
+        live: impl Iterator<Item = &'a VaultObservation>,
+        conversion_sources: impl Iterator<Item = &'a NoteId>,
     ) -> io::Result<()> {
-        let mut moves: HashSet<_> = self.pending_moves.keys().cloned().collect();
         let mut names = HashSet::new();
         for entry in self.dir.entries()? {
             let name = entry?.file_name();
@@ -746,28 +775,42 @@ impl Journal {
                 names.insert(id);
             }
         }
-        if moves.is_empty() && names.is_empty() {
+        if self.pending_moves.is_empty() && names.is_empty() {
             return Ok(());
         }
-        let mut retain = |note: &NoteId| {
-            moves.remove(note);
+        let mut live_by_note = HashMap::new();
+        for entry in live {
+            if !names.is_empty() {
+                names.remove(&digest(entry.note.as_str().as_bytes()));
+            }
+            live_by_note.insert(
+                entry.note.clone(),
+                (PathBuf::from(&entry.path.relative), entry.file.identity),
+            );
+        }
+        for note in self.intents_by_note.keys() {
             if !names.is_empty() {
                 names.remove(&digest(note.as_str().as_bytes()));
             }
-            !moves.is_empty() || !names.is_empty()
-        };
-        for note in self.intents_by_note.keys() {
-            if !retain(note) {
-                return Ok(());
+        }
+        for note in conversion_sources {
+            if !names.is_empty() {
+                names.remove(&digest(note.as_str().as_bytes()));
             }
         }
-        for note in owners {
-            if !retain(note) {
-                return Ok(());
+        let move_notes: Vec<_> = self.pending_moves.keys().cloned().collect();
+        for note in move_notes {
+            if self.intents_by_note.contains_key(&note) {
+                continue;
             }
-        }
-        for note in moves {
-            self.clear_move(&note)?;
+            match live_by_note.get(&note) {
+                Some((source, identity)) => {
+                    self.retain_moves(&note, |record| {
+                        record.source == *source && record.identity == *identity
+                    })?;
+                }
+                None => self.clear_move(&note)?,
+            }
         }
         for id in names {
             self.remove(&format!("{}.conversion-name", id.to_hex()))?;
@@ -786,6 +829,13 @@ impl Journal {
         notes
             .into_iter()
             .flat_map(|note| self.pending_moves[note].values())
+    }
+
+    pub fn moves_for(&self, note: &NoteId) -> impl Iterator<Item = &PendingMove> {
+        self.pending_moves
+            .get(note)
+            .into_iter()
+            .flat_map(|records| records.values())
     }
 
     fn index_move(&mut self, record: &PendingMove, insert: bool) {
@@ -1110,12 +1160,7 @@ pub(crate) fn write_record(
 
 fn write_bytes(dir: &Dir, name: &str, bytes: &[u8]) -> io::Result<()> {
     let temporary = format!(".vault-{}.tmp", random_digest()?.to_hex());
-    let mut settings = OpenOptions::new();
-    settings
-        .write(true)
-        .create_new(true)
-        .follow(FollowSymlinks::No);
-    let mut file = dir.open_with(&temporary, &settings)?;
+    let mut file = create_private_file(dir, OsStr::new(&temporary), false)?;
     let result = (|| {
         file.write_all(bytes)?;
         file.flush()?;
@@ -1240,13 +1285,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_full_seed_prunes_only_detached_names_and_move_candidates() {
+        use crate::paths::vault_path;
+        use notarium_canonical::vault::VaultFileStamp;
+
         let temp = tempfile::tempdir().unwrap();
         let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
         let binding = binding();
         let mut journal = Journal::open(&private, &binding).unwrap();
         let active = NoteId::from_bytes([6; 16]);
+        let moved_elsewhere = NoteId::from_bytes([9; 16]);
         let removed = NoteId::from_bytes([7; 16]);
-        for note in [&active, &removed] {
+        let identity = ContentDigest::from_bytes([8; 32]);
+        for note in [&active, &moved_elsewhere, &removed] {
             let path = PathBuf::from(format!("{note}.md"));
             journal
                 .remember_conversion(
@@ -1262,17 +1312,42 @@ mod tests {
                     note: note.clone(),
                     source: path,
                     target: "renamed.md".into(),
-                    identity: ContentDigest::from_bytes([8; 32]),
+                    identity,
                 })
                 .unwrap();
         }
+        let make_obs = |note: &NoteId, rel: &str| VaultObservation {
+            note: note.clone(),
+            revision: RevisionId::from_bytes([1; 16]),
+            path: vault_path(Path::new(rel)).unwrap(),
+            file: VaultFileStamp {
+                identity,
+                size: 10,
+                mtime_seconds: 1,
+                mtime_nanos: 0,
+                digest: ContentDigest::from_bytes([5; 32]),
+            },
+            carrier_digest: ContentDigest::from_bytes([5; 32]),
+        };
+        let live = [
+            make_obs(&active, &format!("{active}.md")),
+            // Still active, but now published at a new path: old .move is stale.
+            make_obs(&moved_elsewhere, "relocated.md"),
+        ];
         journal
-            .prune_detached_paths(std::iter::once(&active))
+            .prune_detached_paths(live.iter(), std::iter::empty())
             .unwrap();
         drop(journal);
         let reopened = Journal::open(&private, &binding).unwrap();
         assert!(reopened.pending_moves.contains_key(&active));
         assert!(reopened.conversion_name(&active).unwrap().is_some());
+        assert!(!reopened.pending_moves.contains_key(&moved_elsewhere));
+        assert!(
+            reopened
+                .conversion_name(&moved_elsewhere)
+                .unwrap()
+                .is_some()
+        );
         assert!(!reopened.pending_moves.contains_key(&removed));
         assert!(reopened.conversion_name(&removed).unwrap().is_none());
     }
@@ -1367,5 +1442,67 @@ mod tests {
         let (found, visited) = journal.intents_under(&dirty);
         assert_eq!(found.len(), 8);
         assert_eq!(visited, 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflicts_under_and_in_subtree_normalize_case_and_unicode_keys() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let binding = binding();
+        let mut journal = Journal::open(&private, &binding).unwrap();
+        journal
+            .set_conflict(DiskConflict {
+                path: "Notes/doc.md".into(),
+                reason: ConflictReason::UnresolvedPublication,
+                preserved_path: None,
+            })
+            .unwrap();
+        journal
+            .set_conflict(DiskConflict {
+                path: "Notes2/other.md".into(),
+                reason: ConflictReason::UnresolvedPublication,
+                preserved_path: None,
+            })
+            .unwrap();
+        journal
+            .set_conflict(DiskConflict {
+                path: "Caf\u{00e9}/menu.md".into(),
+                reason: ConflictReason::ClaimedPurgedIdentity,
+                preserved_path: None,
+            })
+            .unwrap();
+        let notes_hits: Vec<_> = journal
+            .conflicts_under(Path::new("notes"))
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(notes_hits, vec!["Notes/doc.md"]);
+        let exact_hits: Vec<_> = journal
+            .conflicts_in_subtree(Path::new("notes/doc.md"))
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(exact_hits, vec!["Notes/doc.md"]);
+        let unicode_hits: Vec<_> = journal
+            .conflicts_under(Path::new("Cafe\u{0301}"))
+            .map(|c| c.path.as_str())
+            .collect();
+        assert_eq!(unicode_hits, vec!["Caf\u{00e9}/menu.md"]);
+        // Also verify journal files were written with 0600 permissions.
+        let space_dir = temp
+            .path()
+            .join(format!("vault-notes-{}", binding.scope.space_id))
+            .join(binding.generation.to_hex());
+        for entry in std::fs::read_dir(&space_dir).unwrap() {
+            let entry = entry.unwrap();
+            let mode = entry.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "journal file {:?} must have mode 0600",
+                entry.path()
+            );
+        }
     }
 }

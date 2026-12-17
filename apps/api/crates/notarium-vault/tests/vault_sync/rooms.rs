@@ -1589,7 +1589,7 @@ async fn single_rename_waits_for_room_admission_before_changing_names() {
 async fn a_second_worker_cannot_rebind_during_publication() {
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 101).await;
-    let other = fixture._temp.path().join("other");
+    let other = fixture.base.join("other");
     fs::create_dir(&other).unwrap();
     let roots = Arc::new(ValidatedRoots::open(fixture.roots.data_root(), Some(&other)).unwrap());
     let start = || {
@@ -1841,6 +1841,98 @@ async fn reused_unreadable_destination_resolves_by_inode_after_restart() {
     assert_eq!(disk_id(&target), Some(last.clone()));
     assert_target_owner(&fixture, &last).await;
     assert!(move_records(&fixture).await.is_empty());
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_single_link_inode_move_is_not_blocked_by_unreadable_former_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::open().await;
+    let note_a = fixture.create("a", 131).await;
+    let path_a = fixture.root.join("a.md");
+    let path_t = fixture.root.join("t.md");
+    let path_x = fixture.root.join("x.md");
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| disk_id(&path_a).as_ref() == Some(&note_a)).await;
+
+    // Window 1: move A -> t.md, strip ID, chmod 000 so .move(A, a.md -> t.md) is persisted.
+    let lock = hold_git_lock(&fixture, &mut status).await;
+    fs::rename(&path_a, &path_t).unwrap();
+    fs::write(&path_t, "# Moved A\n").unwrap();
+    fs::set_permissions(&path_t, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::remove_file(&lock).unwrap();
+    ready(&mut status, |s| {
+        s.conflicts.iter().any(|issue| issue.path == "t.md")
+    })
+    .await;
+
+    // Window 2: move t.md -> x.md (now readable) while placing an unreadable foreign file at t.md.
+    fs::write(&lock, "").unwrap();
+    status
+        .wait_for(|s| s.phase == SyncPhase::WaitingForGit)
+        .await
+        .unwrap();
+    fs::rename(&path_t, &path_x).unwrap();
+    fs::set_permissions(&path_x, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&path_t, "# Foreign unreadable\n").unwrap();
+    fs::set_permissions(&path_t, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::remove_file(&lock).unwrap();
+
+    // x.md proves the exact single-link inode of A and must not be blocked by unreadable t.md.
+    ready(&mut status, |_| disk_id(&path_x).as_ref() == Some(&note_a)).await;
+    assert_eq!(disk_id(&path_x), Some(note_a.clone()));
+    assert!(move_records(&fixture).await.is_empty());
+
+    fs::set_permissions(&path_t, fs::Permissions::from_mode(0o600)).unwrap();
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_rename_prunes_obsolete_moves_with_sibling_import_in_same_window() {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 132).await;
+    let pin = Arc::new(RoomPin {
+        note: note.clone(),
+        held: AtomicBool::new(true),
+    });
+    let worker = fixture.start_with_collaboration(Some(pin)).await;
+    let mut status = worker.status();
+    let mut current = fixture.root.join("source.md");
+    ready(&mut status, |_| disk_id(&current).as_ref() == Some(&note)).await;
+
+    let lock = hold_git_lock(&fixture, &mut status).await;
+    for step in 0..4usize {
+        if step > 0 {
+            fs::write(&lock, "").unwrap();
+            status
+                .wait_for(|s| s.phase == SyncPhase::WaitingForGit)
+                .await
+                .unwrap();
+        }
+        let next = fixture.root.join(format!("pinned-step-{step}.md"));
+        fs::rename(&current, &next).unwrap();
+        fs::write(&next, format!("# Pinned step {step}\n")).unwrap();
+        // Create an unrelated file in the exact same watcher batch so phase-2 publishes it.
+        let sibling = fixture.root.join(format!("sibling-{step}.md"));
+        fs::write(&sibling, format!("# Sibling {step}\n")).unwrap();
+        fs::remove_file(&lock).unwrap();
+        ready(&mut status, |_| disk_id(&sibling).is_some()).await;
+        current = next;
+    }
+    assert_eq!(
+        move_records(&fixture).await.len(),
+        1,
+        "obsolete .move records must be pruned even when sibling files publish in the same batch"
+    );
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

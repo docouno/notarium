@@ -272,6 +272,15 @@ impl Worker<'_> {
                 if !self.release_changed_source(id, &old_path, Some(&observed.stamp))? {
                     return Ok(());
                 }
+                if self.foreign_move_targets(&old_path, id)
+                    || self
+                        .journal
+                        .conflicts()
+                        .get(old_path.to_string_lossy().as_ref())
+                        .is_some_and(|issue| issue.reason == ConflictReason::NameCollision)
+                {
+                    return Ok(());
+                }
                 // An editor can atomically replace a file with identical bytes.
                 if old.file.digest != observed.stamp.digest && observed.bytes != bytes.as_bytes() {
                     // A change against the same base belongs to disk
@@ -282,8 +291,22 @@ impl Worker<'_> {
                     let Ok(source) = super::disk::markdown(&observed) else {
                         return self.conflict(&old_path, ConflictReason::InvalidCarrier, None);
                     };
+                    if let Ok(header) = carrier::inspect_header(source)
+                        && header
+                            .asserted_id
+                            .as_ref()
+                            .is_some_and(|claimed| claimed != id)
+                    {
+                        return self.conflict(&old_path, ConflictReason::NameCollision, None);
+                    }
                     let matches_known_revision =
-                        carrier::for_observation(source, &current.carrier, current.class, id)
+                        carrier::matches_base(source, current.class, old.carrier_digest)
+                            || carrier::for_observation(
+                                source,
+                                &current.carrier,
+                                current.class,
+                                id,
+                            )
                             .is_ok_and(|normalized| {
                                 let observed = digest(normalized.as_bytes());
                                 observed == old.carrier_digest || observed == current.carrier_digest
@@ -488,18 +511,26 @@ impl Worker<'_> {
         Ok(())
     }
 
+    fn foreign_move_targets(&self, path: &Path, note: &NoteId) -> bool {
+        self.unresolved_moves
+            .iter()
+            .any(|(other, claims)| other != note && claims.contains_target(path))
+    }
+
     fn blocks_publication(&self, target: &Path, note: &NoteId) -> bool {
-        self.journal
-            .conflicts()
-            .get(target.to_string_lossy().as_ref())
-            .is_some_and(|issue| {
-                matches!(
-                    issue.reason,
-                    ConflictReason::ClaimedPurgedIdentity
-                        | ConflictReason::ChangedWhilePublishing
-                        | ConflictReason::UnresolvedPublication
-                )
-            })
+        self.foreign_move_targets(target, note)
+            || self
+                .journal
+                .conflicts()
+                .get(target.to_string_lossy().as_ref())
+                .is_some_and(|issue| {
+                    matches!(
+                        issue.reason,
+                        ConflictReason::ClaimedPurgedIdentity
+                            | ConflictReason::ChangedWhilePublishing
+                            | ConflictReason::UnresolvedPublication
+                    )
+                })
             || self
                 .journal
                 .intents_at(target)
@@ -1390,10 +1421,23 @@ impl Worker<'_> {
         source: &str,
         current: &VaultNote,
     ) -> Result<(), VaultError> {
+        if let Ok(header) = carrier::inspect_header(source)
+            && header
+                .asserted_id
+                .as_ref()
+                .is_some_and(|claimed| claimed != &old.note)
+        {
+            return self.conflict(relative, ConflictReason::NameCollision, None);
+        }
         if current.note.revision == old.revision
             || current.class != DocClass::EncryptedNote
-            || !carrier::inspect(source)
-                .is_ok_and(|observed| observed.class == DocClass::EncryptedNote)
+            || !carrier::inspect(source).is_ok_and(|observed| {
+                observed.class == DocClass::EncryptedNote
+                    && observed
+                        .asserted_id
+                        .as_ref()
+                        .is_none_or(|claimed| claimed == &old.note)
+            })
         {
             return self.conflict(relative, ConflictReason::CanonicalDiverged, None);
         }
@@ -1461,7 +1505,7 @@ impl Worker<'_> {
             .await?
         {
             if target != relative {
-                self.unresolved_moves.remove(&old.note);
+                self.clear_move_claims(&old.note)?;
             }
             // The input is now safe at its last witnessed name. A newer
             // canonical placement still needs normal pin and owner checks.
@@ -1626,7 +1670,7 @@ impl Worker<'_> {
             }
             return Ok(None);
         }
-        if (self.has_prior_bindings || !self.handoffs.is_empty())
+        if self.has_prior_bindings
             && self
                 .store
                 .vault_candidate_is_quarantined(

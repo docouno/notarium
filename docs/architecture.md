@@ -86,6 +86,12 @@ exercise agent services with SQLite, PostgreSQL and offline provider fixtures.
 Archive jobs confine unsafe code to the read-only SQLite range VFS module
 (`sqlite_range.rs`), forbid unsafe overrides across the remaining 16 modules
 and integration tests, and verify that quarantine through `fitness-gates`.
+Vault sync (`notarium-vault`) confines unsafe code to its audited platform
+filesystem leaves (`apps/api/crates/notarium-vault/src/filesystem/{unix.rs,windows.rs}`),
+applies `#[forbid(unsafe_code)]` across its remaining modules, safe filesystem
+submodules, integration tests and examples, verifies that quarantine in
+`fitness-gates` (`tests/vault_unsafe.rs`), and gates internal test helpers
+behind `test-support` enforced by `fitness-gates/tests/architecture.rs`.
 
 `notarium-control` owns the same baseline tables in SQLite and the PostgreSQL
 `v1_control` schema. Its typed target records support offline import and paged
@@ -123,6 +129,11 @@ data. `notarium-vault` implements the capability-scoped Markdown reconciler,
 the loopback perimeter, and the sidecar startup and shutdown protocol.
 The reconciler consumes canonical changes and uses writer-owned path stamps
 and purge handoffs to recover across filesystem and database commits.
+Its OS-specific filesystem calls stay quarantined in
+`src/filesystem/{unix.rs,windows.rs}` under `fitness-gates`
+(`tests/vault_unsafe.rs`), with all other modules, tests and examples under
+`#[forbid(unsafe_code)]` and fixture helpers gated behind `test-support`
+(`fitness-gates/tests/architecture.rs`).
 The Electron supervisor holds the launch capability in main and delivers it
 over stdin. It consumes one readiness frame and grants the renderer access
 to the bound endpoint in a dedicated Chromium session.

@@ -3112,6 +3112,8 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "getrandom 0.4.3",
+ "hyper",
+ "hyper-util",
  "libc",
  "notarium-canonical",
  "notarium-core",

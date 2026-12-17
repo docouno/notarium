@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     io,
     path::{Path, PathBuf},
 };
@@ -24,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use super::{FIELDS_SCHEMA_PATH, no_access, schema_yaml};
 use crate::{
     filesystem::{
-        CaptureCleanup, FileStamp, PublishMode, VaultDir, open_private_state_dir, path_error,
-        random_digest, sync_dir,
+        CaptureCleanup, FileStamp, PublishMode, VaultDir, is_internal_name, open_private_state_dir,
+        path_error, random_digest, sync_dir,
     },
     journal::{read_records, write_record},
     paths::{digest, file_identity, watcher_key},
@@ -106,8 +107,12 @@ fn ability_path(folders: &[String], slug: &str) -> Result<PathBuf, DomainError> 
     if lookup_key(folder) != ABILITIES_FOLDER_SLUG {
         return Err(invalid());
     }
+    let file = PortableFilename::note_slug(slug)?;
+    if slug.starts_with('.') || is_internal_name(OsStr::new(file.as_str())) {
+        return Err(invalid());
+    }
     path.push(ABILITIES_FOLDER_SLUG);
-    path.push(PortableFilename::note_slug(slug)?.as_str());
+    path.push(file.as_str());
     Ok(path)
 }
 
@@ -223,7 +228,10 @@ pub struct ReservedMaterials {
     // never on an unrelated change to a note in the Space.
     // Some(None) is a blocked withdrawal after the descriptor was removed.
     blocked_schema: Option<Option<ContentDigest>>,
-    slots: BTreeMap<(PathBuf, bool), ReservedConflict>,
+    // Keyed by (watcher_key(path), exact path, private) so case- and
+    // Unicode-varied directory events find all matching slots while keeping
+    // distinct raw spellings separate.
+    slots: BTreeMap<(PathBuf, PathBuf, bool), ReservedConflict>,
     // Target order supports note renames. Path order limits watcher probes
     // to the observed file or subtree, including blocked publications.
     paths: BTreeSet<(PathBuf, Target)>,
@@ -266,7 +274,10 @@ impl ReservedMaterials {
             {
                 return Err(invalid_record().into());
             }
-            slots.insert((entry.path.clone(), entry.private), entry.conflict(None));
+            slots.insert(
+                (watcher_key(&entry.path), entry.path.clone(), entry.private),
+                entry.conflict(None),
+            );
         }
         Ok(Self {
             state_dir,
@@ -383,21 +394,31 @@ impl ReservedMaterials {
             Err(error) => return Err(error.into()),
         };
         let desired = if let Some(value) = current {
-            let Ok(path) = ability_path(&value.folders, &value.slug) else {
-                let path = value
+            let validated = match ability_path(&value.folders, &value.slug) {
+                Ok(path) => match vault.validate_publication_path(&path) {
+                    Ok(()) => Ok(path),
+                    Err(error) if path_error(&error) => Err(path),
+                    Err(error) => return Err(error.into()),
+                },
+                Err(_) => Err(value
                     .folders
                     .iter()
                     .collect::<PathBuf>()
-                    .join(format!("{}.md", value.slug));
-                self.invalid_paths.insert(
-                    note.clone(),
-                    ReservedConflict {
-                        path,
-                        kind: ReservedConflictKind::InvalidPath,
-                        preserved_path: None,
-                    },
-                );
-                return self.update_ability(vault, note, None);
+                    .join(format!("{}.md", value.slug))),
+            };
+            let path = match validated {
+                Ok(path) => path,
+                Err(path) => {
+                    self.invalid_paths.insert(
+                        note.clone(),
+                        ReservedConflict {
+                            path,
+                            kind: ReservedConflictKind::InvalidPath,
+                            preserved_path: None,
+                        },
+                    );
+                    return self.update_ability(vault, note, None);
+                }
             };
             // Project renames can exchange two occupied Skill paths while
             // offline. Retire a former owner only after confirming that it
@@ -596,16 +617,18 @@ impl ReservedMaterials {
             .keys()
             .chain([&Target::Schema])
             .map(Target::path)
-            .chain(self.slots.keys().map(|(slot, _)| slot.as_path()))
+            .chain(self.slots.keys().map(|(_, slot, _)| slot.as_path()))
     }
 
     pub(crate) fn tracks_subtree(&self, path: &Path) -> bool {
-        self.targets_under(path).next().is_some()
-            || self
-                .slots
-                .range((path.to_owned(), false)..)
-                .next()
-                .is_some_and(|((slot, _), _)| slot.starts_with(path))
+        if self.targets_under(path).next().is_some() {
+            return true;
+        }
+        let key = watcher_key(path);
+        self.slots
+            .range((key.clone(), PathBuf::new(), false)..)
+            .next()
+            .is_some_and(|((slot_key, _, _), _)| slot_key.starts_with(&key))
     }
 
     fn targets_under(&self, path: &Path) -> impl Iterator<Item = &Target> {
@@ -716,6 +739,17 @@ impl ReservedMaterials {
             record.flag(ReservedConflictKind::ExternalChange);
             return self.save(record);
         }
+        if record.current.as_ref().map(|value| &value.version)
+            == desired.as_ref().map(|item| &item.0)
+        {
+            if record.conflict.take().is_some() {
+                self.save(record)?;
+            }
+            return Ok(());
+        }
+        if desired.is_some() {
+            vault.validate_publication_path(&path)?;
+        }
         if expected.is_none()
             && desired.is_some()
             && let Target::Ability(owner, _) = target
@@ -738,14 +772,6 @@ impl ReservedMaterials {
                     self.save(prior)?;
                 }
             }
-        }
-        if record.current.as_ref().map(|value| &value.version)
-            == desired.as_ref().map(|item| &item.0)
-        {
-            if record.conflict.take().is_some() {
-                self.save(record)?;
-            }
-            return Ok(());
         }
         let slot = VaultDir::operation_slot(&path, &random_digest()?.to_hex())?;
         let next = if let Some((version, material)) = desired {
@@ -987,15 +1013,18 @@ impl ReservedMaterials {
         write_record(&self.state_dir, &entry.name(), &entry, MAX_RECORD_BYTES)
             .map_err(MaterialError::Journal)?;
         self.slots.insert(
-            (entry.path.clone(), private),
+            (watcher_key(&entry.path), entry.path.clone(), private),
             entry.conflict(preserved_path),
         );
         Ok(())
     }
 
     fn locate_slots(&mut self, vault: &VaultDir, prefix: &Path) -> Result<(), MaterialError> {
-        for ((slot, private), issue) in self.slots.range_mut((prefix.to_owned(), false)..) {
-            if !slot.starts_with(prefix) {
+        let key = watcher_key(prefix);
+        for ((slot_key, slot, private), issue) in
+            self.slots.range_mut((key.clone(), PathBuf::new(), false)..)
+        {
+            if !slot_key.starts_with(&key) {
                 break;
             }
             if issue.kind != ReservedConflictKind::RetainedCapture {
@@ -1438,6 +1467,10 @@ mod tests {
         assert!(ability_path(&root, &"a".repeat(252)).is_ok());
         assert!(ability_path(&root, &"a".repeat(253)).is_err());
         assert!(ability_path(&root, "../other").is_err());
+        assert!(ability_path(&root, ".hidden").is_err());
+        assert!(ability_path(&root, ".notarium-stage-audit").is_err());
+        assert!(ability_path(&root, ".NOTARIUM-STAGE-audit").is_err());
+        assert!(ability_path(&root, ".notarium-\u{017f}tage-audit").is_err());
         assert!(ability_path(&[".git".into(), ".abilities".into()], "test").is_err());
         assert!(ability_path(&["project".into(), "visible".into()], "test").is_err());
         assert!(
@@ -2358,5 +2391,489 @@ mod tests {
             issue.path == Target::Schema.path()
                 && issue.kind == ReservedConflictKind::ExternalChange
         }));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn deep_fixture(target_vault_len: usize) -> (tempfile::TempDir, ValidatedRoots, VaultBinding) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(directory.path()).unwrap();
+        let mut vault_path = root.join("vault");
+        while vault_path.as_os_str().as_encoded_bytes().len() < target_vault_len {
+            let remaining = target_vault_len - vault_path.as_os_str().as_encoded_bytes().len();
+            let seg_len = remaining.saturating_sub(1).clamp(1, 200);
+            vault_path.push("d".repeat(seg_len));
+        }
+        fs::create_dir_all(&vault_path).unwrap();
+        let roots =
+            ValidatedRoots::open(&DataRoot::new(root.join("private")), Some(&vault_path)).unwrap();
+        let binding = VaultBinding {
+            scope: HistoryScope {
+                space_id: SpaceId::from_bytes([1; 16]),
+                incarnation: HistoryIncarnation::from_bytes([2; 16]),
+            },
+            generation: digest(b"fixture generation"),
+            root_identity: file_identity(&roots.vault().unwrap().root_identity()),
+            cursor: SpaceSeq::ZERO,
+        };
+        (directory, roots, binding)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sync_ability_withdraws_a_skill_renamed_to_an_internal_stage_slug() {
+        use notarium_canonical::{CanonicalConfig, CanonicalRuntime, CreateSpaceSpec};
+        use notarium_core::{
+            auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+            classes::DocClass,
+            ids::{
+                CommandKey, FolderId, GrantId, InstallationId, LeaseEpoch, PrincipalId, RequestId,
+            },
+            ports::{
+                CallBudget, CreateNoteAt, Mutation, NoteDestination, NoteWritePort, Preconditions,
+                RenameNote,
+            },
+            receipt::CommandIdentity,
+        };
+        use std::time::Duration;
+
+        for bad_slug in [
+            ".notarium-stage-audit",
+            ".NOTARIUM-STAGE-audit",
+            ".notarium-\u{017f}tage-audit",
+        ] {
+            let (_directory, roots, binding) = fixture();
+            let vault = roots.vault().unwrap();
+            let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+            let config = CanonicalConfig::local_default(
+                InstallationId::from_bytes([1; 16]),
+                roots.data_root().clone(),
+            );
+            let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+            let scope = &binding.scope;
+            let actor = PrincipalId::from_bytes([1; 16]);
+            let epoch = LeaseEpoch::new(1).unwrap();
+            store
+                .create_space(CreateSpaceSpec {
+                    space_id: scope.space_id.clone(),
+                    incarnation: scope.incarnation,
+                    root_folder_id: FolderId::from_bytes([1; 16]),
+                    kind: SpaceKind::Personal,
+                    slug: "fixture".into(),
+                    owner: actor.clone(),
+                    active_epoch: epoch,
+                    initial_last_seq: SpaceSeq::ZERO,
+                    created_at: None,
+                })
+                .await
+                .unwrap();
+            let auth = VerifiedHuman::attest(
+                actor.clone(),
+                GrantId::from_bytes([1; 16]),
+                BTreeMap::from([(
+                    scope.space_id.clone(),
+                    SpaceGrant {
+                        role: SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                true,
+            )
+            .with_human_management(true);
+            let ctx = SpaceContext::new(
+                EngineAuthContext::for_human(auth),
+                scope.clone(),
+                CallBudget {
+                    request: RequestId::from_bytes([1; 16]),
+                    cancellation: Default::default(),
+                    remaining: Duration::from_secs(15),
+                },
+            )
+            .unwrap();
+            let identity = |tag| CommandIdentity {
+                scope: scope.clone(),
+                actor: actor.clone(),
+                key: CommandKey::from_bytes([tag; 16]),
+                hash: ContentDigest::from_bytes([tag; 32]),
+            };
+            let note = NoteId::from_bytes([1; 16]);
+            let carrier = "---\nclass: skill\nkind: skill\nname: audit\n---\n# Audit\n";
+            store
+                .create_note_at(
+                    ctx.clone(),
+                    Mutation {
+                        identity: identity(1),
+                        preconditions: Preconditions::default(),
+                        input: CreateNoteAt {
+                            note: note.clone(),
+                            destination: NoteDestination::EnsureSuffix {
+                                base: None,
+                                suffix: ".abilities".into(),
+                            },
+                            slug: "audit".into(),
+                            class: DocClass::Skill,
+                            carrier: carrier.into(),
+                            folder_page: false,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            state
+                .sync_ability(vault, &store, &ctx, &note)
+                .await
+                .unwrap();
+            let old_path = vault.path_for_watcher().join(".abilities/audit.md");
+            assert_eq!(fs::read_to_string(&old_path).unwrap(), carrier);
+
+            store
+                .rename_note(
+                    ctx.clone(),
+                    Mutation {
+                        identity: identity(2),
+                        preconditions: Preconditions::default(),
+                        input: RenameNote {
+                            plan: None,
+                            note: note.clone(),
+                            slug: bad_slug.into(),
+                            title: None,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            state
+                .sync_ability(vault, &store, &ctx, &note)
+                .await
+                .unwrap();
+
+            let expected_conflict = ReservedConflict {
+                path: format!(".abilities/{bad_slug}.md").into(),
+                kind: ReservedConflictKind::InvalidPath,
+                preserved_path: None,
+            };
+            let bad_path = vault.path_for_watcher().join(&expected_conflict.path);
+            assert!(!old_path.exists(), "{bad_slug}");
+            assert!(!bad_path.exists(), "{bad_slug}");
+            assert_eq!(state.conflicts().collect::<Vec<_>>(), [&expected_conflict]);
+            assert!(state.records.is_empty());
+            assert_eq!(state.state_dir.entries().unwrap().count(), 0);
+
+            // Re-syncing must not create staging records or journal churn.
+            state
+                .sync_ability(vault, &store, &ctx, &note)
+                .await
+                .unwrap();
+            assert!(state.records.is_empty());
+            assert_eq!(state.state_dir.entries().unwrap().count(), 0);
+            runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn update_record_validates_publication_path_before_preparing_parent_or_staging() {
+        let (_directory, roots, binding) = deep_fixture(4010);
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+
+        let schema_check = vault.validate_publication_path(Path::new(FIELDS_SCHEMA_PATH));
+        assert!(schema_check.is_err());
+        state
+            .update(
+                vault,
+                Target::Schema,
+                Some((
+                    Version::Schema(digest(b"version: 1\n")),
+                    b"version: 1\n".to_vec(),
+                )),
+            )
+            .unwrap();
+        let schema_record = state.record(&Target::Schema);
+        assert!(schema_record.external_change());
+        assert!(schema_record.pending.is_none());
+        assert!(schema_record.current.is_none());
+        assert!(vault.entry_kind(Path::new(".notarium")).unwrap().is_none());
+
+        let ability = Target::Ability(NoteId::from_bytes([7; 16]), ".abilities/audit.md".into());
+        assert!(vault.validate_publication_path(ability.path()).is_err());
+        state
+            .update(
+                vault,
+                ability.clone(),
+                Some((
+                    Version::Ability(RevisionId::from_bytes([8; 16])),
+                    b"skill".to_vec(),
+                )),
+            )
+            .unwrap();
+        let ability_record = state.record(&ability);
+        assert!(ability_record.external_change());
+        assert!(ability_record.pending.is_none());
+        assert!(ability_record.current.is_none());
+        assert!(vault.entry_kind(Path::new(".abilities")).unwrap().is_none());
+        assert!(vault.list(Path::new("")).unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sync_ability_withdraws_skill_when_renamed_path_exceeds_publication_limit() {
+        use notarium_canonical::{
+            CanonicalConfig, CanonicalRuntime, CreateFolderSpec, CreateSpaceSpec,
+        };
+        use notarium_core::{
+            auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
+            classes::DocClass,
+            ids::{
+                CommandKey, FolderId, GrantId, InstallationId, LeaseEpoch, PrincipalId, RequestId,
+            },
+            ports::{
+                CallBudget, CreateNoteAt, Mutation, NoteDestination, NoteWritePort, Preconditions,
+                RenameProject,
+            },
+            receipt::CommandIdentity,
+        };
+        use std::time::Duration;
+
+        let (_directory, roots, binding) = deep_fixture(3960);
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let config = CanonicalConfig::local_default(
+            InstallationId::from_bytes([1; 16]),
+            roots.data_root().clone(),
+        );
+        let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+        let scope = &binding.scope;
+        let actor = PrincipalId::from_bytes([1; 16]);
+        let epoch = LeaseEpoch::new(1).unwrap();
+        store
+            .create_space(CreateSpaceSpec {
+                space_id: scope.space_id.clone(),
+                incarnation: scope.incarnation,
+                root_folder_id: FolderId::from_bytes([1; 16]),
+                kind: SpaceKind::Personal,
+                slug: "fixture".into(),
+                owner: actor.clone(),
+                active_epoch: epoch,
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let project = FolderId::from_bytes([2; 16]);
+        store
+            .create_folder(CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch: epoch,
+                folder_id: project.clone(),
+                parent: None,
+                slug: "a".into(),
+                display_name: "A".into(),
+                is_project: true,
+                project_slug: Some("a".into()),
+                actor: actor.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let auth = VerifiedHuman::attest(
+            actor.clone(),
+            GrantId::from_bytes([1; 16]),
+            BTreeMap::from([(
+                scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            )]),
+            true,
+        )
+        .with_human_management(true);
+        let ctx = SpaceContext::new(
+            EngineAuthContext::for_human(auth),
+            scope.clone(),
+            CallBudget {
+                request: RequestId::from_bytes([1; 16]),
+                cancellation: Default::default(),
+                remaining: Duration::from_secs(15),
+            },
+        )
+        .unwrap();
+        let identity = |tag| CommandIdentity {
+            scope: scope.clone(),
+            actor: actor.clone(),
+            key: CommandKey::from_bytes([tag; 16]),
+            hash: ContentDigest::from_bytes([tag; 32]),
+        };
+        let note = NoteId::from_bytes([1; 16]);
+        let carrier = "---\nclass: skill\nkind: skill\nname: audit\n---\n# Audit\n";
+        store
+            .create_note_at(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(1),
+                    preconditions: Preconditions::default(),
+                    input: CreateNoteAt {
+                        note: note.clone(),
+                        destination: NoteDestination::EnsureSuffix {
+                            base: Some(project.clone()),
+                            suffix: ".abilities".into(),
+                        },
+                        slug: "audit".into(),
+                        class: DocClass::Skill,
+                        carrier: carrier.into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .sync_ability(vault, &store, &ctx, &note)
+            .await
+            .unwrap();
+        let old_path = Path::new("a/.abilities/audit.md");
+        assert_eq!(
+            vault.read(old_path, 1024).unwrap().unwrap().bytes,
+            carrier.as_bytes()
+        );
+
+        let long_project = "p".repeat(150);
+        let long_path = PathBuf::from(&long_project).join(".abilities/audit.md");
+        assert!(ability_path(&[long_project.clone(), ".abilities".into()], "audit").is_ok());
+        assert!(vault.validate_publication_path(&long_path).is_err());
+
+        store
+            .rename_project(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(2),
+                    preconditions: Preconditions::default(),
+                    input: RenameProject {
+                        folder: project,
+                        name: long_project.clone(),
+                        display_name: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .sync_ability(vault, &store, &ctx, &note)
+            .await
+            .unwrap();
+
+        assert_eq!(vault.entry_kind(old_path).unwrap(), None);
+        assert_eq!(vault.entry_kind(Path::new(&long_project)).unwrap(), None);
+        assert_eq!(
+            state.conflicts().collect::<Vec<_>>(),
+            [&ReservedConflict {
+                path: long_path,
+                kind: ReservedConflictKind::InvalidPath,
+                preserved_path: None,
+            }]
+        );
+        assert!(state.records.is_empty());
+        assert_eq!(state.state_dir.entries().unwrap().count(), 0);
+        runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slot_tracking_and_location_normalize_case_and_unicode_without_prefix_bleed() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let root = vault.path_for_watcher();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+
+        let slot = |path: &str, id: &str| VaultDir::operation_slot(Path::new(path), id).unwrap();
+        let project_slot = slot("project/.abilities/audit.md", "1111111111111111");
+        let cafe_slot = slot("Caf\u{00e9}/.abilities/audit.md", "2222222222222222");
+        let sibling_slot = slot("project2/.abilities/audit.md", "3333333333333333");
+        let nfd_slot = slot(
+            "Re\u{0301}sume\u{0301}/.abilities/audit.md",
+            "4444444444444444",
+        );
+
+        // Only `project2` is tracked initially: `project` / `Project` must not match it.
+        state
+            .archive_slot(
+                vault,
+                sibling_slot.clone(),
+                ReservedConflictKind::RetainedCapture,
+                None,
+            )
+            .unwrap();
+        assert!(state.tracks_subtree(Path::new("project2")));
+        assert!(state.tracks_subtree(Path::new("Project2")));
+        assert!(!state.tracks_subtree(Path::new("project")));
+        assert!(!state.tracks_subtree(Path::new("Project")));
+
+        for slot in [&project_slot, &cafe_slot, &nfd_slot] {
+            state
+                .archive_slot(
+                    vault,
+                    slot.clone(),
+                    ReservedConflictKind::RetainedCapture,
+                    None,
+                )
+                .unwrap();
+        }
+        for slot in [&project_slot, &cafe_slot, &sibling_slot] {
+            let abs = root.join(slot);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            fs::write(&abs, b"captured").unwrap();
+        }
+
+        // Verify in-memory tracking before reopen and durable loading after reopen.
+        let mut reopened = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        for current in [&state, &reopened] {
+            assert!(current.tracks_subtree(Path::new("Project")));
+            assert!(current.tracks_subtree(Path::new("PROJECT/.Abilities")));
+            assert!(current.tracks_subtree(Path::new("Cafe\u{0301}")));
+            assert!(current.tracks_subtree(Path::new("CAFE\u{0301}/.Abilities")));
+            assert!(current.tracks_subtree(Path::new("R\u{00e9}sum\u{00e9}")));
+            assert!(current.tracks_subtree(Path::new("r\u{00e9}sum\u{00e9}")));
+            assert!(!current.tracks_subtree(Path::new("proj")));
+            assert!(!current.tracks_subtree(Path::new("project3")));
+        }
+
+        let preserved = |materials: &ReservedMaterials, slot: &Path| {
+            materials
+                .conflicts()
+                .find(|issue| issue.path == slot)
+                .unwrap()
+                .preserved_path
+                .clone()
+        };
+        assert_eq!(preserved(&reopened, &project_slot), None);
+        assert_eq!(preserved(&reopened, &cafe_slot), None);
+        assert_eq!(preserved(&reopened, &sibling_slot), None);
+
+        reopened.locate_slots(vault, Path::new("Project")).unwrap();
+        assert_eq!(
+            preserved(&reopened, &project_slot),
+            Some(root.join(&project_slot))
+        );
+        assert_eq!(preserved(&reopened, &sibling_slot), None);
+        assert_eq!(preserved(&reopened, &cafe_slot), None);
+
+        reopened
+            .locate_slots(vault, Path::new("Cafe\u{0301}"))
+            .unwrap();
+        assert_eq!(
+            preserved(&reopened, &cafe_slot),
+            Some(root.join(&cafe_slot))
+        );
+        assert_eq!(preserved(&reopened, &sibling_slot), None);
+
+        reopened.locate_slots(vault, Path::new("PROJECT2")).unwrap();
+        assert_eq!(
+            preserved(&reopened, &sibling_slot),
+            Some(root.join(&sibling_slot))
+        );
     }
 }

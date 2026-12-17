@@ -288,6 +288,7 @@ pub fn still_names(parent: &Dir, name: &OsStr, file: &File) -> io::Result<bool> 
     let actual = current.metadata()?;
     let opened = file.metadata()?;
     Ok(!is_link(&actual)
+        && link_count(&current, &actual)? == 1
         && handle_identity(current.as_raw_handle())? == handle_identity(file.as_raw_handle())?
         && same_read_metadata(&opened, &actual)?)
 }
@@ -410,16 +411,43 @@ pub fn rename_no_replace_between(
     rename_held(target, &file, to)
 }
 
+pub fn ensure_private_file_mode(_file: &File, _allow_unsupported: bool) -> io::Result<()> {
+    Ok(())
+}
+
+pub fn matches_capture_identity(
+    dir: &Dir,
+    name: &OsStr,
+    expected: &FileIdentity,
+) -> io::Result<bool> {
+    let mut options = OpenOptions::new();
+    options.access_mode(0).read(true).follow(FollowSymlinks::No);
+    let Some(file) = present(dir.open_with(name, &options))? else {
+        return Ok(false);
+    };
+    let info = file.metadata()?;
+    Ok(!is_link(&info)
+        && info.is_file()
+        && link_count(&file, &info)? == 1
+        && handle_identity(file.as_raw_handle())? == *expected)
+}
+
 pub fn park_private_capture(
     source: &Dir,
     from: &OsStr,
     target: &Dir,
     to: &OsStr,
+    expected: &FileIdentity,
 ) -> io::Result<()> {
     let result: io::Result<()> = (|| {
         let file = open_rename_source(source, from)?;
         verify_name(&file, from)?;
         super::checked_file_metadata(&file)?;
+        if handle_identity(file.as_raw_handle())? != *expected {
+            return Err(conflict(
+                "the shared capture slot no longer holds the displaced file",
+            ));
+        }
         verify_private_file(&file)?;
         rename_held(target, &file, to)
     })();

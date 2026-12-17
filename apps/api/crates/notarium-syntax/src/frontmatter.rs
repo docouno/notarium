@@ -706,6 +706,12 @@ pub fn strip_vault_identity(source: &str, class: DocClass) -> DomainResult<Strin
     rewrite_vault_identity(source, vault_class(class)?, None, true)
 }
 
+/// Remove only the projected vault identity while keeping an otherwise empty
+/// frontmatter block intact for base-digest matching against older revisions.
+pub fn strip_vault_identity_keeping_header(source: &str, class: DocClass) -> DomainResult<String> {
+    rewrite_vault_identity(source, vault_class(class)?, None, false)
+}
+
 fn rewrite_vault_identity(
     source: &str,
     class: DocClass,

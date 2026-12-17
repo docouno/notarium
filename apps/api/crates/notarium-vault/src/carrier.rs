@@ -73,6 +73,22 @@ pub fn for_import(source: &str, class: DocClass) -> DomainResult<String> {
     frontmatter::strip_vault_identity(source, class)
 }
 
+/// Check whether `source` still matches a published base digest after removing
+/// the vault identity, without depending on a newer canonical head's header.
+pub(crate) fn matches_base(
+    source: &str,
+    class: DocClass,
+    expected: notarium_core::ids::ContentDigest,
+) -> bool {
+    let matches = |result: DomainResult<String>| {
+        result.is_ok_and(|normalized| crate::paths::digest(normalized.as_bytes()) == expected)
+    };
+    matches(frontmatter::strip_vault_identity(source, class))
+        || matches(frontmatter::strip_vault_identity_keeping_header(
+            source, class,
+        ))
+}
+
 pub fn conflict_filename(slug: &str, revision: &RevisionId) -> DomainResult<PortableFilename> {
     PortableFilename::conflict(slug, revision)
 }
@@ -286,5 +302,23 @@ mod tests {
         let name = conflict_filename(&"🪿".repeat(71), &revision).unwrap();
         assert!(name.as_str().ends_with(&format!(".conflict-{revision}.md")));
         assert!(name.as_str().len() <= 255);
+    }
+
+    #[test]
+    fn matches_base_recognizes_reformatted_identity_without_newer_head_header() {
+        let note = NoteId::from_bytes([11; 16]);
+        let base_plain = "# Body\n";
+        let reformatted = format!("---\n{ID_FIELD}: {note}\n---\n# Body\n");
+        assert!(matches_base(
+            &reformatted,
+            DocClass::UserDoc,
+            crate::paths::digest(base_plain.as_bytes()),
+        ));
+        let base_empty_header = "---\n---\n# Body\n";
+        assert!(matches_base(
+            &reformatted,
+            DocClass::UserDoc,
+            crate::paths::digest(base_empty_header.as_bytes()),
+        ));
     }
 }

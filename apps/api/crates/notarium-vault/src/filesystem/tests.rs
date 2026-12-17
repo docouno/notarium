@@ -596,7 +596,10 @@ fn cleanup_rechecks_the_private_slot_after_the_disposal_callback() {
             fs::write(&parked, b"replacement")
         })
         .unwrap();
-    assert!(matches!(result, CaptureCleanup::Retained { path, parked: true } if path == parked));
+    assert!(
+        matches!(result, CaptureCleanup::Retained { path, parked: false } if path == parked),
+        "a replacement inode in private recovery must stay preserved without parked=true"
+    );
     assert_eq!(fs::read(parked).unwrap(), b"replacement");
     assert_eq!(fs::read(saved).unwrap(), b"captured");
 }
@@ -799,7 +802,7 @@ fn conversion_preflight_rejects_a_parent_that_cannot_be_synced() {
 
 #[cfg(unix)]
 #[test]
-fn cleanup_parks_a_raced_slot_before_deciding_what_to_remove() {
+fn cleanup_parks_an_in_place_modified_capture_and_preserves_it() {
     let fixture = Fixture::new();
     let roots = fixture.open();
     let vault = roots.vault().unwrap();
@@ -808,19 +811,14 @@ fn cleanup_parks_a_raced_slot_before_deciding_what_to_remove() {
     let cleanup = vault
         .clean_capture_after_observation(&slot, &expected, || {
             let path = fixture.vault.join(&slot);
-            fs::rename(&path, fixture.vault.join("external-original")).unwrap();
-            fs::write(path, b"substitute").unwrap();
+            fs::write(path, b"edited-in-place").unwrap();
         })
         .unwrap();
     let CaptureCleanup::Retained { path, parked: true } = cleanup else {
-        panic!("a different inode must remain available");
+        panic!("the same displaced inode modified in place must stay parked and preserved");
     };
     assert!(path.starts_with(fixture.data.root()));
-    assert_eq!(fs::read(&path).unwrap(), b"substitute");
-    assert_eq!(
-        fs::read(fixture.vault.join("external-original")).unwrap(),
-        b"expected"
-    );
+    assert_eq!(fs::read(&path).unwrap(), b"edited-in-place");
     assert!(vault.read(&slot, 32).unwrap().is_none());
     drop(roots);
 
@@ -831,9 +829,81 @@ fn cleanup_parks_a_raced_slot_before_deciding_what_to_remove() {
         Some(path.clone())
     );
     assert_eq!(
-        assert_retained(reopened, &slot, &expected, b"substitute"),
+        assert_retained(reopened, &slot, &expected, b"edited-in-place"),
         path
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_refuses_to_park_substituted_entries_into_private_recovery() {
+    use std::os::unix::fs::symlink;
+
+    for kind in ["file", "dir", "symlink"] {
+        let fixture = Fixture::new();
+        let roots = fixture.open();
+        let vault = roots.vault().unwrap();
+        let slot = slot();
+        let expected = vault.stage(path(), &slot, b"expected").unwrap();
+        let cleanup = vault
+            .clean_capture_after_observation(&slot, &expected, || {
+                let slot_path = fixture.vault.join(&slot);
+                fs::rename(&slot_path, fixture.vault.join("external-original")).unwrap();
+                match kind {
+                    "file" => fs::write(&slot_path, b"substitute").unwrap(),
+                    "dir" => fs::create_dir(&slot_path).unwrap(),
+                    "symlink" => {
+                        symlink(fixture.vault.join("external-original"), &slot_path).unwrap()
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap();
+        let CaptureCleanup::Retained {
+            path,
+            parked: false,
+        } = cleanup
+        else {
+            panic!("substituted {kind} must not be treated as parked");
+        };
+        assert_eq!(path, fixture.vault.join(&slot));
+        assert_eq!(
+            fs::read(fixture.vault.join("external-original")).unwrap(),
+            b"expected"
+        );
+        assert!(vault.recovered_capture(&slot).unwrap().is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_marks_an_unexpected_entry_in_private_recovery_as_unparked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let slot = slot();
+    let expected = vault.stage(path(), &slot, b"expected").unwrap();
+    fs::remove_file(fixture.vault.join(&slot)).unwrap();
+    let recovery = fixture.data.root().join("vault-recovery");
+    fs::create_dir_all(&recovery).unwrap();
+    fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700)).unwrap();
+    let parked_path = recovery.join(slot.file_name().unwrap());
+    fs::write(&parked_path, b"substitute").unwrap();
+
+    let cleanup = vault
+        .clean_capture_durable(&slot, &expected, true, || Ok(()))
+        .unwrap();
+    let CaptureCleanup::Retained {
+        path,
+        parked: false,
+    } = cleanup
+    else {
+        panic!("a substitute in private recovery must remain preserved without parked=true");
+    };
+    assert_eq!(path, parked_path);
+    assert_eq!(fs::read(&parked_path).unwrap(), b"substitute");
 }
 
 #[cfg(unix)]

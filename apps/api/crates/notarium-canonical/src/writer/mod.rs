@@ -3311,7 +3311,7 @@ async fn execute_batch_on_conn(
     // Retain all StagedBlobTickets and runtime lock guards until AFTER outer COMMIT/ROLLBACK!
     let mut batch_retained_tickets: Vec<StagedBlobTicket> = Vec::new();
     let mut batch_retained_guards: Vec<Box<dyn Send>> = Vec::new();
-    let mut before_commit = Vec::new();
+    let mut before_commit: Vec<(usize, BeforeCommit)> = Vec::new();
     let mut archive_commits = Vec::new();
     let mut archive_admission = None;
     let mut batch_authority_guards: Vec<(usize, AuthorityGuard)> = Vec::new();
@@ -3468,10 +3468,12 @@ async fn execute_batch_on_conn(
                 batch_dir_syncs.merge(&dir_syncs);
                 batch_retained_tickets.extend(retained_tickets);
                 batch_retained_guards.extend(retained_guards);
-                before_commit.extend(item_check);
                 archive_commits.extend(archive_commit);
                 after_commit.extend(item_after_commit);
                 let slot_idx = slots.len();
+                if let Some(check) = item_check {
+                    before_commit.push((slot_idx, check));
+                }
                 if let Some(guard) = authority_guard {
                     batch_authority_guards.push((slot_idx, guard));
                 }
@@ -3608,8 +3610,6 @@ async fn execute_batch_on_conn(
             crate::peers::archive_import::ArchiveCommitGuard::settle(tx, &archive_commits).await
         }
     };
-    let settlement =
-        settlement.and_then(|()| before_commit.into_iter().try_for_each(|check| check()));
     if let Err(err) = settlement {
         if transaction.rollback().await {
             store
@@ -3619,11 +3619,18 @@ async fn execute_batch_on_conn(
         return BatchExecOutcome::AbortedBeforeCommit(err);
     }
 
-    // Re-check retained authority after the last SQL queries and CAS fsync.
+    // Re-check retained authority and item commit guards after the last SQL queries and CAS fsync.
     let mut rejected_slots = HashMap::new();
     for (slot_idx, guard) in &batch_authority_guards {
         if let Err(err) = guard.check() {
             rejected_slots.insert(*slot_idx, err);
+        }
+    }
+    for (slot_idx, check) in before_commit {
+        if !rejected_slots.contains_key(&slot_idx)
+            && let Err(err) = check()
+        {
+            rejected_slots.insert(slot_idx, err);
         }
     }
     if !rejected_slots.is_empty() {

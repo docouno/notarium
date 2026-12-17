@@ -34,7 +34,13 @@ impl DataRootOwnerLock {
         let file = (|| {
             fs::create_dir_all(data_root.root())?;
             let root = Dir::open_ambient_dir(data_root.root(), ambient_authority())?;
-            match root.create_dir("v1") {
+            let mut dir_builder = cap_std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use cap_std::fs::DirBuilderExt;
+                dir_builder.mode(0o700);
+            }
+            match root.create_dir_with("v1", &dir_builder) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),

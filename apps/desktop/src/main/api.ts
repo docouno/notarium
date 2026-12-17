@@ -1,3 +1,13 @@
+export function selectComposeTarget(
+  packaged: boolean,
+  value: string | undefined,
+): string | undefined {
+  if (packaged) {
+    return undefined;
+  }
+  return parseComposeTarget(value);
+}
+
 export function parseComposeTarget(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;

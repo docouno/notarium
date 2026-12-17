@@ -331,10 +331,6 @@ impl HandoffTracker {
             }
         }
     }
-
-    fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
 }
 
 struct Worker<'a> {
@@ -553,6 +549,12 @@ impl<'a> Worker<'a> {
         self.deferred.extend(notes);
     }
 
+    pub(super) fn clear_move_claims(&mut self, note: &NoteId) -> Result<(), VaultError> {
+        self.journal.clear_move(note)?;
+        self.unresolved_moves.remove(note);
+        Ok(())
+    }
+
     fn clear_conflict(&mut self, path: &Path) -> Result<(), VaultError> {
         let name = path.to_string_lossy();
         let resolved = self.journal.clear_conflict(name.as_ref())?;
@@ -677,34 +679,28 @@ impl<'a> Worker<'a> {
         // Its diagnostic can change while the purge or inventory is held.
         let touched = |path: &Path| path.ancestors().any(|p| dirty.paths.contains(p));
         if dirty.paths.iter().any(|path| {
-            let exact = self
-                .journal
-                .conflicts()
-                .get(path.to_string_lossy().as_ref());
+            let mut subtree = self.journal.conflicts_in_subtree(path);
             if self.inventory_incomplete {
-                exact.is_some() || self.journal.has_conflict_under(path)
+                subtree.next().is_some()
             } else {
-                exact
-                    .into_iter()
-                    .chain(self.journal.conflicts_under(path))
-                    .any(|issue| {
-                        matches!(
-                            issue.reason,
-                            ConflictReason::ClaimedPurgedIdentity
-                                | ConflictReason::UnresolvedPublication
-                        ) || (issue.reason == ConflictReason::ChangedWhilePublishing
-                            && (issue.preserved_path.is_some()
-                                || self
-                                    .journal
-                                    .intents_at(Path::new(&issue.path))
-                                    .next()
-                                    .is_some()))
-                            || (issue.reason == ConflictReason::UnsafePath
-                                && self
-                                    .journal
-                                    .intents_at(Path::new(&issue.path))
-                                    .any(|intent| self.needs_publication_recovery(intent)))
-                    })
+                subtree.any(|issue| {
+                    matches!(
+                        issue.reason,
+                        ConflictReason::ClaimedPurgedIdentity
+                            | ConflictReason::UnresolvedPublication
+                    ) || (issue.reason == ConflictReason::ChangedWhilePublishing
+                        && (issue.preserved_path.is_some()
+                            || self
+                                .journal
+                                .intents_at(Path::new(&issue.path))
+                                .next()
+                                .is_some()))
+                        || (issue.reason == ConflictReason::UnsafePath
+                            && self
+                                .journal
+                                .intents_at(Path::new(&issue.path))
+                                .any(|intent| self.needs_publication_recovery(intent)))
+                })
             }
         }) || self.journal.captures().values().any(|capture| {
             ((capture.unlocated || !capture.parked) && touched(&capture.slot))
@@ -944,12 +940,8 @@ impl<'a> Worker<'a> {
         if !self.seed().await? {
             return Ok(false);
         }
-        self.journal.prune_detached_paths(
-            self.known
-                .values()
-                .map(|entry| &entry.note)
-                .chain(self.handoffs.conversion_sources.keys()),
-        )?;
+        self.journal
+            .prune_detached_paths(self.known.values(), self.handoffs.conversion_sources.keys())?;
         self.resume_deferred().await?;
         let mut unsettled = self.watcher.take();
         if self.watcher.loss() != loss || self.git_busy() || self.needs_inventory(&mut unsettled) {
@@ -980,6 +972,7 @@ impl<'a> Worker<'a> {
             }
             let key = handoff.observation.path.key.clone();
             self.journal.clear_conversion_name(&handoff.old_note)?;
+            self.clear_move_claims(&handoff.old_note)?;
             match self
                 .store
                 .complete_vault_purge(

@@ -225,6 +225,25 @@ pub(super) async fn require_binding_tx(
     require_binding_for_actor_tx(tx, ctx.auth(), space, expected).await
 }
 
+pub(crate) async fn require_active_binding_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    auth: &EngineAuthContext,
+    generation: ContentDigest,
+    root_identity: ContentDigest,
+) -> Result<VaultBinding, PortError> {
+    let current = active_binding_tx(tx, scope, auth)
+        .await?
+        .ok_or_else(generation_changed)?;
+    if current.scope != *scope
+        || current.generation != generation
+        || current.root_identity != root_identity
+    {
+        return Err(generation_changed());
+    }
+    Ok(current)
+}
+
 pub(super) async fn require_binding_for_actor_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
@@ -232,16 +251,14 @@ pub(super) async fn require_binding_for_actor_tx(
     expected: &VaultBinding,
 ) -> Result<VaultBinding, PortError> {
     check_actor(auth, &expected.scope, space)?;
-    let current = active_binding_tx(tx, &space.scope, auth)
-        .await?
-        .ok_or_else(generation_changed)?;
-    if current.scope != expected.scope
-        || current.generation != expected.generation
-        || current.root_identity != expected.root_identity
-    {
-        return Err(generation_changed());
-    }
-    Ok(current)
+    require_active_binding_tx(
+        tx,
+        &space.scope,
+        auth,
+        expected.generation,
+        expected.root_identity,
+    )
+    .await
 }
 
 impl CanonicalStore {
@@ -406,22 +423,28 @@ impl CanonicalStore {
                 let classes = ctx.auth().readable_classes_for_project(sid, None);
                 let allowed =
                     |class| space.space.kind != SpaceKind::Instance && classes.contains(&class);
-                // Every observation references a head. Walk that index once,
-                // even when a grant change hides all remaining active notes.
-                // A scalar primary-key probe keeps PostgreSQL from building
-                // a hash of the entire binding on every page.
+                // Merge bounded keyset slices from active eligible heads
+                // (partial covering index) and this binding's observations
+                // (PK) so purged/trashed tombstones are never scanned.
                 let rows: Vec<String> = query!(
                     tx,
                     query_scalar,
-                    "SELECT n.note_id FROM note_heads n
-                     WHERE n.space_id = $1 AND n.note_id > $2
-                       AND ((n.lifecycle_state = 'active'
-                             AND ((n.doc_class = 'user-doc' AND $3 = 1)
-                               OR (n.doc_class = 'encrypted-note' AND $4 = 1)))
-                         OR (SELECT 1 FROM vault_observations o
-                             WHERE o.space_id = n.space_id
-                               AND o.binding_generation = $5 AND o.note_id = n.note_id) IS NOT NULL)
-                     ORDER BY n.note_id LIMIT $6",
+                    "SELECT note_id FROM (
+                         SELECT note_id FROM note_heads
+                         WHERE space_id = $1 AND note_id > $2
+                           AND lifecycle_state = 'active'
+                           AND ($3 = 1 OR $4 = 1)
+                           AND ((doc_class = 'user-doc' AND $3 = 1)
+                             OR (doc_class = 'encrypted-note' AND $4 = 1))
+                         ORDER BY note_id LIMIT $6
+                     ) AS active_notes
+                     UNION
+                     SELECT note_id FROM (
+                         SELECT note_id FROM vault_observations
+                         WHERE space_id = $1 AND binding_generation = $5 AND note_id > $2
+                         ORDER BY note_id LIMIT $6
+                     ) AS observed_notes
+                     ORDER BY note_id LIMIT $6",
                     fetch_all,
                     sid.as_str(),
                     &after,
@@ -543,13 +566,17 @@ impl CanonicalStore {
                      UNION ALL
                      SELECT CAST(1 AS BIGINT) FROM vault_handoffs
                      WHERE space_id = $1 AND binding_generation = $2 AND successor_note_id = $5
+                     UNION ALL
+                     SELECT CAST(1 AS BIGINT) FROM vault_handoffs
+                     WHERE space_id = $1 AND binding_generation = $2 AND disk_identity = $6
                      LIMIT 1",
                     fetch_optional,
                     binding.scope.space_id.as_str(),
                     binding.generation.as_bytes().as_slice(),
                     &observation.path.key,
                     digest.as_bytes().as_slice(),
-                    observation.note.as_str()
+                    observation.note.as_str(),
+                    observation.file.identity.as_bytes().as_slice()
                 )?;
                 if pending.is_some() {
                     return Err(observation_changed());
@@ -926,6 +953,13 @@ impl CanonicalStore {
             + Send
             + 'static,
     {
+        if ctx.confirmed_chat_step().is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+        }
+        let registration = ctx.canonical_effect().cloned();
+        if let Some(guard) = &registration {
+            guard.check()?;
+        }
         let budget = ctx.budget.clone();
         let deadline = CommandDeadline::start(&budget, name);
         let space = deadline
@@ -940,7 +974,7 @@ impl CanonicalStore {
             space.scope.space_id.clone(),
             None,
             Some((&budget, deadline)),
-            None,
+            registration,
             before_commit,
             Ok,
             move |tx, _| {
@@ -1155,9 +1189,9 @@ pub(super) async fn guarded_candidate_tx(
     } else {
         false
     };
-    // Headerless files often share a digest. Probe the two index ranges
-    // outside this generation first, then check only bindings on this root.
-    // Joining every matching file to its binding makes repeated imports quadratic.
+    // Headerless files often share a digest. Probe the digest indexes first,
+    // then check only bindings on this root. Joining every matching file to
+    // its binding makes repeated imports quadratic.
     let result: Option<i64> = query!(
         tx,
         query_scalar,
@@ -1169,9 +1203,6 @@ pub(super) async fn guarded_candidate_tx(
              WHERE space_id = $1 AND path_key_blake3 = $9 AND path_key = $3
                AND (binding_generation = $7 OR $8 = 0)
              UNION ALL
-             SELECT binding_generation, 1 FROM vault_handoffs
-             WHERE space_id = $1 AND $5 = 1 AND disk_digest = $6
-             UNION ALL
              SELECT binding_generation, 0 FROM vault_observations
              WHERE space_id = $1 AND binding_generation <> $7 AND disk_identity = $4
              UNION ALL
@@ -1182,6 +1213,18 @@ pub(super) async fn guarded_candidate_tx(
          SELECT CAST(1 AS BIGINT) FROM witnesses w CROSS JOIN vault_bindings b
          WHERE b.space_id = $1 AND b.binding_generation = w.generation
            AND (w.needs_same_root = 0 OR b.root_identity = $2)
+         UNION ALL
+         SELECT CAST(1 AS BIGINT)
+         WHERE $5 = 1
+           AND EXISTS (
+               SELECT 1 FROM vault_handoffs
+               WHERE space_id = $1 AND disk_digest = $6
+           )
+           AND EXISTS (
+               SELECT 1 FROM vault_bindings b CROSS JOIN vault_handoffs h
+               WHERE b.space_id = $1 AND b.root_identity = $2
+                 AND h.space_id = $1 AND h.disk_digest = $6 AND h.binding_generation = b.binding_generation
+           )
          UNION ALL
          SELECT CAST(1 AS BIGINT)
          WHERE $5 = 1

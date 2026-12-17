@@ -700,7 +700,7 @@ pub(crate) async fn create_note_with_vault(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
     request: Mutation<CreateNote>,
-    vault: Option<VaultWrite>,
+    vault: Option<Box<VaultWrite>>,
 ) -> Result<Committed<NoteRevision>, PortError> {
     let budget = ctx.budget.clone();
     let deadline = super::common::CommandDeadline::start(&budget, "create_note");
@@ -752,7 +752,7 @@ pub(crate) async fn create_note_with_vault(
         digest,
     );
     if let Some(vault) = &vault {
-        vault.fingerprint(&mut idemp)?;
+        vault.bind_command(&mut idemp)?;
     }
     ctx.budget.remaining = deadline.remaining(&budget)?;
     if let Some(replayed) = deadline
@@ -2314,7 +2314,7 @@ pub(crate) async fn delete_note_with_vault(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<DeleteNote>,
-    vault: Option<VaultWrite>,
+    vault: Option<Box<VaultWrite>>,
 ) -> Result<Committed<NoteRevision>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "delete_note");
 
@@ -2348,7 +2348,7 @@ pub(crate) async fn delete_note_with_vault(
         .for_note(ctx.auth(), note);
 
     if let Some(vault) = &vault {
-        vault.fingerprint(&mut idemp)?;
+        vault.bind_command(&mut idemp)?;
     }
     let mut intent = build_trash_or_restore_intent(
         store,
@@ -2846,7 +2846,7 @@ pub(crate) async fn move_note_with_vault(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
     request: Mutation<MoveNote>,
-    vault: Option<VaultWrite>,
+    vault: Option<Box<VaultWrite>>,
 ) -> Result<Committed<NoteRevision>, PortError> {
     let deadline = super::common::CommandDeadline::start(&ctx.budget, "move_note");
     if let Some(vault) = &vault {
@@ -2876,7 +2876,7 @@ pub(crate) async fn move_note_with_vault(
         &request.preconditions,
     );
     if let Some(vault) = &vault {
-        vault.fingerprint(&mut idemp)?;
+        vault.bind_command(&mut idemp)?;
     }
 
     let (space_rec, pin) = if let Some(interceptor) = store.inner.collab_interceptor.get() {
@@ -6016,17 +6016,19 @@ async fn current_observation_head(
     store: &CanonicalStore,
     ctx: &mut SpaceContext,
     request: &Mutation<ExternalObservation>,
+    vault: Option<&VaultWrite>,
     deadline: &super::common::CommandDeadline,
 ) -> Result<(crate::SpaceRecord, super::common::NoteHeadRow), PortError> {
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
     let result = deadline
         .wait(&ctx.budget, || {
-            read_active_note_for_mutation(
+            read_active_note_for_mutation_with_vault(
                 store,
                 ctx,
                 &request.input.note,
                 &request.preconditions,
                 NoteMutationAccess::Current,
+                vault,
             )
         })
         .await?;
@@ -6038,6 +6040,7 @@ fn external_observation_identity(
     ctx: &SpaceContext,
     request: &Mutation<ExternalObservation>,
     vault_commit: Option<&notarium_core::ports::VaultObservationCommit>,
+    vault_binding: Option<&crate::vault::VaultBinding>,
 ) -> Result<crate::writer::CommandIdentitySpec, PortError> {
     let mut fp = blake3::Hasher::new();
     fp.update(request.input.note.as_str().as_bytes());
@@ -6059,9 +6062,21 @@ fn external_observation_identity(
     )
     .with_preconditions(&request.preconditions);
     Ok(if vault_commit.is_some() {
+        let check = match vault_binding {
+            Some(binding) => crate::writer::replay::VaultReplayCheck::Binding {
+                generation: binding.generation,
+                root_identity: binding.root_identity,
+            },
+            None => crate::writer::replay::VaultReplayCheck::ObservationOutcome,
+        };
         idemp.with_policy(
             ctx.auth(),
-            crate::writer::replay::ReplayPolicy::VaultObservation(request.input.note.clone()),
+            crate::writer::replay::ReplayPolicy::Vault(
+                vec![crate::writer::replay::ReplayResource::WriteUnpurged(
+                    request.input.note.clone(),
+                )],
+                Box::new(check),
+            ),
         )
     } else {
         idemp.for_note(ctx.auth(), &request.input.note)
@@ -6146,7 +6161,7 @@ impl CanonicalStore {
             input,
         };
         validate_mutation_identity(&ctx, &request.identity)?;
-        let idemp = external_observation_identity(&ctx, &request, vault_commit.as_ref())?;
+        let idemp = external_observation_identity(&ctx, &request, vault_commit.as_ref(), None)?;
         if let Some(replayed) =
             replay_external_observation(self, &ctx, deadline, &request.input, &idemp).await?
         {
@@ -6164,18 +6179,15 @@ impl CanonicalStore {
                 current: work.head.head_rev_id,
             });
         }
-        let (observed_bytes, verified_plan) = match &request.input.content {
+        let verified_plan = match &request.input.content {
             ObservedContent::Carrier(carrier) => {
                 check_observed_digest(carrier, request.input.observed_digest)?;
-                (carrier.len() as u64, None)
+                None
             }
             ObservedContent::Planned(plan) => {
                 let carrier = notarium_syntax::patch::apply(&work.base_carrier, plan)?;
                 check_observed_digest(&carrier, request.input.observed_digest)?;
-                (
-                    carrier.len() as u64,
-                    Some(observation_plan_fingerprint(plan)),
-                )
+                Some(observation_plan_fingerprint(plan))
             }
         };
         let (info, ticket) = work.stage_carrier(self, &ctx.budget, deadline).await?;
@@ -6187,7 +6199,6 @@ impl CanonicalStore {
             idemp,
             info,
             ticket,
-            observed_bytes,
             verified_plan,
             Some(CarrierRoomWrite::Accepted(work.transition)),
             vault_commit,
@@ -6219,19 +6230,25 @@ pub(crate) async fn accept_external_observation_with_vault(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
     request: Mutation<ExternalObservation>,
-    vault: Option<(VaultWrite, notarium_core::ports::VaultObservationCommit)>,
+    vault: Option<Box<(VaultWrite, notarium_core::ports::VaultObservationCommit)>>,
 ) -> Result<ExternalObservationResult, PortError> {
     let deadline =
         super::common::CommandDeadline::start(&ctx.budget, "accept_external_observation");
     let budget = ctx.budget.clone();
     validate_mutation_identity(&ctx, &request.identity)?;
-    if let Some((vault, _)) = &vault {
+    if let Some(vault) = &vault {
         deadline
-            .prepare(&budget, || vault.require_current_binding(store, &ctx))
+            .prepare(&budget, || vault.0.require_current_binding(store, &ctx))
             .await?;
     }
-    let vault_commit = vault.as_ref().map(|(_, commit)| commit.clone());
-    let idemp = external_observation_identity(&ctx, &request, vault_commit.as_ref())?;
+    let vault_commit = vault.as_ref().map(|entry| entry.1.clone());
+    let vault_guard = vault.as_deref().map(|(guard, _)| guard);
+    let idemp = external_observation_identity(
+        &ctx,
+        &request,
+        vault_commit.as_ref(),
+        vault_guard.map(VaultWrite::binding),
+    )?;
 
     if let Some(replayed) =
         replay_external_observation(store, &ctx, deadline, &request.input, &idemp).await?
@@ -6239,12 +6256,7 @@ pub(crate) async fn accept_external_observation_with_vault(
         return Ok(replayed);
     }
 
-    if let Some((vault, _)) = &vault {
-        deadline
-            .prepare(&budget, || vault.require_current_observation(store, &ctx))
-            .await?;
-    }
-    let current = current_observation_head(store, &mut ctx, &request, &deadline).await;
+    let current = current_observation_head(store, &mut ctx, &request, vault_guard, &deadline).await;
     let (space_rec, base_head) = match current {
         Ok(head) => head,
         Err(PortError::Domain(DomainError::RevisionConflict { current, .. })) => {
@@ -6317,14 +6329,21 @@ pub(crate) async fn accept_external_observation_with_vault(
                             .await?;
                     }
                 }
-                let current =
-                    match current_observation_head(store, &mut ctx, &request, &deadline).await {
-                        Ok((_, head)) => head.head_rev_id,
-                        Err(PortError::Domain(DomainError::RevisionConflict {
-                            current, ..
-                        })) => current,
-                        Err(error) => return observation_error(error),
-                    };
+                let current = match current_observation_head(
+                    store,
+                    &mut ctx,
+                    &request,
+                    vault_guard,
+                    &deadline,
+                )
+                .await
+                {
+                    Ok((_, head)) => head.head_rev_id,
+                    Err(PortError::Domain(DomainError::RevisionConflict { current, .. })) => {
+                        current
+                    }
+                    Err(error) => return observation_error(error),
+                };
                 if current == base_head.head_rev_id {
                     return Ok(ExternalObservationResult::NoChange { revision: current });
                 }
@@ -6436,7 +6455,11 @@ pub(crate) async fn accept_external_observation_with_vault(
                         return Ok(replayed);
                     }
                     let current = match current_observation_head(
-                        store, &mut ctx, &request, &deadline,
+                        store,
+                        &mut ctx,
+                        &request,
+                        vault_guard,
+                        &deadline,
                     )
                     .await
                     {
@@ -6484,7 +6507,6 @@ pub(crate) async fn accept_external_observation_with_vault(
         })
         .await??;
 
-    let observed_bytes = new_carrier.len() as u64;
     let intent = build_observation_intent(
         store,
         &ctx,
@@ -6493,7 +6515,6 @@ pub(crate) async fn accept_external_observation_with_vault(
         idemp,
         info,
         ticket,
-        observed_bytes,
         verified_plan,
         reservation_opt,
         vault_commit,
@@ -6517,7 +6538,6 @@ fn build_observation_intent(
     idemp: crate::writer::CommandIdentitySpec,
     info: PreparedCarrierInfo,
     ticket: crate::blobs::StagedBlobTicket,
-    observed_bytes: u64,
     verified_plan: Option<ContentDigest>,
     reservation_opt: Option<CarrierRoomWrite>,
     vault_commit: Option<notarium_core::ports::VaultObservationCommit>,
@@ -6631,16 +6651,6 @@ fn build_observation_intent(
                     seq,
                 )
                 .await?;
-                let materialized_path = accepted_vault.is_none().then(|| {
-                    let path = if anc.folder_path.is_empty() {
-                        format!("{}.md", head.slug)
-                    } else {
-                        format!("{}/{}.md", anc.folder_path, head.slug)
-                    };
-                    let hash = blake3::hash(path.as_bytes());
-                    (path, hash, hash.to_hex().to_string())
-                });
-
                 match tx {
                     BackendConn::Sqlite(conn) => {
                         sqlx::query(
@@ -6664,52 +6674,6 @@ fn build_observation_intent(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| internal_not_committed("sqlite_obs_head", err.to_string()))?;
-
-                        if let Some((rel_path, rel_path_blake3, rel_path_owner_id)) =
-                            &materialized_path
-                        {
-                            sqlx::query(
-                                "INSERT INTO materialized_observations (
-                                    space_id, note_id, rel_path_blake3, rel_path, inode, mtime_ns, byte_size,
-                                    blake3_hash, disk_identity, observed_revision, applied_seq
-                                 ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)
-                                 ON CONFLICT (space_id, note_id, rel_path_blake3) DO UPDATE SET
-                                    rel_path = excluded.rel_path,
-                                    byte_size = excluded.byte_size,
-                                    blake3_hash = excluded.blake3_hash,
-                                    disk_identity = excluded.disk_identity,
-                                    observed_revision = excluded.observed_revision,
-                                    applied_seq = excluded.applied_seq",
-                            )
-                            .bind(scope_cl.space_id.as_str())
-                            .bind(obs_input.note.as_str())
-                            .bind(rel_path_blake3.as_bytes().as_slice())
-                            .bind(rel_path)
-                            .bind(observed_bytes as i64)
-                            .bind(obs_input.observed_digest.as_bytes().as_slice())
-                            .bind(obs_input.disk_identity.as_bytes().as_slice())
-                            .bind(new_rev.as_str())
-                            .bind(seq_i64)
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("sqlite_obs_upsert", err.to_string())
-                            })?;
-
-                            sqlx::query(
-                                "INSERT OR IGNORE INTO payload_owners (
-                                    space_id, payload_kind, payload_id, note_id
-                                 ) VALUES (?, 'materialized_observation', ?, ?)",
-                            )
-                            .bind(scope_cl.space_id.as_str())
-                            .bind(rel_path_owner_id)
-                            .bind(obs_input.note.as_str())
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("sqlite_obs_owner", err.to_string())
-                            })?;
-                        }
                     }
                     BackendConn::Postgres(conn) => {
                         sqlx::query(
@@ -6733,51 +6697,6 @@ fn build_observation_intent(
                         .execute(&mut **conn)
                         .await
                         .map_err(|err| internal_not_committed("pg_obs_head", err.to_string()))?;
-
-                        if let Some((rel_path, rel_path_blake3, rel_path_owner_id)) =
-                            &materialized_path
-                        {
-                            sqlx::query(
-                                "INSERT INTO materialized_observations (
-                                    space_id, note_id, rel_path_blake3, rel_path, inode, mtime_ns, byte_size,
-                                    blake3_hash, disk_identity, observed_revision, applied_seq
-                                 ) VALUES ($1, $2, $3, $4, NULL, NULL, $5, $6, $7, $8, $9)
-                                 ON CONFLICT (space_id, note_id, rel_path_blake3) DO UPDATE SET
-                                    rel_path = EXCLUDED.rel_path,
-                                    byte_size = EXCLUDED.byte_size,
-                                    blake3_hash = EXCLUDED.blake3_hash,
-                                    disk_identity = EXCLUDED.disk_identity,
-                                    observed_revision = EXCLUDED.observed_revision,
-                                    applied_seq = EXCLUDED.applied_seq",
-                            )
-                            .bind(scope_cl.space_id.as_str())
-                            .bind(obs_input.note.as_str())
-                            .bind(rel_path_blake3.as_bytes().as_slice())
-                            .bind(rel_path)
-                            .bind(observed_bytes as i64)
-                            .bind(obs_input.observed_digest.as_bytes().as_slice())
-                            .bind(obs_input.disk_identity.as_bytes().as_slice())
-                            .bind(new_rev.as_str())
-                            .bind(seq_i64)
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| internal_not_committed("pg_obs_upsert", err.to_string()))?;
-
-                            sqlx::query(
-                                "INSERT INTO payload_owners (
-                                    space_id, payload_kind, payload_id, note_id
-                                 ) VALUES ($1, 'materialized_observation', $2, $3)
-                                 ON CONFLICT DO NOTHING",
-                            )
-                            .bind(scope_cl.space_id.as_str())
-                            .bind(rel_path_owner_id)
-                            .bind(obs_input.note.as_str())
-                            .execute(&mut **conn)
-                            .await
-                            .map_err(|err| {
-                                internal_not_committed("pg_obs_owner", err.to_string())
-                            })?;
-                        }
                     }
                 }
 
@@ -9349,6 +9268,59 @@ pub(super) async fn authorize_note_placement_tx(
     Ok(ancestry)
 }
 
+async fn read_active_note_for_mutation_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &notarium_core::model::HistoryScope,
+    auth: &notarium_core::auth::EngineAuthContext,
+    nid: &NoteId,
+    prec: &Preconditions,
+    access: &NoteMutationAccess,
+) -> Result<(crate::SpaceRecord, crate::domain::common::NoteHeadRow), PortError> {
+    let srec = load_space_record(tx, &scope.space_id).await?;
+    srec.scope.check(scope)?;
+    auth.authorize_space_write(&srec.space)?;
+    if is_note_purge_fenced_tx(tx, &scope.space_id, nid.as_str()).await? {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let head = load_note_head_row_tx(tx, &scope.space_id, nid).await?;
+    if head.lifecycle != Lifecycle::Active {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let destination = match access {
+        NoteMutationAccess::Move(parent) => parent
+            .clone()
+            .unwrap_or_else(|| srec.root_folder_id.clone()),
+        NoteMutationAccess::MoveAt(dest) => {
+            super::folder_paths::resolve_destination_preflight_tx(tx, &srec, auth, dest).await?
+        }
+        _ => head.parent_folder_id.clone(),
+    };
+    let ancestry = authorize_note_placement_tx(tx, &srec, auth, &head, &destination).await?;
+    if let NoteMutationAccess::Link(target, has_target_title) = access {
+        authorize_link_target_tx(
+            tx,
+            &srec,
+            auth,
+            head.doc_class,
+            ancestry.project.as_ref(),
+            target,
+            *has_target_title,
+        )
+        .await?;
+    }
+    if let Some(expected_rev) = &prec.revision
+        && *expected_rev != head.head_rev_id
+    {
+        return Err(DomainError::RevisionConflict {
+            current: head.head_rev_id,
+            lineage: None,
+        }
+        .into());
+    }
+    check_collab_preconditions_tx(tx, &scope.space_id, nid, prec).await?;
+    Ok((srec, head))
+}
+
 async fn read_active_note_for_mutation(
     store: &CanonicalStore,
     ctx: &SpaceContext,
@@ -9356,61 +9328,37 @@ async fn read_active_note_for_mutation(
     preconditions: &Preconditions,
     access: NoteMutationAccess,
 ) -> Result<(crate::SpaceRecord, crate::domain::common::NoteHeadRow), PortError> {
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
+    read_active_note_for_mutation_with_vault(store, ctx, note_id, preconditions, access, None).await
+}
+
+async fn read_active_note_for_mutation_with_vault(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    note_id: &NoteId,
+    preconditions: &Preconditions,
+    access: NoteMutationAccess,
+    vault: Option<&VaultWrite>,
+) -> Result<(crate::SpaceRecord, crate::domain::common::NoteHeadRow), PortError> {
+    let ctx_cl = ctx.clone();
     let nid = note_id.clone();
     let prec = preconditions.clone();
+    let vault = vault.map(|v| Box::new(v.clone()));
 
     store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
-                let srec = load_space_record(tx, &scope.space_id).await?;
-                srec.scope.check(&scope)?;
-                auth.authorize_space_write(&srec.space)?;
-                if is_note_purge_fenced_tx(tx, &scope.space_id, nid.as_str()).await? {
-                    return Err(DomainError::ResourceNotFound.into());
+                if let Some(vault) = &vault {
+                    vault.check(tx, &ctx_cl).await?;
                 }
-                let head = load_note_head_row_tx(tx, &scope.space_id, &nid).await?;
-                if head.lifecycle != Lifecycle::Active {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let destination = match &access {
-                    NoteMutationAccess::Move(parent) => parent
-                        .clone()
-                        .unwrap_or_else(|| srec.root_folder_id.clone()),
-                    NoteMutationAccess::MoveAt(dest) => {
-                        super::folder_paths::resolve_destination_preflight_tx(
-                            tx, &srec, &auth, dest,
-                        )
-                        .await?
-                    }
-                    _ => head.parent_folder_id.clone(),
-                };
-                let ancestry =
-                    authorize_note_placement_tx(tx, &srec, &auth, &head, &destination).await?;
-                if let NoteMutationAccess::Link(target, has_target_title) = &access {
-                    authorize_link_target_tx(
-                        tx,
-                        &srec,
-                        &auth,
-                        head.doc_class,
-                        ancestry.project.as_ref(),
-                        target,
-                        *has_target_title,
-                    )
-                    .await?;
-                }
-                if let Some(expected_rev) = &prec.revision
-                    && *expected_rev != head.head_rev_id
-                {
-                    return Err(DomainError::RevisionConflict {
-                        current: head.head_rev_id,
-                        lineage: None,
-                    }
-                    .into());
-                }
-                check_collab_preconditions_tx(tx, &scope.space_id, &nid, &prec).await?;
-                Ok((srec, head))
+                read_active_note_for_mutation_tx(
+                    tx,
+                    ctx_cl.scope(),
+                    ctx_cl.auth(),
+                    &nid,
+                    &prec,
+                    &access,
+                )
+                .await
             })
         })
         .await

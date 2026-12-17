@@ -218,9 +218,11 @@ The server runs as UID 1000, defaults to `PORT=3000` and serves `/health`. Overr
 `PORT=8080` for the Compose web proxy.
 
 Desktop output lives in `apps/desktop/release/`. The executable
-`resources/notarium-sidecar` sits beside `app.asar`. The Compose desktop
-development path connects to `DEVKIT_API_TARGET` through its platform bridge.
-Native development and packaged Electron start a local child. The launcher
+`resources/notarium-sidecar` sits beside `app.asar`. The unpackaged Compose
+desktop development path connects to `DEVKIT_API_TARGET` through its platform
+bridge. Packaged Electron ignores `DEVKIT_API_TARGET` and always starts the
+bundled local sidecar, as does native development when `DEVKIT_API_TARGET` is
+unset. The launcher
 expects the sidecar readiness frame on stdout and keeps its stdin pipe open
 for the lifetime of the session. The current packaged executable reports a
 startup failure until the application composition is wired. The sidecar and migrator
@@ -252,7 +254,6 @@ make exec app=api command='cargo build --locked --offline -p notarium-vault --ex
   cp -a apps/desktop/release/linux-unpacked "$stage/app"
   install -m 755 apps/api/target/debug/examples/sidecar_fixture \
     "$stage/app/resources/notarium-sidecar"
-  unset DEVKIT_API_TARGET
   data=$(mktemp -d /tmp/notarium-fixture-XXXXXX)
   export NOTARIUM_SIDECAR_FIXTURE_DATA_ROOT="$data"
   printf 'Fixture data directory %s\n' "$data"

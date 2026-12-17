@@ -6,7 +6,7 @@ use notarium_vault::sidecar::fixture as support;
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{Ipv4Addr, TcpStream},
+    net::{Ipv4Addr, TcpListener, TcpStream},
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
     thread,
@@ -326,6 +326,39 @@ fn assert_perimeter(port: u16, token: &str) {
         port, "OPTIONS", path,
         "Origin: app://local\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: x-forwarded-for\r\n", ""
     ).starts_with("HTTP/1.1 403"));
+    let proxy_headers = [
+        ("Forwarded", "for=127.0.0.1;proto=https"),
+        ("X-Forwarded-Host", "evil.example"),
+        ("X-Forwarded-Proto", "https"),
+        ("X-Forwarded-For", "10.0.0.1"),
+        ("X-Real-Ip", "10.0.0.1"),
+    ];
+    for (name, value) in proxy_headers {
+        assert!(
+            request(
+                port,
+                "GET",
+                path,
+                &format!("{authorized}{name}: {value}\r\n"),
+                "",
+            )
+            .starts_with("HTTP/1.1 403"),
+            "HTTP proxy header {name}",
+        );
+        assert!(
+            request(
+                port,
+                "OPTIONS",
+                path,
+                &format!(
+                    "Origin: app://local\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: authorization\r\n{name}: {value}\r\n",
+                ),
+                "",
+            )
+            .starts_with("HTTP/1.1 403"),
+            "OPTIONS proxy header {name}",
+        );
+    }
 
     let body = format!(
         r#"{{"space_id":"{}","note_id":"{}"}}"#,
@@ -365,6 +398,17 @@ fn assert_perimeter(port: u16, token: &str) {
             }
         }
         headers
+    }
+    for (name, value) in proxy_headers {
+        let proxied_upgrade = format!(
+            "GET /api/v1/spaces/{}/notes/{}/collab HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin}{name}: {value}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {COLLAB_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{secret}\r\n\r\n",
+            support::space_id(),
+            support::note_id(false),
+        );
+        assert!(
+            upgrade_response(port, &proxied_upgrade).starts_with("HTTP/1.1 403"),
+            "WS proxy header {name}",
+        );
     }
     let accepted = upgrade_response(port, &upgrade);
     assert!(accepted.starts_with("HTTP/1.1 101"), "{accepted}");
@@ -489,6 +533,65 @@ fn eof_drains_an_active_http_handler_before_checkpointing() {
     assert!(response.starts_with("HTTP/1.1 204"), "{response}");
     hold_then_release_checkpoint(&root, started, Duration::ZERO);
     assert!(wait_for_exit(&mut child.0).success());
+    assert_released(&root, true);
+    verify_saved(root);
+}
+
+#[test]
+fn slowloris_connection_does_not_block_eof_shutdown_and_port_stays_bound_until_close() {
+    let (_base, root) = fixture_root();
+    let mut child = ChildGuard(
+        fixture_process("sidecar_child_helper", "barrier", &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let token = launch_token(&mut child.0);
+    let ready = read_ready(&mut child.0);
+    assert_nonempty_wal(&root);
+
+    let mut slowloris = connect(ready.port);
+    slowloris.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+    // Complete a subsequent valid request so the accept loop has definitely admitted slowloris.
+    let ok = request(
+        ready.port,
+        "GET",
+        "/api/greeting?name=Ada",
+        &format!("Origin: app://local\r\nAuthorization: Bearer {token}\r\n"),
+        "",
+    );
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+
+    let started = Instant::now();
+    drop(child.0.stdin.take());
+    wait_until(
+        Duration::from_secs(3),
+        || {
+            root.root()
+                .join("checkpoint.waiting")
+                .exists()
+                .then_some(())
+        },
+        "checkpoint after slowloris drain timeout",
+    );
+    let bind_error = TcpListener::bind((Ipv4Addr::LOCALHOST, ready.port))
+        .expect_err("sidecar listener must stay bound until storage close completes");
+    assert_eq!(bind_error.kind(), io::ErrorKind::AddrInUse);
+    let lock_error = ValidatedRoots::open(&root, None)
+        .unwrap()
+        .acquire_sidecar_lock()
+        .unwrap_err();
+    assert_eq!(lock_error.kind(), io::ErrorKind::WouldBlock);
+    fs::write(root.root().join("checkpoint.release"), b"release").unwrap();
+
+    assert!(wait_for_exit(&mut child.0).success());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "slowloris shutdown exceeded 3s: {:?}",
+        started.elapsed(),
+    );
+    drop(slowloris);
     assert_released(&root, true);
     verify_saved(root);
 }

@@ -213,8 +213,7 @@ macro_rules! slot_methods {
             let mut file = parent.open_with(stage_name, &options)?;
             // A default ACL can mask owner access despite mode 0600. Set the
             // mode on our exclusive inode before writing or reopening it.
-            #[cfg(target_os = "linux")]
-            rustix::fs::fchmod(&file, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)?;
+            platform::ensure_private_file_mode(&file, true)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             let stamp = stamp_from_file(&file, bytes)?;
@@ -378,8 +377,81 @@ impl VaultDir {
         Ok(Some(source))
     }
 
+    pub(crate) fn open_dir_handle(&self, path: &Path) -> io::Result<Dir> {
+        self.open_dir(path)
+    }
+
+    pub(crate) fn open_subdirectory(
+        &self,
+        parent: &Dir,
+        full_path: &Path,
+        name: &OsStr,
+    ) -> io::Result<Dir> {
+        let raw_full = full_path
+            .to_str()
+            .ok_or_else(|| invalid("vault filenames must be UTF-8"))?;
+        if raw_full.len() > 32_760 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidFilename,
+                "vault path exceeds its byte limit",
+            ));
+        }
+        let name = relative_component(Component::Normal(name))?;
+        let raw_name = name
+            .to_str()
+            .ok_or_else(|| invalid("vault filenames must be UTF-8"))?;
+        PortableFilename::parse(raw_name).map_err(|_| invalid("invalid portable filename"))?;
+        let child = open_child_dir(parent, name)?;
+        platform::require_same_mount(parent, &child)?;
+        Ok(child)
+    }
+
+    pub(crate) fn list_dir(&self, dir: &Dir) -> io::Result<Vec<VaultEntry>> {
+        let mut entries = Vec::new();
+        for entry in dir.entries()? {
+            let Some(entry) = present(entry)? else {
+                continue;
+            };
+            // Keep the native name until the caller can classify it. A
+            // nonportable Markdown name or subtree can hide a moved note.
+            let name = entry.file_name();
+            // A temporary sibling may disappear between readdir and stat.
+            // NotFound for one name must not hide a move elsewhere in this directory.
+            let Some(info) = present(dir.symlink_metadata(&name))? else {
+                continue;
+            };
+            let kind = entry_kind(&info);
+            entries.push(VaultEntry { name, kind });
+        }
+        Ok(entries)
+    }
+
+    #[cfg(test)]
     pub(crate) fn list(&self, path: &Path) -> io::Result<Vec<VaultEntry>> {
-        self.list_with_metadata(path, |dir, name| dir.symlink_metadata(name))
+        let dir = self.open_dir(path)?;
+        self.list_dir(&dir)
+    }
+
+    #[cfg(test)]
+    fn list_with_metadata(
+        &self,
+        path: &Path,
+        mut metadata: impl FnMut(&Dir, &OsStr) -> io::Result<Metadata>,
+    ) -> io::Result<Vec<VaultEntry>> {
+        let dir = self.open_dir(path)?;
+        let mut entries = Vec::new();
+        for entry in dir.entries()? {
+            let Some(entry) = present(entry)? else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(info) = present(metadata(&dir, &name))? else {
+                continue;
+            };
+            let kind = entry_kind(&info);
+            entries.push(VaultEntry { name, kind });
+        }
+        Ok(entries)
     }
 
     /// Only inspect the type of a single native leaf in its validated
@@ -392,31 +464,6 @@ impl VaultDir {
         self.open_dir(parent)
             .and_then(|dir| dir.symlink_metadata(leaf))
             .is_ok_and(|metadata| entry_kind(&metadata) == EntryKind::File)
-    }
-
-    fn list_with_metadata(
-        &self,
-        path: &Path,
-        mut metadata: impl FnMut(&Dir, &OsStr) -> io::Result<Metadata>,
-    ) -> io::Result<Vec<VaultEntry>> {
-        let dir = self.open_dir(path)?;
-        let mut entries = Vec::new();
-        for entry in dir.entries()? {
-            let Some(entry) = present(entry)? else {
-                continue;
-            };
-            // Keep the native name until the caller can classify it. A
-            // nonportable Markdown name or subtree can hide a moved note.
-            let name = entry.file_name();
-            // A temporary sibling may disappear between readdir and stat.
-            // NotFound for one name must not hide a move elsewhere in this directory.
-            let Some(info) = present(metadata(&dir, &name))? else {
-                continue;
-            };
-            let kind = entry_kind(&info);
-            entries.push(VaultEntry { name, kind });
-        }
-        Ok(entries)
     }
 
     pub(crate) fn entry_kind(&self, path: &Path) -> io::Result<Option<EntryKind>> {
@@ -1012,6 +1059,22 @@ fn private_file_entry(dir: &Dir, name: &OsStr) -> io::Result<Option<CapFile>> {
     Ok(Some(file))
 }
 
+pub(crate) fn create_private_file(dir: &Dir, name: &OsStr, read: bool) -> io::Result<CapFile> {
+    let mut options = OpenOptions::new();
+    options
+        .read(read)
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    platform::set_stage_options(&mut options);
+    let file = dir.open_with(name, &options)?;
+    if let Err(error) = platform::ensure_private_file_mode(&file, false) {
+        let _ = dir.remove_file(name);
+        return Err(error);
+    }
+    Ok(file)
+}
+
 fn acquire_lock(dir: &Dir, name: &OsStr) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
@@ -1030,7 +1093,11 @@ fn acquire_lock(dir: &Dir, name: &OsStr) -> io::Result<File> {
                     .ok_or_else(|| conflict("lock disappeared after another process created it"))?;
                 platform::open_existing_lock(dir, name, &existing)?
             }
-            result => result?,
+            Ok(file) => {
+                platform::ensure_private_file_mode(&file, false)?;
+                file
+            }
+            Err(error) => return Err(error),
         }
     };
     checked_file_metadata(&file)?;

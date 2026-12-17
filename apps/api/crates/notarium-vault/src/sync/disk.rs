@@ -102,6 +102,21 @@ pub(super) fn index_handoffs(handoffs: &[VaultHandoff]) -> HandoffIndex {
 pub(super) struct MoveClaims {
     pub(super) previous: PathBuf,
     targets: HashSet<PathBuf>,
+    readable_targets: HashSet<PathBuf>,
+    confirmed_physical: HashSet<PathBuf>,
+}
+
+impl MoveClaims {
+    pub(super) fn contains_target(&self, path: &Path) -> bool {
+        self.targets.contains(path)
+    }
+
+    fn is_unique_for(&self, path: &Path) -> bool {
+        self.targets.len() == 1
+            || (self.readable_targets.len() == 1
+                && self.confirmed_physical.len() == 1
+                && self.confirmed_physical.contains(path))
+    }
 }
 
 #[derive(Debug)]
@@ -189,11 +204,25 @@ impl Worker<'_> {
                 }
             }
         }
-        let mut dirs = vec![prefix.to_owned()];
-        while let Some(directory) = dirs.pop() {
+        let mut dirs = Vec::new();
+        if prefix.components().count() > notarium_core::model::MAX_FOLDER_DEPTH {
+            self.inventory_incomplete = true;
+            self.conflict(prefix, ConflictReason::UnsafePath, None)?;
+        } else {
+            match self.vault.open_dir_handle(prefix) {
+                Ok(dir) => dirs.push((prefix.to_owned(), dir)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if path_error(&error) && !prefix.as_os_str().is_empty() => {
+                    self.inventory_incomplete = true;
+                    self.conflict(prefix, ConflictReason::UnsafePath, None)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        while let Some((directory, dir)) = dirs.pop() {
             self.check_stop()?;
             self.work.enumerated_directories += 1;
-            let entries = match self.vault.list(&directory) {
+            let entries = match self.vault.list_dir(&dir) {
                 Ok(entries) => {
                     if self
                         .journal
@@ -230,7 +259,22 @@ impl Worker<'_> {
                 // Reserved files are handled by the seed or by expand,
                 // where a resolved conflict can also resume publication.
                 match (path_use(&path), entry.kind) {
-                    (PathUse::Notes, EntryKind::Directory) => dirs.push(path),
+                    (PathUse::Notes, EntryKind::Directory) => {
+                        if path.components().count() > notarium_core::model::MAX_FOLDER_DEPTH {
+                            self.inventory_incomplete = true;
+                            self.conflict(&path, ConflictReason::UnsafePath, None)?;
+                            continue;
+                        }
+                        match self.vault.open_subdirectory(&dir, &path, &entry.name) {
+                            Ok(child) => dirs.push((path, child)),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                            Err(error) if path_error(&error) => {
+                                self.inventory_incomplete = true;
+                                self.conflict(&path, ConflictReason::UnsafePath, None)?;
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
                     (PathUse::Notes, _) if self.importable_note(&path) => {
                         paths.insert(path);
                     }
@@ -314,7 +358,7 @@ impl Worker<'_> {
                 PathUse::Reserved => {
                     #[cfg(target_os = "linux")]
                     if matches!(self.vault.entry_kind(&path), Ok(Some(EntryKind::Directory))) {
-                        self.watcher.cover_subtree(&path);
+                        self.watcher.cover_subtree(self.vault, &path);
                     }
                     let (schema, retry) = self.reserved.observe_reserved(self.vault, &path)?;
                     abilities.extend(retry);
@@ -355,7 +399,7 @@ impl Worker<'_> {
                         Ok(Some(EntryKind::Directory)) => {
                             if !covered_by(&path, &scanned) {
                                 #[cfg(target_os = "linux")]
-                                self.watcher.cover_subtree(&path);
+                                self.watcher.cover_subtree(self.vault, &path);
                                 candidates.extend(self.inventory(&path)?);
                                 scanned.insert(path.clone());
                             }
@@ -419,33 +463,60 @@ impl Worker<'_> {
             })
             .collect();
         paths.extend(copies);
-        self.unresolved_moves.retain(|note, claims| {
-            let touched = std::iter::once(&claims.previous)
-                .chain(&claims.targets)
-                .any(|path| path.ancestors().any(|parent| paths.contains(parent)));
-            if touched {
-                // Returning the original inode looks like an echo, but a
-                // newer canonical revision may be waiting on this move.
-                self.deferred.insert(note.clone());
-                paths.insert(claims.previous.clone());
-                paths.extend(claims.targets.drain());
+        loop {
+            let mut progressed = false;
+            self.unresolved_moves.retain(|note, claims| {
+                let touched = std::iter::once(&claims.previous)
+                    .chain(&claims.targets)
+                    .any(|path| path.ancestors().any(|parent| paths.contains(parent)));
+                if touched {
+                    progressed = true;
+                    // Returning the original inode looks like an echo, but a
+                    // newer canonical revision may be waiting on this move.
+                    self.deferred.insert(note.clone());
+                    paths.insert(claims.previous.clone());
+                    paths.extend(claims.targets.drain());
+                }
+                !touched
+            });
+            if !progressed {
+                break;
             }
-            !touched
-        });
+        }
     }
 
-    fn claim_move(&mut self, old: &VaultObservation, relative: &Path) {
+    fn claim_move(
+        &mut self,
+        old: &VaultObservation,
+        relative: &Path,
+        readable: bool,
+        confirmed_physical: bool,
+    ) {
         let claims = self
             .unresolved_moves
             .entry(old.note.clone())
             .or_insert_with(|| MoveClaims {
                 previous: PathBuf::from(&old.path.relative),
                 targets: HashSet::new(),
+                readable_targets: HashSet::new(),
+                confirmed_physical: HashSet::new(),
             });
         claims.targets.insert(relative.to_owned());
+        if readable {
+            claims.readable_targets.insert(relative.to_owned());
+        }
+        if confirmed_physical {
+            claims.confirmed_physical.insert(relative.to_owned());
+        }
     }
 
-    fn remember_pair(&mut self, old: &VaultObservation, relative: &Path) -> Result<(), VaultError> {
+    fn remember_pair(
+        &mut self,
+        old: &VaultObservation,
+        relative: &Path,
+        readable: bool,
+        confirmed_physical: bool,
+    ) -> Result<(), VaultError> {
         let record = PendingMove {
             note: old.note.clone(),
             source: PathBuf::from(&old.path.relative),
@@ -453,7 +524,7 @@ impl Worker<'_> {
             identity: old.file.identity,
         };
         self.journal.save_move(&record)?;
-        self.claim_move(old, relative);
+        self.claim_move(old, relative, readable, confirmed_physical);
         Ok(())
     }
 
@@ -469,10 +540,7 @@ impl Worker<'_> {
                 .flat_map(|path| {
                     self.journal.copies_under(path).chain(
                         self.journal
-                            .conflicts()
-                            .get(path.to_string_lossy().as_ref())
-                            .into_iter()
-                            .chain(self.journal.conflicts_under(path))
+                            .conflicts_in_subtree(path)
                             .filter_map(conflict_copy),
                     )
                 })
@@ -627,25 +695,15 @@ impl Worker<'_> {
         if paths.is_empty() {
             return Ok(());
         }
-        let loss = self.watcher.loss();
-        self.admit_paths(paths, renames, allow_delete).await?;
-        // All previous targets participated in admission. Save continuations
-        // before retiring their predecessors, even for a pinned note.
-        if self.watcher.quiet_since(loss) && !self.git_busy() {
-            for note in matched_notes {
-                let claims = self.unresolved_moves.get(&note);
-                self.journal.retain_moves(&note, |record| {
-                    claims.is_some_and(|group| group.targets.contains(&record.target))
-                })?;
-            }
-        }
-        Ok(())
+        self.admit_paths(paths, renames, matched_notes, allow_delete)
+            .await
     }
 
     async fn admit_paths(
         &mut self,
         paths: HashSet<PathBuf>,
         renames: Vec<(PathBuf, PathBuf)>,
+        matched_notes: BTreeSet<NoteId>,
         allow_delete: bool,
     ) -> Result<(), VaultError> {
         let loss = self.watcher.loss();
@@ -656,17 +714,15 @@ impl Worker<'_> {
         // Only the current event stream has an order. Several unresolved
         // moves may name the same destination after a restart.
         let mut previous: HashMap<PathBuf, Vec<VaultObservation>> = HashMap::new();
-        for record in self.journal.moves_at(&paths) {
+        let persisted_moves: Vec<_> = self.journal.moves_at(&paths).cloned().collect();
+        for record in persisted_moves {
             let path = vault_path(&record.source)?;
-            if let Some(old) = self.known.get(&path.key)
+            if let Some(old) = self.observation_at(&path).await?
                 && old.note == record.note
                 && old.path.relative == path.relative
                 && old.file.identity == record.identity
             {
-                previous
-                    .entry(record.target.clone())
-                    .or_default()
-                    .push(old.clone());
+                previous.entry(record.target).or_default().push(old);
             }
         }
         let mut file_paths = paths.into_iter().collect::<Vec<_>>();
@@ -734,7 +790,7 @@ impl Worker<'_> {
                             // target is readable, move_source checks the old binding,
                             // physical identity and source absence again.
                             for old in &origins {
-                                self.remember_pair(old, &relative)?;
+                                self.remember_pair(old, &relative, false, false)?;
                             }
                         }
                         self.conflict(&relative, ConflictReason::UnsafePath, None)?;
@@ -754,7 +810,7 @@ impl Worker<'_> {
             };
             if let Some(old) = &renamed_alias {
                 // Seeing an ambiguous spelling must not trash the bound note.
-                self.claim_move(old, &relative);
+                self.claim_move(old, &relative, true, false);
             }
             let mut claims = Claims::default();
             let mut by_digest = Claims::default();
@@ -815,7 +871,7 @@ impl Worker<'_> {
                 && origins.iter().any(|other| other.note != first.note)
             {
                 for old in &origins {
-                    self.remember_pair(old, &relative)?;
+                    self.remember_pair(old, &relative, true, false)?;
                 }
                 self.conflict(&relative, ConflictReason::NameCollision, None)?;
                 continue;
@@ -840,9 +896,9 @@ impl Worker<'_> {
             if let Some(source) = &source {
                 // The header can disappear during a later editor save.
                 if origins.contains(source) {
-                    self.remember_pair(source, &relative)?;
+                    self.remember_pair(source, &relative, true, true)?;
                 } else {
-                    self.claim_move(source, &relative);
+                    self.claim_move(source, &relative, true, false);
                 }
             }
             if binding.is_some() && source.is_some() {
@@ -936,6 +992,27 @@ impl Worker<'_> {
             });
         }
 
+        // All previous targets have now been examined and continuations saved
+        // durably. Retire superseded .move records before phase-2 publications
+        // create local watcher events; retry on the next quiet cycle if busy.
+        if !matched_notes.is_empty() {
+            if self.watcher.quiet_since(loss) && !self.git_busy() {
+                for note in matched_notes {
+                    let claims = self.unresolved_moves.get(&note);
+                    self.journal.retain_moves(&note, |record| {
+                        claims.is_some_and(|group| group.targets.contains(&record.target))
+                    })?;
+                }
+            } else if !self.watcher.is_polling() {
+                for note in matched_notes {
+                    for record in self.journal.moves_for(&note) {
+                        self.retry_paths.insert(record.source.clone());
+                        self.retry_paths.insert(record.target.clone());
+                    }
+                }
+            }
+        }
+
         // Examine every arrival before authorizing deletions or losing the
         // source-side identity across a writer page boundary.
         let mut moved = HashSet::new();
@@ -948,7 +1025,7 @@ impl Worker<'_> {
             }
             if let Some(source) = &candidate.source {
                 moved.insert(source.note.clone());
-                if self.unresolved_moves[&source.note].targets.len() != 1 {
+                if !self.unresolved_moves[&source.note].is_unique_for(&candidate.relative) {
                     self.conflict(&candidate.relative, ConflictReason::NameCollision, None)?;
                     continue;
                 }
@@ -1313,8 +1390,7 @@ impl Worker<'_> {
             .await
         {
             Ok(result) => {
-                self.journal.clear_move(&old.note)?;
-                self.unresolved_moves.remove(&old.note);
+                self.clear_move_claims(&old.note)?;
                 if path.key != old.path.key {
                     self.release_binding(&old.path.key);
                 } else {
@@ -1328,6 +1404,8 @@ impl Worker<'_> {
                 let Some(attached) = current else {
                     return Ok(());
                 };
+                self.known
+                    .insert(attached.path.key.clone(), attached.clone());
                 // The canonical move itself updates the revision. A
                 // concurrent edit cannot borrow that revision as its base.
                 if attached.revision != result.value.revision {
@@ -1390,8 +1468,7 @@ impl Worker<'_> {
                     }
                     Err(error) => return Err(error),
                 }
-                self.journal.clear_move(&old.note)?;
-                self.unresolved_moves.remove(&old.note);
+                self.clear_move_claims(&old.note)?;
                 self.clear_disk_conflict(Path::new(&old.path.relative))?;
                 attached
             }
@@ -1417,6 +1494,10 @@ impl Worker<'_> {
         claimed: Option<NoteId>,
         source: &str,
     ) -> Result<Option<Write>, VaultError> {
+        if claimed.as_ref().is_some_and(|id| id != &old.note) {
+            self.conflict(relative, ConflictReason::NameCollision, None)?;
+            return Ok(None);
+        }
         let Some(current) = self
             .store
             .read_vault_note(&self.config.context, &old.note)
@@ -1425,20 +1506,35 @@ impl Worker<'_> {
             self.conflict(relative, ConflictReason::CanonicalDiverged, None)?;
             return Ok(None);
         };
+        if current.note.revision != old.revision
+            && (old.file.digest == stamp.digest
+                || carrier::matches_base(source, current.class, old.carrier_digest))
+        {
+            // Refresh the physical witness even if a rename cycle prevents
+            // publication or the newer head changed frontmatter form.
+            let revision = old.revision.clone();
+            let digest = old.carrier_digest;
+            self.stamp_edit(relative, old, &stamp, revision, digest)
+                .await?;
+            return Ok(None);
+        }
         let normalized =
             match carrier::for_observation(source, &current.carrier, current.class, &old.note) {
                 Ok(carrier) => carrier,
                 Err(_) => {
-                    self.conflict(relative, ConflictReason::InvalidCarrier, None)?;
+                    let reason = if current.note.revision != old.revision
+                        && !carrier::can_materialize(&current.carrier, current.class, &old.note)
+                    {
+                        ConflictReason::CanonicalDiverged
+                    } else {
+                        ConflictReason::InvalidCarrier
+                    };
+                    self.conflict(relative, reason, None)?;
                     return Ok(None);
                 }
             };
         let carrier_digest = digest(normalized.as_bytes());
-        if current.note.revision != old.revision
-            && (old.file.digest == stamp.digest || old.carrier_digest == carrier_digest)
-        {
-            // Refresh the physical witness even if a rename cycle prevents
-            // publication. Removing the projected ID preserves the base.
+        if current.note.revision != old.revision && old.carrier_digest == carrier_digest {
             let revision = old.revision.clone();
             let digest = old.carrier_digest;
             self.stamp_edit(relative, old, &stamp, revision, digest)
@@ -1930,6 +2026,10 @@ impl Worker<'_> {
             })?;
         let mut parent = None;
         let folders = relative.parent().unwrap_or(Path::new(""));
+        if folders.components().count() > notarium_core::model::MAX_FOLDER_DEPTH {
+            self.conflict(relative, ConflictReason::NameCollision, None)?;
+            return Ok(None);
+        }
         for (index, component) in folders.components().enumerate() {
             let name = component.as_os_str().to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid vault folder name")

@@ -1609,13 +1609,6 @@ async fn execute_sql_erasure_for_old_note_tx(
                 })?;
             }
 
-            sqlx::query("DELETE FROM materialized_observations WHERE space_id = ? AND note_id = ?")
-                .bind(scope.space_id.as_str())
-                .bind(old_id_str)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("sqlite_purge_del_obs", err.to_string()))?;
-
             sqlx::query("DELETE FROM collab_update_log WHERE space_id = ? AND note_id = ?")
                 .bind(scope.space_id.as_str())
                 .bind(old_id_str)
@@ -1730,15 +1723,6 @@ async fn execute_sql_erasure_for_old_note_tx(
                     internal_not_committed("pg_purge_mark_schema_cleared", err.to_string())
                 })?;
             }
-
-            sqlx::query(
-                "DELETE FROM materialized_observations WHERE space_id = $1 AND note_id = $2",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(old_id_str)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_purge_del_obs", err.to_string()))?;
 
             sqlx::query("DELETE FROM collab_update_log WHERE space_id = $1 AND note_id = $2")
                 .bind(scope.space_id.as_str())
