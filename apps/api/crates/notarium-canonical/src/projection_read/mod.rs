@@ -537,32 +537,37 @@ impl CanonicalStore {
             return Ok(None);
         };
         let deadline = CommandDeadline::start(&ctx.budget, "read_projection_carrier");
-        let mut budget = ctx.budget.clone();
-        budget.remaining = budget.remaining.min(PROJECTION_READ_LIMIT);
+        // A short carrier snapshot can expire during a large rebuild. Reopen
+        // the same witness once, including its incarnation and purge checks.
         let bytes = deadline
-            .prepare(&budget, || {
-                self.read_verified_blob_with_budget(scope, digest, Some(&budget))
+            .prepare_read(&ctx.budget, || async {
+                let mut attempt = ctx.clone();
+                attempt.budget.remaining =
+                    deadline.remaining(&ctx.budget)?.min(PROJECTION_READ_LIMIT);
+                let bytes = self
+                    .read_verified_blob_with_budget(scope, digest, Some(&attempt.budget))
+                    .await
+                    .map_err(|error| match error {
+                        PortError::Domain(DomainError::ResourceNotFound) => stale(),
+                        other => other,
+                    })?;
+                let scope = scope.clone();
+                let note_id = witness.note_id.clone();
+                attempt.budget.remaining = deadline.remaining(&ctx.budget)?;
+                self.with_projection_read(&attempt, |tx| {
+                    Box::pin(async move {
+                        let record = load_space_record(tx, &scope.space_id).await?;
+                        record.scope.check(&scope)?;
+                        if is_note_purge_fenced_tx(tx, &scope.space_id, note_id.as_str()).await? {
+                            return Err(stale());
+                        }
+                        Ok(())
+                    })
+                })
+                .await?;
+                Ok(bytes)
             })
-            .await
-            .map_err(|error| match error {
-                PortError::Domain(DomainError::ResourceNotFound) => stale(),
-                other => other,
-            })?;
-        let scope = scope.clone();
-        let note_id = witness.note_id.clone();
-        let mut ctx = ctx.clone();
-        ctx.budget.remaining = deadline.remaining(&budget)?;
-        self.with_projection_read(&ctx, |tx| {
-            Box::pin(async move {
-                let record = load_space_record(tx, &scope.space_id).await?;
-                record.scope.check(&scope)?;
-                if is_note_purge_fenced_tx(tx, &scope.space_id, note_id.as_str()).await? {
-                    return Err(stale());
-                }
-                Ok(())
-            })
-        })
-        .await?;
+            .await?;
         Ok(Some(
             String::from_utf8(bytes).map_err(|_| corrupt("note carrier is not UTF-8"))?,
         ))

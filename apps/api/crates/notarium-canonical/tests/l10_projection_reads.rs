@@ -33,23 +33,42 @@ use support::{
     sample_space_id,
 };
 
-async fn run_projection_reads(store: &CanonicalStore) {
-    let actor = sample_principal_id(1);
-    let epoch = LeaseEpoch::new(1).unwrap();
-    let space = store
+const PLAIN_CARRIER: &str = "---\npriority: high\n---\n# Plain\n";
+
+async fn projection_space(store: &CanonicalStore) -> notarium_canonical::SpaceRecord {
+    store
         .create_space(CreateSpaceSpec {
             space_id: sample_space_id(1),
             incarnation: sample_incarnation(1),
             root_folder_id: sample_folder_id(1),
             slug: "projection-reads".into(),
             kind: SpaceKind::Shared,
-            owner: actor.clone(),
-            active_epoch: epoch,
+            owner: sample_principal_id(1),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
             initial_last_seq: SpaceSeq::ZERO,
             created_at: None,
         })
         .await
-        .unwrap();
+        .unwrap()
+}
+
+fn plain_note() -> SyntheticNoteSpec {
+    SyntheticNoteSpec {
+        note_id: sample_note_id(10),
+        parent_folder: None,
+        slug: "plain".into(),
+        title: "Plain".into(),
+        doc_class: DocClass::UserDoc,
+        lifecycle: Lifecycle::Active,
+        carrier: PLAIN_CARRIER.into(),
+        fields: BTreeMap::new(),
+    }
+}
+
+async fn run_projection_reads(store: &CanonicalStore) {
+    let space = projection_space(store).await;
+    let actor = space.owner.clone();
+    let epoch = space.active_epoch;
     let projection = maintenance_ctx(ServicePurpose::Projection);
     let wrong_purpose = maintenance_ctx(ServicePurpose::Search);
     let scope = &space.scope;
@@ -78,23 +97,13 @@ async fn run_projection_reads(store: &CanonicalStore) {
 
     let clear = sample_note_id(10);
     let encrypted = sample_note_id(11);
-    let carrier = "---\npriority: high\n---\n# Plain\n";
     let (batch, _) = store
         .commit_synthetic_note_batch_for_test(
             scope,
             epoch,
             &actor,
             vec![
-                SyntheticNoteSpec {
-                    note_id: clear.clone(),
-                    parent_folder: None,
-                    slug: "plain".into(),
-                    title: "Plain".into(),
-                    doc_class: DocClass::UserDoc,
-                    lifecycle: Lifecycle::Active,
-                    carrier: carrier.into(),
-                    fields: BTreeMap::new(),
-                },
+                plain_note(),
                 SyntheticNoteSpec {
                     note_id: encrypted.clone(),
                     parent_folder: None,
@@ -139,7 +148,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
             .await
             .unwrap()
             .as_deref(),
-        Some(carrier)
+        Some(PLAIN_CARRIER)
     );
     let page2 = store
         .read_projection_notes_page(
@@ -870,6 +879,87 @@ async fn run_projection_reads(store: &CanonicalStore) {
         hidden_overlay[0].1.is_none(),
         "notes under a trashed folder must be hidden from search overlay reads"
     );
+}
+
+#[tokio::test]
+async fn projection_carrier_retries_one_expired_snapshot() {
+    use std::time::Duration;
+
+    let root = TempDataRoot::new("projection-carrier-retry");
+    let mut config = CanonicalConfig::local_default(sample_installation_id(1), root.data_root());
+    let notarium_canonical::SqlBackendConfig::Sqlite { read_pool_size, .. } = &mut config.sql
+    else {
+        unreachable!();
+    };
+    *read_pool_size = 1;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let space = projection_space(&store).await;
+    let ctx = maintenance_ctx(ServicePurpose::Projection);
+    let (batch, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &space.scope,
+            space.active_epoch,
+            &space.owner,
+            vec![plain_note()],
+        )
+        .await
+        .unwrap();
+    let page = store
+        .read_projection_notes_page(
+            &ctx,
+            &space.scope,
+            batch.last_seq,
+            None,
+            PageLimit::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let read =
+        || store.read_projection_note_carrier(&ctx, &space.scope, batch.last_seq, &page.rows[0]);
+
+    // Exhaust the pool until the first read has actually failed. The retry
+    // must use the original witness, with the failed attempt still counted.
+    let reader = store.hold_sqlite_reader_for_test().await;
+    store.reset_projection_read_metrics_for_test();
+    let release = async {
+        while store
+            .projection_read_metrics_for_test()
+            .non_successful_reads
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        drop(reader);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(read(), release)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().as_deref(), Some(PLAIN_CARRIER));
+    assert_eq!(
+        store
+            .projection_read_metrics_for_test()
+            .non_successful_reads,
+        1
+    );
+
+    let reader = store.hold_sqlite_reader_for_test().await;
+    store.reset_projection_read_metrics_for_test();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read())
+            .await
+            .unwrap(),
+        Err(notarium_core::error::PortError::DeadlineExceeded(_))
+    ));
+    assert_eq!(
+        store
+            .projection_read_metrics_for_test()
+            .non_successful_reads,
+        2
+    );
+    drop(reader);
+    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]

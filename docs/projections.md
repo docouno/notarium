@@ -250,6 +250,12 @@ During a cold build, note and alias pages have byte budgets in addition to
 row limits. A single oversized record can advance the cursor. The projector
 stages each card before preparing the next one and flushes link keys by
 size. Checkpoint construction also reads note pages by size.
+
+If a short snapshot expires while opening a note body, the projector can
+repeat that read once within the caller's original deadline. The retry
+uses the same revision and checks the Space incarnation and purge fence
+before delivery. The rebuild benchmark still counts expired transactions.
+
 During replay and purge recovery, the projector measures link rows before
 reading their targets. A page can hold 16 MiB or one larger row. The next
 page starts after the last returned link, even when the page is short.
