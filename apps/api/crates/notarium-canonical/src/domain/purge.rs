@@ -443,16 +443,9 @@ async fn purge_note_inner(
                 if old_head.lifecycle == Lifecycle::Purged {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let (old_facts, old_ancestry) = build_resource_facts_tx(
-                    tx,
-                    &live_space.space,
-                    &old_head.parent_folder_id,
-                    old_head.doc_class,
-                    old_head.memory_slot.as_ref(),
-                    Some(old_head.note_id.clone()),
-                    false,
-                )
-                .await?;
+                let (old_facts, old_ancestry) = old_head
+                    .resource_facts_tx(tx, &live_space.space, &live_space.root_folder_id, false)
+                    .await?;
                 auth.authorize_direct_write(&old_facts, &old_facts)?;
                 crate::catalog::abilities::check_ability_scope(
                     &old_facts,
@@ -685,16 +678,9 @@ async fn authorize_mint_placement_tx(
     old_head: &crate::domain::common::NoteHeadRow,
     auth: &notarium_core::auth::EngineAuthContext,
 ) -> Result<crate::domain::common::FolderAncestryFacts, PortError> {
-    let (old_facts, _) = build_resource_facts_tx(
-        tx,
-        &space.space,
-        &old_head.parent_folder_id,
-        old_head.doc_class,
-        old_head.memory_slot.as_ref(),
-        Some(old_head.note_id.clone()),
-        true,
-    )
-    .await?;
+    let (old_facts, _) = old_head
+        .resource_facts_tx(tx, &space.space, &space.root_folder_id, true)
+        .await?;
     let (new_facts, new_anc) = build_resource_facts_tx(
         tx,
         &space.space,

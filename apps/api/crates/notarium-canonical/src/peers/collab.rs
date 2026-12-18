@@ -1689,16 +1689,14 @@ async fn settle_and_update_collab_session(
 
                 let require_active_folders =
                     !matches!(settlement.actor, CollabSettlementActor::Recovery { .. });
-                let (facts, anc) = build_resource_facts_tx(
-                    tx,
-                    &item_ctx.space,
-                    &head.parent_folder_id,
-                    head.doc_class,
-                    head.memory_slot.as_ref(),
-                    Some(head.note_id.clone()),
-                    require_active_folders,
-                )
-                .await?;
+                let (facts, anc) = head
+                    .resource_facts_tx(
+                        tx,
+                        &item_ctx.space,
+                        &item_ctx.root_folder_id,
+                        require_active_folders,
+                    )
+                    .await?;
                 settlement.actor.authorize_resource(&facts)?;
                 if head.head_rev_id != base_head.head_rev_id {
                     return Err(DomainError::RevisionConflict {
@@ -2017,16 +2015,14 @@ impl RoomCarrierTransition {
                     }
                     let require_active_folders =
                         !matches!(actor, CollabSettlementActor::Recovery { .. });
-                    let (facts, _) = build_resource_facts_tx(
-                        tx,
-                        &srec.space,
-                        &head.parent_folder_id,
-                        head.doc_class,
-                        head.memory_slot.as_ref(),
-                        Some(head.note_id.clone()),
-                        require_active_folders,
-                    )
-                    .await?;
+                    let (facts, _) = head
+                        .resource_facts_tx(
+                            tx,
+                            &srec.space,
+                            &srec.root_folder_id,
+                            require_active_folders,
+                        )
+                        .await?;
                     actor.authorize_resource(&facts)?;
                     if base.is_some_and(|expected| head.head_rev_id != expected) {
                         return Err(DomainError::RevisionConflict {

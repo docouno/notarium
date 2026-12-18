@@ -875,16 +875,9 @@ pub(crate) async fn move_board_card_impl(
                     if head.lifecycle != Lifecycle::Active {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    let (rfacts, _) = build_resource_facts_tx(
-                        tx,
-                        &srec.space,
-                        &head.parent_folder_id,
-                        head.doc_class,
-                        head.memory_slot.as_ref(),
-                        Some(head.note_id.clone()),
-                        true,
-                    )
-                    .await?;
+                    let (rfacts, _) = head
+                        .resource_facts_tx(tx, &srec.space, &srec.root_folder_id, true)
+                        .await?;
                     ctx_read.auth().authorize_direct_write(&rfacts, &rfacts)?;
                     let (_, preflight_view_taint) =
                         authorized_view_head(tx, &srec.space, ctx_read.auth(), &view_id).await?;
@@ -1268,16 +1261,9 @@ impl CanonicalStore {
                     if head.lifecycle != Lifecycle::Active {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    let (rfacts, anc) = build_resource_facts_tx(
-                        tx,
-                        &item_ctx.space,
-                        &head.parent_folder_id,
-                        head.doc_class,
-                        head.memory_slot.as_ref(),
-                        Some(head.note_id.clone()),
-                        true,
-                    )
-                    .await?;
+                    let (rfacts, anc) = head
+                        .resource_facts_tx(tx, &item_ctx.space, &item_ctx.root_folder_id, true)
+                        .await?;
                     auth.authorize_direct_write(&rfacts, &rfacts)?;
                     let mut commit_taint = notarium_core::auth::PendingTaint::CLEAN;
                     let (view_head, view_taint) =

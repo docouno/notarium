@@ -61,9 +61,9 @@ use crate::{
     },
     domain::{
         common::{
-            BatchNoteHead, FolderAncestryCache, NoteHeadRow, build_resource_facts_tx,
-            derive_command_identity_spec, load_current_space_schema_tx, load_note_head_row_tx,
-            note_rank_version_digest, validate_mutation_identity,
+            BatchNoteHead, FolderAncestryCache, NoteHeadRow, derive_command_identity_spec,
+            load_current_space_schema_tx, load_note_head_row_tx, note_rank_version_digest,
+            validate_mutation_identity,
         },
         notes::{
             analyze_and_prepare_carrier_async, changed_revision_fields_tx,

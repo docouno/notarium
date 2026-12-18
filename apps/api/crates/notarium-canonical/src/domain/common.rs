@@ -1111,6 +1111,55 @@ pub(crate) struct NoteHeadRow {
     pub last_actor_id: PrincipalId,
 }
 
+impl NoteHeadRow {
+    /// Resolve a head from its stored class, binding and current location.
+    /// Both write phases know the Space root. Fetch its live flags and revision
+    /// directly for a root child, keeping the full chain for every other parent.
+    pub(crate) async fn resource_facts_tx(
+        &self,
+        tx: &mut BackendConn<'_>,
+        space: &Space,
+        root_folder_id: &FolderId,
+        require_active_folders: bool,
+    ) -> Result<(ResourceFacts, FolderAncestryFacts), PortError> {
+        let parent = &self.parent_folder_id;
+        let ancestry = if parent == root_folder_id {
+            let root =
+                crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as::<_, RawAncestryRow>(
+                    RawAncestryRow::SELECT
+                )
+                .bind(space.id.as_str())
+                .bind(parent.as_str())
+                .fetch_optional(&mut **conn)
+                .await)
+                .map_err(|err| {
+                    if tx.is_postgres() {
+                        crate::runtime::pg_read_error("pg_note_root_ancestry", err)
+                    } else {
+                        internal_not_committed("sqlite_note_root_ancestry", err.to_string())
+                    }
+                })?
+                .ok_or(DomainError::ResourceNotFound)?
+                .decode()?;
+            if !root.is_root
+                || root.parent_folder_id.is_some()
+                || (require_active_folders && root.lifecycle != Lifecycle::Active)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            FolderAncestryFacts::root(root)
+        } else {
+            load_folder_ancestry_tx(tx, &space.id, parent, require_active_folders).await?
+        };
+        Ok(ancestry.for_resource(
+            space,
+            self.doc_class,
+            self.memory_slot.as_ref(),
+            Some(self.note_id.clone()),
+        ))
+    }
+}
+
 // Optional projections omit inaccessible or unavailable values. A cancelled or
 // expired request must still interrupt the enclosing page, even in a last slot.
 pub(crate) fn optional_read<T>(result: Result<T, PortError>) -> Result<Option<T>, PortError> {
@@ -4558,8 +4607,41 @@ async fn cached_and_historical_facts_keep_root_services_out_of_projects() {
         (7, DocClass::Skill, None, Some(6)),
     ] {
         let parent = folder(id);
+        let head = NoteHeadRow {
+            note_id: NoteId::from_bytes([9; 16]),
+            parent_folder_id: parent.clone(),
+            slug: "note".into(),
+            slug_fold: "note".into(),
+            title: "Note".into(),
+            title_fold: "note".into(),
+            doc_class: class,
+            memory_slot: binding.cloned(),
+            head_rev_id: RevisionId::from_bytes([8; 16]),
+            content_digest: None,
+            byte_size: 0,
+            lifecycle: Lifecycle::Active,
+            visibility_mask: 0,
+            settlement_successor_id: None,
+            created_seq: SpaceSeq::new(1).unwrap(),
+            updated_seq: SpaceSeq::new(1).unwrap(),
+            created_at: decode_timestamp_parts(1, 0).unwrap(),
+            updated_at: decode_timestamp_parts(1, 0).unwrap(),
+            last_actor_id: PrincipalId::from_bytes([9; 16]),
+        };
+        let single = head
+            .resource_facts_tx(&mut tx, &space, &folder(1), true)
+            .await
+            .unwrap();
         let live = cache
-            .build_resource_facts_tx(&mut tx, &space, &parent, class, binding, None, true)
+            .build_resource_facts_tx(
+                &mut tx,
+                &space,
+                &parent,
+                class,
+                binding,
+                Some(head.note_id.clone()),
+                true,
+            )
             .await
             .unwrap();
         let historical = history
@@ -4572,13 +4654,15 @@ async fn cached_and_historical_facts_keep_root_services_out_of_projects() {
                 &parent,
                 class,
                 binding,
-                None,
+                Some(head.note_id),
                 true,
             )
             .await
             .unwrap();
+        assert_eq!(single.0, live.0);
+        assert_eq!(single.1.ancestor_revisions, live.1.ancestor_revisions);
         assert_eq!(live.0, historical.0);
-        for (facts, ancestry) in [live, historical] {
+        for (facts, ancestry) in [single, live, historical] {
             assert_eq!(facts.project, project.map(folder), "{class:?} under {id}");
             assert_eq!(ancestry.project, facts.project);
             assert_eq!(ancestry.space_service, project.is_none());

@@ -1627,16 +1627,9 @@ pub(crate) async fn edit_note_impl(
                             if head.lifecycle != Lifecycle::Active {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
-                            let (facts, anc) = build_resource_facts_tx(
-                                tx,
-                                &srec.space,
-                                &head.parent_folder_id,
-                                head.doc_class,
-                                head.memory_slot.as_ref(),
-                                Some(head.note_id.clone()),
-                                true,
-                            )
-                            .await?;
+                            let (facts, anc) = head
+                                .resource_facts_tx(tx, &srec.space, &srec.root_folder_id, true)
+                                .await?;
                             auth_p1.authorize_direct_write(&facts, &facts)?;
                             check_confirmed_source(
                                 idemp_p1.confirmed_chat_step().map(AsRef::as_ref),
@@ -2068,16 +2061,9 @@ pub(crate) fn build_carrier_replacement_intent(
                 {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let (facts, anc) = build_resource_facts_tx(
-                    tx,
-                    &item_ctx.space,
-                    &head.parent_folder_id,
-                    head.doc_class,
-                    head.memory_slot.as_ref(),
-                    Some(head.note_id.clone()),
-                    true,
-                )
-                .await?;
+                let (facts, anc) = head
+                    .resource_facts_tx(tx, &item_ctx.space, &item_ctx.root_folder_id, true)
+                    .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
                 check_confirmed_source(confirmed.as_deref(), &head, &facts)?;
                 check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
@@ -2527,16 +2513,14 @@ fn build_trash_or_restore_intent(
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 let require_active_folders = input.disposition == DeleteDisposition::Restore;
-                let (facts, anc) = build_resource_facts_tx(
-                    tx,
-                    &live_space.space,
-                    &head.parent_folder_id,
-                    head.doc_class,
-                    head.memory_slot.as_ref(),
-                    Some(head.note_id.clone()),
-                    require_active_folders,
-                )
-                .await?;
+                let (facts, anc) = head
+                    .resource_facts_tx(
+                        tx,
+                        &live_space.space,
+                        &live_space.root_folder_id,
+                        require_active_folders,
+                    )
+                    .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
                 check_confirmed_source(confirmed.as_deref(), &head, &facts)?;
                 check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
@@ -4826,16 +4810,9 @@ fn build_batch_edit_intent(
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let (facts, anc) = build_resource_facts_tx(
-                    tx,
-                    &live_space.space,
-                    &head.parent_folder_id,
-                    head.doc_class,
-                    head.memory_slot.as_ref(),
-                    Some(head.note_id.clone()),
-                    true,
-                )
-                .await?;
+                let (facts, anc) = head
+                    .resource_facts_tx(tx, &live_space.space, &live_space.root_folder_id, true)
+                    .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
                 check_confirmed_source(confirmed.as_deref(), &head, &facts)?;
                 check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
@@ -5699,16 +5676,9 @@ fn build_link_item_intent(
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let (facts, anc) = build_resource_facts_tx(
-                    tx,
-                    &live_space.space,
-                    &head.parent_folder_id,
-                    head.doc_class,
-                    head.memory_slot.as_ref(),
-                    Some(head.note_id.clone()),
-                    true,
-                )
-                .await?;
+                let (facts, anc) = head
+                    .resource_facts_tx(tx, &live_space.space, &live_space.root_folder_id, true)
+                    .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
                 check_confirmed_source(confirmed.as_deref(), &head, &facts)?;
                 check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
@@ -6602,16 +6572,9 @@ fn build_observation_intent(
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let (facts, anc) = build_resource_facts_tx(
-                    tx,
-                    &live_space.space,
-                    &head.parent_folder_id,
-                    head.doc_class,
-                    head.memory_slot.as_ref(),
-                    Some(head.note_id.clone()),
-                    true,
-                )
-                .await?;
+                let (facts, anc) = head
+                    .resource_facts_tx(tx, &live_space.space, &live_space.root_folder_id, true)
+                    .await?;
                 auth.authorize_direct_write(&facts, &facts)?;
                 check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
 
@@ -7000,16 +6963,9 @@ async fn authorize_schema_placement_tx(
     .await?;
     let head = load_note_head_row_opt_tx(tx, &space.space.id, note).await?;
     let is_cover = if let Some(head) = &head {
-        let (before, source) = build_resource_facts_tx(
-            tx,
-            &space.space,
-            &head.parent_folder_id,
-            head.doc_class,
-            head.memory_slot.as_ref(),
-            Some(head.note_id.clone()),
-            true,
-        )
-        .await?;
+        let (before, source) = head
+            .resource_facts_tx(tx, &space.space, &space.root_folder_id, true)
+            .await?;
         auth.authorize_direct_write(&before, &after)?;
         if head.memory_slot.is_some() {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -7770,16 +7726,9 @@ async fn authorized_revision_tx(
         return Err(DomainError::ResourceNotFound.into());
     }
 
-    let (live_facts, live_ancestry) = build_resource_facts_tx(
-        tx,
-        &space_rec.space,
-        &live_head.parent_folder_id,
-        live_head.doc_class,
-        live_head.memory_slot.as_ref(),
-        Some(live_head.note_id.clone()),
-        false,
-    )
-    .await?;
+    let (live_facts, live_ancestry) = live_head
+        .resource_facts_tx(tx, &space_rec.space, &space_rec.root_folder_id, false)
+        .await?;
     let live_effective_lc =
         super::common::combine_lifecycle(live_head.lifecycle, live_ancestry.folder_lifecycle);
     if live_effective_lc == Lifecycle::Purged {
@@ -9108,16 +9057,9 @@ pub(super) async fn authorize_note_placement_tx(
     confirmed: Option<&ConfirmedChatStep>,
     ability_scope: Option<&AbilityScope>,
 ) -> Result<crate::domain::common::FolderAncestryFacts, PortError> {
-    let (current, ancestry) = build_resource_facts_tx(
-        tx,
-        &space.space,
-        &head.parent_folder_id,
-        head.doc_class,
-        head.memory_slot.as_ref(),
-        Some(head.note_id.clone()),
-        true,
-    )
-    .await?;
+    let (current, ancestry) = head
+        .resource_facts_tx(tx, &space.space, &space.root_folder_id, true)
+        .await?;
     let stays_in_parent = first_missing.is_none() && destination == &head.parent_folder_id;
     if stays_in_parent || head.memory_slot.is_some() {
         auth.authorize_direct_write(&current, &current)?;
