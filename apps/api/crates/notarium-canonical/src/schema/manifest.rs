@@ -198,6 +198,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             "idx_note_heads_active_skills",
             "idx_note_heads_created_seq",
             "idx_note_heads_export_access",
+            "idx_note_heads_vault_class",
             "idx_note_heads_keyset",
             "idx_note_heads_space_title_fold",
         ],

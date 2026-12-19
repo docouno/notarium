@@ -262,6 +262,9 @@ the identity header. Only the current generation can resume file operations.
 Opening the journal discards unfinished temporary writes. A full seed
 reclaims move and conversion names once their owners are absent from
 observations, active conversions and pending operations.
+The last operation for a path remains in the journal until its conflict
+has been cleared durably. A failed cleanup that retains a displaced file
+cannot turn a later disappearance into proof of deletion.
 
 SQLite indexes the complete portable path key. PostgreSQL uses a bounded
 prefix and a BLAKE3 digest to keep long keys within the B-tree entry limit.
@@ -299,8 +302,10 @@ when the affected path or canonical state changes, or on reconciliation.
 The worker reuses the pending file evidence between polls. A new purge fence,
 a change to the affected path or successor, and a full reconciliation refresh
 that evidence. The writer validates each admission against current SQL state.
-During reconciliation the worker pages through the IDs of readable candidates
-and prior publications. It reads one current, authorized carrier at a time
+During reconciliation the worker merges bounded ID pages from each readable
+class and the binding's prior publications. The class index lets a worker
+withdraw previously published files without repeatedly scanning hidden notes.
+It reads one current, authorized carrier at a time
 and replays changes from the sequence recorded before the scan.
 
 Desktop publishes ordinary and encrypted notes as Markdown. The accepted

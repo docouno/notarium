@@ -515,8 +515,9 @@ fn eof_drains_an_active_http_handler_before_checkpointing() {
         || dir.join("intake.stopped").exists().then_some(()),
         "shutdown intake stop",
     );
+    // A dispatched operation outlives the one-second idle socket timeout.
     socket
-        .set_read_timeout(Some(Duration::from_millis(50)))
+        .set_read_timeout(Some(Duration::from_millis(1200)))
         .unwrap();
     let waiting = socket.peek(&mut [0]).expect_err("request is still blocked");
     assert!(matches!(

@@ -494,6 +494,7 @@ fn cleanup_of_verified_capture_preserves_a_later_save() {
 
 #[cfg(target_os = "linux")]
 thread_local! {
+    pub(super) static BEFORE_LEASE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static REMOVE_BEFORE_CLEAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -771,14 +772,13 @@ fn cleaning_a_parked_capture_that_grew_or_was_hardlinked_retains_without_error()
     let abs_note = fixture.vault.join(NOTE);
     let parked_path = fixture.data.root().join("vault-recovery").join(slot());
 
-    // Keep an open write fd across withdrawal + parking, then append bytes beyond
-    // expected.size and close the fd before cleanup runs.
     let mut writer = fs::OpenOptions::new().append(true).open(&abs_note).unwrap();
     let outcome = vault.withdraw(path(), &slot(), &expected).unwrap();
     assert!(matches!(outcome, Withdrawal::Captured(_)));
     use std::io::Write as _;
-    writer.write_all(b"-appended-after-capture").unwrap();
-    drop(writer);
+    BEFORE_LEASE.set(Some(Box::new(move || {
+        writer.write_all(b"-appended-after-capture").unwrap();
+    })));
 
     let cleanup = vault
         .clean_capture_durable(&slot(), &expected, false, || Ok(()))
@@ -791,6 +791,22 @@ fn cleaning_a_parked_capture_that_grew_or_was_hardlinked_retains_without_error()
         fs::read(&parked_path).unwrap(),
         b"original-appended-after-capture"
     );
+
+    // Restore the length and introduce a second name in the same window.
+    fs::write(&parked_path, b"original").unwrap();
+    let alias = fixture.vault.join("alias");
+    let source = parked_path.clone();
+    BEFORE_LEASE.set(Some(Box::new(move || {
+        fs::hard_link(source, alias).unwrap()
+    })));
+    let cleanup = vault
+        .clean_capture_durable(&slot(), &expected, true, || Ok(()))
+        .unwrap();
+    assert!(matches!(
+        cleanup,
+        CaptureCleanup::Retained { parked: false, .. }
+    ));
+    assert_eq!(fs::read(parked_path).unwrap(), b"original");
 }
 
 #[cfg(unix)]

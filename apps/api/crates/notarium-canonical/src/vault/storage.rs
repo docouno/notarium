@@ -428,9 +428,8 @@ impl CanonicalStore {
                 let classes = ctx.auth().readable_classes_for_project(sid, None);
                 let allowed =
                     |class| space.space.kind != SpaceKind::Instance && classes.contains(&class);
-                // Merge bounded keyset slices from active eligible heads
-                // (partial covering index) and this binding's observations
-                // (PK) so purged/trashed tombstones are never scanned.
+                // Seek each readable class separately. When permissions narrow,
+                // paging through prior publications must not rescan hidden heads.
                 let rows: Vec<String> = query!(
                     tx,
                     query_scalar,
@@ -438,11 +437,17 @@ impl CanonicalStore {
                          SELECT note_id FROM note_heads
                          WHERE space_id = $1 AND note_id > $2
                            AND lifecycle_state = 'active'
-                           AND ($3 = 1 OR $4 = 1)
-                           AND ((doc_class = 'user-doc' AND $3 = 1)
-                             OR (doc_class = 'encrypted-note' AND $4 = 1))
+                           AND doc_class = 'user-doc' AND $3 = 1
                          ORDER BY note_id LIMIT $6
-                     ) AS active_notes
+                     ) AS user_docs
+                     UNION ALL
+                     SELECT note_id FROM (
+                         SELECT note_id FROM note_heads
+                         WHERE space_id = $1 AND note_id > $2
+                           AND lifecycle_state = 'active'
+                           AND doc_class = 'encrypted-note' AND $4 = 1
+                         ORDER BY note_id LIMIT $6
+                     ) AS encrypted_notes
                      UNION
                      SELECT note_id FROM (
                          SELECT note_id FROM vault_observations

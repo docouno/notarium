@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsString,
     io,
     path::{Path, PathBuf},
@@ -118,6 +118,110 @@ pub(super) fn index_handoffs(handoffs: &[VaultHandoff]) -> HandoffIndex {
     }
 }
 
+/// An event on either end of a move wakes the complete group. Only the
+/// destination end blocks publication by another note.
+#[derive(Default)]
+pub(super) struct MoveIndex {
+    by_note: HashMap<NoteId, MoveClaims>,
+    participants: BTreeMap<PathBuf, BTreeSet<NoteId>>,
+}
+
+impl MoveIndex {
+    pub(super) fn get(&self, note: &NoteId) -> Option<&MoveClaims> {
+        self.by_note.get(note)
+    }
+
+    pub(super) fn contains_key(&self, note: &NoteId) -> bool {
+        self.by_note.contains_key(note)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_note.is_empty()
+    }
+
+    pub(super) fn foreign_target(&self, path: &Path, note: &NoteId) -> bool {
+        let key = watcher_key(path);
+        self.participants.get(&key).is_some_and(|notes| {
+            notes
+                .iter()
+                .any(|other| other != note && self.by_note[other].target_keys.contains(&key))
+        })
+    }
+
+    fn first_under(&self, prefix: &Path) -> Option<NoteId> {
+        let (key, notes) = self.participants.range(prefix.to_owned()..).next()?;
+        if key.starts_with(prefix) {
+            notes.first().cloned()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn remove(&mut self, note: &NoteId) -> Option<MoveClaims> {
+        let claims = self.by_note.remove(note)?;
+        let previous = watcher_key(&claims.previous);
+        for key in std::iter::once(&previous).chain(&claims.target_keys) {
+            if let Some(notes) = self.participants.get_mut(key) {
+                notes.remove(note);
+                if notes.is_empty() {
+                    self.participants.remove(key);
+                }
+            }
+        }
+        Some(claims)
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&NoteId, &MoveClaims) -> bool) {
+        let stale: Vec<_> = self
+            .by_note
+            .iter()
+            .filter(|(id, group)| !keep(id, group))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            self.remove(&id);
+        }
+    }
+
+    fn claim(
+        &mut self,
+        old: &VaultObservation,
+        relative: &Path,
+        readable: bool,
+        confirmed_physical: bool,
+    ) {
+        let claims = self.by_note.entry(old.note.clone()).or_insert_with(|| {
+            let previous = PathBuf::from(&old.path.relative);
+            self.participants
+                .entry(watcher_key(&previous))
+                .or_default()
+                .insert(old.note.clone());
+            MoveClaims {
+                previous,
+                identity: old.file.identity,
+                targets: HashSet::new(),
+                target_keys: HashSet::new(),
+                readable_targets: HashSet::new(),
+                confirmed_physical: HashSet::new(),
+            }
+        });
+        let key = watcher_key(relative);
+        if claims.target_keys.insert(key.clone()) {
+            self.participants
+                .entry(key)
+                .or_default()
+                .insert(old.note.clone());
+        }
+        claims.targets.insert(relative.to_owned());
+        if readable {
+            claims.readable_targets.insert(relative.to_owned());
+        }
+        if confirmed_physical {
+            claims.confirmed_physical.insert(relative.to_owned());
+        }
+    }
+}
+
 pub(super) struct MoveClaims {
     pub(super) previous: PathBuf,
     pub(super) identity: ContentDigest,
@@ -128,10 +232,6 @@ pub(super) struct MoveClaims {
 }
 
 impl MoveClaims {
-    pub(super) fn contains_target(&self, path: &Path) -> bool {
-        self.target_keys.contains(&watcher_key(path))
-    }
-
     pub(super) fn targets(&self) -> impl Iterator<Item = &PathBuf> {
         self.targets.iter()
     }
@@ -553,35 +653,21 @@ impl Worker<'_> {
             })
             .collect();
         paths.extend(copies);
-        let mut path_keys: HashSet<PathBuf> = paths.iter().map(|p| watcher_key(p)).collect();
+        let mut pending: Vec<_> = paths.iter().map(|p| watcher_key(p)).collect();
         let mut released_targets = Vec::new();
-        loop {
-            let mut progressed = false;
-            self.unresolved_moves.retain(|note, claims| {
-                let touched = std::iter::once(&claims.previous)
-                    .chain(&claims.targets)
-                    .any(|path| {
-                        watcher_key(path)
-                            .ancestors()
-                            .any(|parent| path_keys.contains(parent))
-                    });
-                if touched {
-                    progressed = true;
-                    // Returning the original inode looks like an echo, but a
-                    // newer canonical revision may be waiting on this move.
-                    self.deferred.insert(note.clone());
-                    path_keys.insert(watcher_key(&claims.previous));
-                    paths.insert(claims.previous.clone());
-                    for target in claims.targets.drain() {
-                        path_keys.insert(watcher_key(&target));
-                        released_targets.push(target.clone());
-                        paths.insert(target);
-                    }
+        // Removing the group first makes cycles finite. Only participants
+        // under a touched prefix (and their transitive peers) are visited.
+        while let Some(prefix) = pending.pop() {
+            while let Some(note) = self.unresolved_moves.first_under(&prefix) {
+                let claims = self.unresolved_moves.remove(&note).expect("indexed move");
+                self.deferred.insert(note);
+                pending.push(watcher_key(&claims.previous));
+                pending.extend(claims.target_keys);
+                paths.insert(claims.previous);
+                for target in claims.targets {
+                    released_targets.push(target.clone());
+                    paths.insert(target);
                 }
-                !touched
-            });
-            if !progressed {
-                break;
             }
         }
         // Route released arrivals straight into this pass's `paths` instead of
@@ -604,25 +690,8 @@ impl Worker<'_> {
         readable: bool,
         confirmed_physical: bool,
     ) {
-        let claims = self
-            .unresolved_moves
-            .entry(old.note.clone())
-            .or_insert_with(|| MoveClaims {
-                previous: PathBuf::from(&old.path.relative),
-                identity: old.file.identity,
-                targets: HashSet::new(),
-                target_keys: HashSet::new(),
-                readable_targets: HashSet::new(),
-                confirmed_physical: HashSet::new(),
-            });
-        claims.targets.insert(relative.to_owned());
-        claims.target_keys.insert(watcher_key(relative));
-        if readable {
-            claims.readable_targets.insert(relative.to_owned());
-        }
-        if confirmed_physical {
-            claims.confirmed_physical.insert(relative.to_owned());
-        }
+        self.unresolved_moves
+            .claim(old, relative, readable, confirmed_physical);
     }
 
     fn remember_pair(
@@ -844,6 +913,7 @@ impl Worker<'_> {
         file_paths.sort_unstable();
         let mut missing = Vec::new();
         let mut unchanged_bindings = Vec::new();
+        let mut invalid_carriers = Vec::new();
         let mut candidates = Vec::new();
         let mut spelling = HashMap::new();
         let mut unsafe_spellings = HashSet::new();
@@ -1080,12 +1150,13 @@ impl Worker<'_> {
                 {
                     self.inventory_incomplete = true;
                 }
-                let reason = if purged_claim {
-                    ConflictReason::ClaimedPurgedIdentity
+                if purged_claim {
+                    self.conflict(&relative, ConflictReason::ClaimedPurgedIdentity, None)?;
                 } else {
-                    ConflictReason::InvalidCarrier
-                };
-                self.conflict(&relative, reason, None)?;
+                    // A later spelling can supersede this diagnostic. Never
+                    // persist both outcomes on every inventory of the same files.
+                    invalid_carriers.push((path.key, relative));
+                }
                 continue;
             };
             let Some(displaced_owners) = self
@@ -1163,6 +1234,12 @@ impl Worker<'_> {
                 source,
                 clear_quarantine: resume_quarantined_owner,
             });
+        }
+
+        for (key, relative) in invalid_carriers {
+            if !collisions.contains(&key) {
+                self.conflict(&relative, ConflictReason::InvalidCarrier, None)?;
+            }
         }
 
         // All previous targets have now been examined and continuations saved

@@ -14,7 +14,7 @@ use notarium_canonical::{
 };
 use notarium_core::{
     auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
-    classes::DocClass,
+    classes::{DocClass, VAULT_IDENTITY_FIELD},
     epoch::DataRoot,
     ids::{
         CommandKey, ContentDigest, FolderId, GrantId, HistoryIncarnation, InstallationId,
@@ -370,10 +370,7 @@ async fn bound_skill_is_published_but_disk_edits_never_author_it() {
     let copy = fixture.root.join("copy.md");
     fs::write(
         &copy,
-        format!(
-            "---\n{}: {skill}\n---\n# Copy\n",
-            notarium_core::classes::VAULT_IDENTITY_FIELD
-        ),
+        format!("---\n{VAULT_IDENTITY_FIELD}: {skill}\n---\n# Copy\n"),
     )
     .unwrap();
     ready(&mut status, |_| {
@@ -3875,7 +3872,11 @@ async fn reformatted_id_on_plain_base_updates_when_canonical_head_adds_frontmatt
     assert!(matches!(update, ExternalObservationResult::Committed(_)));
 
     // Editor reformatted the YAML identity line without quotes on disk (still base r1).
-    fs::write(&path, format!("---\nnotarium-id: {note}\n---\n# Body\n")).unwrap();
+    fs::write(
+        &path,
+        format!("---\n{VAULT_IDENTITY_FIELD}: {note}\n---\n# Body\n"),
+    )
+    .unwrap();
 
     let worker = fixture.start().await;
     let settled = ready(&mut worker.status(), |_| {
@@ -3951,7 +3952,7 @@ async fn move_with_opaque_frontmatter_edit_retains_known_binding_and_wakes_waite
     fs::rename(&path_a, &path_b).unwrap();
     fs::write(
         &path_b,
-        format!("---\nnotarium-id: {note1}\n? status\n: draft\n---\n# Edited\n"),
+        format!("---\n{VAULT_IDENTITY_FIELD}: {note1}\n? status\n: draft\n---\n# Edited\n"),
     )
     .unwrap();
     let settled = ready(&mut status, |s| {

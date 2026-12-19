@@ -349,7 +349,7 @@ struct Worker<'a> {
     status: watch::Sender<VaultStatus>,
     known: HashMap<String, VaultObservation>,
     retry_paths: HashSet<PathBuf>,
-    unresolved_moves: HashMap<NoteId, disk::MoveClaims>,
+    unresolved_moves: disk::MoveIndex,
     prior_displacements: crate::journal::PriorDisplacements,
     unpublished_names: HashMap<NoteId, DiskConflict>,
     deferred: HashSet<NoteId>,
@@ -439,7 +439,7 @@ impl<'a> Worker<'a> {
             status,
             known,
             retry_paths: HashSet::new(),
-            unresolved_moves: HashMap::new(),
+            unresolved_moves: disk::MoveIndex::default(),
             prior_displacements,
             unpublished_names: HashMap::new(),
             // Startup always seeds canonical heads and rechecks live room pins.
@@ -1003,7 +1003,7 @@ impl<'a> Worker<'a> {
         let renames = std::mem::take(dirty).renames;
         // A fresh inventory reconstructs the claimants from the disk and
         // the original bindings, which stay intact until a move commits.
-        self.unresolved_moves.clear();
+        self.unresolved_moves = disk::MoveIndex::default();
         self.reconcile_disk(paths, renames, false).await?;
         if self.watcher.loss() != loss || self.git_busy() {
             return Ok(false);
@@ -1143,7 +1143,7 @@ mod tests {
     };
     use notarium_core::{
         auth::{EngineAuthContext, SpaceGrant, SpaceKind, SpaceRole, VerifiedHuman},
-        classes::DocClass,
+        classes::{DocClass, VAULT_IDENTITY_FIELD},
         epoch::DataRoot,
         ids::{
             CommandKey, GrantId, HistoryIncarnation, InstallationId, LeaseEpoch, PrincipalId,
@@ -1961,15 +1961,24 @@ mod tests {
         let mut dirty = Dirty::default();
         assert!(worker.reconcile_all(&mut dirty).await.unwrap());
 
-        // MoveClaims::contains_target and blocks_publication must fold case and Unicode.
+        // MoveIndex::foreign_target and blocks_publication must fold case and Unicode.
         let alpha_obs = worker.known["alpha.md"].clone();
         worker.claim_move(&alpha_obs, Path::new("Beta.md"), true, false);
         worker.claim_move(&alpha_obs, Path::new("Cafe\u{0301}.md"), true, false);
-        let claims = &worker.unresolved_moves[&alpha_id];
-        assert!(claims.contains_target(Path::new("beta.md")));
-        assert!(claims.contains_target(Path::new("BETA.MD")));
-        assert!(claims.contains_target(Path::new("Caf\u{00e9}.md")));
-        assert!(!claims.contains_target(Path::new("other.md")));
+        for target in ["beta.md", "BETA.MD", "Caf\u{00e9}.md"] {
+            assert!(
+                worker
+                    .unresolved_moves
+                    .foreign_target(Path::new(target), &beta_id)
+            );
+        }
+        for unrelated in ["alpha.md", "other.md"] {
+            assert!(
+                !worker
+                    .unresolved_moves
+                    .foreign_target(Path::new(unrelated), &beta_id)
+            );
+        }
         assert!(worker.blocks_publication(Path::new("beta.md"), &beta_id));
         assert!(worker.blocks_publication(Path::new("Caf\u{00e9}.md"), &cafe_id));
         assert!(!worker.blocks_publication(Path::new("beta.md"), &alpha_id));
@@ -2383,7 +2392,7 @@ mod tests {
         drop(worker);
 
         // Purge the encrypted note, delete the original file, and leave a copied file at a
-        // new path/inode whose header still claims `notarium-id: secret_id` but whose body
+        // new path/inode whose header still claims the original ID but whose body
         // fails encrypted carrier validation.
         env.store
             .delete_note(
@@ -2403,7 +2412,7 @@ mod tests {
         fs::write(
             env.root.join("copied-corrupt.md"),
             format!(
-                "---\nclass: encrypted-note\nnotarium-id: {secret_id}\n---\n\nplaintext outside age block\n"
+                "---\nclass: encrypted-note\n{VAULT_IDENTITY_FIELD}: {secret_id}\n---\n\nplaintext outside age block\n"
             ),
         )
         .unwrap();
@@ -2446,7 +2455,7 @@ mod tests {
         fs::write(
             env.root.join("permanent-corrupt.md"),
             format!(
-                "---\nclass: encrypted-note\nnotarium-id: {secret_id}\n---\n\nplaintext outside age block\n"
+                "---\nclass: encrypted-note\n{VAULT_IDENTITY_FIELD}: {secret_id}\n---\n\nplaintext outside age block\n"
             ),
         )
         .unwrap();
@@ -3057,6 +3066,148 @@ mod tests {
         assert_eq!(conflict.reason, ConflictReason::UnresolvedPublication);
         assert_eq!(conflict.preserved_path.as_deref(), Some(slot.as_path()));
 
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn move_index_expands_only_connected_groups_across_aliases() {
+        let env = TestEnv::open().await;
+        env.create("source", 171, "# Source\n").await;
+        let mut worker = env.open_worker().await;
+        worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        let mut old = worker.known["source.md"].clone();
+        for index in 1..=200 {
+            old.note = NoteId::from_bytes([index; 16]);
+            old.path = vault_path(Path::new(&format!("source-{index}.md"))).unwrap();
+            let target = match index {
+                1 => "Folder/target.md".into(),
+                2 => "SOURCE-1.md".into(),
+                _ => format!("other/target-{index}.md"),
+            };
+            worker.claim_move(&old, Path::new(&target), true, false);
+        }
+        let mut paths = HashSet::from([PathBuf::from("folder")]);
+        worker.include_move_claims(&mut paths);
+        assert!(paths.contains(Path::new("source-2.md")));
+        assert!(!paths.contains(Path::new("source-3.md")));
+        assert!(
+            !worker
+                .unresolved_moves
+                .foreign_target(Path::new("folder/target.md"), &old.note)
+        );
+        assert!(
+            worker
+                .unresolved_moves
+                .foreign_target(Path::new("OTHER/target-3.md"), &old.note)
+        );
+        worker.include_move_claims(&mut HashSet::from([PathBuf::from("other")]));
+        assert!(worker.unresolved_moves.is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    fn journal_dir(env: &TestEnv, worker: &Worker<'_>) -> PathBuf {
+        env.roots
+            .data_root()
+            .root()
+            .join(format!("vault-notes-{}", worker.binding.scope.space_id))
+            .join(worker.binding.generation.to_hex())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_publish_recovers_after_a_partial_stage_is_removed() {
+        let env = TestEnv::open().await;
+        let note = env.create("first", 170, "# First\n").await;
+        let mut worker = env.open_worker().await;
+        let current = env
+            .store
+            .read_vault_note(&test_context(&env.scope), &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = crate::carrier::materialize(&current.carrier, current.class, &note).unwrap();
+        let target = Path::new("first.md");
+        let intent = crate::publication::plan(
+            &mut worker.journal,
+            target.to_owned(),
+            None,
+            crate::journal::DesiredFile {
+                note,
+                revision: current.note.revision,
+                carrier_digest: current.carrier_digest,
+                disk_digest: crate::paths::digest(bytes.as_bytes()),
+                conversion_path: None,
+            },
+            PublishPurpose::Note,
+            None,
+        )
+        .unwrap();
+        let slot = crate::publication::slot(&intent).unwrap();
+        fs::write(env.root.join(&slot), b"partial").unwrap();
+        worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["first.md"]
+                .preserved_path
+                .as_ref(),
+            Some(&slot)
+        );
+        assert_eq!(fs::read(env.root.join(&slot)).unwrap(), b"partial");
+
+        // A failed conflict unlink must leave the operation available for replay.
+        let record = fs::read_dir(journal_dir(&env, &worker))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "conflict"))
+            .unwrap();
+        let saved = fs::read(&record).unwrap();
+        fs::remove_file(&record).unwrap();
+        fs::create_dir(&record).unwrap();
+        assert!(worker.finish_intent(&intent).is_err());
+        assert!(worker.journal.intent(intent.id).is_some());
+        fs::remove_dir(&record).unwrap();
+        fs::write(record, saved).unwrap();
+        drop(worker);
+
+        fs::remove_file(env.root.join(&slot)).unwrap();
+        let mut worker = env.open_worker().await;
+        worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        assert_eq!(fs::read_to_string(env.root.join(target)).unwrap(), bytes);
+        assert!(worker.journal.intents().next().is_none());
+        assert!(worker.journal.conflicts().is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_carrier_collision_does_not_rewrite_the_journal_on_poll() {
+        use std::os::unix::fs::MetadataExt;
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        fs::write(env.root.join("Note.md"), [0xff]).unwrap();
+        fs::write(env.root.join("note.md"), "# Alias\n").unwrap();
+        worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        let records: Vec<_> = fs::read_dir(journal_dir(&env, &worker))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "conflict"))
+            .map(|p| (fs::File::open(&p).unwrap(), p))
+            .collect();
+        assert_eq!(records.len(), 2);
+        worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        for (file, path) in records {
+            assert_eq!(
+                file.metadata().unwrap().ino(),
+                fs::metadata(path).unwrap().ino()
+            );
+        }
+        fs::remove_file(env.root.join("note.md")).unwrap();
+        worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["Note.md"].reason,
+            ConflictReason::InvalidCarrier
+        );
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }

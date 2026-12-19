@@ -139,7 +139,12 @@ over stdin. It consumes one readiness frame and grants the renderer access
 to the bound endpoint in a dedicated Chromium session.
 
 The sidecar process tests run the loopback listener with canonical SQLite
-and CAS. They measure shutdown without a running vault watcher. Separate
+and CAS. On shutdown the listener stops admitting requests. Dispatched
+HTTP handlers have two seconds to finish. A timeout fails shutdown and
+the host still runs its checkpoint and storage close steps. After handlers
+finish, stalled connections have up to 250 ms to close. The host owns
+upgraded connections and must drain accepted mutations before checkpointing.
+The tests measure shutdown without a running vault watcher. Separate
 integration tests drive the watcher against the same storage implementation.
 The production binary still needs application composition and a
 production WebSocket ticket issuer. Compose desktop uses its separately

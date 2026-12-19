@@ -42,7 +42,7 @@ pub(super) async fn capture_withdrawal(
 async fn durable_disposition_recovers_on_both_sides_of_unlink() {
     use std::os::unix::fs::DirBuilderExt;
 
-    for already_unlinked in [false, true] {
+    for (already_unlinked, retain) in [(false, false), (true, false), (false, true)] {
         let fixture = Fixture::open().await;
         let note = fixture.create("retired", 106).await;
         let target = Path::new("retired.md");
@@ -66,14 +66,37 @@ async fn durable_disposition_recovers_on_both_sides_of_unlink() {
             fs::remove_file(&private).unwrap();
         }
 
+        // A writer can keep the parked inode alive through a failed retry.
+        let writer = retain.then(|| fs::OpenOptions::new().write(true).open(&private).unwrap());
         let worker = fixture.start().await;
         let after = ready(&mut worker.status(), |_| {
             disk_id(&fixture.root.join(target)) == Some(note.clone())
         })
         .await;
-        assert!(after.conflicts.is_empty(), "{after:?}");
-        assert!(!record.exists() && !private.exists());
         worker.shutdown().await.unwrap();
+        if retain {
+            assert!(
+                after
+                    .conflicts
+                    .iter()
+                    .any(|issue| issue.reason == ConflictReason::CaptureUnverified)
+            );
+            drop(writer);
+            fs::rename(&private, private.with_file_name("saved")).unwrap();
+            let worker = fixture.start().await;
+            let replayed = ready(&mut worker.status(), |_| true).await;
+            assert!(
+                replayed
+                    .conflicts
+                    .iter()
+                    .any(|issue| issue.reason == ConflictReason::CaptureUnverified),
+                "{replayed:?}"
+            );
+            worker.shutdown().await.unwrap();
+        } else {
+            assert!(after.conflicts.is_empty(), "{after:?}");
+            assert!(!record.exists() && !private.exists());
+        }
         fixture.runtime.shutdown().await.unwrap();
     }
 }
@@ -320,6 +343,13 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
                 let replay = worker.mint_and_purge(request.clone()).await.unwrap();
                 assert_eq!(replay.publication, ConversionPublication::Pending);
                 assert!(record.exists() && fixture.root.join(&slot).exists());
+                assert!(
+                    before.conflicts.iter().any(|issue| {
+                        issue.reason == ConflictReason::UnresolvedPublication
+                            && issue.preserved_path.as_ref() == Some(&slot)
+                    }),
+                    "{before:?}"
+                );
                 fs::write(&target, &edited).unwrap();
                 ready(&mut status, |state| {
                     state.work.parsed_carriers > before.work.parsed_carriers

@@ -8,7 +8,9 @@ use crate::{
         CapturedFile, FileStamp, ObservedFile, Publication, PublishMode, VaultDir, Withdrawal,
         path_error, same_file_content,
     },
-    journal::{Action, DesiredFile, Intent, Journal, PublishAction, PublishPurpose},
+    journal::{
+        Action, ConflictReason, DesiredFile, Intent, Journal, PublishAction, PublishPurpose,
+    },
     paths::digest,
 };
 
@@ -161,18 +163,35 @@ pub(crate) fn recover_stage_stamp(
 }
 
 /// A no-replace preparation without any remaining file can be staged again.
-pub(crate) fn is_empty_preparation(vault: &VaultDir, intent: &Intent) -> io::Result<bool> {
+pub(crate) fn is_empty_preparation(
+    vault: &VaultDir,
+    journal: &Journal,
+    intent: &Intent,
+) -> io::Result<bool> {
     let Action::Publish(action) = &intent.action else {
         return Ok(false);
     };
-    if action.expected.is_some() || action.staged.is_none() || action.abandoned || intent.disposing
-    {
+    if action.expected.is_some() || action.abandoned || intent.disposing {
         return Ok(false);
     }
     let stage = slot(intent)?;
-    Ok(vault.entry_kind(&intent.target)?.is_none()
-        && vault.entry_kind(&stage)?.is_none()
-        && vault.recovered_capture(&stage)?.is_none())
+    if action.staged.is_none() {
+        // Keep ordinary name collisions stable. A partial first write can
+        // block its own retry only while its exact slot still exists.
+        if !journal
+            .conflicts()
+            .get(intent.target.to_string_lossy().as_ref())
+            .is_some_and(|issue| {
+                issue.reason == ConflictReason::ChangedWhilePublishing
+                    && issue.preserved_path.as_ref() == Some(&stage)
+            })
+        {
+            return Ok(false);
+        }
+    } else if vault.entry_kind(&intent.target)?.is_some() {
+        return Ok(false);
+    }
+    Ok(vault.entry_kind(&stage)?.is_none() && vault.recovered_capture(&stage)?.is_none())
 }
 
 pub(crate) fn recover_published(
@@ -305,7 +324,7 @@ pub(crate) fn recover_installation(
     Ok(Placement::Applied { stamp, captured })
 }
 
-fn capture_if_changed(
+pub(crate) fn capture_if_changed(
     vault: &VaultDir,
     slot: &Path,
     stage: &FileStamp,

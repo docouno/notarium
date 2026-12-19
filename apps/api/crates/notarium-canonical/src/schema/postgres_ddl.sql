@@ -167,6 +167,10 @@ CREATE INDEX IF NOT EXISTS idx_note_heads_export_access
     ON note_heads (space_id, note_id, parent_folder_id, doc_class)
     WHERE lifecycle_state = 'active';
 
+CREATE INDEX IF NOT EXISTS idx_note_heads_vault_class
+    ON note_heads (space_id, doc_class, note_id)
+    WHERE lifecycle_state = 'active';
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_note_heads_active_sibling
     ON note_heads (space_id, parent_folder_id, slug_fold)
     WHERE lifecycle_state = 'active';

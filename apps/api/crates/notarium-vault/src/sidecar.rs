@@ -7,7 +7,13 @@ mod process;
 
 use std::{future::Future, io, net::Ipv4Addr, pin::pin, sync::Arc, time::Duration};
 
-use axum::Router;
+use axum::{
+    Router,
+    extract::Request,
+    http::StatusCode,
+    middleware::{Next, from_fn},
+    response::IntoResponse,
+};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -15,7 +21,11 @@ use hyper_util::{
 };
 use notarium_core::{error::PortError, ports::Cancellation};
 use serde::Serialize;
-use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
+use tokio::{
+    net::TcpListener,
+    sync::{RwLock, Semaphore},
+    task::JoinSet,
+};
 
 use crate::filesystem::ValidatedRoots;
 use process::ProcessInput;
@@ -30,7 +40,9 @@ pub const TOKEN_STDIN_FLAG: &str = "--token-stdin";
 pub const ALLOWED_ORIGIN_FLAG: &str = "--allowed-origin";
 
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+// Leave time for the final checkpoint within the desktop quit budget.
+const HANDLER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const SOCKET_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONNECTIONS: usize = 128;
 
@@ -52,6 +64,8 @@ pub enum SidecarError {
     Filesystem(#[source] io::Error),
     #[error("sidecar storage failed")]
     Storage(#[from] PortError),
+    #[error("sidecar HTTP handlers did not drain before shutdown")]
+    DrainTimeout,
     #[error("sidecar task failed")]
     Task(#[from] tokio::task::JoinError),
     #[error("sidecar host initialization or shutdown failed")]
@@ -100,7 +114,9 @@ pub struct SidecarApplication<L> {
 
 /// One host shutdown sequence. The runtime stops new HTTP admission alongside
 /// `stop_event_intake`, then drains the accepted requests before checkpointing.
-/// Implementations own upgraded connections and must stop their mutation intake too.
+/// Handlers have two seconds to finish. A timeout fails shutdown, but the
+/// host must still drain accepted mutations and close storage. Implementations
+/// own upgraded connections and must stop their mutation intake too.
 pub trait SidecarLifecycle {
     fn stop_event_intake(&mut self) -> impl Future<Output = Result<(), SidecarError>> + Send;
     fn checkpoint_rooms(&mut self) -> impl Future<Output = Result<(), SidecarError>> + Send;
@@ -170,7 +186,8 @@ where
             Some(serve) => serve,
             None => server.await,
         }
-        .map_err(SidecarError::from);
+        .map_err(SidecarError::from)
+        .and_then(|result| result);
         exit.and(stopped_intake).and(drained)
     } else {
         drop(router);
@@ -187,7 +204,27 @@ where
     outcome.and(checkpoint).and(closed)
 }
 
-async fn serve_sidecar(listener: Arc<TcpListener>, router: Router, stopped: Cancellation) {
+async fn serve_sidecar(
+    listener: Arc<TcpListener>,
+    router: Router,
+    stopped: Cancellation,
+) -> Result<(), SidecarError> {
+    // The connection set also contains peers still sending headers or not
+    // reading responses. Only dispatched requests hold a handler guard.
+    let active = Arc::new(RwLock::new(()));
+    let handlers = active.clone();
+    let admission = stopped.clone();
+    let router = router.layer(from_fn(move |request: Request, next: Next| {
+        let active = handlers.clone();
+        let stopped = admission.clone();
+        async move {
+            let _guard = active.read().await;
+            if stopped.is_cancelled() {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            next.run(request).await
+        }
+    }));
     let mut http1 = http1::Builder::new();
     http1
         .timer(TokioTimer::new())
@@ -250,18 +287,26 @@ async fn serve_sidecar(listener: Arc<TcpListener>, router: Router, stopped: Canc
         });
     }
 
+    let timed_out = tokio::time::timeout(HANDLER_DRAIN_TIMEOUT, active.write())
+        .await
+        .is_err();
+    if timed_out {
+        connections.shutdown().await;
+        return Err(SidecarError::DrainTimeout);
+    }
+
     let drain = async { while connections.join_next().await.is_some() {} };
-    if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
+    if tokio::time::timeout(SOCKET_DRAIN_TIMEOUT, drain)
         .await
         .is_err()
     {
         tracing::debug!(
             remaining = connections.len(),
-            "sidecar connection drain timed out; aborting stalled connections",
+            "closing stalled sidecar connections"
         );
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
+        connections.shutdown().await;
     }
+    Ok(())
 }
 
 fn is_connection_error(error: &io::Error) -> bool {
@@ -318,6 +363,15 @@ mod tests {
 
     #[tokio::test]
     async fn serve_sidecar_drains_inflight_keepalive_connection_on_cancellation() {
+        exercise_handler_drain(true).await;
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_handler_cannot_report_successful_shutdown() {
+        exercise_handler_drain(false).await;
+    }
+
+    async fn exercise_handler_drain(release: bool) {
         let listener = Arc::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
         let addr = listener.local_addr().unwrap();
         let stopped = Cancellation::default();
@@ -354,6 +408,15 @@ mod tests {
         started_rx.await.unwrap();
 
         stopped.cancel();
+        if !release {
+            let result = tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, Err(SidecarError::DrainTimeout)));
+            assert!(release_tx.is_closed());
+            return;
+        }
         let _ = release_tx.send(());
 
         let mut response = Vec::new();
@@ -368,6 +431,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("serve_sidecar should exit after draining connections")
+            .unwrap()
             .unwrap();
     }
 }

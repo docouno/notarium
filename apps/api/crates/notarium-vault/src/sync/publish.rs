@@ -333,7 +333,7 @@ impl Worker<'_> {
                                     && action.expected.as_ref() == Some(&observed.stamp)
                         )
                 });
-                if self.foreign_move_targets(&old_path, id)
+                if self.unresolved_moves.foreign_target(&old_path, id)
                     || self.journal.conflicts_for_key(&old_path).any(|issue| {
                         issue.reason == ConflictReason::NameCollision
                             && !(own_in_place_intent && Path::new(&issue.path) == old_path)
@@ -575,14 +575,8 @@ impl Worker<'_> {
         Ok(())
     }
 
-    fn foreign_move_targets(&self, path: &Path, note: &NoteId) -> bool {
-        self.unresolved_moves
-            .iter()
-            .any(|(other, claims)| other != note && claims.contains_target(path))
-    }
-
     pub(super) fn blocks_publication(&self, target: &Path, note: &NoteId) -> bool {
-        self.foreign_move_targets(target, note)
+        self.unresolved_moves.foreign_target(target, note)
             || self
                 .journal
                 .conflicts_for_key(target)
@@ -802,7 +796,7 @@ impl Worker<'_> {
         }
         let mut previous = existing.into_iter().next();
         if let Some(intent) = &mut previous {
-            match publication::is_empty_preparation(self.vault, intent) {
+            match publication::is_empty_preparation(self.vault, &self.journal, intent) {
                 Ok(true) => match self.abandon_preparation(intent)? {
                     Abandon::Done => previous = None,
                     Abandon::ConflictRecorded => return Ok(None),
@@ -1219,10 +1213,16 @@ impl Worker<'_> {
     }
 
     pub(super) fn finish_intent(&mut self, intent: &Intent) -> Result<(), VaultError> {
-        self.journal.finish_intent(intent)?;
-        if self.journal.intents_at(&intent.target).next().is_none() {
+        // Preserve the last replay owner until the conflict unlink is durable.
+        // A crash in the opposite order leaves a permanent publication barrier.
+        if self
+            .journal
+            .intents_at(&intent.target)
+            .all(|other| other.id == intent.id)
+        {
             self.clear_conflict(&intent.target)?;
         }
+        self.journal.finish_intent(intent)?;
         if !self.journal.blocks_input(&intent.target)
             && let Ok(portable) = vault_path(&intent.target)
         {
@@ -1380,20 +1380,34 @@ impl Worker<'_> {
                 .get(&operation)
                 .is_some_and(|capture| capture.parked);
         let journal = &mut self.journal;
+        let mut attempted = false;
         let cleanup =
             self.vault
                 .clean_capture_durable(&captured.path, &captured.stamp, parked, || {
                     // Journal errors are fatal even when their underlying I/O kind
                     // also occurs during access to shared vault paths.
+                    attempted = true;
                     journal
-                        .mark_disposing(operation)
+                        .set_disposing(operation, true)
                         .map_err(std::io::Error::other)
                 });
+        // A crash after unlink can leave only the durable disposal marker.
+        // A known refusal to unlink must not grant the same authority if
+        // the retained file subsequently disappears. Windows can still
+        // have a verified delete pending on the final handle.
+        #[cfg(unix)]
+        if matches!(cleanup, Ok(CaptureCleanup::Retained { .. }))
+            || (attempted && matches!(cleanup, Ok(CaptureCleanup::Absent)))
+        {
+            journal
+                .set_disposing(operation, false)
+                .map_err(VaultError::Journal)?;
+        }
         let retained = match cleanup {
             Ok(CaptureCleanup::Removed) => None,
             // A previous location, even in private recovery, cannot prove
             // that a missing inode was safely retired.
-            Ok(CaptureCleanup::Absent) if disposing => None,
+            Ok(CaptureCleanup::Absent) if disposing && !attempted => None,
             Ok(CaptureCleanup::Absent) => Some((shared, true, false)),
             Ok(CaptureCleanup::Retained { path, parked }) => {
                 let unlocated = !parked
@@ -2289,7 +2303,17 @@ impl Worker<'_> {
         if action.purpose == PublishPurpose::Conversion
             && !self.encrypted_destination(&intent.target, &desired.note)?
         {
-            self.conflict(&intent.target, ConflictReason::UnresolvedPublication, None)?;
+            let slot = publication::slot(intent)?;
+            let preserved = match publication::capture_if_changed(self.vault, &slot, stage) {
+                Ok(path) => path,
+                Err(error) if path_error(&error) => None,
+                Err(error) => return Err(error.into()),
+            };
+            self.conflict(
+                &intent.target,
+                ConflictReason::UnresolvedPublication,
+                preserved,
+            )?;
             return Ok(true);
         }
         let slot = publication::slot(intent)?;
@@ -2366,7 +2390,7 @@ impl Worker<'_> {
                     {
                         continue;
                     }
-                    match publication::is_empty_preparation(self.vault, &intent) {
+                    match publication::is_empty_preparation(self.vault, &self.journal, &intent) {
                         Ok(true) => {
                             self.abandon_intent(&mut intent).await?;
                             continue;

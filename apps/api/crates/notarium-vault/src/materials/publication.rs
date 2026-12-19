@@ -231,6 +231,7 @@ pub struct ReservedMaterials {
     state_dir: Dir,
     binding: VaultBinding,
     records: BTreeMap<Target, Record>,
+    conflicting: BTreeSet<Target>,
     // Retry an unchanged blocked publication on a disk event or inventory,
     // never on an unrelated change to a note in the Space.
     // Some(None) is a blocked withdrawal after the descriptor was removed.
@@ -306,6 +307,11 @@ impl ReservedMaterials {
                     Target::Schema,
                 )))
                 .collect(),
+            conflicting: records
+                .values()
+                .filter(|record| record.conflict.is_some())
+                .map(|record| record.target.clone())
+                .collect(),
             records,
             blocked_schema: None,
             path_error_targets: BTreeSet::new(),
@@ -315,9 +321,9 @@ impl ReservedMaterials {
     }
 
     pub fn conflicts(&self) -> impl Iterator<Item = &ReservedConflict> {
-        self.records
-            .values()
-            .filter_map(|record| record.conflict.as_ref())
+        self.conflicting
+            .iter()
+            .filter_map(|target| self.records[target].conflict.as_ref())
             .chain(self.slots.values())
             .chain(self.invalid_paths.values())
     }
@@ -1290,6 +1296,9 @@ impl ReservedMaterials {
         .map_err(MaterialError::Journal)?;
         self.remove_record(&record.target);
         self.paths.extend(record.watch_keys());
+        if record.conflict.is_some() {
+            self.conflicting.insert(record.target.clone());
+        }
         self.sync_path_error_state(&record);
         self.records.insert(record.target.clone(), record);
         Ok(())
@@ -1314,6 +1323,7 @@ impl ReservedMaterials {
 
     fn remove_record(&mut self, target: &Target) {
         if let Some(previous) = self.records.remove(target) {
+            self.conflicting.remove(target);
             for key in previous.watch_keys() {
                 if key.0 != Path::new(FIELDS_SCHEMA_PATH) {
                     self.paths.remove(&key);

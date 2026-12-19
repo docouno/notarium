@@ -1106,18 +1106,22 @@ impl Journal {
             .map(|id| &self.captures[id])
     }
 
-    pub fn mark_disposing(&mut self, operation: ContentDigest) -> io::Result<()> {
-        if let Some(intent) = self.intent(operation).filter(|intent| !intent.disposing) {
+    pub fn set_disposing(&mut self, operation: ContentDigest, disposing: bool) -> io::Result<()> {
+        if let Some(intent) = self
+            .intent(operation)
+            .filter(|intent| intent.disposing != disposing)
+        {
             let mut intent = intent.clone();
-            intent.disposing = true;
+            intent.disposing = disposing;
             self.save_intent(&intent)?;
-        } else if let Some(capture) = self
+        }
+        if let Some(capture) = self
             .captures
             .get(&operation)
-            .filter(|capture| !capture.disposing)
+            .filter(|capture| capture.disposing != disposing)
         {
             let mut capture = capture.clone();
-            capture.disposing = true;
+            capture.disposing = disposing;
             self.set_capture(capture)?;
         }
         Ok(())

@@ -3006,11 +3006,21 @@ async fn vault_publication_ids_paginates_bounded_union_and_ignores_tombstones() 
     // When read classes hide UserDoc and EncryptedNote, only previously observed
     // notes are returned so the vault can withdraw them.
     let hidden = ctx
+        .clone()
         .restrict_read_classes(&BTreeSet::from([DocClass::Skill]))
         .unwrap();
     let mut expected_observed = vec![active_obs_1, active_obs_2, trashed_obs_1, trashed_obs_2];
     expected_observed.sort();
     assert_eq!(collect_all(hidden).await, expected_observed);
+    let encrypted_only = ctx
+        .clone()
+        .restrict_read_classes(&BTreeSet::from([DocClass::EncryptedNote]))
+        .unwrap();
+    assert_eq!(collect_all(encrypted_only).await, expected_observed);
+    let plain_only = ctx
+        .restrict_read_classes(&BTreeSet::from([DocClass::UserDoc]))
+        .unwrap();
+    assert_eq!(collect_all(plain_only).await, expected_all);
 
     runtime.shutdown().await.unwrap();
 }

@@ -484,30 +484,42 @@ mod tests {
         }
 
         let verifier = Arc::new(Verifier(AtomicUsize::new(0)));
-        let protected = Router::new()
-            .route(WS_COLLAB_PATH, any(|| async { StatusCode::OK }))
-            .layer(SidecarPerimeter::new(
-                42157,
-                SidecarOrigin::App,
-                LaunchToken::parse(TOKEN).unwrap(),
-                vec![],
-                Some(verifier.clone()),
-            ));
+        let protected = |tickets| {
+            Router::new()
+                .route(WS_COLLAB_PATH, any(|| async { StatusCode::OK }))
+                .layer(SidecarPerimeter::new(
+                    42157,
+                    SidecarOrigin::App,
+                    LaunchToken::parse(TOKEN).unwrap(),
+                    vec![],
+                    tickets,
+                ))
+        };
 
-        for (version, space_id, note_id, expected) in [
+        for (enabled, version, space_id, note_id, expected) in [
             (
+                false,
+                Version::HTTP_11,
+                "Az09_-bcDE12",
+                "0123456789abCDef",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                true,
                 Version::HTTP_10,
                 "Az09_-bcDE12",
                 "0123456789abCDef",
                 StatusCode::UNAUTHORIZED,
             ),
             (
+                true,
                 Version::HTTP_11,
                 "Az09_-bcDE12",
                 "0123456789abCDef",
                 StatusCode::OK,
             ),
             (
+                true,
                 Version::HTTP_11,
                 "0123456789abCDef",
                 "Az09_-bcDE12",
@@ -533,7 +545,11 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
             assert_eq!(
-                protected.clone().oneshot(request).await.unwrap().status(),
+                protected(enabled.then(|| verifier.clone() as Arc<dyn WsTicketVerifier>))
+                    .oneshot(request)
+                    .await
+                    .unwrap()
+                    .status(),
                 expected,
             );
             if version == Version::HTTP_10 {

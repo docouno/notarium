@@ -592,6 +592,10 @@ pub(super) fn clean_slot(
         return Ok(SlotCleanup::Retained);
     }
 
+    #[cfg(test)]
+    if let Some(change) = super::tests::BEFORE_LEASE.take() {
+        change();
+    }
     if !linux::try_read_lease(&file)? {
         return Ok(SlotCleanup::Retained);
     }
