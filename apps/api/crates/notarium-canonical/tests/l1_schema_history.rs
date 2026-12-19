@@ -2996,6 +2996,43 @@ async fn sqlite_space_projects_budget_preserves_the_public_proof() {
         expected.to_string()
     );
 
+    // A public page can span multiple internal read transactions. The
+    // continuation belongs to its last visible row, never the lookahead.
+    use notarium_core::ports::{ControlPageRequest, ProjectVisibility};
+    for id in 47..=80 {
+        store
+            .create_folder(CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch,
+                folder_id: sample_folder_id(id),
+                parent: None,
+                slug: format!("project-{id}"),
+                display_name: format!("Project {id}"),
+                is_project: true,
+                project_slug: Some(format!("project-{id}")),
+                actor: owner.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut ids = Vec::new();
+    let mut next = None;
+    for expected in [17, 17, 1] {
+        let page = store
+            .projects(
+                ctx.clone(),
+                ProjectVisibility::ActiveOnly,
+                ControlPageRequest::new(17, next.take()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), expected);
+        ids.extend(page.items.into_iter().map(|p| p.folder.folder_id));
+        next = page.continuation;
+        assert_eq!(next.is_some(), expected == 17);
+    }
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
     runtime.shutdown().await.unwrap();
 }
 

@@ -322,6 +322,21 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         {
             return Err(invalid(ValidationReason::CursorScopeMismatch));
         }
+        // The folder cursor may already be exhausted while the retained
+        // note cursor still points at the previous tree.
+        let placement = ContentDigest::from_bytes(
+            *blake3::hash(
+                &serde_json::to_vec(&(&folder.revision, &folder.ancestor_revisions))
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?,
+            )
+            .as_bytes(),
+        );
+        if previous
+            .as_ref()
+            .is_some_and(|cursor| cursor.placement != placement)
+        {
+            return Err(invalid(ValidationReason::CursorStale));
+        }
         let folder_info = match corpus::folder_metadata(call, &scope, &folder).await {
             Ok(info) => info,
             Err(error) if corpus::hidden(&error) => {
@@ -374,6 +389,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         } else {
             None
         };
+        let mut cover = None;
         if allow_user_doc && let Some(request) = request {
             let refreshed_scope = call.refresh_space(&scope)?;
             let page = call
@@ -387,6 +403,29 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             {
                 return Err(invalid(ValidationReason::InvalidState));
             }
+            // The folder proof is current. Do not mix it with a lagging
+            // projection of the same folder at another location.
+            if page.children.canonical_seq != page.children.projected_seq {
+                let prefix = if folder.path.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/", folder.path)
+                };
+                if page
+                    .children
+                    .items
+                    .iter()
+                    .any(|card| !card.path.starts_with(&prefix))
+                    || page
+                        .page
+                        .as_ref()
+                        .map(|note| &note.document.reference().note_id)
+                        != folder.cover_note.as_ref()
+                {
+                    return Err(invalid(ValidationReason::CursorStale));
+                }
+            }
+            cover = page.page;
             if external {
                 total = Some(page.total);
             }
@@ -588,6 +627,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     scope: folder.history.clone(),
                     static_fingerprint,
                     fingerprint,
+                    placement,
                     notes: next_notes,
                     folders: next_folders,
                     total,
@@ -601,6 +641,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             allow_user_doc,
             &folder,
             &folder_info,
+            cover,
             target.project.is_some() && (external || args.project.is_some()),
         )
         .await?;
@@ -727,6 +768,7 @@ async fn folder_page(
     allow_user_doc: bool,
     folder: &FolderSnapshot,
     folder_info: &Value,
+    cover: Option<notarium_core::ports::NoteSnapshot>,
     offer_creation: bool,
 ) -> Result<Option<Value>, PortError> {
     if !allow_user_doc {
@@ -740,35 +782,42 @@ async fn folder_page(
         })
     };
     if let Some(id) = &folder.cover_note {
-        let note = call
-            .registry
-            .engine
-            .get_note_metadata(
-                call.refresh_space(scope)?,
-                GetNote {
-                    note: id.clone(),
-                    revision: None,
-                    causal: CausalBasis::Await(Default::default()),
-                },
-            )
-            .await;
+        let note = if let Some(cover) = cover {
+            Ok((cover.document.metadata(), cover.parent, cover.provenance))
+        } else {
+            call.registry
+                .engine
+                .get_note_metadata(
+                    call.refresh_space(scope)?,
+                    GetNote {
+                        note: id.clone(),
+                        revision: None,
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                )
+                .await
+                .map(|note| (note.metadata, note.parent, note.provenance))
+        };
         match note {
-            Ok(note) => {
-                let metadata = &note.metadata;
+            Ok((metadata, parent, provenance)) => {
                 if metadata.class() == DocClass::UserDoc {
+                    if provenance.as_ref().is_some_and(|p| {
+                        p.path.rsplit_once('/').map_or("", |(dir, _)| dir) != folder.path
+                    }) {
+                        return Err(invalid(ValidationReason::CursorStale));
+                    }
                     if metadata.reference().note_id != *id
-                        || (note.parent.as_ref() != Some(&folder.reference.folder_id)
-                            && (note.parent.is_some() || !folder.is_root))
+                        || (parent.as_ref() != Some(&folder.reference.folder_id)
+                            && (parent.is_some() || !folder.is_root))
                     {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
-                    match corpus::note_metadata(call, scope, metadata).await {
+                    match corpus::note_metadata(call, scope, &metadata).await {
                         Ok(()) => {
                             let mut page = marker("present");
                             page["noteId"] = json!(id);
                             page["versionToken"] = json!(metadata.revision());
-                            page["title"] =
-                                json!(note.provenance.as_ref().map(|facts| &facts.title));
+                            page["title"] = json!(provenance.as_ref().map(|facts| &facts.title));
                             return Ok(Some(page));
                         }
                         Err(error) if corpus::hidden(&error) => (),

@@ -8850,6 +8850,7 @@ pub(crate) async fn hydrate_cards_impl(
                             out.push(None);
                             continue;
                         };
+                        let deferred = access.defer(&nm.parent_folder_id, nm.memory_slot.as_ref());
                         if let Some(original) = access.original {
                             let (facts, lifecycle) = *original;
                             cmeta.bind_original(facts, lifecycle)?;
@@ -8873,7 +8874,7 @@ pub(crate) async fn hydrate_cards_impl(
                         out.push(Some((
                             nid,
                             SearchMetadataPlan {
-                                requires_head: access.deferred_origin.is_some(),
+                                deferred,
                                 metadata: cmeta,
                                 title,
                                 path,
@@ -8968,87 +8969,53 @@ pub(crate) async fn hydrate_cards_impl(
                 .iter()
                 .filter_map(|slot| slot.as_ref().map(|(nid, _, _)| nid.clone()))
                 .collect();
-            let live_recheck: BTreeMap<NoteId, (ResourceFacts, RevisionId)> =
-                if loaded_ids.is_empty() {
-                    BTreeMap::new()
-                } else {
-                    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-                    let scope = ctx.scope().clone();
-                    let auth = ctx.auth().clone();
-                    store
-                        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-                            Box::pin(async move {
-                                let space = load_space_record(tx, &scope.space_id).await?;
-                                space.scope.check(&scope)?;
-                                if space.space.lifecycle != SpaceLifecycle::Active {
-                                    return Err(DomainError::ResourceNotFound.into());
+            if !loaded_ids.is_empty() {
+                ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
+                let scope = ctx.scope().clone();
+                let auth = ctx.auth().clone();
+                loaded_slots = store
+                    .with_read_tx_budget(Some(&ctx.budget), |tx| {
+                        Box::pin(async move {
+                            let space = load_space_record(tx, &scope.space_id).await?;
+                            space.scope.check(&scope)?;
+                            if space.space.lifecycle != SpaceLifecycle::Active {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            let heads =
+                                super::common::live_search_batch(tx, &space, &loaded_ids).await?;
+                            let mut origins = super::common::HistoricalFolderCache::default();
+                            for slot in &mut loaded_slots {
+                                let Some((id, plan, _)) = slot else { continue };
+                                let Some(head) = heads.get(id).filter(|head| {
+                                    head.active && auth.can_view_resource(&head.facts).is_ok()
+                                }) else {
+                                    *slot = None;
+                                    continue;
+                                };
+                                if plan.metadata.revision() != &head.revision
+                                    && let Some(origin) = &plan.deferred
+                                {
+                                    let (facts, lifecycle) = origin
+                                        .load(tx, &space, &mut origins, plan.metadata.class(), id)
+                                        .await?;
+                                    plan.metadata.bind_original(facts, lifecycle)?;
                                 }
-                                let fenced = super::common::load_purge_fenced_notes_batch_tx(
-                                    tx,
-                                    &scope.space_id,
-                                    &loaded_ids,
-                                )
-                                .await?;
-                                let unfenced: Vec<NoteId> = loaded_ids
-                                    .into_iter()
-                                    .filter(|nid| !fenced.contains(nid))
-                                    .collect();
-                                let heads = super::common::load_note_heads_batch_tx(
-                                    tx,
-                                    &scope.space_id,
-                                    &unfenced,
-                                )
-                                .await?;
-                                let mut cache = FolderAncestryCache::default();
-                                let mut ok_map = BTreeMap::new();
-                                for (nid, head) in heads {
-                                    if head.lifecycle != Lifecycle::Active {
-                                        continue;
-                                    }
-                                    let (facts, _) = match cache
-                                        .build_resource_facts_tx(
-                                            tx,
-                                            &space.space,
-                                            &head.parent_folder_id,
-                                            head.doc_class,
-                                            head.memory_slot.as_ref(),
-                                            Some(head.note_id.clone()),
-                                            true,
-                                        )
-                                        .await
-                                    {
-                                        Ok(found) => found,
-                                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                                            continue;
-                                        }
-                                        Err(err) => return Err(err),
-                                    };
-                                    if auth.can_view_resource(&facts).is_ok() {
-                                        ok_map.insert(nid, (facts, head.head_rev_id));
-                                    }
-                                }
-                                Ok(ok_map)
-                            })
+                                plan.metadata
+                                    .bind_current(head.facts.clone(), Lifecycle::Active)?;
+                            }
+                            Ok(loaded_slots)
                         })
-                        .await?
-                };
+                    })
+                    .await?;
+            }
 
             let mut item_taints = notarium_core::auth::PendingTaint::CLEAN;
             let mut hydrated = Vec::with_capacity(loaded_slots.len());
             for slot in loaded_slots {
-                let Some((nid, mut plan, preview)) = slot else {
+                let Some((_, plan, preview)) = slot else {
                     hydrated.push(None);
                     continue;
                 };
-                let Some((live, revision)) = live_recheck.get(&nid).cloned() else {
-                    hydrated.push(None);
-                    continue;
-                };
-                if plan.requires_head && plan.metadata.revision() != &revision {
-                    hydrated.push(None);
-                    continue;
-                }
-                plan.metadata.bind_current(live, Lifecycle::Active)?;
                 let Ok((document, item_taint)) =
                     ClassEgressFence::search_metadata_staged(plan.metadata, ctx.auth())
                 else {
@@ -9096,7 +9063,7 @@ struct CardRevision {
 }
 
 struct SearchMetadataPlan {
-    requires_head: bool,
+    deferred: Option<super::common::DeferredOrigin>,
     metadata: ClassifiedMetadata,
     title: Arc<String>,
     path: String,

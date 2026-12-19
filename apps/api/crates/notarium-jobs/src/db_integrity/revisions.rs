@@ -654,8 +654,12 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
          LEFT JOIN chat_threads t ON t.space_id=r.space_id AND t.thread_id=CASE WHEN r.entity_type='thread' THEN r.entity_key END
          LEFT JOIN chat_entries e INDEXED BY idx_chat_entries_created_change
            ON e.space_id=r.space_id AND e.created_space_seq=r.space_seq
-             AND e.thread_id=CASE WHEN r.entity_type='thread' THEN r.entity_key END",
+             AND e.thread_id=CASE WHEN r.entity_type='thread' THEN r.entity_key END
+         ORDER BY r.space_id, r.entity_type, r.entity_key",
     ).map_err(sql_error)?;
+    // Stream idx_revisions_entity_vis_seq. Keep one folder's history at a time.
+    let mut previous_folder = None;
+    let mut history = ProjectHistory::default();
     let mut revision_count = 0;
     let mut rows = all.query([]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
@@ -722,14 +726,25 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     return Err(invalid(ValidationReason::InvalidDigest));
                 }
             }
-            RevisionMetadataPayload::Folder(folder) => check_folder_revision(
-                &folder,
-                folder.folder_id.as_str() == text(11)?,
-                text(22)? == "instance",
-                row.get(19).map_err(sql_error)?,
-                row.get(20).map_err(sql_error)?,
-                row.get(21).map_err(sql_error)?,
-            )?,
+            RevisionMetadataPayload::Folder(folder) => {
+                let order = (
+                    row.get(19).map_err(sql_error)?,
+                    row.get(20).map_err(sql_error)?,
+                );
+                check_folder_revision(
+                    &folder,
+                    folder.folder_id.as_str() == text(11)?,
+                    text(22)? == "instance",
+                    order.0,
+                    order.1,
+                    row.get(21).map_err(sql_error)?,
+                )?;
+                let id = key(&[text(8)?, text(1)?]);
+                if previous_folder.replace(id) != Some(id) {
+                    history = ProjectHistory::default();
+                }
+                history.observe(folder.is_project, order)?;
+            }
             _ => {}
         }
     }
@@ -909,8 +924,33 @@ pub(super) fn key(fields: &[&str]) -> Key {
     *hash.finalize().as_bytes()
 }
 
+// A folder can be marked once and can never become ordinary again.
+// Cloud spool rows can arrive in any order, including across replay passes.
+#[derive(Default)]
+struct ProjectHistory {
+    first_project: Option<(i64, i64)>,
+    last_ordinary: Option<(i64, i64)>,
+}
+
+impl ProjectHistory {
+    fn observe(&mut self, project: bool, order: (i64, i64)) -> Result<(), PortError> {
+        if project {
+            self.first_project = Some(self.first_project.map_or(order, |old| old.min(order)));
+        } else {
+            self.last_ordinary = Some(self.last_ordinary.map_or(order, |old| old.max(order)));
+        }
+        if let (Some(first), Some(last)) = (self.first_project, self.last_ordinary)
+            && first <= last
+        {
+            return Err(invalid_history());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Entity {
+    project: Option<Box<ProjectHistory>>,
     head: Option<Key>,
     // A rollback revision witnesses the absence of a rank overlay.
     latest: Option<((i64, i64), Option<Key>)>,
@@ -1604,6 +1644,12 @@ impl Partition<'_> {
                         PostgresSpoolValue::Null
                     );
                 let order = (visibility_seq, space_seq);
+                if let RevisionMetadataPayload::Folder(folder) = &value {
+                    state
+                        .project
+                        .get_or_insert_default()
+                        .observe(folder.is_project, order)?;
+                }
                 if order == (0, 0)
                     && matches!(value, RevisionMetadataPayload::Folder(ref f) if f.is_root)
                 {

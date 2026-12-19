@@ -2178,8 +2178,9 @@ pub(super) async fn recorded_bitmap(
     if !changed.is_empty() {
         drop(permit);
         // Each candidate can expand to a separate chain of up to 256
-        // folders. Keep individual canonical transactions within their budget.
-        const ORIGIN_BATCH: usize = 32;
+        // folders. Even immutable branches require decoding the entire
+        // chain. Leave room in the read budget for moved parents.
+        const ORIGIN_BATCH: usize = 16;
         for ids in changed.into_iter().collect::<Vec<_>>().chunks(ORIGIN_BATCH) {
             let rows = engine
                 .canonical

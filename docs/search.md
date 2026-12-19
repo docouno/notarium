@@ -191,7 +191,9 @@ the old generation on disk before waiting to rebuild it. The worker
 discards abandoned epochs and rebuilds invalid cuts. On reopening an archived
 Space the worker retires its derived data before waiting for reactivation.
 Search checks live note visibility after asynchronous hydration and before
-returning results. Mixed results recheck the selected chat entries if the
+returning results. The card and excerpts share the hydrated revision's
+placement checks, including the original project if the note changed
+during hydration. Mixed results recheck the selected chat entries if the
 canonical head changes during that final check.
 
 ## Embeddings

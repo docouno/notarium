@@ -256,6 +256,15 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
     assert_eq!(
         fixture
             .registry
+            .preview_proposed_diff(owner.clone(), occupied.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        "revision_conflict",
+    );
+    assert_eq!(
+        fixture
+            .registry
             .apply_proposed_diff(owner.clone(), occupied)
             .await
             .unwrap_err()

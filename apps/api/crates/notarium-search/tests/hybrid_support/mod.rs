@@ -486,6 +486,7 @@ pub struct ControlledCarriers {
     pub release_chat: Notify,
     pub hold_note_reads: AtomicBool,
     pub note_read_held: Notify,
+    pub hold_before_hydration: AtomicBool,
     pub hold_hydrated_notes: AtomicBool,
     pub release_notes: Notify,
     hold_seed_tail_spaces: StdMutex<BTreeSet<SpaceId>>,
@@ -509,6 +510,7 @@ impl ControlledCarriers {
             release_chat: Notify::new(),
             hold_note_reads: AtomicBool::new(false),
             note_read_held: Notify::new(),
+            hold_before_hydration: AtomicBool::new(false),
             hold_hydrated_notes: AtomicBool::new(false),
             release_notes: Notify::new(),
             hold_seed_tail_spaces: StdMutex::new(BTreeSet::new()),
@@ -687,6 +689,10 @@ impl SearchCarrierReadPort for ControlledCarriers {
             });
         }
         Box::pin(async move {
+            if self.hold_before_hydration.swap(false, Ordering::SeqCst) {
+                self.note_read_held.notify_one();
+                self.release_notes.notified().await;
+            }
             let notes = SearchCarrierReadPort::read_authorized_documents_for_search_bounded(
                 &*self.canonical,
                 ctx,

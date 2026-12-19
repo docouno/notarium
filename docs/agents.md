@@ -154,7 +154,9 @@ directory or one of its descendants. Ordinary Space browsing keeps those folders
 `list_notes` and `list_abilities` share bounded per-instance server-side opaque
 continuation stores with per-principal quotas inside the global cap
 (`cursor_stale` on expiry, failover, or non-canonical tokens). `list_notes`
-binds caller authority, folder, filter criteria and projection cut;
+binds caller authority, folder, filter criteria and projection cut. Moving
+the selected folder or revising its visible ancestors invalidates the cursor
+even when all child folders have already been returned.
 `list_abilities` binds caller authority, effective Space grants, egress target,
 resolved target Space/project, filter criteria, and Space `HistoryIncarnation`
 over live catalog reads. Both return `cursor_scope_mismatch` on same-Space
@@ -334,6 +336,8 @@ canonical storage.
 For a create or move, preview and confirmation check the destination path
 and the entire ancestor chain recorded by the proposal. A reviewer whose
 access has narrowed to part of that chain must request a new proposal.
+Both checks reject a previously missing path component created independently.
+A later step may reuse an unchanged prefix created by the same proposal.
 The displayed destination for a create remains relative to its project.
 Confirmation identifies its thread, entry and digest, and enforces the typed
 canonical effect kind recorded on the proposal row. Control revalidates

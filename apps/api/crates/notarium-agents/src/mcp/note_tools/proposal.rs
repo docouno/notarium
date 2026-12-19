@@ -134,6 +134,7 @@ async fn review_note_scope(
 pub(in crate::mcp) async fn describe_proposal(
     reviewer: &mut ToolCallContext<'_>,
     action: &PreparedNoteAction,
+    steps: &ConfirmedStep<'_>,
 ) -> Result<Value, PortError> {
     if !matches!(reviewer.target, EgressTarget::ExternalMcp)
         || !matches!(reviewer.auth.kind(), PrincipalKind::DirectHuman)
@@ -142,7 +143,7 @@ pub(in crate::mcp) async fn describe_proposal(
     }
     let route = match action {
         PreparedNoteAction::Create(creates) => {
-            return create::proposal::describe(reviewer, creates).await;
+            return create::proposal::describe(reviewer, creates, steps).await;
         }
         PreparedNoteAction::Edit { route, .. }
         | PreparedNoteAction::Delete { route }
@@ -178,8 +179,10 @@ pub(in crate::mcp) async fn describe_proposal(
         PreparedNoteAction::Move {
             destination, class, ..
         } => {
+            let (step, _) = steps(&route.scope, "move_note", 0)?;
+            let bound = destination.bind(step, Some(route))?;
             change["destination"] = destination
-                .describe(reviewer, &scope, &scope, *class)
+                .describe(reviewer, &bound, &scope, *class)
                 .await?;
         }
         PreparedNoteAction::Rename { title, slug, .. } => {

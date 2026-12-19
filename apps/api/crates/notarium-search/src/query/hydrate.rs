@@ -840,7 +840,7 @@ fn extract_hydrated_batch(
     let tokenizer: &dyn TokenizerBudget = embedder.map(Embedder::tokenizer).unwrap_or(&fallback);
     let mut batch_hits = Vec::with_capacity(batch_items.len());
     let mut truncated = false;
-    for (candidate, card) in batch_items {
+    for (candidate, mut card) in batch_items {
         if budget.cancellation.is_cancelled() || std::time::Instant::now() >= budget.deadline {
             return None;
         }
@@ -855,6 +855,16 @@ fn extract_hydrated_batch(
             return Some(Err(internal("canonical_search_identity")));
         }
         let shared_metadata = Arc::new(document.metadata());
+        // Hydration can add a write-time boundary if the selected revision
+        // ceased to be the head. Deliver the card with the same proof as its excerpts.
+        if !card.document.provenance().covers_revision(&shared_metadata) {
+            let Ok(metadata) =
+                ClassEgressFence::search_preflight((*shared_metadata).clone(), hydrate_auth)
+            else {
+                continue;
+            };
+            card.document = metadata;
+        }
         let owned_doc = Arc::try_unwrap(document).unwrap_or_else(|arc| (*arc).clone());
         let Ok(content) = ClassEgressFence::search(owned_doc, hydrate_auth) else {
             continue;

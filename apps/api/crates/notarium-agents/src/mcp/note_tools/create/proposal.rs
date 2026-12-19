@@ -72,6 +72,7 @@ impl ProposedCreates {
 pub(in crate::mcp::note_tools) async fn describe(
     reviewer: &mut ToolCallContext<'_>,
     plan: &ProposedCreates,
+    steps: &ConfirmedStep<'_>,
 ) -> Result<Value, PortError> {
     let placement = project_placement(reviewer, plan.project.clone(), false).await?;
     let mut notes = Vec::with_capacity(plan.steps.len());
@@ -85,14 +86,11 @@ pub(in crate::mcp::note_tools) async fn describe(
                         return Err(notarium_core::DomainError::ResourceNotFound.into());
                     }
                 }
+                let (step, _) = steps(&plan.project.scope, "create_note", index as u16)?;
+                let bound = draft.destination.bind(step, None)?;
                 let destination = draft
                     .destination
-                    .describe(
-                        reviewer,
-                        &placement.read_scope,
-                        &placement.write_scope,
-                        DocClass::UserDoc,
-                    )
+                    .describe(reviewer, &bound, &placement.write_scope, DocClass::UserDoc)
                     .await?;
                 let link_targets: Vec<_> = draft
                     .link_targets

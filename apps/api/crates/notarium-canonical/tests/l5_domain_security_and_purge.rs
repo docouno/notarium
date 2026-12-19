@@ -2726,12 +2726,14 @@ async fn run_domain_and_security_suite(
             Note,
             Index,
             Search,
+            Cards,
         }
         for (index, operation) in [
             (94, RenameReader::Seed),
             (96, RenameReader::Note),
             (117, RenameReader::Index),
             (118, RenameReader::Search),
+            (119, RenameReader::Cards),
         ] {
             let isolated = sample_folder_id(index);
             let (_, revision, _) = store
@@ -2835,6 +2837,25 @@ async fn run_domain_and_security_suite(
             };
             // At delivery, the old head is historical and was recorded outside
             // this reader's project. Reopening at the same cut must omit it.
+            if matches!(operation, RenameReader::Cards) {
+                let cut = SnapshotCut {
+                    scope: scope.clone(),
+                    generation: ProjectionGeneration::new(1).unwrap(),
+                    canonical_seq: mark.receipt.seq(),
+                    projected_seq: mark.receipt.seq(),
+                };
+                let fetch = store.hydrate_cards(ctx.clone(), cut, vec![doomed.clone()]);
+                let (result, _) = tokio::join!(fetch, rename);
+                let card = result
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .expect("owner retains the selected card");
+                let metadata = card.document.provenance();
+                assert_eq!(metadata.revision(), &created.value.revision);
+                assert!(metadata.can_view(isolated_reader.auth()).is_err());
+                continue;
+            }
             if matches!(operation, RenameReader::Search) {
                 let fetch = store.read_authorized_documents_for_search(
                     ctx.clone(),

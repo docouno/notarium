@@ -484,6 +484,28 @@ async fn verify_live_proposal_human(
     Ok(())
 }
 
+fn proposal_steps(
+    owner: &ToolCallContext<'_>,
+    source: &CanonicalChatProposal,
+    proposal: ContentDigest,
+) -> impl Fn(&HistoryScope, &'static str, u16) -> Result<(SpaceContext, CommandIdentity), PortError>
++ use<> {
+    let witness = source.witness().clone();
+    let step_auth = owner.auth.clone();
+    let step_budget = owner.budget();
+    let deadline = owner.deadline;
+    move |scope: &HistoryScope, label: &'static str, ordinal: u16| {
+        let identity = step_identity(&step_auth, scope, label, ordinal, proposal);
+        let current_budget = CallBudget {
+            remaining: deadline.saturating_duration_since(tokio::time::Instant::now()),
+            ..step_budget.clone()
+        };
+        let ctx = SpaceContext::new(step_auth.clone(), scope.clone(), current_budget)?
+            .with_confirmed_chat_step(witness.clone(), &identity)?;
+        Ok((ctx, identity))
+    }
+}
+
 pub(super) async fn confirm(
     registry: &ToolRegistry,
     account: AccountContext,
@@ -493,19 +515,7 @@ pub(super) async fn confirm(
     let target_spaces = proposal_target_spaces(&envelope.action);
     let is_memory = matches!(envelope.action, ProposedAction::Memory(_));
     let tool = owner.tool;
-    let step_auth = owner.auth.clone();
-    let step_budget = owner.budget();
-    let deadline = owner.deadline;
-    let authority = |scope: &HistoryScope, label: &'static str, ordinal: u16| {
-        let identity = step_identity(&step_auth, scope, label, ordinal, request.proposal);
-        let current_budget = CallBudget {
-            remaining: deadline.saturating_duration_since(tokio::time::Instant::now()),
-            ..step_budget.clone()
-        };
-        let ctx = SpaceContext::new(step_auth.clone(), scope.clone(), current_budget)?
-            .with_confirmed_chat_step(source.witness().clone(), &identity)?;
-        Ok((ctx, identity))
-    };
+    let authority = proposal_steps(&owner, &source, request.proposal);
     let outcome = match envelope.action {
         ProposedAction::Notes(notes) => {
             note_tools::apply_proposal(&mut owner, notes, &authority).await
@@ -513,7 +523,7 @@ pub(super) async fn confirm(
         ProposedAction::Links(links) => {
             organize::apply_links(&owner, tool, &links, source.witness(), |ordinal, scope| {
                 Ok(step_identity(
-                    &step_auth,
+                    &owner.auth,
                     scope,
                     "link",
                     ordinal,
@@ -568,7 +578,7 @@ pub(super) async fn preview(
     account: AccountContext,
     request: ConfirmProposedDiff,
 ) -> Result<ProposedDiffPreview, PortError> {
-    let (_, envelope, mut owner) = resolve_for_human(registry, account, &request).await?;
+    let (source, envelope, mut owner) = resolve_for_human(registry, account, &request).await?;
     let target_spaces = proposal_target_spaces(&envelope.action);
     let is_memory = matches!(envelope.action, ProposedAction::Memory(_));
 
@@ -583,7 +593,9 @@ pub(super) async fn preview(
         };
         match &envelope.action {
             ProposedAction::Notes(notes) => {
-                preview.change = Some(note_tools::describe_proposal(&mut owner, notes).await?);
+                let steps = proposal_steps(&owner, &source, request.proposal);
+                preview.change =
+                    Some(note_tools::describe_proposal(&mut owner, notes, &steps).await?);
                 if let Some(rendered) = note_tools::preview_proposal(&mut owner, notes).await? {
                     preview.unified_preview = Some(rendered.diff);
                     preview.unified_preview_truncated = Some(rendered.truncated);

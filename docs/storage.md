@@ -112,7 +112,9 @@ A new Personal or Shared Space starts with one ordinary root folder. Use
 `mark_project` with that revision, its existing ID and a unique project slug.
 A direct human manager with Space-wide write access can mark any eligible
 folder, including the root. The operation retains the folder's path, cover
-and descendants. An Instance Space cannot have projects. Folder moves stay
+and descendants. The mark is permanent. Archive verification rejects a
+later revision that turns a project back into an ordinary folder.
+An Instance Space cannot have projects. Folder moves stay
 inside one Space and must keep every descendant within 256 edges of the root.
 The physical root always has path `""`, display name `/` and no parent.
 
@@ -161,6 +163,8 @@ another page is excluded. A direct `CanonicalStore::hydrate_cards` call
 allows 128 MiB for titles, paths and previews combined. A structural read
 applies the same limit across all of its pages. Visible cards count at
 each requested position. Missing and hidden cards leave empty slots.
+If a selected revision becomes historical during blob loading, the card
+retains its selected path and also requires access at the time of writing.
 When the estimate for loading a page from the index exceeds the budget,
 the reader checks visibility at the same cut in Canonical before charging
 the result.

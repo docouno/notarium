@@ -145,7 +145,7 @@ async fn exercise(pg: bool) {
     let fixture = RuntimeFixture::open_named(pg, "nested_project_reads").await;
     let space = fixture.personal_scope().await;
     let store = &fixture.canonical;
-    let (harness, _projection, search) =
+    let (harness, projection, search) =
         ProjectorHarness::bind_reads(&fixture, "nested_project_reads_derived", space.scope()).await;
     let home = store.read_space(&space.scope().space_id).await.unwrap();
     let reader = fixture.pat(BearerScope::Read, false).await;
@@ -294,6 +294,61 @@ async fn exercise(pg: bool) {
     .await;
 
     Box::pin(check_shared_twin(&fixture, &search, &docs_handle, &tree)).await;
+
+    // Continue a notes-only page while the projector still shows the
+    // old parent. The cover and rows must never show different paths.
+    store
+        .create_note(
+            space.clone(),
+            super::project_tree::mutation(
+                &space,
+                notarium_core::ports::CreateNote {
+                    note: NoteId::from_bytes([210; 16]),
+                    parent: Some(tree.docs.folder_id.clone()),
+                    slug: "second".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "Second".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    super::real_reads::wait_projected(&fixture, &space).await;
+    let args = json!({"project":docs_handle, "limit":1});
+    let first = call(&fixture, &reader, 141, "list_notes", args.clone())
+        .await
+        .unwrap()
+        .structured_content;
+    let mut args = args;
+    args["cursor"] = first["nextCursor"].clone();
+    assert!(args["cursor"].is_string(), "{first}");
+    let mut pause = projection
+        .pause_before_projection_for_test(space.scope(), 1)
+        .unwrap();
+    let request = change(
+        store,
+        &space,
+        &tree.docs,
+        MoveFolder {
+            folder: tree.docs.folder_id.clone(),
+            new_parent: Some(tree.team.folder_id.clone()),
+        },
+    )
+    .await;
+    store.move_folder(space.clone(), request).await.unwrap();
+    tokio::time::timeout(budget().remaining, pause.reached())
+        .await
+        .unwrap()
+        .unwrap();
+    let continued = call(&fixture, &reader, 142, "list_notes", args).await;
+    pause.resume_for_test().await.unwrap();
+    assert_eq!(
+        continued.map(|response| response.structured_content),
+        Err(PortError::Domain(DomainError::validation(
+            notarium_core::error::ValidationReason::CursorStale
+        )))
+    );
     search.shutdown().await;
     harness.shutdown().await;
     fixture.close().await;

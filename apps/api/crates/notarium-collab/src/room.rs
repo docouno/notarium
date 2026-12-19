@@ -425,6 +425,11 @@ impl RoomHandle {
         self.storage_changed.notify_one();
     }
 
+    fn has_pending_change(&self) -> bool {
+        self.pending_broad_change.load(Ordering::Acquire)
+            || self.pending_note_seq.load(Ordering::Acquire) != 0
+    }
+
     fn take_needs_revalidate(&self) -> bool {
         let broad = self.pending_broad_change.swap(false, Ordering::AcqRel);
         let pending_seq = self.pending_note_seq.swap(0, Ordering::AcqRel);
@@ -821,6 +826,15 @@ impl Room {
                     },
                 }
             };
+            // A queued frame can win select! over a storage notification.
+            // Reconcile membership before processing the frame, including
+            // presence-only messages that never enter WAL admission.
+            if matches!(command, RoomCommand::Frame { .. })
+                && handle.has_pending_change()
+                && handle.take_needs_revalidate()
+            {
+                self.revalidate().await?;
+            }
             match command {
                 RoomCommand::Join {
                     id,
@@ -865,7 +879,9 @@ impl Room {
                             }
                         };
                         match command {
-                            Some(RoomCommand::Frame { id, frame }) => {
+                            Some(RoomCommand::Frame { id, frame })
+                                if !handle.has_pending_change() =>
+                            {
                                 self.handle_frame(id, &frame, &mut batch).await?;
                                 frames += 1;
                             }
@@ -989,6 +1005,11 @@ impl Room {
                 return (outcome, None);
             }
         };
+        // The metadata read for this join may already observe a move
+        // whose notification has not been processed yet.
+        if let Err(error) = self.reconcile_peers(&facts).await {
+            return (JoinOutcome::RoomClosing, Some(error));
+        }
         if outbound.guard.check().is_err() || !is_authorized(&ctx, role, &facts) {
             return (JoinOutcome::Denied, None);
         }
@@ -1045,7 +1066,14 @@ impl Room {
 
     async fn revalidate(&mut self) -> Result<(), PortError> {
         let facts = self.refresh_metadata(&self.budget()).await?;
-        self.recheck_peer_access(&facts);
+        self.reconcile_peers(&facts).await
+    }
+
+    async fn reconcile_peers(
+        &mut self,
+        facts: &notarium_core::auth::ResourceFacts,
+    ) -> Result<(), PortError> {
+        self.recheck_peer_access(facts);
         if self.reap_peers() {
             self.carrier.last_writer_auth = None;
             self.carrier.last_writer_peer = None;
@@ -1606,6 +1634,21 @@ mod tests {
             )),
             opening_space_epoch: 0,
         }
+    }
+
+    #[test]
+    fn queued_presence_observes_pending_membership_changes_before_notification() {
+        let handle = test_handle();
+        assert!(!handle.has_pending_change());
+        handle.storage_changed();
+        assert!(handle.has_pending_change());
+        assert!(handle.take_needs_revalidate());
+        assert!(!handle.has_pending_change());
+        handle.note_solo_committed(17);
+        assert!(handle.has_pending_change());
+        handle.last_self_seq.store(17, Ordering::Release);
+        assert!(!handle.take_needs_revalidate());
+        assert!(!handle.has_pending_change());
     }
 
     #[test]

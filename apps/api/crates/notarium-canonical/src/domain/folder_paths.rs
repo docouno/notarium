@@ -93,7 +93,7 @@ pub(super) async fn resolve(
     base: Option<FolderId>,
     path: String,
 ) -> Result<Option<FolderSnapshot>, PortError> {
-    let components = components(&path)?;
+    let path_components = components(&path)?;
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let confirmed = ctx.confirmed_chat_step().cloned();
@@ -120,6 +120,17 @@ pub(super) async fn resolve(
                 taint.stage(boundary);
                 let mut folders = FolderAncestryCache::default();
                 let base = base.unwrap_or_else(|| space.root_folder_id.clone());
+                // A proposal preview reads its anchor without writing the suffix.
+                // Reject a prefix taken by another writer, but allow directories
+                // created by earlier confirmed steps from this very proposal.
+                if let Some(step) = &confirmed
+                    && let Some(destination) = step.destination()
+                    && destination.anchor.folder_id == base
+                    && !destination.missing_suffix.is_empty()
+                {
+                    let parts = components(&destination.missing_suffix)?;
+                    confirmed_prefix_tx(tx, &space, &auth, step, &parts).await?;
+                }
                 let ancestry = if_visible(
                     folders
                         .load_ancestry_tx(tx, &scope.space_id, &base, true)
@@ -134,6 +145,7 @@ pub(super) async fn resolve(
                     return Ok((None, taint.into_pending()));
                 };
                 taint.stage(base_taint);
+                let components = path_components;
                 let mut parent = base.clone();
                 let mut idx = 0usize;
                 while idx < components.len() {

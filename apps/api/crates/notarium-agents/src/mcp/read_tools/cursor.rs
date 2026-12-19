@@ -31,6 +31,7 @@ pub(super) struct NoteContinuation {
     pub scope: HistoryScope,
     pub static_fingerprint: ContentDigest,
     pub fingerprint: ContentDigest,
+    pub placement: ContentDigest,
     pub notes: Option<KeysetCursor>,
     pub folders: Option<ChildFoldersCursor>,
     pub total: Option<u64>,
@@ -85,6 +86,7 @@ mod tests {
                     scope: scope.clone(),
                     static_fingerprint: ContentDigest::from_bytes([4; 32]),
                     fingerprint: ContentDigest::from_bytes([5; 32]),
+                    placement: ContentDigest::from_bytes([7; 32]),
                     notes: None,
                     folders: Some(ChildFoldersCursor {
                         scope: scope.clone(),
@@ -129,6 +131,7 @@ mod tests {
                         scope: scope.clone(),
                         static_fingerprint: ContentDigest::from_bytes([4; 32]),
                         fingerprint: ContentDigest::from_bytes([6; 32]),
+                        placement: ContentDigest::from_bytes([7; 32]),
                         notes: None,
                         folders: None,
                         total: None,

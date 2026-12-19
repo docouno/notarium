@@ -2314,6 +2314,68 @@ impl FolderChain {
     }
 }
 
+/// Resolve current visibility in one head/fence batch, sharing ancestry
+/// across every note in the same folder and keeping historical facts separate.
+pub(crate) struct SearchHead {
+    pub facts: ResourceFacts,
+    pub revision: RevisionId,
+    pub active: bool,
+}
+
+pub(crate) async fn live_search_batch(
+    tx: &mut BackendConn<'_>,
+    space: &crate::SpaceRecord,
+    notes: &[NoteId],
+) -> Result<BTreeMap<NoteId, SearchHead>, PortError> {
+    if notes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let fenced = load_purge_fenced_notes_batch_tx(tx, &space.scope.space_id, notes).await?;
+    let unfenced: Vec<_> = notes
+        .iter()
+        .filter(|id| !fenced.contains(*id))
+        .cloned()
+        .collect();
+    let heads = load_note_heads_batch_tx(tx, &space.scope.space_id, &unfenced).await?;
+    let mut folders = FolderAncestryCache::default();
+    let parent_folders: Vec<FolderId> = heads
+        .values()
+        .filter(|head| {
+            head.lifecycle == Lifecycle::Active && head.doc_class != DocClass::EncryptedNote
+        })
+        .map(|head| head.parent_folder_id.clone())
+        .collect();
+    folders
+        .preload_batch_tx(tx, &space.scope.space_id, &parent_folders)
+        .await?;
+    let mut live = BTreeMap::new();
+    for (id, head) in heads {
+        if head.lifecycle != Lifecycle::Active || head.doc_class == DocClass::EncryptedNote {
+            continue;
+        }
+        let (facts, ancestry) = folders
+            .build_resource_facts_tx(
+                tx,
+                &space.space,
+                &head.parent_folder_id,
+                head.doc_class,
+                head.memory_slot.as_ref(),
+                Some(id.clone()),
+                false,
+            )
+            .await?;
+        live.insert(
+            id,
+            SearchHead {
+                facts,
+                revision: head.head_rev_id,
+                active: folders.all_active(&space.space.id, &ancestry.ancestors),
+            },
+        );
+    }
+    Ok(live)
+}
+
 type HistoricalFolderInterval = (SpaceSeq, Option<SpaceSeq>, Option<AncestryRow>);
 
 /// Cross-cut memoization cache for historical folder ancestry queries.
@@ -2323,6 +2385,9 @@ type HistoricalFolderInterval = (SpaceSeq, Option<SpaceSeq>, Option<AncestryRow>
 /// publication cuts avoid repeated ancestor walks.
 #[derive(Default)]
 pub(crate) struct HistoricalFolderCache {
+    // When a folder moved, its old parent may be absent from every
+    // preloaded live chain. Fetch that branch once, not once per level.
+    other_branches: FolderAncestryCache,
     intervals: HashMap<(SpaceId, FolderId), Vec<HistoricalFolderInterval>>,
 }
 
@@ -2335,7 +2400,54 @@ pub(crate) struct RevisionAccess {
     pub original: Option<Box<(ResourceFacts, Lifecycle)>>,
 }
 
+/// Only resolve the write-time placement if a selected head actually
+/// becomes historical between reading its metadata and loading the blob.
+pub(crate) struct DeferredOrigin {
+    at: SpaceSeq,
+    parent: FolderId,
+    slot: Option<MemorySlotBinding>,
+}
+
+impl DeferredOrigin {
+    pub async fn load(
+        &self,
+        tx: &mut BackendConn<'_>,
+        space: &crate::SpaceRecord,
+        origins: &mut HistoricalFolderCache,
+        class: DocClass,
+        note: &NoteId,
+    ) -> Result<(ResourceFacts, Lifecycle), PortError> {
+        let (facts, ancestry) = origins
+            .build_resource_facts_at_cut_tx(
+                tx,
+                &space.scope,
+                &space.space,
+                self.at,
+                &FolderAncestryCache::default(),
+                &self.parent,
+                class,
+                self.slot.as_ref(),
+                Some(note.clone()),
+                false,
+            )
+            .await?;
+        Ok((facts, ancestry.folder_lifecycle))
+    }
+}
+
 impl RevisionAccess {
+    pub fn defer(
+        &self,
+        parent: &FolderId,
+        slot: Option<&MemorySlotBinding>,
+    ) -> Option<DeferredOrigin> {
+        self.deferred_origin.map(|at| DeferredOrigin {
+            at,
+            parent: parent.clone(),
+            slot: slot.cloned(),
+        })
+    }
+
     pub fn visible_to(&self, auth: &EngineAuthContext) -> bool {
         self.original.as_deref().is_none_or(|(facts, lifecycle)| {
             *lifecycle != Lifecycle::Purged && auth.can_view_resource(facts).is_ok()
@@ -2410,6 +2522,15 @@ impl HistoricalFolderCache {
                 .find(|(lo, hi, _)| *lo <= cutoff && hi.is_none_or(|next| cutoff < next))
         {
             return Ok(row.clone());
+        }
+        if !live.rows.contains_key(&key)
+            && let Some(row) = self
+                .other_branches
+                .get_or_load_row_opt_tx(tx, &scope.space_id, folder)
+                .await?
+            && row.updated_seq.is_some_and(|seq| seq <= cutoff)
+        {
+            return Ok(Some(row));
         }
         let Some(rev) = crate::runtime::read_immutable_revision_tx(
             tx,
@@ -4651,6 +4772,26 @@ async fn cached_and_historical_facts_keep_root_services_out_of_projects() {
     assert_eq!(cache.rows.len(), 4);
     let root_row = cache.cached_row(&space.id, &folder(1)).unwrap();
     assert!(cache.cached_row(&space.id, &folder(2)).is_none());
+    // An earlier parent outside the preloaded chain has not changed since
+    // this cut. No revision table is needed to reconstruct its whole branch.
+    let (_, prior) = history
+        .build_resource_facts_at_cut_tx(
+            &mut tx,
+            &scope,
+            &space,
+            SpaceSeq::new(7).unwrap(),
+            &cache,
+            &folder(3),
+            DocClass::UserDoc,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(prior.space_service);
+    assert_eq!(prior.ancestors, [folder(3), folder(2), folder(1)]);
+    assert_eq!(history.other_branches.rows.len(), 3);
     let unmarked = FolderAncestryFacts::root(AncestryRow {
         is_project: false,
         ..root_row.clone()

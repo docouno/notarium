@@ -7,13 +7,12 @@ use crate::{
         internal_not_committed,
     },
     domain::common::{
-        CommandDeadline, FolderAncestryCache, HistoricalFolderCache, RevisionAccess,
-        extract_note_preview, load_note_heads_batch_tx,
+        CommandDeadline, DeferredOrigin, FolderAncestryCache, HistoricalFolderCache,
+        RevisionAccess, SearchHead, extract_note_preview, live_search_batch,
     },
     projection_read::{map_notes_at_batch, notes_at_batch},
     runtime::{
-        CanonicalStore, SpaceRecord, load_space_record, pg_read_error, purge_fenced_note_ids_tx,
-        validate_snapshot_cutoff_tx,
+        CanonicalStore, SpaceRecord, load_space_record, pg_read_error, validate_snapshot_cutoff_tx,
     },
     sql_exec::BackendConn,
 };
@@ -24,10 +23,7 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, PrincipalId, RevisionId, SpaceSeq},
     model::{HistoryScope, Lifecycle, NoteRef},
-    ports::{
-        CallBudget, MemorySlotBinding, NoteRevision, PageLimit, ServiceAuthority, ServicePurpose,
-        SpaceContext,
-    },
+    ports::{CallBudget, NoteRevision, PageLimit, ServiceAuthority, ServicePurpose, SpaceContext},
     query::{FieldObservation, FieldValue},
     receipt::{
         ChangeCursor, OverlayDecision, OverlayRowVersion, ReceiptSet, TrustedMutationEffect,
@@ -87,20 +83,6 @@ pub struct SearchDocumentTarget {
     pub projected_at: Option<SpaceSeq>,
 }
 
-struct DeferredOrigin {
-    at: SpaceSeq,
-    slot: Option<MemorySlotBinding>,
-}
-
-impl PendingNote {
-    fn deferred_origin(&self) -> Option<DeferredOrigin> {
-        self.access.deferred_origin.map(|at| DeferredOrigin {
-            at,
-            slot: self.meta.memory_slot.clone(),
-        })
-    }
-}
-
 impl SearchIndexedNote {
     // A concurrent edit during CAS is not a purge. Keep the selected cut
     // and bind the newly historical revision to its original placement.
@@ -114,22 +96,10 @@ impl SearchIndexedNote {
     ) -> Result<(), PortError> {
         let is_head = self.document.revision() == &head.revision;
         if !is_head && let Some(origin) = deferred {
-            let (facts, ancestry) = origins
-                .build_resource_facts_at_cut_tx(
-                    tx,
-                    &space.scope,
-                    &space.space,
-                    origin.at,
-                    &FolderAncestryCache::default(),
-                    &self.parent_folder_id,
-                    self.document.class(),
-                    origin.slot.as_ref(),
-                    Some(self.note_id.clone()),
-                    false,
-                )
+            let (facts, lifecycle) = origin
+                .load(tx, space, origins, self.document.class(), &self.note_id)
                 .await?;
-            self.document
-                .bind_original(facts, ancestry.folder_lifecycle)?;
+            self.document.bind_original(facts, lifecycle)?;
         }
         self.remote_indexable &=
             is_head && head.active && head.facts.project == self.enclosing_project;
@@ -492,7 +462,10 @@ impl CanonicalStore {
                         item_budget.remaining = deadline_ref.remaining(&item_budget)?;
                         let fields = std::mem::take(&mut pending.meta.evaluated_fields);
                         let space_service = pending.space_service;
-                        let deferred = pending.deferred_origin();
+                        let deferred = pending.access.defer(
+                            &pending.meta.parent_folder_id,
+                            pending.meta.memory_slot.as_ref(),
+                        );
                         self.load_search_carrier(&scope_cl, &item_budget, pending)
                             .await?
                             .map(|note| SearchTargetNote {
@@ -801,7 +774,10 @@ impl CanonicalStore {
         let mut loaded = BTreeMap::new();
         let mut deferred = BTreeMap::new();
         for note in pending {
-            if let Some(origin) = note.deferred_origin() {
+            if let Some(origin) = note
+                .access
+                .defer(&note.meta.parent_folder_id, note.meta.memory_slot.as_ref())
+            {
                 deferred.insert(note.meta.note_id.clone(), origin);
             }
             budget.remaining = deadline.remaining(&budget)?;
@@ -1151,68 +1127,6 @@ async fn check_seed(
         return Err(DomainError::validation(ValidationReason::CursorStale).into());
     }
     Ok(())
-}
-
-/// Resolve current visibility in one head/fence batch, sharing ancestry
-/// across every note in the same folder and keeping historical facts separate.
-struct SearchHead {
-    facts: ResourceFacts,
-    revision: RevisionId,
-    active: bool,
-}
-
-async fn live_search_batch(
-    tx: &mut BackendConn<'_>,
-    space: &SpaceRecord,
-    notes: &[NoteId],
-) -> Result<BTreeMap<NoteId, SearchHead>, PortError> {
-    if notes.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let fenced = purge_fenced_note_ids_tx(tx, &space.scope.space_id, notes).await?;
-    let unfenced: Vec<_> = notes
-        .iter()
-        .filter(|id| !fenced.contains(*id))
-        .cloned()
-        .collect();
-    let heads = load_note_heads_batch_tx(tx, &space.scope.space_id, &unfenced).await?;
-    let mut folders = FolderAncestryCache::default();
-    let parent_folders: Vec<FolderId> = heads
-        .values()
-        .filter(|head| {
-            head.lifecycle == Lifecycle::Active && head.doc_class != DocClass::EncryptedNote
-        })
-        .map(|head| head.parent_folder_id.clone())
-        .collect();
-    folders
-        .preload_batch_tx(tx, &space.scope.space_id, &parent_folders)
-        .await?;
-    let mut live = BTreeMap::new();
-    for (id, head) in heads {
-        if head.lifecycle != Lifecycle::Active || head.doc_class == DocClass::EncryptedNote {
-            continue;
-        }
-        let (facts, ancestry) = folders
-            .build_resource_facts_tx(
-                tx,
-                &space.space,
-                &head.parent_folder_id,
-                head.doc_class,
-                head.memory_slot.as_ref(),
-                Some(id.clone()),
-                false,
-            )
-            .await?;
-        live.insert(
-            id,
-            SearchHead {
-                facts,
-                revision: head.head_rev_id,
-                active: folders.all_active(&space.space.id, &ancestry.ancestors),
-            },
-        );
-    }
-    Ok(live)
 }
 
 #[cfg(test)]

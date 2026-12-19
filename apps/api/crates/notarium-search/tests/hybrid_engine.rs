@@ -3142,23 +3142,40 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
         .unwrap();
     assert!(overlay[0].1.is_some());
     carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
-    let (result, ()) = tokio::join!(engine.search(project_viewer, request), async {
-        tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
-            .await
-            .unwrap();
-        store
-            .commit_synthetic_note_batch_for_test(
-                &scope,
-                lease,
-                &owner,
-                vec![note(&note_a, &moving_folder, "Revised", "changed")],
-            )
-            .await
-            .unwrap();
-        carriers.release_notes.notify_one();
-    });
+    let (result, owner_result) =
+        tokio::join!(engine.search(project_viewer, request.clone()), async {
+            tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
+                .await
+                .unwrap();
+            // The narrow reader has loaded A. The owner has the same candidate
+            // but will hydrate its text only after it becomes historical.
+            carriers.hold_before_hydration.store(true, Ordering::SeqCst);
+            let (owner_result, ()) =
+                tokio::join!(engine.search(owner_ctx.clone(), request), async {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        carriers.note_read_held.notified(),
+                    )
+                    .await
+                    .unwrap();
+                    store
+                        .commit_synthetic_note_batch_for_test(
+                            &scope,
+                            lease,
+                            &owner,
+                            vec![note(&note_a, &moving_folder, "Revised", "changed")],
+                        )
+                        .await
+                        .unwrap();
+                    carriers.release_notes.notify_waiters();
+                });
+            owner_result.unwrap()
+        });
     pages.release();
     assert!(result.unwrap().hits.is_empty());
+    assert_eq!(owner_result.hits.len(), 1);
+    let source = owner_result.hits[0].card.document.provenance();
+    assert_eq!(source.revision(), &after_move_revs[0].1);
     engine.shutdown().await;
 }
 

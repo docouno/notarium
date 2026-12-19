@@ -118,7 +118,7 @@ pub(super) async fn exercise(
             archived: true,
         },
     );
-    archive.preconditions.revision = Some(renamed.revision);
+    archive.preconditions.revision = Some(renamed.revision.clone());
     let archived = store
         .set_project_archived(ctx.clone(), archive)
         .await
@@ -228,6 +228,7 @@ pub(super) async fn exercise(
         scratch,
         target,
         &marked.revision,
+        &renamed.revision,
         &project.archived.revision,
         &first.revision,
     )
@@ -302,6 +303,7 @@ async fn reject_root_revisions(
     scratch: &Path,
     target: &RestoreTarget,
     marked: &RevisionId,
+    renamed: &RevisionId,
     archived: &RevisionId,
     previous_memory: &RevisionId,
 ) {
@@ -312,7 +314,13 @@ async fn reject_root_revisions(
     };
     // A later project revision cannot legitimize an initially marked root.
     // Also check a malformed historical display name and a one-sided status change.
-    for rev in [None, Some(marked), Some(archived), Some(previous_memory)] {
+    for rev in [
+        None,
+        Some(marked),
+        Some(archived),
+        Some(previous_memory),
+        Some(renamed),
+    ] {
         let corrupt = |bytes: &[u8]| {
             let mut envelope = RevisionMetadataEnvelope::decode(bytes).unwrap();
             if let RevisionMetadataPayload::Note(note) = &mut envelope.payload {
@@ -329,6 +337,12 @@ async fn reject_root_revisions(
                     assert!(!f.is_project);
                     f.is_project = true;
                     f.project_slug = Some("initial".into());
+                }
+                Some(id) if id == renamed => {
+                    // A valid ordinary root in isolation, but a mark cannot disappear.
+                    f.is_project = false;
+                    f.project_slug = None;
+                    f.root_project_display_name = None;
                 }
                 Some(id) if id == marked => f.root_project_display_name = Some(" ".into()),
                 Some(_) => {

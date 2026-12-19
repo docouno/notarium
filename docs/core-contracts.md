@@ -69,7 +69,9 @@ Folder depth always counts edges from the physical Space root.
 ### Project ports
 
 Use `list_projects` across Spaces or `projects` within one Space. Keep the
-same `ProjectVisibility` when following a cursor. A `ProjectInfo` identifies
+same `ProjectVisibility` when following a cursor. A page may need several
+short reads to skip projects under trashed ancestors. If the Space changes
+between reads, restart the listing on `CursorStale`. A `ProjectInfo` identifies
 the project by `FolderRef`, carries the current folder revision, and formats
 the public address with `handle(space_slug)`. Resolve an explicit root address
 with `root_project` and a logical slug with `project_by_slug`. Both accept

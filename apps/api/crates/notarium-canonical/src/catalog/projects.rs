@@ -285,120 +285,188 @@ pub(super) async fn list(
     visibility: ProjectVisibility,
     page: ControlPageRequest,
 ) -> Result<ControlPage<ProjectInfo>, PortError> {
-    let budget = ctx.budget.clone();
-    store
-        .with_read_tx_budget(Some(&budget), move |tx| {
-            Box::pin(async move {
-                let rec = load_space_record(tx, &ctx.scope().space_id).await?;
-                ctx.check_current(&rec.scope)?;
-                let grant = ctx
-                    .auth()
-                    .spaces()
-                    .get(&rec.space.id)
-                    .ok_or(DomainError::ResourceNotFound)?;
-                if rec.space.lifecycle != SpaceLifecycle::Active || grant.read_classes.is_empty() {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let provider_scope = ctx.auth().in_app_provider().map(|iap| {
-                    (
-                        &iap.provider,
-                        &iap.model,
-                        &iap.primary_space,
-                        &iap.primary_project,
-                        &iap.primary_classes,
-                    )
-                });
-                let scope = blake3::hash(&crate::codec::encode_msgpack(&(
-                    "visible-projects-v3",
-                    &rec.scope,
-                    rec.last_seq,
-                    visibility,
-                    ctx.auth().grant(),
-                    ctx.auth().principal(),
-                    &grant.project_root,
-                    &grant.read_classes,
-                    provider_scope,
-                ))?)
-                .to_hex()
-                .to_string();
-                let after = continuation(&page, &scope)?;
-                let (items, next) = project_page_tx(
-                    tx,
-                    ctx.auth(),
-                    &rec,
-                    visibility,
-                    after,
-                    usize::from(page.limit()),
-                )
-                .await?;
-                let continuation = next
-                    .map(|after| serde_json::to_string(&Cursor { scope, after }))
-                    .transpose()
-                    .map_err(|e| internal_not_committed("catalog_cursor", e.to_string()))?;
-                Ok(ControlPage {
-                    items,
-                    continuation,
+    let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "list_projects");
+    let mut scan = ProjectScan::new(usize::from(page.limit()));
+    let mut opened = None;
+    loop {
+        let mut budget = ctx.budget.clone();
+        budget.remaining = deadline.remaining(&ctx.budget)?;
+        let ctx = ctx.clone();
+        let page = page.clone();
+        let (next_scan, scope, more) = store
+            .with_read_tx_budget(Some(&budget), move |tx| {
+                Box::pin(async move {
+                    let rec = load_space_record(tx, &ctx.scope().space_id).await?;
+                    ctx.check_current(&rec.scope)?;
+                    let grant = ctx
+                        .auth()
+                        .spaces()
+                        .get(&rec.space.id)
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    if rec.space.lifecycle != SpaceLifecycle::Active
+                        || grant.read_classes.is_empty()
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let provider_scope = ctx.auth().in_app_provider().map(|iap| {
+                        (
+                            &iap.provider,
+                            &iap.model,
+                            &iap.primary_space,
+                            &iap.primary_project,
+                            &iap.primary_classes,
+                        )
+                    });
+                    let scope = blake3::hash(&crate::codec::encode_msgpack(&(
+                        "visible-projects-v3",
+                        &rec.scope,
+                        rec.last_seq,
+                        visibility,
+                        ctx.auth().grant(),
+                        ctx.auth().principal(),
+                        &grant.project_root,
+                        &grant.read_classes,
+                        provider_scope,
+                    ))?)
+                    .to_hex()
+                    .to_string();
+                    // The public cursor records the last visible project. Within
+                    // this call we can seek past hidden candidates too, provided
+                    // each short read sees the exact same history and sequence.
+                    match opened {
+                        None => scan.seek(tx, &rec, continuation(&page, &scope)?).await?,
+                        Some(previous) if previous != scope => {
+                            return Err(
+                                DomainError::validation(ValidationReason::CursorStale).into()
+                            );
+                        }
+                        Some(_) => (),
+                    }
+                    let more = scan.batch(tx, ctx.auth(), &rec, visibility).await?;
+                    Ok((scan, scope, more))
                 })
             })
-        })
-        .await
+            .await?;
+        scan = next_scan;
+        if more {
+            opened = Some(scope);
+            continue;
+        }
+        let continuation = scan
+            .position
+            .map(|after| serde_json::to_string(&Cursor { scope, after }))
+            .transpose()
+            .map_err(|e| internal_not_committed("catalog_cursor", e.to_string()))?;
+        return Ok(ControlPage {
+            items: scan.items,
+            continuation,
+        });
+    }
 }
 
 const LIST_PROJECTS_SQLITE: &str = "SELECT folder_id, created_seq
     FROM folder_heads
     WHERE space_id=$1 AND folder_id>$2 AND lifecycle_state='active' AND is_project=1
     AND ($3=-1 OR project_archived=$3)
+    AND (parent_folder_id IS NULL OR EXISTS (
+        SELECT 1 FROM folder_heads p WHERE p.space_id=$1 AND p.folder_id=folder_heads.parent_folder_id
+        AND p.lifecycle_state='active'))
     ORDER BY folder_id LIMIT $4";
 const LIST_PROJECTS_PG: &str = "SELECT folder_id, created_seq
     FROM folder_heads
     WHERE space_id=$1 AND folder_id COLLATE \"C\" > $2 AND lifecycle_state='active' AND is_project=1
     AND ($3=-1 OR project_archived=$3)
+    AND (parent_folder_id IS NULL OR EXISTS (
+        SELECT 1 FROM folder_heads p WHERE p.space_id=$1 AND p.folder_id=folder_heads.parent_folder_id
+        AND p.lifecycle_state='active'))
     ORDER BY folder_id COLLATE \"C\" LIMIT $4";
 
-/// Shared by the paged catalog and the bounded SpaceProjects disclosure.
-/// Read ahead to the next visible project, even through trashed ancestors.
+/// Provider disclosure must remain in the caller's single pinned snapshot.
 pub(super) async fn project_page_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     space: &SpaceRecord,
     visibility: ProjectVisibility,
-    after: Option<ProjectPosition>,
     limit: usize,
 ) -> Result<(Vec<ProjectInfo>, Option<ProjectPosition>), PortError> {
-    let id = &space.space.id;
-    let pin = auth
-        .spaces()
-        .get(id)
-        .ok_or(DomainError::ResourceNotFound)?
-        .project_root
-        .as_ref();
-    if pin.is_some() && after.is_some() {
-        // A pinned catalog contains at most one result and never paginates.
-        return Err(DomainError::validation(ValidationReason::CursorStale).into());
+    let mut scan = ProjectScan::new(limit);
+    while scan.batch(tx, auth, space, visibility).await? {}
+    Ok((scan.items, scan.position))
+}
+
+struct ProjectScan {
+    key: String,
+    items: Vec<ProjectInfo>,
+    limit: usize,
+    remaining: usize,
+    position: Option<ProjectPosition>,
+}
+
+impl ProjectScan {
+    fn new(limit: usize) -> Self {
+        Self {
+            key: String::new(),
+            items: Vec::new(),
+            limit,
+            remaining: MAX_BATCH_METADATA_BYTES,
+            position: None,
+        }
     }
-    let mut key = match after {
-        Some(ProjectPosition::Root) => space.root_folder_id.to_string(),
-        Some(ProjectPosition::Created(seq)) => db!(
-            read tx,
-            sqlx::query_scalar("SELECT entity_id FROM change_log WHERE space_id=$1
-                AND space_seq=$2 AND entity_type='folder' AND op_kind='create'"),
-            fetch_optional,
-            id.as_str(),
-            seq
-        )?
-        .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?,
-        None => String::new(),
-    };
-    let archive: i32 = match visibility {
-        ProjectVisibility::ActiveOnly => 0,
-        ProjectVisibility::ArchivedOnly => 1,
-        ProjectVisibility::IncludeArchived => -1,
-    };
-    let mut remaining = MAX_BATCH_METADATA_BYTES;
-    let mut items = Vec::new();
-    let mut position = None;
-    let mut batch = (limit + 1).min(200);
-    loop {
+
+    async fn seek(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        space: &SpaceRecord,
+        after: Option<ProjectPosition>,
+    ) -> Result<(), PortError> {
+        let id = &space.space.id;
+        self.key = match after {
+            Some(ProjectPosition::Root) => space.root_folder_id.to_string(),
+            Some(ProjectPosition::Created(seq)) => db!(
+                read tx,
+                sqlx::query_scalar("SELECT entity_id FROM change_log WHERE space_id=$1
+                    AND space_seq=$2 AND entity_type='folder' AND op_kind='create'"),
+                fetch_optional,
+                id.as_str(),
+                seq
+            )?
+            .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?,
+            None => String::new(),
+        };
+        Ok(())
+    }
+
+    /// Return true only if we still need another batch to find a visible
+    /// successor. Bound the number of independent deep chains per read.
+    async fn batch(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        auth: &EngineAuthContext,
+        space: &SpaceRecord,
+        visibility: ProjectVisibility,
+    ) -> Result<bool, PortError> {
+        let id = &space.space.id;
+        let pin = auth
+            .spaces()
+            .get(id)
+            .ok_or(DomainError::ResourceNotFound)?
+            .project_root
+            .as_ref();
+        if pin.is_some() && !self.key.is_empty() {
+            // A pinned catalog contains at most one result and never paginates.
+            return Err(DomainError::validation(ValidationReason::CursorStale).into());
+        }
+        let archive: i32 = match visibility {
+            ProjectVisibility::ActiveOnly => 0,
+            ProjectVisibility::ArchivedOnly => 1,
+            ProjectVisibility::IncludeArchived => -1,
+        };
+        const MAX_CHAINS: usize = 16;
+        let batch = if self.key.is_empty() {
+            (self.limit + 1).min(MAX_CHAINS)
+        } else {
+            MAX_CHAINS
+        };
         let rows: Vec<(String, i64)> = if let Some(pin) = pin {
             // A project token has only one candidate. Seek it by primary key
             // instead of scanning the Space's projects to find the same ID.
@@ -418,10 +486,13 @@ pub(super) async fn project_page_tx(
             } else {
                 LIST_PROJECTS_SQLITE
             };
-            db!(read tx, sqlx::query_as(sql), fetch_all, id.as_str(), &key, archive, batch as i64)?
+            db!(read tx, sqlx::query_as(sql), fetch_all, id.as_str(), &self.key, archive, batch as i64)?
         };
-        let Some((last, _)) = rows.last() else { break };
-        key.clone_from(last);
+        let Some((last, _)) = rows.last() else {
+            self.position = None;
+            return Ok(false);
+        };
+        self.key.clone_from(last);
         let mut cache = FolderAncestryCache::default();
         let candidates: Vec<_> = rows
             .iter()
@@ -436,11 +507,11 @@ pub(super) async fn project_page_tx(
             else {
                 continue;
             };
-            if items.len() + visible.len() == limit {
+            if self.items.len() + visible.len() == self.limit {
                 more = true;
                 break;
             }
-            position = Some(if folder == space.root_folder_id {
+            self.position = Some(if folder == space.root_folder_id {
                 ProjectPosition::Root
             } else {
                 ProjectPosition::Created(*seq)
@@ -448,27 +519,25 @@ pub(super) async fn project_page_tx(
             visible.push(folder);
             ancestries.push(ancestor);
         }
-        let mut heads = load_folder_heads_batch_tx(tx, id, &visible, &mut remaining).await?;
+        let mut heads = load_folder_heads_batch_tx(tx, id, &visible, &mut self.remaining).await?;
         for (folder, ancestry) in visible.into_iter().zip(ancestries) {
             let row = heads.remove(&folder).ok_or(DomainError::ResourceNotFound)?;
             let info = project_info(auth, space, &row, &ancestry)?;
             charge_metadata(
-                &mut remaining,
+                &mut self.remaining,
                 info.path.len()
                     + info.folder.folder_id.as_str().len()
                     + info.revision.as_str().len(),
             )?;
-            items.push(info);
+            self.items.push(info);
         }
         if more {
-            return Ok((items, position));
+            return Ok(false);
         }
         if pin.is_some() || rows.len() < batch {
-            break;
+            self.position = None;
+            return Ok(false);
         }
-        // A sparse page may traverse many hidden projects. Keep those
-        // subsequent seeks batched even for a one-item public page.
-        batch = batch.max(32);
+        Ok(true)
     }
-    Ok((items, None))
 }

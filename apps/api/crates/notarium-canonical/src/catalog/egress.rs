@@ -2541,7 +2541,6 @@ async fn space_projects_content(
         auth,
         space,
         ProjectVisibility::ActiveOnly,
-        None,
         MAX_SPACE_PROJECTS_DISCLOSURE,
     )
     .await?;
