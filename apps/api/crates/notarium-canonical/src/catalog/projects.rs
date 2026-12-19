@@ -6,7 +6,7 @@ use crate::{
     runtime::FolderHeadRow,
 };
 use notarium_core::document::{MAX_BATCH_METADATA_BYTES, charge_metadata};
-use notarium_syntax::ability::project_slug_key;
+use notarium_syntax::ability::{ABILITIES_FOLDER_SLUG, project_slug_key};
 use serde::{Deserialize, Serialize};
 
 pub(super) enum Address {
@@ -34,8 +34,7 @@ pub(super) async fn lookup(
                     },
                     Address::Slug(slug) => FolderRef {
                         space_id: space.space.id.clone(),
-                        folder_id: by_slug_tx(tx, &space.space.id, &project_slug_key(&slug)?)
-                            .await?,
+                        folder_id: by_slug_tx(tx, &space, &project_slug_key(&slug)?).await?,
                     },
                 };
                 let (row, ancestry) = live_folder(
@@ -50,6 +49,19 @@ pub(super) async fn lookup(
             })
         })
         .await
+}
+
+pub(super) fn project_name<'a>(
+    root: bool,
+    logical: Option<&'a str>,
+    space: &'a str,
+    folder: &'a str,
+) -> &'a str {
+    if root {
+        logical.unwrap_or(space)
+    } else {
+        folder
+    }
 }
 
 pub(crate) fn project_info(
@@ -70,19 +82,18 @@ pub(crate) fn project_info(
         .project_slug
         .clone()
         .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
-    let name = if row.is_root {
-        row.root_project_display_name
-            .as_ref()
-            .unwrap_or(&space.slug)
-    } else {
-        &row.display_name
-    };
+    let name = project_name(
+        row.is_root,
+        row.root_project_display_name.as_deref(),
+        &space.slug,
+        &row.display_name,
+    );
     Ok(ProjectInfo {
         folder: FolderRef {
             space_id: space.space.id.clone(),
             folder_id: row.folder_id.clone(),
         },
-        name: name.clone(),
+        name: name.to_owned(),
         project_slug,
         is_root: row.is_root,
         archived: row.project_archived,
@@ -99,7 +110,7 @@ pub(crate) fn project_info(
     })
 }
 
-/// Alias resolution, pages and existence probes all require live ancestors.
+/// Pages need full ancestry for the visible path of each selected project.
 /// Archiving affects listing, never the validity of an explicit address.
 async fn live_project_ancestry_tx(
     tx: &mut BackendConn<'_>,
@@ -112,6 +123,35 @@ async fn live_project_ancestry_tx(
         Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+// Existence, aliases and provider headers must fit one snapshot. Walk
+// parent keys in the database, without transporting paths or descriptions.
+// As in FolderChain, only the Space-level .abilities interrupts inheritance.
+macro_rules! live_projects {
+    ($from:literal, $tail:literal) => {
+        concat!("WITH candidates AS MATERIALIZED (
+            SELECT f.folder_id, f.parent_folder_id FROM ", $from, "
+            AND f.lifecycle_state='active' AND f.is_project=1
+        )
+        SELECT folder_id FROM candidates
+        WHERE parent_folder_id IS NULL OR parent_folder_id IN (
+            SELECT c.parent_folder_id FROM (SELECT DISTINCT parent_folder_id FROM candidates) c
+            WHERE EXISTS (
+                WITH RECURSIVE ancestors(parent, depth) AS (
+                    SELECT c.parent_folder_id, 1
+                    UNION ALL
+                    SELECT p.parent_folder_id, a.depth + 1
+                    FROM ancestors a CROSS JOIN folder_heads p
+                    WHERE p.space_id=$1 AND p.folder_id=a.parent
+                      AND p.lifecycle_state='active'
+                      AND (p.parent_folder_id IS NULL OR p.parent_folder_id<>$3 OR p.slug_fold<>$4)
+                      AND a.depth<=$5
+                )
+                SELECT 1 FROM ancestors WHERE parent IS NULL
+            )
+        ) ", $tail)
+    };
 }
 
 pub(super) async fn existing(
@@ -145,7 +185,7 @@ pub(super) async fn existing(
                             if record.space.lifecycle == SpaceLifecycle::Active
                                 && record.space.kind != SpaceKind::Instance =>
                         {
-                            record.space
+                            record
                         }
                         Ok(_)
                         | Err(PortError::Domain(
@@ -155,19 +195,25 @@ pub(super) async fn existing(
                     };
                     ids.sort();
                     ids.dedup();
-                    // Check the tree without loading descriptions.
+                    let sql = if tx.is_postgres() {
+                        live_projects!("folder_heads f
+                            WHERE f.space_id=$1 AND f.folder_id IN (SELECT json_array_elements_text($2::json))", "")
+                    } else {
+                        live_projects!("folder_heads f
+                            WHERE f.space_id=$1 AND f.folder_id IN (SELECT value FROM json_each($2))", "")
+                    };
                     for chunk in ids.chunks(200) {
-                        let mut cache = FolderAncestryCache::default();
-                        cache.preload_batch_tx(tx, &space_id, chunk).await?;
-                        for id in chunk {
-                            if live_project_ancestry_tx(tx, &mut cache, &space_id, id)
-                                .await?
-                                .is_some()
-                                && ctx.auth().can_view_folder(&space, Some(id)).is_ok()
-                            {
+                        let keys = serde_json::to_string(chunk)
+                            .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
+                        let rows: Vec<String> = db!(read tx, sqlx::query_scalar(sql), fetch_all,
+                            space_id.as_str(), &keys, space.root_folder_id.as_str(),
+                            ABILITIES_FOLDER_SLUG, MAX_FOLDER_DEPTH as i64)?;
+                        for raw in rows {
+                            let id = FolderId::parse(&raw)?;
+                            if ctx.auth().can_view_folder(&space.space, Some(&id)).is_ok() {
                                 visible.insert(FolderRef {
                                     space_id: space_id.clone(),
-                                    folder_id: id.clone(),
+                                    folder_id: id,
                                 });
                             }
                         }
@@ -184,7 +230,7 @@ pub(super) async fn existing(
 
 async fn by_slug_tx(
     tx: &mut BackendConn<'_>,
-    space: &SpaceId,
+    space: &SpaceRecord,
     key: &str,
 ) -> Result<FolderId, PortError> {
     let current: Option<String> = db!(
@@ -193,7 +239,7 @@ async fn by_slug_tx(
             WHERE space_id=$1 AND project_slug_fold=$2
               AND lifecycle_state='active' AND is_project=1"),
         fetch_optional,
-        space.as_str(),
+        space.space.id.as_str(),
         key
     )?;
     // The current holder always wins, even under a trashed ancestor. Never
@@ -203,45 +249,20 @@ async fn by_slug_tx(
     }
 
     // Test uniqueness before authorization, including archived projects.
-    // Keyset over distinct targets so repeated renames of one folder do not
-    // create ambiguity or cause unbounded allocations.
-    const BATCH: usize = 64;
-    let mut after = String::new();
-    let mut found = None;
-    loop {
-        let ids: Vec<String> = db!(
-            read tx,
-            sqlx::query_scalar("SELECT DISTINCT target_folder_id FROM project_aliases
-                WHERE space_id=$1 AND old_project_slug_fold=$2 AND target_folder_id>$3
-                ORDER BY target_folder_id LIMIT $4"),
-            fetch_all,
-            space.as_str(),
-            key,
-            &after,
-            BATCH as i64
-        )?;
-        let folders: Vec<_> = ids
-            .iter()
-            .map(|id| FolderId::parse(id))
-            .collect::<Result<_, _>>()?;
-        let mut cache = FolderAncestryCache::default();
-        cache.preload_batch_tx(tx, space, &folders).await?;
-        for id in folders {
-            if live_project_ancestry_tx(tx, &mut cache, space, &id)
-                .await?
-                .is_some()
-                && found.replace(id).is_some()
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-        }
-        if ids.len() < BATCH {
-            return found.ok_or_else(|| DomainError::ResourceNotFound.into());
-        }
-        after = ids
-            .into_iter()
-            .next_back()
-            .ok_or(DomainError::ResourceNotFound)?;
+    const ALIASES: &str = live_projects!(
+        "(
+            SELECT DISTINCT target_folder_id FROM project_aliases
+            WHERE space_id=$1 AND old_project_slug_fold=$2
+        ) a CROSS JOIN folder_heads f
+        WHERE f.space_id=$1 AND f.folder_id=a.target_folder_id",
+        "LIMIT 2"
+    );
+    let ids: Vec<String> = db!(read tx, sqlx::query_scalar(ALIASES), fetch_all,
+        space.space.id.as_str(), key, space.root_folder_id.as_str(),
+        ABILITIES_FOLDER_SLUG, MAX_FOLDER_DEPTH as i64)?;
+    match ids.as_slice() {
+        [id] => Ok(FolderId::parse(id)?),
+        _ => Err(DomainError::ResourceNotFound.into()),
     }
 }
 
@@ -381,17 +402,42 @@ const LIST_PROJECTS_PG: &str = "SELECT folder_id, created_seq
         AND p.lifecycle_state='active'))
     ORDER BY folder_id COLLATE \"C\" LIMIT $4";
 
-/// Provider disclosure must remain in the caller's single pinned snapshot.
-pub(super) async fn project_page_tx(
+#[derive(sqlx::FromRow)]
+pub(super) struct ProjectHeader {
+    pub folder_id: String,
+    pub head_rev_id: String,
+    pub display_name: String,
+    pub root_project_display_name: Option<String>,
+    pub project_slug: String,
+    pub is_root: bool,
+}
+
+/// Called after Space-wide authorization, including on the pinned recheck.
+pub(super) async fn active_headers(
     tx: &mut BackendConn<'_>,
-    auth: &EngineAuthContext,
     space: &SpaceRecord,
-    visibility: ProjectVisibility,
     limit: usize,
-) -> Result<(Vec<ProjectInfo>, Option<ProjectPosition>), PortError> {
-    let mut scan = ProjectScan::new(limit);
-    while scan.batch(tx, auth, space, visibility).await? {}
-    Ok((scan.items, scan.position))
+) -> Result<Vec<ProjectHeader>, PortError> {
+    const SQL: &str = concat!(
+        "SELECT f.folder_id, f.head_rev_id, f.display_name,
+                f.root_project_display_name, f.project_slug, f.is_root<>0 AS is_root
+         FROM folder_heads f WHERE f.space_id=$1 AND f.folder_id IN (",
+        live_projects!(
+            "folder_heads f WHERE f.space_id=$1 AND f.project_archived=$2",
+            "LIMIT $6"
+        ),
+        ")"
+    );
+    let mut rows: Vec<ProjectHeader> = db!(read tx, sqlx::query_as(SQL), fetch_all,
+        space.space.id.as_str(), 0_i32, space.root_folder_id.as_str(),
+        ABILITIES_FOLDER_SLUG, MAX_FOLDER_DEPTH as i64, limit as i64 + 1)?;
+    if rows.len() > limit {
+        return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+    }
+    // Use identical byte order for disclosure and revalidation regardless
+    // of the database collation.
+    rows.sort_unstable_by(|a, b| a.folder_id.cmp(&b.folder_id));
+    Ok(rows)
 }
 
 struct ProjectScan {

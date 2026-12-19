@@ -213,7 +213,43 @@ async fn exercise(pg: bool) {
     tree.archive_team(store, &space, true).await;
     check_counts(&fixture, &space, &tree, initial, direct, &tree.team).await;
     check_mcp(&fixture, &reader, &team_handle, &[team, docs, loose], 50).await;
-    tree.move_docs(store, &space).await;
+    store
+        .ensure_folder_path(
+            space.clone(),
+            super::project_tree::mutation(
+                &space,
+                EnsureFolderPath {
+                    base: Some(tree.docs.folder_id.clone()),
+                    path: "API".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    super::real_reads::wait_projected(&fixture, &space).await;
+    let (entered, resume) = fixture.projections.pause_child_folders();
+    let opening = call(
+        &fixture,
+        &reader,
+        59,
+        "list_notes",
+        json!({"project":docs_handle}),
+    );
+    let relocate = async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        tree.move_docs(store, &space).await;
+        resume.send(()).unwrap();
+    };
+    let (page, ()) = tokio::join!(opening, relocate);
+    assert_eq!(
+        page.map(|response| response.structured_content),
+        Err(PortError::Domain(DomainError::validation(
+            notarium_core::error::ValidationReason::CursorStale
+        )))
+    );
     check_counts(&fixture, &space, &tree, [6, 2, 1, 3, 1], direct, &tree.team).await;
     let moved = store
         .project(space.clone(), tree.docs.clone())

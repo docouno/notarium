@@ -2181,7 +2181,15 @@ impl RawAncestryRow {
 
 impl AncestryRow {
     fn from_revision(rev: crate::runtime::StoredRevisionRecord) -> Result<Self, PortError> {
-        let RevisionMetadataPayload::Folder(row) = rev.metadata.payload else {
+        Self::from_metadata(rev.revision_id, rev.visibility_seq, rev.metadata)
+    }
+
+    fn from_metadata(
+        revision_id: RevisionId,
+        visibility_seq: SpaceSeq,
+        metadata: RevisionMetadataEnvelope,
+    ) -> Result<Self, PortError> {
+        let RevisionMetadataPayload::Folder(row) = metadata.payload else {
             return Err(internal_not_committed(
                 "corrupt_folder_revision",
                 "expected folder metadata",
@@ -2197,8 +2205,8 @@ impl AncestryRow {
             write_locked: row.write_locked,
             lifecycle: row.lifecycle,
             cover_note: row.cover_note_id,
-            head_rev_id: rev.revision_id,
-            updated_seq: Some(rev.visibility_seq),
+            head_rev_id: revision_id,
+            updated_seq: Some(visibility_seq),
         })
     }
 }
@@ -2376,6 +2384,43 @@ pub(crate) async fn live_search_batch(
     Ok(live)
 }
 
+// Read-only placement queries keep the same selected cut across short
+// transactions. A full history of independent moves can require a lookup
+// at every level of one path. If a batch outlives its snapshot, finish
+// one path at a time under the original caller deadline.
+pub(crate) async fn read_placement_batches<K: Ord, V, F>(
+    budget: &notarium_core::ports::CallBudget,
+    ids: &[NoteId],
+    mut read: impl FnMut(Vec<NoteId>, notarium_core::ports::CallBudget) -> F,
+) -> Result<BTreeMap<K, V>, PortError>
+where
+    F: Future<Output = Result<BTreeMap<K, V>, PortError>>,
+{
+    if ids.len() > 200 {
+        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+    }
+    let deadline = CommandDeadline::start(budget, "read_placements");
+    let mut result = BTreeMap::new();
+    let mut pending = ids;
+    let mut limit = 8;
+    loop {
+        let (batch, rest) = pending.split_at(pending.len().min(limit));
+        let mut attempt = budget.clone();
+        attempt.remaining = deadline.remaining(budget)?;
+        match read(batch.to_vec(), attempt).await {
+            Err(PortError::DeadlineExceeded(_)) if batch.len() > 1 => {
+                limit = 1;
+                continue;
+            }
+            rows => result.extend(rows?),
+        }
+        if rest.is_empty() {
+            return Ok(result);
+        }
+        pending = rest;
+    }
+}
+
 type HistoricalFolderInterval = (SpaceSeq, Option<SpaceSeq>, Option<AncestryRow>);
 
 /// Cross-cut memoization cache for historical folder ancestry queries.
@@ -2523,40 +2568,27 @@ impl HistoricalFolderCache {
         {
             return Ok(row.clone());
         }
-        if !live.rows.contains_key(&key)
-            && let Some(row) = self
-                .other_branches
-                .get_or_load_row_opt_tx(tx, &scope.space_id, folder)
-                .await?
-            && row.updated_seq.is_some_and(|seq| seq <= cutoff)
-        {
-            return Ok(Some(row));
+        if !live.rows.contains_key(&key) {
+            if !self.other_branches.rows.contains_key(&key) {
+                self.other_branches
+                    .preload_until_tx(
+                        tx,
+                        &scope.space_id,
+                        std::slice::from_ref(folder),
+                        cutoff.get() as i64,
+                    )
+                    .await?;
+            }
+            if let Some(row) = self.other_branches.rows.get(&key)
+                && row.updated_seq.is_some_and(|seq| seq <= cutoff)
+            {
+                return Ok(Some(row.clone()));
+            }
         }
-        let Some(rev) = crate::runtime::read_immutable_revision_tx(
-            tx,
-            scope,
-            "folder",
-            folder.as_str(),
-            cutoff,
-        )
-        .await?
-        else {
-            let next_seq = next_folder_revision_seq_tx(tx, scope, folder, cutoff).await?;
-            self.intervals
-                .entry(key)
-                .or_default()
-                .push((SpaceSeq::ZERO, next_seq, None));
-            return Ok(None);
-        };
-        let visibility_seq = rev.visibility_seq;
-        let anc_row = AncestryRow::from_revision(rev)?;
-        let next_seq = next_folder_revision_seq_tx(tx, scope, folder, cutoff).await?;
-        self.intervals.entry(key).or_default().push((
-            visibility_seq,
-            next_seq,
-            Some(anc_row.clone()),
-        ));
-        Ok(Some(anc_row))
+        let interval = folder_interval_tx(tx, scope, folder, cutoff).await?;
+        let row = interval.2.clone();
+        self.intervals.entry(key).or_default().push(interval);
+        Ok(row)
     }
 
     async fn load_row_at_cut(
@@ -2607,44 +2639,49 @@ impl HistoricalFolderCache {
     }
 }
 
-async fn next_folder_revision_seq_tx(
+// Both ends of the interval use the same history and indexed sequence.
+// A missing predecessor is cached from zero through the first change.
+async fn folder_interval_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     folder: &FolderId,
     cutoff: SpaceSeq,
-) -> Result<Option<SpaceSeq>, PortError> {
-    let cut_i64 = cutoff.get() as i64;
-    let raw: Option<i64> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "SELECT MIN(visibility_seq) FROM revisions
-             WHERE space_id = ?1 AND history_incarnation = ?2
-               AND entity_type = 'folder' AND entity_key = ?3
-               AND visibility_seq > ?4",
-        )
-        .bind(scope.space_id.as_str())
-        .bind(scope.incarnation.as_bytes().as_slice())
-        .bind(folder.as_str())
-        .bind(cut_i64)
-        .fetch_one(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_next_folder_rev", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "SELECT MIN(visibility_seq) FROM revisions
-             WHERE space_id = $1 AND history_incarnation = $2
-               AND entity_type = 'folder' AND entity_key = $3
-               AND visibility_seq > $4",
-        )
-        .bind(scope.space_id.as_str())
-        .bind(scope.incarnation.as_bytes().as_slice())
-        .bind(folder.as_str())
-        .bind(cut_i64)
-        .fetch_one(&mut **conn)
-        .await
-        .map_err(|err| crate::runtime::pg_read_error("pg_next_folder_rev", err))?,
-    };
-    raw.map(crate::codec::i64_to_space_seq)
-        .transpose()
-        .map_err(Into::into)
+) -> Result<HistoricalFolderInterval, PortError> {
+    const SQL: &str = "SELECT r.rev_id, r.visibility_seq, r.metadata_msgpack, n.next_seq
+        FROM (SELECT MIN(visibility_seq) AS next_seq FROM revisions
+              WHERE space_id=$1 AND history_incarnation=$2 AND entity_type='folder'
+                AND entity_key=$3 AND visibility_seq>$4) n
+        LEFT JOIN (SELECT rev_id, visibility_seq, metadata_msgpack FROM revisions
+                   WHERE space_id=$1 AND history_incarnation=$2 AND entity_type='folder'
+                     AND entity_key=$3 AND visibility_seq<=$4
+                   ORDER BY visibility_seq DESC, space_seq DESC LIMIT 1) r ON TRUE";
+    type IntervalRow = (Option<String>, Option<i64>, Option<Vec<u8>>, Option<i64>);
+    let (id, seq, bytes, next): IntervalRow =
+        crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as(SQL)
+            .bind(scope.space_id.as_str())
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .bind(folder.as_str())
+            .bind(cutoff.get() as i64)
+            .fetch_one(&mut **conn)
+            .await)
+        .map_err(|err| crate::runtime::pg_read_error("folder_interval", err))?;
+    let next = next.map(i64_to_space_seq).transpose()?;
+    match (id, seq, bytes) {
+        (Some(id), Some(seq), Some(bytes)) => {
+            let at = i64_to_space_seq(seq)?;
+            let row = AncestryRow::from_metadata(
+                RevisionId::parse(&id)?,
+                at,
+                RevisionMetadataEnvelope::decode(&bytes)?,
+            )?;
+            Ok((at, next, Some(row)))
+        }
+        (None, None, None) => Ok((SpaceSeq::ZERO, next, None)),
+        _ => Err(internal_not_committed(
+            "folder_interval",
+            "incomplete folder revision",
+        )),
+    }
 }
 
 pub(crate) struct LiveNoteFacts {
@@ -2729,6 +2766,19 @@ impl FolderAncestryCache {
         space_id: &SpaceId,
         folder_ids: &[FolderId],
     ) -> Result<(), PortError> {
+        self.preload_until_tx(tx, space_id, folder_ids, i64::MAX)
+            .await
+    }
+
+    // A changed ancestor can point into an entirely unrelated live tree.
+    // Keep that one row for later cuts, but never expand through it.
+    async fn preload_until_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        space_id: &SpaceId,
+        folder_ids: &[FolderId],
+        cutoff: i64,
+    ) -> Result<(), PortError> {
         if self.snapshot.is_some() || folder_ids.is_empty() {
             return Ok(());
         }
@@ -2769,7 +2819,7 @@ impl FolderAncestryCache {
                              FROM anc a
                              CROSS JOIN folder_heads p
                              WHERE p.space_id = ?1 AND p.folder_id = a.parent_folder_id
-                               AND a.parent_folder_id IS NOT NULL AND a.is_root = 0
+                               AND a.parent_folder_id IS NOT NULL AND a.is_root = 0 AND a.updated_seq <= ?3
                          )
                          SELECT folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
                                 write_locked, lifecycle_state, cover_note_id, head_rev_id, updated_seq
@@ -2777,6 +2827,7 @@ impl FolderAncestryCache {
                     )
                     .bind(space_id.as_str())
                     .bind(&seed_json)
+                    .bind(cutoff)
                     .fetch_all(&mut **conn)
                     .await
                     .map_err(|err| {
@@ -2800,7 +2851,7 @@ impl FolderAncestryCache {
                          FROM anc a
                          JOIN folder_heads p
                            ON p.space_id = $1 AND p.folder_id = a.parent_folder_id
-                         WHERE a.parent_folder_id IS NOT NULL AND a.is_root = 0
+                         WHERE a.parent_folder_id IS NOT NULL AND a.is_root = 0 AND a.updated_seq <= $3
                      )
                      SELECT folder_id, parent_folder_id, is_root, is_project, slug, slug_fold,
                             write_locked, lifecycle_state, cover_note_id, head_rev_id, updated_seq
@@ -2808,6 +2859,7 @@ impl FolderAncestryCache {
                 )
                 .bind(space_id.as_str())
                 .bind(chunk)
+                .bind(cutoff)
                 .fetch_all(&mut **conn)
                 .await
                 .map_err(|err| crate::runtime::pg_read_error("pg_preload_folder_ancestry", err))?,
@@ -4708,6 +4760,35 @@ async fn receipt_and_egress_metadata_survive_large_evaluated_fields() {
 }
 
 #[tokio::test]
+async fn placement_batches_resume_only_the_expired_suffix() {
+    let ids: Vec<_> = (1..=11).map(|id| NoteId::from_bytes([id; 16])).collect();
+    let budget = notarium_core::ports::CallBudget {
+        request: notarium_core::ids::RequestId::from_bytes([7; 16]),
+        cancellation: Default::default(),
+        remaining: std::time::Duration::from_secs(3),
+    };
+    let mut sizes = Vec::new();
+    let placements = read_placement_batches(&budget, &ids, |batch, attempt| {
+        assert!(attempt.remaining <= budget.remaining);
+        sizes.push(batch.len());
+        let expired = sizes.len() == 2;
+        async move {
+            if expired {
+                return Err(crate::codec::deadline_not_committed(
+                    "placement",
+                    "short snapshot",
+                ));
+            }
+            Ok(batch.into_iter().map(|id| (id, ())).collect())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(sizes, [8, 3, 1, 1, 1]);
+    assert_eq!(placements.into_keys().collect::<Vec<_>>(), ids);
+}
+
+#[tokio::test]
 async fn cached_and_historical_facts_keep_root_services_out_of_projects() {
     use notarium_core::auth::{SpaceKind, SpaceLifecycle};
     use sqlx::Connection;
@@ -4792,6 +4873,15 @@ async fn cached_and_historical_facts_keep_root_services_out_of_projects() {
     assert!(prior.space_service);
     assert_eq!(prior.ancestors, [folder(3), folder(2), folder(1)]);
     assert_eq!(history.other_branches.rows.len(), 3);
+    // A more recent parent cannot lead to the branch at the requested
+    // cut. Stop there, even when its new live ancestors are numerous.
+    let mut detached = FolderAncestryCache::default();
+    detached
+        .preload_until_tx(&mut tx, &space.id, &[folder(7)], 6)
+        .await
+        .unwrap();
+    assert_eq!(detached.rows.len(), 1);
+    assert!(detached.cached_row(&space.id, &folder(6)).is_none());
     let unmarked = FolderAncestryFacts::root(AncestryRow {
         is_project: false,
         ..root_row.clone()

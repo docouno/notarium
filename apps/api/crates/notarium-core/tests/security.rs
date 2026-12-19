@@ -5108,6 +5108,16 @@ fn nested_project_membership_and_disclosure_are_exact_but_selection_is_recursive
         .unwrap();
     assert!(history.explicit_read(&owner).is_ok());
     let docs_auth = owner.restrict_to_project(&docs).unwrap();
+    // The original placement of a superseded head gates access, but
+    // the structural search filter matches the selected and live paths.
+    let mut previous = ordinary.clone();
+    previous.ancestor_folders.remove(0);
+    previous.note = Some(metadata.reference().note_id.clone());
+    let mut selected = metadata.clone();
+    selected.bind_original(previous, Lifecycle::Active).unwrap();
+    assert!(selected.in_project_subtree(&docs, &owner));
+    assert!(!selected.in_project_subtree(&docs, &docs_auth));
+    assert!(!selected.in_project(&docs));
     assert!(live.path_requires_space_wide(&owner));
     assert!(!metadata.path_requires_space_wide(&docs_auth));
     assert!(!doc(ordinary.clone()).path_requires_space_wide(&owner));

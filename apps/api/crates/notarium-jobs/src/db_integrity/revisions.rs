@@ -647,7 +647,15 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     AND c.last_seq=r.space_seq AND c.first_seq=r.space_seq
                     AND c.command_kind IN ('append_chat','consume_chat_input')) ELSE 0 END,t.kind,
                 r.visibility_seq,r.space_seq,r.parent_rev_id IS NOT NULL,s.space_kind,s.owner_id,
-                n.memory_slot_kind IS NOT NULL
+                n.memory_slot_kind IS NOT NULL,
+                CASE WHEN r.entity_type='folder' AND r.visibility_seq=r.space_seq THEN EXISTS (
+                  SELECT 1 FROM change_commands cmd INDEXED BY uq_change_commands_last_seq
+                  JOIN change_log l ON l.space_id=cmd.space_id AND l.space_seq=cmd.last_seq
+                  WHERE cmd.space_id=r.space_id AND cmd.history_incarnation=r.history_incarnation
+                    AND cmd.last_seq=r.space_seq AND cmd.first_seq=r.space_seq
+                    AND cmd.command_kind=CASE WHEN r.parent_rev_id IS NULL THEN 'create_folder' ELSE 'mark_project' END
+                    AND l.entity_type='folder' AND l.entity_id=r.entity_key AND l.rev_id=r.rev_id
+                ) ELSE 0 END
          FROM revisions r LEFT JOIN spaces s ON s.space_id=r.space_id
          LEFT JOIN note_heads n ON r.entity_type='note' AND n.space_id=r.space_id AND n.note_id=r.entity_key
          LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3
@@ -660,6 +668,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
     // Stream idx_revisions_entity_vis_seq. Keep one folder's history at a time.
     let mut previous_folder = None;
     let mut history = ProjectHistory::default();
+    let mut valid_start = true;
     let mut revision_count = 0;
     let mut rows = all.query([]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
@@ -741,12 +750,21 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 )?;
                 let id = key(&[text(8)?, text(1)?]);
                 if previous_folder.replace(id) != Some(id) {
+                    if !valid_start {
+                        return Err(invalid_history());
+                    }
                     history = ProjectHistory::default();
+                    valid_start = true;
                 }
-                history.observe(folder.is_project, order)?;
+                if history.observe(folder.is_project, order)? {
+                    valid_start = row.get(25).map_err(sql_error)?;
+                }
             }
             _ => {}
         }
+    }
+    if !valid_start {
+        return Err(invalid_history());
     }
     ranks::sqlite(db, cancellation)?;
     let mut heads = db.prepare(
@@ -933,9 +951,13 @@ struct ProjectHistory {
 }
 
 impl ProjectHistory {
-    fn observe(&mut self, project: bool, order: (i64, i64)) -> Result<(), PortError> {
+    /// Only the earliest project revision must witness creation or mark.
+    fn observe(&mut self, project: bool, order: (i64, i64)) -> Result<bool, PortError> {
+        let earlier = project && self.first_project.is_none_or(|old| order < old);
         if project {
-            self.first_project = Some(self.first_project.map_or(order, |old| old.min(order)));
+            if earlier {
+                self.first_project = Some(order);
+            }
         } else {
             self.last_ordinary = Some(self.last_ordinary.map_or(order, |old| old.max(order)));
         }
@@ -944,8 +966,16 @@ impl ProjectHistory {
         {
             return Err(invalid_history());
         }
-        Ok(())
+        Ok(earlier)
     }
+}
+
+// Revisions precede commands and events in the spool. Keep one pending
+// transition per project in the current folder partition.
+struct ProjectStart {
+    revision: Key,
+    command_kind: Option<&'static str>,
+    command: Option<Key>,
 }
 
 #[derive(Default)]
@@ -971,6 +1001,7 @@ struct NoteRevision {
 #[derive(Default)]
 pub(super) struct Histories {
     entities: BTreeMap<Key, Entity>,
+    project_starts: BTreeMap<Key, ProjectStart>,
     note_revisions: BTreeMap<Key, NoteRevision>,
     effects: BTreeMap<Key, changes::EffectSource>,
     effect_owners: BTreeSet<(Key, Key)>,
@@ -1064,6 +1095,7 @@ struct CollabBounds {
 impl Histories {
     pub(super) fn len(&self) -> usize {
         self.entities.len()
+            + self.project_starts.len()
             + self.note_revisions.len()
             + self.effects.len()
             + self.effect_owners.len()
@@ -1329,11 +1361,25 @@ impl Partition<'_> {
         if table == "change_commands"
             && r.int(const { col("change_commands", "first_seq") })?
                 == r.int(const { col("change_commands", "last_seq") })?
-            && (!self.history.schemas.is_empty() || !self.history.thread_changes.is_empty())
+            && (!self.history.schemas.is_empty()
+                || !self.history.thread_changes.is_empty()
+                || !self.history.project_starts.is_empty())
         {
             let space = r.text(const { col("change_commands", "space_id") })?;
             let last_seq = r.int(const { col("change_commands", "last_seq") })?;
             match r.text(const { col("change_commands", "command_kind") })? {
+                kind @ ("mark_project" | "create_folder") => {
+                    if let Some(start) = self
+                        .history
+                        .project_starts
+                        .get_mut(&sequence_key(space, last_seq))
+                        && start.command_kind == Some(kind)
+                    {
+                        start.command = Some(key(&[
+                            r.text(const { col("change_commands", "command_id") })?
+                        ]));
+                    }
+                }
                 "update_space_schema" => {
                     let id = sequence_key(space, last_seq);
                     if let Some(SchemaWitness::Command(history)) = self.history.schemas.get(&id)
@@ -1353,6 +1399,26 @@ impl Partition<'_> {
                     }
                 }
                 _ => {}
+            }
+        }
+        if table == "change_log"
+            && !self.history.project_starts.is_empty()
+            && r.text(const { col("change_log", "entity_type") })? == "folder"
+        {
+            let id = sequence_key(
+                r.text(const { col("change_log", "space_id") })?,
+                r.int(const { col("change_log", "space_seq") })?,
+            );
+            if let Some(start) = self.history.project_starts.remove(&id)
+                && (start.command
+                    != Some(key(&[r.text(const { col("change_log", "command_id") })?]))
+                    || start.revision
+                        != key(&[
+                            r.text(const { col("change_log", "entity_id") })?,
+                            r.text(const { col("change_log", "rev_id") })?,
+                        ]))
+            {
+                return Err(invalid_history());
             }
         }
         if table == "change_log"
@@ -1645,10 +1711,34 @@ impl Partition<'_> {
                     );
                 let order = (visibility_seq, space_seq);
                 if let RevisionMetadataPayload::Folder(folder) = &value {
-                    state
-                        .project
-                        .get_or_insert_default()
-                        .observe(folder.is_project, order)?;
+                    let history = state.project.get_or_insert_default();
+                    let previous = history.first_project;
+                    if history.observe(folder.is_project, order)? {
+                        if let Some((_, seq)) = previous {
+                            self.history
+                                .project_starts
+                                .remove(&sequence_key(space, seq));
+                        }
+                        let command_kind =
+                            if r.is_null(const { col("revisions", "parent_rev_id") })? {
+                                "create_folder"
+                            } else {
+                                "mark_project"
+                            };
+                        let start = ProjectStart {
+                            revision: key(&[owner, rev]),
+                            command_kind: (visibility_seq == space_seq).then_some(command_kind),
+                            command: None,
+                        };
+                        if self
+                            .history
+                            .project_starts
+                            .insert(sequence_key(space, space_seq), start)
+                            .is_some()
+                        {
+                            return Err(invalid_history());
+                        }
+                    }
                 }
                 if order == (0, 0)
                     && matches!(value, RevisionMetadataPayload::Folder(ref f) if f.is_root)
@@ -1858,6 +1948,7 @@ impl Partition<'_> {
             || !self.history.effects.is_empty()
             || !self.history.effect_owners.is_empty()
             || !self.history.schemas.is_empty()
+            || !self.history.project_starts.is_empty()
             || self.history.input_targets.values().any(|&consume| consume)
             || self
                 .history

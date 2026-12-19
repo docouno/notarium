@@ -93,8 +93,10 @@ incarnation and lineage epoch received with `LineageReady`. On a mismatch
 the server sends tag 102 and closes with 4409 before state-vector sync. The
 client can use the current Markdown and a verified base revision, when
 available, for a three-way merge. The server verifies the base against the
-same note and Space in the same history. Restore can change the incarnation
-even when a note retains the same numerical lineage.
+same note and Space in the same history. A historical base is confirmed
+only when the reader can see both the recorded and current placements.
+Restore can change the incarnation even when a note retains the same
+numerical lineage.
 
 The peer write sequence starts at 1 and counts accepted write messages on one
 connection. The room update sequence is scoped to the lease. An Editor that

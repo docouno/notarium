@@ -50,8 +50,10 @@ before shutting down canonical storage.
   rechecks the exact note revisions in a metadata batch and drops hits whose
   cards or excerpts no longer cover the required placements. If the selected
   revision becomes historical during a blob read, the reader adds its
-  write-time placement and checks access again. A rename alone need not
-  remove an authorized match. Search applies the exact taint masks of both
+  write-time placement and checks access again. A project filter matches
+  the selected and current paths. An older write-time path still requires
+  read access, even if it falls outside the selected subtree. A rename alone
+  need not remove an authorized match. Search applies the exact taint masks of both
   returned chats and any lookahead chat overflow witness that marks the result
   `truncated = true`.
 - For provider-recipient search and recall, the output limit counts notes

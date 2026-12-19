@@ -10,7 +10,8 @@ use notarium_core::{
         SpaceId,
     },
     model::{HistoryScope, Lifecycle},
-    ports::{CallBudget, ServiceAuthority, ServicePurpose, SpaceContext},
+    ports::{CallBudget, GetNote, ServiceAuthority, ServicePurpose, SpaceContext},
+    receipt::CausalBasis,
 };
 use notarium_syntax::ability::ABILITIES_FOLDER_SLUG;
 use rusqlite::params;
@@ -1209,12 +1210,33 @@ async fn read_note_collab_admission_meta_staged(
                 let can_write = auth.authorize_direct_write(&facts, &facts).is_ok();
                 let verified = match base {
                     Some(base) if base == head.head_rev_id => Some(base),
-                    Some(base)
-                        if collab_base_revision_exists_tx(tx, &scope, &note, &base).await? =>
-                    {
-                        Some(base)
+                    Some(base) => {
+                        // Acknowledging a non-head base discloses historical
+                        // metadata. Apply the same rule as an explicit read.
+                        let request = GetNote {
+                            note: note.clone(),
+                            revision: Some(base.clone()),
+                            causal: CausalBasis::Await(Default::default()),
+                        };
+                        let mut pending = tx_boundary.to_pending();
+                        let result = crate::domain::notes::get_note_metadata_tx(
+                            tx,
+                            &srec,
+                            &auth,
+                            &request,
+                            &mut pending,
+                        )
+                        .await;
+                        tx_boundary.stage(pending);
+                        match result {
+                            Ok(_) => Some(base),
+                            Err(PortError::Domain(
+                                DomainError::ResourceNotFound | DomainError::AccessDenied,
+                            )) => None,
+                            Err(error) => return Err(error),
+                        }
                     }
-                    Some(_) | None => None,
+                    None => None,
                 };
                 let room = load_collab_snapshot_tx(tx, &scope, &note).await?;
                 Ok((head, can_write, room, verified))
@@ -1276,35 +1298,6 @@ async fn read_note_collab_admission(
     }
     .await;
     boundary.finish_with_deadline(ctx.auth(), &deadline, &ctx.budget, result)
-}
-
-async fn collab_base_revision_exists_tx(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    note: &NoteId,
-    base: &RevisionId,
-) -> Result<bool, PortError> {
-    const SQL: &str = "SELECT EXISTS(SELECT 1 FROM revisions
-        WHERE space_id = $1 AND rev_id = $2 AND entity_type = 'note' AND entity_key = $3
-          AND history_incarnation = $4)";
-    match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(SQL)
-            .bind(scope.space_id.as_str())
-            .bind(base.as_str())
-            .bind(note.as_str())
-            .bind(scope.incarnation.as_bytes().as_slice())
-            .fetch_one(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("collab_verify_base_revision", err.to_string())),
-        BackendConn::Postgres(conn) => sqlx::query_scalar(SQL)
-            .bind(scope.space_id.as_str())
-            .bind(base.as_str())
-            .bind(note.as_str())
-            .bind(scope.incarnation.as_bytes().as_slice())
-            .fetch_one(&mut **conn)
-            .await
-            .map_err(|err| pg_read_error("pg_collab_verify_base_revision", err)),
-    }
 }
 
 pub(crate) const LIST_OWNED_ACTIVE_COLLAB_SESSIONS_SQL: &str = "SELECT note_id FROM collab_sessions

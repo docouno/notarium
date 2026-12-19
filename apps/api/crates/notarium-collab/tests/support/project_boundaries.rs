@@ -91,6 +91,7 @@ async fn check_room(store: &CanonicalStore, hub: &CollabHub, owner: &SpaceContex
     let note = create_note(store, owner, 74, "Base.\n", Some(loose.clone()))
         .await
         .note;
+    let base = note_head(store, owner, &note).await.0;
     let projection = maintenance_ctx(ServicePurpose::Projection);
     let live = store
         .admit_projection_space(&projection, scope)
@@ -192,6 +193,19 @@ async fn check_room(store: &CanonicalStore, hub: &CollabHub, owner: &SpaceContex
         })
         .await;
         assert_eq!(note_head(store, next, &note).await.1, expected);
+        // The new editor may know the initial revision ID, but only
+        // readers of its original project can verify it on reconnect.
+        for (reader, visible) in [(owner, true), (next, false)] {
+            let admission = store
+                .read_note_collab_admission_meta(reader, &note, Some(&base))
+                .await
+                .unwrap();
+            assert_ne!(admission.head_rev_id, base);
+            assert_eq!(
+                admission.verified_base_rev_id,
+                visible.then(|| base.clone())
+            );
+        }
         let permit = live.try_read().unwrap();
         assert!(matches!(
             permit.classify(old, &note, true).unwrap(),

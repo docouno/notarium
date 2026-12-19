@@ -391,6 +391,33 @@ async fn reject_root_revisions(
         reject_archive(target, edited, ("project revision", rev)).await;
     }
 
+    // Delaying the mark to the next command preserves the current
+    // head and the order of states, but changes historical ownership.
+    let delayed = match target {
+        RestoreTarget::Local { .. } => change_sqlite_archive(path, scratch, "canonical", |db| {
+            let sql = "UPDATE revisions SET visibility_seq=(SELECT space_seq FROM revisions WHERE rev_id=?2)
+                       WHERE rev_id=?1";
+            assert_eq!(
+                db.execute(sql, [marked.as_str(), renamed.as_str()])
+                    .unwrap(),
+                1
+            );
+        }),
+        RestoreTarget::Cloud(_) => change_postgres_revisions(path, |rows| {
+            let at = |id: &RevisionId| {
+                rows.iter()
+                    .position(
+                        |row| matches!(&row[col("rev_id")], Text(text) if text == id.as_str()),
+                    )
+                    .unwrap()
+            };
+            let mark = at(marked);
+            let rename = at(renamed);
+            rows[mark][col("visibility_seq")] = rows[rename][col("space_seq")].clone();
+        }),
+    };
+    reject_archive(target, delayed, "delayed project mark").await;
+
     let linked = match target {
         RestoreTarget::Local { .. } => change_sqlite_archive(path, scratch, "canonical", |db| {
             let sql = "UPDATE revisions SET parent_rev_id=?1

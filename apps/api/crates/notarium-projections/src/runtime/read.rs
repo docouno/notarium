@@ -2177,11 +2177,8 @@ pub(super) async fn recorded_bitmap(
     };
     if !changed.is_empty() {
         drop(permit);
-        // Each candidate can expand to a separate chain of up to 256
-        // folders. Even immutable branches require decoding the entire
-        // chain. Leave room in the read budget for moved parents.
-        const ORIGIN_BATCH: usize = 16;
-        for ids in changed.into_iter().collect::<Vec<_>>().chunks(ORIGIN_BATCH) {
+        // Canonical storage bounds history walks within each request.
+        for ids in changed.into_iter().collect::<Vec<_>>().chunks(200) {
             let rows = engine
                 .canonical
                 .read_projection_revision_origins(

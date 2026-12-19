@@ -363,7 +363,9 @@ impl ClassifiedMetadata {
     pub fn in_project_subtree(&self, project: &FolderRef, auth: &EngineAuthContext) -> bool {
         auth.can_access_project(&project.space_id, &project.folder_id)
             && self.can_view(auth).is_ok()
-            && self.facts.iter().all(|facts| {
+            // The original write location is an authorization condition,
+            // not part of the selected or current tree.
+            && [&self.facts.recorded, self.facts.current()].into_iter().all(|facts| {
                 facts.space.id == project.space_id
                     && facts.project.is_some()
                     && facts.ancestor_folders.contains(&project.folder_id)

@@ -115,6 +115,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
                     )
                     .await?
                 && folder.cover_note.as_ref() == Some(&note)
+                && provenance.path.rsplit_once('/').map_or("", |(dir, _)| dir) == folder.path
             {
                 match corpus::folder_metadata(call, &ctx, &folder).await {
                     Ok(_) => {

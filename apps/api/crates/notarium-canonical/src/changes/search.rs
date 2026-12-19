@@ -235,47 +235,59 @@ impl CanonicalStore {
         cutoff: SpaceSeq,
         notes: Vec<NoteId>,
     ) -> Result<BTreeMap<NoteId, SearchMetadata>, PortError> {
-        if notes.len() > 200 {
-            return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-        }
-        let scope = ctx.scope().clone();
-        let auth = ctx.auth().clone();
-        self.with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let space = active_space(tx, &scope).await?;
-                validate_snapshot_cutoff_tx(tx, &scope, Some(cutoff)).await?;
-                let mut live = live_search_batch(tx, &space, &notes).await?;
-                live.retain(|_, head| head.active && auth.can_view_resource(&head.facts).is_ok());
-                let ids: Vec<_> = live.keys().cloned().collect();
-                let mut projected = BTreeMap::new();
-                load_projected_search_rows(tx, &space, cutoff, &ids, &live, &auth, &mut projected)
-                    .await?;
-                let mut metadata = BTreeMap::new();
-                for ((_, id), row) in projected {
-                    let Some(current) = live.remove(&id) else {
-                        continue;
-                    };
-                    let mut card = ClassifiedMetadata::from_canonical(
-                        NoteRef {
-                            space_id: scope.space_id.clone(),
-                            note_id: id.clone(),
-                        },
-                        row.revision,
-                        row.facts,
-                        Lifecycle::Active,
-                        row.digest,
-                    )?;
-                    if let Some(original) = row.access.original {
-                        let (facts, lifecycle) = *original;
-                        card.bind_original(facts, lifecycle)?;
-                    }
-                    card.bind_current(current.facts, Lifecycle::Active)?;
-                    if let Ok(card) = ClassEgressFence::search_preflight(card, &auth) {
-                        metadata.insert(id, card);
-                    }
-                }
-                Ok(metadata)
-            })
+        crate::domain::common::read_placement_batches(&ctx.budget, &notes, |notes, budget| {
+            let scope = ctx.scope().clone();
+            let auth = ctx.auth().clone();
+            async move {
+                self.with_read_tx_budget(Some(&budget), |tx| {
+                    Box::pin(async move {
+                        let space = active_space(tx, &scope).await?;
+                        validate_snapshot_cutoff_tx(tx, &scope, Some(cutoff)).await?;
+                        let mut live = live_search_batch(tx, &space, &notes).await?;
+                        live.retain(|_, head| {
+                            head.active && auth.can_view_resource(&head.facts).is_ok()
+                        });
+                        let ids: Vec<_> = live.keys().cloned().collect();
+                        let mut projected = BTreeMap::new();
+                        load_projected_search_rows(
+                            tx,
+                            &space,
+                            cutoff,
+                            &ids,
+                            &live,
+                            &auth,
+                            &mut projected,
+                        )
+                        .await?;
+                        let mut metadata = BTreeMap::new();
+                        for ((_, id), row) in projected {
+                            let Some(current) = live.remove(&id) else {
+                                continue;
+                            };
+                            let mut card = ClassifiedMetadata::from_canonical(
+                                NoteRef {
+                                    space_id: scope.space_id.clone(),
+                                    note_id: id.clone(),
+                                },
+                                row.revision,
+                                row.facts,
+                                Lifecycle::Active,
+                                row.digest,
+                            )?;
+                            if let Some(original) = row.access.original {
+                                let (facts, lifecycle) = *original;
+                                card.bind_original(facts, lifecycle)?;
+                            }
+                            card.bind_current(current.facts, Lifecycle::Active)?;
+                            if let Ok(card) = ClassEgressFence::search_preflight(card, &auth) {
+                                metadata.insert(id, card);
+                            }
+                        }
+                        Ok(metadata)
+                    })
+                })
+                .await
+            }
         })
         .await
     }
@@ -1045,7 +1057,7 @@ async fn load_projected_search_rows(
         )
     })
     .await?;
-    let mut historical = FolderAncestryCache::at_cut(&space.scope, cutoff);
+    let folders = FolderAncestryCache::default();
     let mut origins = HistoricalFolderCache::default();
     for (note_id, (meta, revision, actor, recorded_at)) in revisions {
         if meta.lifecycle != Lifecycle::Active || meta.doc_class == DocClass::EncryptedNote {
@@ -1054,10 +1066,13 @@ async fn load_projected_search_rows(
         let digest = meta.content_digest.ok_or_else(|| {
             internal_not_committed("search_note_revision", "active note is missing its carrier")
         })?;
-        let (facts, ancestry) = historical
-            .build_resource_facts_tx(
+        let (facts, ancestry) = origins
+            .build_resource_facts_at_cut_tx(
                 tx,
+                &space.scope,
                 &space.space,
+                cutoff,
+                &folders,
                 &meta.parent_folder_id,
                 meta.doc_class,
                 meta.memory_slot.as_ref(),
@@ -1065,8 +1080,7 @@ async fn load_projected_search_rows(
                 false,
             )
             .await?;
-        if !historical.all_active(&space.space.id, &ancestry.ancestors)
-            || auth.can_view_resource(&facts).is_err()
+        if ancestry.folder_lifecycle != Lifecycle::Active || auth.can_view_resource(&facts).is_err()
         {
             continue;
         }
@@ -1077,7 +1091,7 @@ async fn load_projected_search_rows(
             .revision_access_tx(
                 tx,
                 space,
-                &historical,
+                &folders,
                 cutoff,
                 recorded_at,
                 revision == head.revision,

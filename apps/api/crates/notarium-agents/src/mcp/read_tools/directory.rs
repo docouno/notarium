@@ -403,9 +403,9 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             {
                 return Err(invalid(ValidationReason::InvalidState));
             }
-            // The folder proof is current. Do not mix it with a lagging
-            // projection of the same folder at another location.
-            if page.children.canonical_seq != page.children.projected_seq {
+            // The projection can catch up after the folder was resolved.
+            // Compare the actual placement even when the sequences agree.
+            {
                 let prefix = if folder.path.is_empty() {
                     String::new()
                 } else {
@@ -549,11 +549,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             }
             next_folders = page.next;
             for child in &page.items {
-                if child.history != folder.history
-                    || child.parent.as_ref() != Some(&folder.reference.folder_id)
-                {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
+                check_child(&folder, child)?;
             }
             folders = corpus::folder_metadata_batch(call, &scope, &page.items).await?;
             if !external && let Some(peek_after) = next_folders.clone() {
@@ -582,10 +578,8 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 let mut admitted_after = None;
                 let mut prev_cursor = peek_after;
                 for child in &peek.items {
-                    if child.history != folder.history
-                        || child.parent.as_ref() != Some(&folder.reference.folder_id)
-                        || child.reference.folder_id <= prev_cursor.after
-                    {
+                    check_child(&folder, child)?;
+                    if child.reference.folder_id <= prev_cursor.after {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
                     match corpus::folder_metadata(call, &scope, child).await {
@@ -760,6 +754,19 @@ async fn directory(
         return Ok(Some(folder));
     }
     Ok(None)
+}
+
+fn check_child(parent: &FolderSnapshot, child: &FolderSnapshot) -> Result<(), PortError> {
+    if child.history != parent.history || child.parent.as_ref() != Some(&parent.reference.folder_id)
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    if child.ancestor_folders.get(1..) != Some(parent.ancestor_folders.as_slice())
+        || child.ancestor_revisions.get(1..) != Some(parent.ancestor_revisions.as_slice())
+    {
+        return Err(invalid(ValidationReason::CursorStale));
+    }
+    Ok(())
 }
 
 async fn folder_page(

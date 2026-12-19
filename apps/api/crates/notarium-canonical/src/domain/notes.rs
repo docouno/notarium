@@ -7832,7 +7832,7 @@ async fn authorized_revision_tx(
     })
 }
 
-pub(super) async fn get_note_metadata_tx(
+pub(crate) async fn get_note_metadata_tx(
     tx: &mut BackendConn<'_>,
     space: &crate::SpaceRecord,
     auth: &EngineAuthContext,
@@ -7872,6 +7872,7 @@ pub(super) async fn get_note_impl(
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let note = request.note.clone();
+    let explicit = request.revision.is_some();
 
     let started = store.is_postgres().then(std::time::Instant::now);
     let record_failure = |phase: &'static str, error: PortError| {
@@ -8016,7 +8017,10 @@ pub(super) async fn get_note_impl(
             recheck_note_read(store, &ctx, &note, (!historical).then_some(&rev_id))
                 .await
                 .map_err(|err| record_failure("current_authorization", err))?;
-        if !historical
+        // An explicitly requested head may now be historical. Its original
+        // placement and the new head have both passed the final read check.
+        let requires_head_placement = !(historical || explicit && original.is_some());
+        if requires_head_placement
             && (live.facts.class != recorded_facts.class
                 || live.facts.project != recorded_facts.project)
         {

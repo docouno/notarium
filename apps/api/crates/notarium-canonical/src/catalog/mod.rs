@@ -17,7 +17,6 @@ use notarium_core::{
     receipt::AccountCommandIdentity,
 };
 pub(crate) use projects::project_info;
-use projects::project_page_tx;
 
 macro_rules! db {
     (read $($args:tt)*) => {

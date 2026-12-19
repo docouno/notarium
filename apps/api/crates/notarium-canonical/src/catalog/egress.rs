@@ -2536,19 +2536,9 @@ async fn space_projects_content(
     space: &SpaceRecord,
 ) -> Result<(CanonicalMetadataContent, notarium_core::auth::PendingTaint), PortError> {
     let space_taint = auth.check_space_wide_read(&space.space)?;
-    let (rows, next) = super::project_page_tx(
-        tx,
-        auth,
-        space,
-        ProjectVisibility::ActiveOnly,
-        MAX_SPACE_PROJECTS_DISCLOSURE,
-    )
-    .await?;
-    if next.is_some() {
-        space_taint.discard();
-        return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
-    }
-    let encoded = build_project_disclosure(&space.space, &space.slug, rows);
+    let encoded = projects::active_headers(tx, space, MAX_SPACE_PROJECTS_DISCLOSURE)
+        .await
+        .and_then(|rows| build_project_disclosure(&space.space, &space.slug, rows));
     let meta = encoded.and_then(|(text, digest)| {
         let current = ProviderCurrentContent::SpaceProjects {
             history: space.scope.clone(),
@@ -2569,7 +2559,7 @@ async fn space_projects_content(
 fn build_project_disclosure(
     space: &Space,
     slug: &str,
-    rows: Vec<ProjectInfo>,
+    rows: Vec<projects::ProjectHeader>,
 ) -> Result<(String, ContentDigest), PortError> {
     use notarium_core::document::{MAX_BATCH_METADATA_BYTES, charge_metadata};
     let mut proof = serde_json::json!({
@@ -2594,22 +2584,30 @@ fn build_project_disclosure(
     }
     hasher.update(&(rows.len() as u64).to_le_bytes());
     for row in rows {
-        hasher.update(&[u8::from(row.is_root), u8::from(row.archived)]);
+        let name = projects::project_name(
+            row.is_root,
+            row.root_project_display_name.as_deref(),
+            slug,
+            &row.display_name,
+        );
+        let id = FolderId::parse(&row.folder_id)?;
+        let revision = RevisionId::parse(&row.head_rev_id)?;
+        hasher.update(&[u8::from(row.is_root), 0]);
         for field in [
-            row.folder.folder_id.as_str(),
-            row.revision.as_str(),
-            row.name.as_str(),
+            id.as_str(),
+            revision.as_str(),
+            name,
             row.project_slug.as_str(),
         ] {
             hasher.update(&(field.len() as u64).to_le_bytes());
             hasher.update(field.as_bytes());
         }
         let project = serde_json::json!({
-            "folderId": row.folder.folder_id,
+            "folderId": id,
             "projectSlug": row.project_slug,
-            "name": row.name,
+            "name": name,
             "isRoot": row.is_root,
-            "projectArchived": row.archived,
+            "projectArchived": false,
         });
         let separator = usize::from(!projects_json.is_empty());
         charge_metadata(
@@ -2645,18 +2643,13 @@ mod tests {
         // Raw names total 24 MiB. Each control byte uses six bytes in JSON.
         // Test the production encoder independently of the SQLite read deadline.
         let rows = (1..=8)
-            .map(|id| ProjectInfo {
-                folder: FolderRef {
-                    space_id: space.id.clone(),
-                    folder_id: FolderId::from_bytes([id; 16]),
-                },
-                revision: RevisionId::from_bytes([id; 16]),
-                name: "\u{1}".repeat(3 * 1024 * 1024),
+            .map(|id| projects::ProjectHeader {
+                folder_id: FolderId::from_bytes([id; 16]).to_string(),
+                head_rev_id: RevisionId::from_bytes([id; 16]).to_string(),
+                display_name: "\u{1}".repeat(3 * 1024 * 1024),
+                root_project_display_name: None,
                 project_slug: format!("project-{id}"),
                 is_root: false,
-                archived: false,
-                parent_folder_id: Some(FolderId::from_bytes([0; 16])),
-                path: format!("project-{id}"),
             })
             .collect();
         assert!(matches!(

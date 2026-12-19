@@ -156,7 +156,9 @@ continuation stores with per-principal quotas inside the global cap
 (`cursor_stale` on expiry, failover, or non-canonical tokens). `list_notes`
 binds caller authority, folder, filter criteria and projection cut. Moving
 the selected folder or revising its visible ancestors invalidates the cursor
-even when all child folders have already been returned.
+even when all child folders have already been returned. The first page
+can also return `cursor_stale` if a concurrent move gives its notes, cover
+and child folders different paths. Reopen the directory in that case.
 `list_abilities` binds caller authority, effective Space grants, egress target,
 resolved target Space/project, filter criteria, and Space `HistoryIncarnation`
 over live catalog reads. Both return `cursor_scope_mismatch` on same-Space

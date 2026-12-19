@@ -2727,6 +2727,7 @@ async fn run_domain_and_security_suite(
             Index,
             Search,
             Cards,
+            ExplicitMove,
         }
         for (index, operation) in [
             (94, RenameReader::Seed),
@@ -2734,6 +2735,7 @@ async fn run_domain_and_security_suite(
             (117, RenameReader::Index),
             (118, RenameReader::Search),
             (119, RenameReader::Cards),
+            (120, RenameReader::ExplicitMove),
         ] {
             let isolated = sample_folder_id(index);
             let (_, revision, _) = store
@@ -2811,6 +2813,45 @@ async fn run_domain_and_security_suite(
                 )
             };
             gate.armed.store(true, Ordering::SeqCst);
+            if matches!(operation, RenameReader::ExplicitMove) {
+                let fetch = store.get_note(
+                    ctx.clone(),
+                    GetNote {
+                        note: doomed.clone(),
+                        revision: Some(created.value.revision.clone()),
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                );
+                let relocate = async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        gate.received.notified(),
+                    )
+                    .await
+                    .expect("the explicit read must reach storage before the move");
+                    store
+                        .move_note(
+                            ctx.clone(),
+                            next_mutation(
+                                &scope,
+                                &owner,
+                                MoveNote {
+                                    note: doomed.clone(),
+                                    parent: None,
+                                    slug: "moved-during-read".into(),
+                                },
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                    gate.resume.notify_one();
+                };
+                let (result, ()) = tokio::join!(fetch, relocate);
+                let document = result.unwrap().document;
+                assert_eq!(document.revision(), &created.value.revision);
+                assert!(document.explicit_read(isolated_reader.auth()).is_err());
+                continue;
+            }
             let rename = async {
                 tokio::time::timeout(std::time::Duration::from_secs(10), gate.received.notified())
                     .await
