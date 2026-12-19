@@ -277,7 +277,7 @@ async fn exercise(pg: bool) {
     .await;
 
     super::real_reads::wait_projected(&fixture, &space).await;
-    let (entered, resume) = fixture.projections.pause_child_folders();
+    let (entered, resume) = fixture.projections.pause_after_child_folders();
     let opening = call(
         &fixture,
         &reader,

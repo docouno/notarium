@@ -31,8 +31,10 @@ Moving a folder or marking it as a project can change that assignment while
 the note revision stays the same. A peer who loses access receives a policy
 close (1008). The room processes pending membership changes before queued
 frames and checks existing peers against the placement used for a new
-arrival's presence snapshot. The writer rechecks queued updates before admission. Recovery
-can settle the already acknowledged log prefix under its original lease and
+arrival's presence snapshot. It also checks the sender's current access
+before applying an awareness update, even if the notification of a move
+has yet to arrive. The writer rechecks queued updates before admission.
+Recovery can settle the already acknowledged log prefix under its original lease and
 lineage when the former editor no longer has access. An editor admitted in
 the new project sees those edits on joining. Archiving a project alone
 does not change access.

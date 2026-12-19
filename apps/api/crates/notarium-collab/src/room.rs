@@ -1224,6 +1224,14 @@ impl Room {
                             )
                             .await;
                     };
+                    // A placement commit may precede the room notification.
+                    // Settle earlier writes before reaping a revoked sender.
+                    self.flush_batch(batch).await?;
+                    bytes = 0;
+                    self.revalidate().await?;
+                    if !self.peers.contains_key(&id) {
+                        break;
+                    }
                     if let Some(update) = self.presence.apply(id, update) {
                         self.broadcast_except(id, encode_awareness(&update));
                     }

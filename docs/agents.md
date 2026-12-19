@@ -140,7 +140,8 @@ the canonical path exceeds the tool input limit of 4096 UTF-8 bytes.
 
 Opening the selected project with `list_notes` lists its immediate folders
 and user documents across its visible subtree. Project searches and counts
-follow the same structural boundary. For example, a Space-wide reader
+follow the same structural boundary. Search checks current membership before
+counting a hit toward the requested limit. For example, a Space-wide reader
 selecting `Team` can see notes in the nested project `Team/Docs`. A grant,
 provider or chat pinned to `Team` stops at that project's boundary. A reader
 pinned to `Docs` sees paths starting at `Docs` with the parent hidden.

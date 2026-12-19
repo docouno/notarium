@@ -54,7 +54,8 @@ struct Recipient<'a, 'registry> {
 
 impl SearchRecipient for Recipient<'_, '_> {
     fn filters_notes(&self) -> bool {
-        !matches!(self.call.target, EgressTarget::ExternalMcp)
+        // The live project may have changed since the ranked snapshot.
+        self.project.is_some() || !matches!(self.call.target, EgressTarget::ExternalMcp)
     }
 
     fn admit<'a>(&'a self, card: &'a ClassifiedMetadata) -> PortFuture<'a, bool> {
@@ -291,7 +292,9 @@ pub(super) async fn retrieve(
                         )
                         .await
                 } else {
-                    let recipient = (!external).then_some(&recipient as &dyn SearchRecipient);
+                    let recipient = recipient
+                        .filters_notes()
+                        .then_some(&recipient as &dyn SearchRecipient);
                     call.registry
                         .engine
                         .search_for(scope.clone(), query, recipient)

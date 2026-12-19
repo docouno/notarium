@@ -533,7 +533,9 @@ impl ControlCatalogPort for CanonicalStore {
             for (space_id, mut note_ids) in by_space {
                 note_ids.sort();
                 note_ids.dedup();
-                for chunk in note_ids.chunks(200) {
+                // Each note may need an independent maximum-depth ancestry.
+                // Keep one caller deadline across bounded read transactions.
+                for chunk in note_ids.chunks(8) {
                     let mut iter_budget = ctx.budget.clone();
                     iter_budget.remaining = deadline.remaining(&ctx.budget)?;
                     let space_id = space_id.clone();

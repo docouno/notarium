@@ -161,7 +161,13 @@ The Rust `recent_activity` reader allows 128 MiB for titles and paths
 across the returned changes. The ordinary change log skips those strings.
 Each `ChangeRead::Seed` page shares a 128 MiB allowance for encoded revision
 metadata across visible notes and chat threads. The extra row used to detect
-another page is excluded. A direct `CanonicalStore::hydrate_cards` call
+another page is excluded. The scan can cross several short read transactions
+under the same cutoff and caller deadline. Its private position advances
+over hidden rows. A public cursor points to the last delivered item and
+requires another visible item. Placement is checked again after loading
+the blobs if the Space or its sequence changed.
+
+A direct `CanonicalStore::hydrate_cards` call
 allows 128 MiB for titles, paths and previews combined. A structural read
 applies the same limit across all of its pages. Visible cards count at
 each requested position. Missing and hidden cards leave empty slots.

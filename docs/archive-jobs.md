@@ -303,6 +303,10 @@ retries the recorded deletion with backoff.
   its current revision and visibility cutoff. Title and slug lookup keys
   must match the keys used by the writer. A folder's lifecycle, project slug,
   archive status and root project display name must agree with its revision.
+  Each retained note revision and each folder revision after sequence zero
+  must match its change event and become visible at the end of that command.
+  Folder events require the corresponding revision. A rollback with no
+  document changes can use a root edit event to publish the run revision.
   The root starts as an ordinary folder at sequence zero. Personal and shared
   Spaces can later mark it and folders at any depth as projects outside
   reserved paths. The verifier checks physical folder names separately from

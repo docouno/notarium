@@ -659,7 +659,7 @@ pub(super) async fn folder_metadata_batch(
             folder.reference.space_id.clone(),
             folder.reference.folder_id.clone(),
         )) else {
-            continue;
+            return Err(invalid(ValidationReason::CursorStale));
         };
         match admit_folder_disclosure(call, scope, folder, &folder.reference, proof).await {
             Ok(card) => out.push(card),
@@ -694,7 +694,7 @@ async fn admit_folder_disclosure(
         && folder.ancestor_folders.get(index..) == Some(ancestor_folders.as_slice())
         && folder.ancestor_revisions.get(index..) == Some(ancestor_revisions.as_slice()))
     {
-        return Err(DomainError::ResourceNotFound.into());
+        return Err(invalid(ValidationReason::CursorStale));
     }
     admit_folder_card(call, scope, proof).await
 }

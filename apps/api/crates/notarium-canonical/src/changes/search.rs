@@ -1,6 +1,6 @@
 //! Read-only search carriers over canonical history and live lifecycle fences.
 
-use super::{has_post_cutoff_purge_of_prior_note_tx, list_note_keys_at_or_below_cutoff_tx};
+use super::has_post_cutoff_purge_of_prior_note_tx;
 use crate::{
     codec::{
         NoteRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload, i64_to_space_seq,
@@ -398,6 +398,7 @@ impl CanonicalStore {
                         .await?;
                     }
 
+                    let mut origins = HistoricalFolderCache::default();
                     let mut slots = Vec::with_capacity(targets.len());
                     for target in targets {
                         let mut row = if !live_visible.contains_key(&target.note_id) {
@@ -412,8 +413,8 @@ impl CanonicalStore {
                             load_exact_note(
                                 tx,
                                 &space,
-                                &target.note_id,
-                                target.revision,
+                                &target,
+                                &mut origins,
                                 &auth_for_tx,
                                 filter_cut,
                                 &live_visible[&target.note_id].revision,
@@ -918,15 +919,54 @@ fn refresh_overlay_fields(
 const SEARCH_REDACTION_AFTER_SQL: &str = "SELECT EXISTS (SELECT 1 FROM chat_entries
     WHERE space_id = $1 AND redacted_at_seq IS NOT NULL AND redacted_at_seq > $2)";
 
+async fn list_note_keys_at_or_below_cutoff_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    cutoff: SpaceSeq,
+    after_key: Option<&str>,
+    limit: i64,
+) -> Result<Vec<String>, PortError> {
+    // The enclosing snapshot has checked the space incarnation. Head identity and
+    // creation sequence survive edits, trash and purge; revisions supply the state at the cut.
+    const PAGE_SQLITE: &str = "SELECT note_id FROM note_heads
+        WHERE space_id = $1 AND note_id > $2 AND created_seq <= $3
+        ORDER BY note_id LIMIT $4";
+    const PAGE_PG: &str = "SELECT note_id FROM note_heads
+        WHERE space_id = $1 AND note_id COLLATE \"C\" > $2 AND created_seq <= $3
+        ORDER BY note_id COLLATE \"C\" LIMIT $4";
+    let after = after_key.unwrap_or(""); // All NoteIds are nonempty.
+    let cut = cutoff.get() as i64;
+    match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(PAGE_SQLITE)
+            .bind(scope.space_id.as_str())
+            .bind(after)
+            .bind(cut)
+            .bind(limit)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_seed_note_keys", err.to_string())),
+        BackendConn::Postgres(conn) => sqlx::query_scalar(PAGE_PG)
+            .bind(scope.space_id.as_str())
+            .bind(after)
+            .bind(cut)
+            .bind(limit)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_seed_note_keys", err)),
+    }
+}
+
 async fn load_exact_note(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
-    note: &NoteId,
-    revision: RevisionId,
+    target: &SearchDocumentTarget,
+    origins: &mut HistoricalFolderCache,
     auth: &EngineAuthContext,
     filter_cut: Option<SpaceSeq>,
     head: &RevisionId,
 ) -> Result<Option<(PendingNote, String)>, PortError> {
+    let note = &target.note_id;
+    let revision = target.revision.clone();
     const SQL: &str = "SELECT metadata_msgpack, visibility_seq, actor_id FROM revisions
         WHERE space_id = $1 AND rev_id = $2 AND entity_type = 'note' AND entity_key = $3
           AND history_incarnation = $4";
@@ -975,11 +1015,14 @@ async fn load_exact_note(
         None if &revision == head => space.last_seq,
         None => recorded_at,
     };
-    let mut history = FolderAncestryCache::at_cut(&space.scope, cutoff);
-    let (facts, ancestry) = history
-        .build_resource_facts_tx(
+    let history = FolderAncestryCache::default();
+    let (facts, ancestry) = origins
+        .build_resource_facts_at_cut_tx(
             tx,
+            &space.scope,
             &space.space,
+            cutoff,
+            &history,
             &meta.parent_folder_id,
             meta.doc_class,
             meta.memory_slot.as_ref(),
@@ -987,12 +1030,10 @@ async fn load_exact_note(
             false,
         )
         .await?;
-    if !history.all_active(&space.space.id, &ancestry.ancestors)
-        || auth.can_view_resource(&facts).is_err()
-    {
+    if ancestry.folder_lifecycle != Lifecycle::Active || auth.can_view_resource(&facts).is_err() {
         return Ok(None);
     }
-    let access = HistoricalFolderCache::default()
+    let access = origins
         .revision_access_tx(
             tx,
             space,

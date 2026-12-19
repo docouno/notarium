@@ -283,6 +283,10 @@ impl FolderTree {
         );
     }
 
+    pub(super) fn is_root(&self, space: &str, owner: &str) -> Result<bool, PortError> {
+        Ok(self.space(space)?.root == node_key(space, owner))
+    }
+
     fn space(&self, space: &str) -> Result<SpaceFacts, PortError> {
         self.spaces
             .get(&key(&[space]))

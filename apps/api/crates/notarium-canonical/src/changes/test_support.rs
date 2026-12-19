@@ -1444,10 +1444,86 @@ async fn seed_metadata_budget_counts_only_visible_page_items_across_phases() {
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::BudgetExceeded
     ));
+    Box::pin(check_hidden_seed_run(&store, &ctx, epoch)).await;
     runtime.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&path);
     assert!(
         matches!(mixed, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
         if diagnostic.reason == ValidationReason::BudgetExceeded)
     );
+}
+
+#[cfg(test)]
+async fn check_hidden_seed_run(
+    store: &CanonicalStore,
+    ctx: &notarium_core::ports::SpaceContext,
+    epoch: LeaseEpoch,
+) {
+    use crate::{CreateFolderSpec, domain::common::CommandDeadline};
+    use notarium_core::ports::{PageLimit, SeedPosition};
+
+    let folder = |id, parent, name: &str| CreateFolderSpec {
+        scope: ctx.scope().clone(),
+        active_epoch: epoch,
+        folder_id: FolderId::from_bytes([id; 16]),
+        parent,
+        slug: name.into(),
+        display_name: name.into(),
+        is_project: true,
+        project_slug: Some(name.into()),
+        actor: ctx.auth().principal().clone(),
+        timestamp: None,
+    };
+    let (team, _, _) = store.create_folder(folder(11, None, "team")).await.unwrap();
+    let (docs, _, _) = store
+        .create_folder(folder(12, Some(team.folder_id.clone()), "docs"))
+        .await
+        .unwrap();
+    let id = |i: u128| NoteId::from_bytes(i.to_be_bytes());
+    for start in (1..=520).step_by(100) {
+        let notes = (start..=(start + 99).min(520))
+            .map(|i| SyntheticNoteSpec {
+                note_id: id(i),
+                parent_folder: Some(if i == 1 || i == 520 {
+                    team.folder_id.clone()
+                } else {
+                    docs.folder_id.clone()
+                }),
+                slug: format!("seed-{i}"),
+                title: "seed".into(),
+                doc_class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                carrier: "# seed\n".into(),
+                fields: BTreeMap::new(),
+            })
+            .collect();
+        store
+            .commit_synthetic_note_batch_for_test(ctx.scope(), epoch, ctx.auth().principal(), notes)
+            .await
+            .unwrap();
+    }
+    let restricted = ctx.clone().restrict_to_project(&team).unwrap();
+    let caller = super::ChangeCaller::Space(&restricted);
+    let deadline = CommandDeadline::start(&restricted.budget, "seed");
+    let read = |cut, after| {
+        store.read_seed_page::<6144>(
+            &caller,
+            ctx.scope().clone(),
+            cut,
+            after,
+            PageLimit::new(1).unwrap(),
+            &deadline,
+        )
+    };
+    let (first, taint) = read(None, None).await.unwrap();
+    taint.discard();
+    let next = first.next.unwrap();
+    assert!(matches!(&next.after, SeedPosition::NotesAfter(note) if note == &id(1)));
+    let (last, taint) = read(Some(first.cutoff.after), Some(next.after))
+        .await
+        .unwrap();
+    taint.discard();
+    assert_eq!(last.cutoff, first.cutoff);
+    assert_eq!(last.notes[0].document.reference().note_id, id(520));
+    assert!(last.next.is_none());
 }

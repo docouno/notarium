@@ -2651,8 +2651,18 @@ mod tests {
         principal: PrincipalId,
         session: AuthSessionId,
     ) -> SpaceContext {
+        session_with_role(scope, seed, principal, session, SpaceRole::Editor)
+    }
+
+    fn session_with_role(
+        scope: &HistoryScope,
+        seed: u8,
+        principal: PrincipalId,
+        session: AuthSessionId,
+        role: SpaceRole,
+    ) -> SpaceContext {
         let grant = SpaceGrant {
-            role: SpaceRole::Editor,
+            role,
             read_classes: DocClass::all(),
             write_classes: DocClass::all(),
             project_root: None,
@@ -2661,8 +2671,9 @@ mod tests {
             principal,
             GrantId::from_bytes([seed; 16]),
             BTreeMap::from([(scope.space_id.clone(), grant)]),
-            false,
+            role == SpaceRole::Owner,
         )
+        .with_human_management(role == SpaceRole::Owner)
         .with_credential(AuthenticatedCredential::Session(session));
         SpaceContext::new(
             EngineAuthContext::for_human(verified),
@@ -3828,6 +3839,165 @@ mod tests {
             Ok(_) => panic!("cancelled lock_slot must fail"),
         }
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn presence_checks_project_membership_before_the_storage_signal() {
+        use notarium_canonical::{CreateFolderSpec, CreateSpaceSpec};
+        use notarium_core::{
+            auth::SpaceKind,
+            ids::{CommandKey, FolderId, LeaseEpoch, SpaceSeq},
+            ports::{CreateNote, MarkProject, Mutation, NoteWritePort, Preconditions},
+            receipt::CommandIdentity,
+        };
+        use yrs::{
+            ClientID,
+            sync::{AwarenessUpdate, awareness::AwarenessUpdateEntry},
+        };
+
+        let dir = TestDir::new("presence-mark");
+        let (store, runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            InstallationId::from_bytes([1; 16]),
+            notarium_core::epoch::DataRoot::new(&dir.0),
+        ))
+        .await
+        .unwrap();
+        let owner = PrincipalId::from_bytes([2; 16]);
+        let space = store
+            .create_space(CreateSpaceSpec {
+                space_id: SpaceId::from_bytes([3; 16]),
+                incarnation: HistoryIncarnation::from_bytes([4; 16]),
+                root_folder_id: FolderId::from_bytes([5; 16]),
+                slug: "presence".into(),
+                kind: SpaceKind::Shared,
+                owner: owner.clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let folder = |id, parent, name: &str, project: bool| CreateFolderSpec {
+            scope: space.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([id; 16]),
+            parent,
+            slug: name.into(),
+            display_name: name.into(),
+            is_project: project,
+            project_slug: project.then(|| name.into()),
+            actor: owner.clone(),
+            timestamp: None,
+        };
+        let (team, _, _) = store
+            .create_folder(folder(6, None, "team", true))
+            .await
+            .unwrap();
+        let (docs, revision, _) = store
+            .create_folder(folder(7, Some(team.folder_id.clone()), "docs", false))
+            .await
+            .unwrap();
+        let ctx = session_with_role(
+            &space.scope,
+            8,
+            owner.clone(),
+            AuthSessionId::from_bytes([8; 16]),
+            SpaceRole::Owner,
+        );
+        let identity = |id| CommandIdentity {
+            scope: space.scope.clone(),
+            actor: owner.clone(),
+            key: CommandKey::from_bytes([id; 16]),
+            hash: ContentDigest::from_bytes([id; 32]),
+        };
+        let note = NoteId::from_bytes([9; 16]);
+        store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(10),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: note.clone(),
+                        parent: Some(docs.folder_id.clone()),
+                        slug: "guide".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "Guide.\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let hub =
+            CollabHub::new_without_storage_watcher(store.clone(), CollabConfig::default()).unwrap();
+        hub.register().unwrap();
+        let mut peer = hub
+            .connect(
+                session_ctx(
+                    &space.scope,
+                    12,
+                    PrincipalId::from_bytes([12; 16]),
+                    AuthSessionId::from_bytes([12; 16]),
+                )
+                .restrict_to_project(&team)
+                .unwrap(),
+                note,
+                CollabSessionAuth::new(Box::new(NoopLease), Cancellation::default(), None),
+            )
+            .await
+            .unwrap();
+        peer.send(LineageHello::Fresh.encode()).await.unwrap();
+        assert!(matches!(peer.recv().await, Some(SessionEvent::Binary(_))));
+        let guard = hub
+            .0
+            .peers
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .guard
+            .upgrade()
+            .unwrap();
+        store
+            .mark_project(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(11),
+                    preconditions: Preconditions {
+                        revision: Some(revision),
+                        ..Preconditions::default()
+                    },
+                    input: MarkProject {
+                        folder: docs.folder_id,
+                        project_slug: "docs".into(),
+                        display_name: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!guard.stopped().is_cancelled());
+        peer.send(crate::wire::encode_awareness(&AwarenessUpdate {
+            clients: HashMap::from([(
+                ClientID::new(12),
+                AwarenessUpdateEntry {
+                    clock: 1,
+                    json: "{}".into(),
+                },
+            )]),
+        }))
+        .await
+        .unwrap();
+        // Inspect ingress without polling the independently guarded outbound path.
+        timeout(ctx.budget.remaining, guard.stopped().cancelled())
+            .await
+            .unwrap();
+        assert!(guard.policy_closed());
+        drop(peer);
+        hub.shutdown(&ctx.budget).await.unwrap();
+        runtime.shutdown().await.unwrap();
     }
 
     #[tokio::test]

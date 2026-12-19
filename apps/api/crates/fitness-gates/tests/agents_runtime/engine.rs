@@ -80,6 +80,7 @@ pub struct ProjectionFixtures {
     pub(super) project_bootstraps: AtomicUsize,
     after_project_bootstrap: Mutex<Option<MutationPause>>,
     before_child_folders: Mutex<Option<MutationPause>>,
+    after_child_folders: Mutex<Option<MutationPause>>,
     pub(super) fail_next_child_folders: Mutex<Option<DomainError>>,
     seed: Mutex<Option<ProjectionFixture>>,
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
@@ -170,6 +171,12 @@ impl ProjectionFixtures {
 
     pub fn pause_child_folders(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_child_folders)
+    }
+
+    pub fn pause_after_child_folders(
+        &self,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.after_child_folders)
     }
 
     pub fn pause_note_read(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
@@ -892,7 +899,10 @@ impl NoteReadPort for TestEngine {
                 ctx.budget.cancellation.clone(),
             )
             .await;
-            self.0.list_child_folders(ctx, request).await
+            let cancellation = ctx.budget.cancellation.clone();
+            let page = self.0.list_child_folders(ctx, request).await?;
+            MutationPause::enter(&self.1.after_child_folders, cancellation).await;
+            Ok(page)
         })
     }
 
