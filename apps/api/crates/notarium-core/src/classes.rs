@@ -318,6 +318,19 @@ impl ClassifiedMetadata {
         self.facts
             .note_origin(&self.reference, &self.revision, self.digest)
     }
+    /// Reusing a prepared search result requires the same current placement
+    /// and all the boundaries now attached to this exact revision. The
+    /// prepared result may additionally carry a placement at a projected cut.
+    pub fn covers_revision(&self, fresh: &Self) -> bool {
+        self.reference == fresh.reference
+            && self.revision == fresh.revision
+            && self.digest == fresh.digest
+            && self.facts.current() == fresh.facts.current()
+            && fresh
+                .facts
+                .iter()
+                .all(|required| self.facts.iter().any(|known| known == required))
+    }
     pub fn current_class(&self) -> DocClass {
         self.facts.current().class
     }

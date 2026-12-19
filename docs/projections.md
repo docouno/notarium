@@ -124,8 +124,13 @@ when the published cut still precedes the mark.
 When publication lags, the bounded revision journal identifies notes that
 have changed since the cut, including edits and renames. Only superseded
 revisions need their write-time placement checked before counting, paging
-or graph traversal. A gap in that journal requires a fresh cut. A retained
-project snapshot hides newly superseded entries until it is reopened.
+or graph traversal. A rank change alone keeps the same note revision. An
+exact receipt for that rank still needs access to the selected text if a
+later edit supersedes it. The same rule applies to link sources and the
+view definition on each page. A gap in the journal requires a fresh cut.
+A retained project snapshot hides newly superseded entries until it is
+reopened. The journal indexes the last edit per note so each edge lookup
+can check for changes without scanning the journal.
 
 Recursive listings of a selected project and `project_note_counts` exclude
 all folder covers from the child notes. The selected folder's visible cover

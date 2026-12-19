@@ -2820,6 +2820,8 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     let pages = Arc::new(HeldPages::new(store.clone()));
     let mut deps = SearchDependencies::new(store.clone(), projection.clone());
     deps.changes = pages.clone();
+    let carriers = Arc::new(ControlledCarriers::new(store.clone()));
+    deps.carriers = carriers.clone();
     let engine = SearchEngine::start(SearchConfig::new(root.clone(), VectorMode::Disabled), deps);
     engine.start_space(scope.clone()).unwrap();
     acknowledged(&store, &root, &scope, seeded.last_seq).await;
@@ -2914,7 +2916,7 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     );
     viewer_req.top_k = PageLimit::new(10).unwrap();
     let all_allowed = engine
-        .search(project_viewer, viewer_req.clone())
+        .search(project_viewer.clone(), viewer_req.clone())
         .await
         .unwrap();
     assert_eq!(all_allowed.hits.len(), 1);
@@ -2989,7 +2991,7 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
 
     {
         let mut view = projection.snapshot.write().unwrap();
-        view.folder(moving_folder, root_folder.clone());
+        view.folder(moving_folder.clone(), root_folder.clone());
         view.advance(after_move.last_seq);
     }
     pages.release();
@@ -3092,7 +3094,7 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     let mut trashed_req = query("freshfoldertoken");
     trashed_req.folder = Some(created_folder);
     trashed_req.causal = CausalBasis::Exact(ReceiptSet::new([trash_receipt]).unwrap());
-    let mut short = owner_ctx;
+    let mut short = owner_ctx.clone();
     short.budget.remaining = Duration::from_millis(60);
     assert!(matches!(
         engine.search(short, trashed_req).await,
@@ -3101,6 +3103,62 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     projection.snapshot.write().unwrap().advance(trash_seq);
     pages.release();
     acknowledged(&store, &root, &scope, trash_seq).await;
+    // A enters P through a folder move. Its current text is visible, but
+    // becomes historical outside P after hydration and before delivery.
+    let moved = store
+        .move_folder(
+            owner_ctx.clone(),
+            mutation(
+                &owner_ctx,
+                MoveFolder {
+                    folder: moving_folder.clone(),
+                    new_parent: Some(project.clone()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    {
+        let mut view = projection.snapshot.write().unwrap();
+        view.folder(moving_folder.clone(), project);
+        view.advance(moved.receipt.seq());
+    }
+    acknowledged(&store, &root, &scope, moved.receipt.seq()).await;
+    pages.hold(moved.receipt.seq());
+    let request = query("afterfoldermovetoken");
+    let before = engine
+        .search(project_viewer.clone(), request.clone())
+        .await
+        .unwrap();
+    assert_eq!(before.hits.len(), 1);
+    let overlay = store
+        .read_note_revisions_for_overlay(
+            &ServiceAuthority::admit(ServicePurpose::Search),
+            project_viewer.clone(),
+            moved.receipt.seq(),
+            vec![(note_a.clone(), after_move_revs[0].1.clone())],
+        )
+        .await
+        .unwrap();
+    assert!(overlay[0].1.is_some());
+    carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
+    let (result, ()) = tokio::join!(engine.search(project_viewer, request), async {
+        tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
+            .await
+            .unwrap();
+        store
+            .commit_synthetic_note_batch_for_test(
+                &scope,
+                lease,
+                &owner,
+                vec![note(&note_a, &moving_folder, "Revised", "changed")],
+            )
+            .await
+            .unwrap();
+        carriers.release_notes.notify_one();
+    });
+    pages.release();
+    assert!(result.unwrap().hits.is_empty());
     engine.shutdown().await;
 }
 

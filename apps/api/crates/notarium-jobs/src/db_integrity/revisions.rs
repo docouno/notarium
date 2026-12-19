@@ -630,8 +630,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 r.space_id,r.content_blake3,c.raw_size,s.root_folder_id,
                 CASE r.entity_type
                  WHEN 'folder' THEN EXISTS(SELECT 1 FROM folder_heads f WHERE f.space_id=r.space_id AND f.folder_id=r.entity_key)
-                 WHEN 'note' THEN EXISTS(SELECT 1 FROM note_heads n WHERE n.space_id=r.space_id AND n.note_id=r.entity_key
-                                          AND (n.lifecycle_state<>'purged' OR r.content_blake3 IS NULL))
+                 WHEN 'note' THEN n.note_id IS NOT NULL AND (n.lifecycle_state<>'purged' OR r.content_blake3 IS NULL)
                    AND (r.parent_rev_id IS NULL OR EXISTS(
                      SELECT 1 FROM revisions p WHERE p.space_id=r.space_id AND p.rev_id=r.parent_rev_id
                        AND p.entity_type='note' AND p.entity_key=r.entity_key AND p.space_seq<r.space_seq))
@@ -647,8 +646,10 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                   WHERE c.space_id=r.space_id AND c.history_incarnation=r.history_incarnation
                     AND c.last_seq=r.space_seq AND c.first_seq=r.space_seq
                     AND c.command_kind IN ('append_chat','consume_chat_input')) ELSE 0 END,t.kind,
-                r.visibility_seq,r.space_seq,r.parent_rev_id IS NOT NULL,s.space_kind,s.owner_id
+                r.visibility_seq,r.space_seq,r.parent_rev_id IS NOT NULL,s.space_kind,s.owner_id,
+                n.memory_slot_kind IS NOT NULL
          FROM revisions r LEFT JOIN spaces s ON s.space_id=r.space_id
+         LEFT JOIN note_heads n ON r.entity_type='note' AND n.space_id=r.space_id AND n.note_id=r.entity_key
          LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3
          LEFT JOIN chat_threads t ON t.space_id=r.space_id AND t.thread_id=CASE WHEN r.entity_type='thread' THEN r.entity_key END
          LEFT JOIN chat_entries e INDEXED BY idx_chat_entries_created_change
@@ -703,6 +704,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 }
             }
             RevisionMetadataPayload::Note(ref note) => {
+                if row.get::<_, bool>(24).map_err(sql_error)? != note.memory_slot.is_some() {
+                    return Err(invalid_history());
+                }
                 if note.memory_slot.is_some() {
                     check_memory_revision(
                         note,
@@ -915,6 +919,7 @@ struct Entity {
     root: bool,
     purged: bool,
     requires_note_head: bool,
+    has_memory_slot: Option<bool>,
 }
 
 #[derive(Default)]
@@ -1583,6 +1588,16 @@ impl Partition<'_> {
                     thread.required_mask |= t.taint_mask;
                 }
                 let state = self.history.entities.entry(id).or_default();
+                // Fixed slots derive their note ID from the binding. All
+                // revisions of the same note must carry it or all omit it.
+                if let RevisionMetadataPayload::Note(note) = &value
+                    && state
+                        .has_memory_slot
+                        .replace(note.memory_slot.is_some())
+                        .is_some_and(|present| present != note.memory_slot.is_some())
+                {
+                    return Err(invalid_history());
+                }
                 state.requires_note_head |= kind == "note"
                     && !matches!(
                         r.value(const { col("revisions", "content_blake3") })?,

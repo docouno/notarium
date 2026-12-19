@@ -134,8 +134,23 @@ pub(super) async fn exercise(
             mode: MemoryWriteMode::RequireAbsent,
         },
     );
+    let first = store
+        .append_memory(ctx.clone(), request.clone())
+        .await
+        .unwrap()
+        .value
+        .revision;
+    let mut append = mutation(
+        ctx,
+        AppendMemory {
+            text: "Updated project memory".into(),
+            mode: MemoryWriteMode::RequireExisting,
+            ..request.input
+        },
+    );
+    append.preconditions.revision = Some(first.revision.clone());
     let memory = store
-        .append_memory(ctx.clone(), request)
+        .append_memory(ctx.clone(), append)
         .await
         .unwrap()
         .value
@@ -214,6 +229,7 @@ pub(super) async fn exercise(
         target,
         &marked.revision,
         &project.archived.revision,
+        &first.revision,
     )
     .await;
     reject_purged_binding(&path, scratch, target).await;
@@ -287,6 +303,7 @@ async fn reject_root_revisions(
     target: &RestoreTarget,
     marked: &RevisionId,
     archived: &RevisionId,
+    previous_memory: &RevisionId,
 ) {
     let col = |c| column_index("revisions", c);
     let initial_root = |row: &[PostgresSpoolValue]| {
@@ -295,9 +312,14 @@ async fn reject_root_revisions(
     };
     // A later project revision cannot legitimize an initially marked root.
     // Also check a malformed historical display name and a one-sided status change.
-    for rev in [None, Some(marked), Some(archived)] {
+    for rev in [None, Some(marked), Some(archived), Some(previous_memory)] {
         let corrupt = |bytes: &[u8]| {
             let mut envelope = RevisionMetadataEnvelope::decode(bytes).unwrap();
+            if let RevisionMetadataPayload::Note(note) = &mut envelope.payload {
+                assert_eq!(rev, Some(previous_memory));
+                assert!(note.memory_slot.take().is_some());
+                return envelope.encode().unwrap();
+            }
             let RevisionMetadataPayload::Folder(f) = &mut envelope.payload else {
                 unreachable!()
             };
@@ -320,8 +342,7 @@ async fn reject_root_revisions(
             RestoreTarget::Local { .. } => {
                 change_sqlite_archive(path, scratch, "canonical", |db| {
                     let sql = "SELECT rev_id, metadata_msgpack FROM revisions
-                               WHERE entity_type='folder'
-                                 AND (rev_id=?1 OR (?1 IS NULL AND space_seq=0))";
+                               WHERE rev_id=?1 OR (?1 IS NULL AND entity_type='folder' AND space_seq=0)";
                     let (id, bytes): (String, Vec<u8>) = db
                         .query_row(sql, [rev.map(RevisionId::as_str)], |row| {
                             Ok((row.get(0)?, row.get(1)?))
@@ -353,7 +374,7 @@ async fn reject_root_revisions(
                 row[field] = Bytes(corrupt(bytes));
             }),
         };
-        reject_archive(target, edited, ("folder revision", rev)).await;
+        reject_archive(target, edited, ("project revision", rev)).await;
     }
 
     let linked = match target {

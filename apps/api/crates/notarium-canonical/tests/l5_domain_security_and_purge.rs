@@ -2721,7 +2721,16 @@ async fn run_domain_and_security_suite(
         }
         // Record an ordinary note, then grant this project reader access to
         // its current head by marking the containing folder.
-        for (index, operation) in [(94, Reader::Seed), (96, Reader::Note)] {
+        enum RenameReader {
+            Seed,
+            Note,
+            Index,
+        }
+        for (index, operation) in [
+            (94, RenameReader::Seed),
+            (96, RenameReader::Note),
+            (117, RenameReader::Index),
+        ] {
             let isolated = sample_folder_id(index);
             let (_, revision, _) = store
                 .create_folder(CreateFolderSpec {
@@ -2824,7 +2833,31 @@ async fn run_domain_and_security_suite(
             };
             // At delivery, the old head is historical and was recorded outside
             // this reader's project. Reopening at the same cut must omit it.
-            if matches!(operation, Reader::Note) {
+            if matches!(operation, RenameReader::Index) {
+                let search = support::maintenance_ctx(notarium_core::ports::ServicePurpose::Search);
+                let fetch = store.read_note_documents_at_cutoff(
+                    &search.authority,
+                    search.budget,
+                    scope.clone(),
+                    mark.receipt.seq(),
+                    vec![doomed.clone()],
+                );
+                let (result, _) = tokio::join!(fetch, rename);
+                // Indexing retains the immutable cut and must not signal a
+                // purge. The former head now needs its original placement.
+                let row = result.unwrap().pop().unwrap().1.unwrap();
+                assert_eq!(row.document.revision(), &created.value.revision);
+                assert!(
+                    row.document
+                        .metadata()
+                        .can_view(isolated_reader.auth())
+                        .is_err()
+                );
+                assert!(row.document.metadata().can_view(ctx.auth()).is_ok());
+                assert!(!row.remote_indexable);
+                continue;
+            }
+            if matches!(operation, RenameReader::Note) {
                 let fetch = store.get_note(
                     isolated_reader.clone(),
                     GetNote {

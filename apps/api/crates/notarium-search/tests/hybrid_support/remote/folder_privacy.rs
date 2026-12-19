@@ -51,7 +51,7 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .await
         .unwrap();
     let id = sample_note_id(tag);
-    let (written, _) = store
+    let (written, revisions) = store
         .commit_synthetic_note_batch_for_test(
             &scope,
             lease,
@@ -96,7 +96,10 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
                 &authority,
                 ctx.budget.clone(),
                 scope.clone(),
-                id.clone(),
+                notarium_core::ports::NoteRevision {
+                    note: id.clone(),
+                    revision: revisions[0].1.clone()
+                },
                 None
             )
             .await
@@ -243,7 +246,10 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
                 &authority,
                 ctx.budget.clone(),
                 scope.clone(),
-                id.clone(),
+                notarium_core::ports::NoteRevision {
+                    note: id.clone(),
+                    revision: revisions[0].1.clone()
+                },
                 Some(project.folder_id.clone())
             )
             .await
@@ -304,7 +310,7 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
             .iter()
             .map(|other| note(other, &folder, "Outside", "irrelevant")),
     );
-    let (added, _) = store
+    let (added, added_revisions) = store
         .commit_synthetic_note_batch_for_test(&scope, lease, &owner, batch)
         .await
         .unwrap();
@@ -452,7 +458,15 @@ pub async fn folder_eligibility(store: Arc<CanonicalStore>, root: DataRoot) {
                     &authority,
                     ctx.budget.clone(),
                     scope.clone(),
-                    id.clone(),
+                    notarium_core::ports::NoteRevision {
+                        note: id.clone(),
+                        revision: added_revisions
+                            .iter()
+                            .find(|(key, _)| key == &id)
+                            .unwrap()
+                            .1
+                            .clone()
+                    },
                     Some(expected.clone()),
                 )
                 .await
@@ -523,7 +537,7 @@ async fn move_from_space_root_into_denied_project(store: Arc<CanonicalStore>, ro
         .await
         .unwrap();
     let id = sample_note_id(tag);
-    let (written, _) = store
+    let (written, revisions) = store
         .commit_synthetic_note_batch_for_test(
             &scope,
             lease,
@@ -638,7 +652,10 @@ async fn move_from_space_root_into_denied_project(store: Arc<CanonicalStore>, ro
                     &authority,
                     ctx.budget.clone(),
                     scope.clone(),
-                    id.clone(),
+                    notarium_core::ports::NoteRevision {
+                        note: id.clone(),
+                        revision: revisions[0].1.clone()
+                    },
                     None,
                 )
                 .await

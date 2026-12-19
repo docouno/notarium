@@ -80,6 +80,7 @@ pub(super) async fn append(
     let text = input.text.trim();
     if text.is_empty()
         || request.preconditions.ability_scope.is_some()
+        || request.preconditions.schema_revision.is_some()
         || (input.mode == MemoryWriteMode::RequireAbsent
             && request.preconditions != Preconditions::default())
     {

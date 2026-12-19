@@ -50,7 +50,11 @@ pub(super) struct FolderLocation {
 }
 
 impl FolderLocation {
-    fn note_partition(&self, class: DocClass, slot: Option<&MemorySlotBinding>) -> NotePartition {
+    pub(super) fn note_partition(
+        &self,
+        class: DocClass,
+        slot: Option<&MemorySlotBinding>,
+    ) -> NotePartition {
         let project_memory = slot.is_some_and(MemorySlotBinding::is_project);
         if class.is_space_service(self.ids.len() == 1, project_memory) {
             NotePartition::SpaceService

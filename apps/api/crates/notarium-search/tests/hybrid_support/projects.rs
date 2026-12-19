@@ -90,7 +90,7 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     }
     view.service_classes
         .insert(profile.clone(), DocClass::Profile);
-    let (seeded, _) = store
+    let (seeded, revisions) = store
         .commit_synthetic_note_batch_for_test(&scope, lease, &owner, rows)
         .await
         .unwrap();
@@ -140,6 +140,15 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
         }
     };
     let authority = ServiceAuthority::admit(ServicePurpose::Search);
+    let revision = |note: &NoteId| notarium_core::ports::NoteRevision {
+        note: note.clone(),
+        revision: revisions
+            .iter()
+            .find(|(id, _)| id == note)
+            .unwrap()
+            .1
+            .clone(),
+    };
     for (note, project, allowed) in [
         (&home, Some(root.clone()), true),
         (&profile, Some(root.clone()), false),
@@ -151,7 +160,7 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
                     &authority,
                     ctx.budget.clone(),
                     scope.clone(),
-                    note.clone(),
+                    revision(note),
                     project
                 )
                 .await
@@ -279,6 +288,19 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
         )
         .await
         .unwrap();
+    // A grant for the same project cannot publish superseded text.
+    assert!(
+        !store
+            .can_index_remote_search_note(
+                &authority,
+                ctx.budget.clone(),
+                scope.clone(),
+                revision(&home),
+                Some(root.clone()),
+            )
+            .await
+            .unwrap()
+    );
     projection.live.write().unwrap().insert(memory.clone());
     check_service("receiptprobe", &memory, exact(edited.last_seq)).await;
     let mut req = query("pathprobe");

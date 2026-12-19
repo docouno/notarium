@@ -187,6 +187,34 @@ async fn project_paths(
         .structured_content;
     assert_eq!(note["path"], "Team/Docs/API/direct.md");
 
+    let invalid = super::proposal_note_cases::try_pending_note_action_in(
+        fixture, project, provider, model, 168, "create_note",
+        json!({"project":docs, "title":"Invalid", "body":"No proposal.", "path":"Docs/New/\u{a0}/Leaf"}),
+    ).await;
+    assert!(
+        matches!(invalid, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) if diagnostic.reason == ValidationReason::InvalidPathComponent)
+    );
+
+    let (stale, _) = pending_note_action_in(
+        fixture,
+        project,
+        provider,
+        model,
+        172,
+        "create_note",
+        json!({"project":docs, "title":"Stale", "body":"Changed parent.", "path":"Docs/Queue"}),
+    )
+    .await;
+    tree.archive_team(&fixture.canonical, ctx, true).await;
+    assert!(matches!(
+        fixture
+            .registry
+            .preview_proposed_diff(owner.clone(), stale)
+            .await,
+        Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+    ));
+    tree.archive_team(&fixture.canonical, ctx, false).await;
+
     // The provider sees only "Docs" as its root. The detached reviewer sees
     // "Team/Docs". The same folder must be selected through both grants.
     let (create, display) = pending_note_action_in(

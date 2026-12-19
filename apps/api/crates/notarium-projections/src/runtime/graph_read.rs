@@ -406,14 +406,15 @@ impl ProjectionEngine {
             }
             authorize_graph_entry(&permit, ctx, &cut)?;
             let dense = index.dense_id(note).ok_or(DomainError::ResourceNotFound)?;
-            let mut recorded_visible = structural_universe(&index, permit.space(), ctx.auth())?;
-            let permit = self
-                .await_admission(super::read::verify_keeper_pins(
+            let universe = structural_universe(&index, permit.space(), ctx.auth())?;
+            let (recorded_visible, permit, _) = self
+                .await_admission(super::read::recorded_bitmap(
+                    self,
                     &index,
                     &cut,
                     ctx,
                     permit,
-                    &mut recorded_visible,
+                    universe,
                     LifecycleMask::Active,
                 ))
                 .await?;

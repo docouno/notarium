@@ -1537,6 +1537,12 @@ pub(super) async fn resolve_destination(
     if usize::from(anchor.depth) + usize::from(super::segment_count(&tail)?) > MAX_FOLDER_DEPTH {
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
+    // Only missing folders derive a display name from their physical slug.
+    if !tail.is_empty() {
+        for segment in tail.split('/') {
+            notarium_syntax::ability::validate_project_display_name(segment)?;
+        }
+    }
     let project = super::note_destination_project(provider_scope, &anchor, &tail, class)?;
     if !tail.is_empty() && project != anchor.project.as_ref() {
         // A missing suffix cannot introduce a new project boundary after approval.
@@ -1567,7 +1573,7 @@ impl Destination {
         self.tail.is_empty().then_some(&self.anchor)
     }
 
-    async fn checked_anchor(
+    pub(super) async fn checked_anchor(
         &self,
         call: &ToolCallContext<'_>,
         scope: &SpaceContext,

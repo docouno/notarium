@@ -16,9 +16,10 @@ use notarium_core::{
     ids::{ChatThreadId, NoteId, SpaceSeq, ThreadEntrySeq},
     model::SnapshotCut,
     ports::{
-        ChatSearchHit, NoteCard, SearchHit, SearchQuery, SearchRecipient, SpaceContext,
+        ChatSearchHit, GetNote, NoteCard, SearchHit, SearchQuery, SearchRecipient, SpaceContext,
         StructuralSnapshot,
     },
+    receipt::CausalBasis,
 };
 use notarium_syntax::chunk::TokenizerBudget;
 use std::{
@@ -581,9 +582,10 @@ impl SearchEngine {
         }
         let mut check_ctx = ctx.clone();
         let canonical = &self.services.deps.canonical;
+        let initial_head = visibility_head;
         let (flags, chat_admission) = loop {
             check_ctx.budget = clock.remaining()?;
-            let flags = if ids.is_empty() {
+            let mut flags = if ids.is_empty() {
                 Vec::new()
             } else {
                 self.services
@@ -592,6 +594,38 @@ impl SearchEngine {
                     .filter_live_visible(&check_ctx, &ids)
                     .await?
             };
+            if flags.len() != hits.len() {
+                return Err(internal("projection_live_batch"));
+            }
+            if visibility_head != initial_head {
+                // A former head can become historical after its carrier was
+                // read. Recheck exact metadata without tainting rejected hits.
+                check_ctx.budget = clock.remaining()?;
+                let requests = hits
+                    .iter()
+                    .map(|hit| {
+                        let source = hit.card.document.provenance();
+                        GetNote {
+                            note: source.reference().note_id.clone(),
+                            revision: Some(source.revision().clone()),
+                            causal: CausalBasis::Await(Default::default()),
+                        }
+                    })
+                    .collect();
+                let fresh = canonical
+                    .get_note_metadata_batch(check_ctx.with_staged_taint(), requests)
+                    .await?;
+                for ((allowed, hit), revision) in flags.iter_mut().zip(&hits).zip(fresh) {
+                    *allowed &= revision.is_some_and(|meta| {
+                        hit.card.document.provenance().covers_revision(&meta)
+                            && hit
+                                .chunks
+                                .iter()
+                                .all(|part| part.provenance().covers_revision(&meta))
+                            && ClassEgressFence::search_preflight(meta, ctx.auth()).is_ok()
+                    });
+                }
+            }
             check_ctx.budget = clock.remaining()?;
             let admission = canonical
                 .admit_search_delivery(&self.services.authority, &check_ctx, &keys)
@@ -603,9 +637,6 @@ impl SearchEngine {
             }
             visibility_head = admission.head;
         };
-        if flags.len() != hits.len() {
-            return Err(internal("projection_live_batch"));
-        }
         let mut visible: Vec<_> = hits
             .into_iter()
             .zip(flags)

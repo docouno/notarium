@@ -768,10 +768,12 @@ taint plus `skill_spaces` witness before probing the foreign catalog, settling
 on `Ok` or `commits_on_error` / foreign cursor incarnation drift and rolling
 back cleanly on transient failures. Within a pinned Space, `list_ability_mutes`
 returns only visible notes in the exact project.
-When muting a live note, Control verifies the expected ability scope under
-the same canonical lease that pins its revision. A committed receipt can be
-replayed after edits or deletion. A live note that changed scope or left its
-ability directory cannot satisfy that receipt.
+MCP supplies the live ability version when muting a note. With an expected
+version, Control verifies the ability scope under the canonical lease that
+pins the revision. The receipt survives edits and deletion. A live note
+that changed scope or left its ability directory cannot satisfy that receipt.
+Without an expected version the command binds only the ability identity,
+so a project change alone does not invalidate its receipt.
 `ControlPort` / `ControlPlane` also exposes `get_episode_by_name`,
 `ability_mutes` mutations/reads, and `mcp_dedup` idempotency lookup, recording,
 and `abort_tentative_mcp_dedup` cleanup with explicit `replayed` status and

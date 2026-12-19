@@ -85,6 +85,12 @@ pub(in crate::mcp::note_tools) async fn describe(
                         return Err(notarium_core::DomainError::ResourceNotFound.into());
                     }
                 }
+                // Validate the full approved chain before presenting a path
+                // relative to the narrower destination project.
+                draft
+                    .destination
+                    .checked_anchor(reviewer, &placement.read_scope, DocClass::UserDoc)
+                    .await?;
                 let destination = draft
                     .destination
                     .describe(reviewer, &placement.write_scope, DocClass::UserDoc)

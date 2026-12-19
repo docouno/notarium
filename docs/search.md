@@ -46,7 +46,10 @@ before shutting down canonical storage.
   without a project only appear in searches without a folder or project pin.
   Personal chat hits enter the ranking only for an authorized personal
   audience. Final delivery verifies note visibility and chat branch access at
-  a consistent canonical head and applies the exact taint masks of both
+  a consistent canonical head. If that head advances during the query, search
+  rechecks the exact note revisions in a metadata batch and drops hits whose
+  cards or excerpts no longer cover the required placements. It applies the
+  exact taint masks of both
   returned chats and any lookahead chat overflow witness that marks the result
   `truncated = true`.
 - For provider-recipient search and recall, the output limit counts notes
@@ -217,8 +220,10 @@ Space-level embedding targets, composable with
 `ProviderService::resolve_search_embedding_model`) and the typed provider port.
 Background indexing obtains a current disclosure grant for the revision actor
 and the note's nearest project before reusing a vector or sending a part.
-Each scheduled part batch rechecks the selected target and the note's
-current project assignment before dispatch. A revision author who has left
+Each scheduled part batch rechecks the selected target, note head and
+current project assignment before dispatch. An edit during a carrier read
+keeps the lexical cut intact. Only the current revision is eligible for
+remote indexing. A revision author who has left
 the Space is skipped while other eligible authors continue indexing. For remote epochs,
 background model maintenance checks a durable witness of the Space admission
 epoch and member account authorization versions. A changed witness schedules a

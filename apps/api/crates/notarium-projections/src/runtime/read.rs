@@ -33,7 +33,7 @@ use notarium_core::{
 
 use crate::{
     derived::{CardFields, CardFolder, CardRow, ProjectedNote, ProjectedViewRank},
-    index::{IndexView, PostingKey},
+    index::{IndexView, NotePartition, PostingKey},
     nota::{NotaDescriptor, SourceFolder, ViewKind, ViewSource, compile_projected_views},
     query::{self, BoardRank, WindowInput},
 };
@@ -795,20 +795,42 @@ impl ProjectionEngine {
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
         let permit = cut.live.try_read()?;
-        if !ctx.auth().can_access_space_wide(&ctx.scope().space_id)
-            && permit
-                .revisions_since(cut.cut.projected_seq)
-                .is_none_or(|mut changes| changes.any(|note| note == &row.note_id))
-        {
-            return Err(stale());
-        }
         if location.trashed || !recorded_visible(&permit, ctx, row, &location) {
             return Err(DomainError::ResourceNotFound.into());
         }
         // Stage taint on authorized view-note access so subsequent view compilation
         // diagnostics or schema-dependent `plan_view` rejections commit taint.
-        ensure_active(&permit, ctx, &row.note_id)?;
-        Ok(())
+        self.authorize_view_revision(ctx, cut, permit, &row.note_id, &row.rev_id)
+            .await
+    }
+
+    // An exact overlay may select the current head even when the base
+    // revision was superseded. A retained plan may select the old head.
+    async fn authorize_view_revision(
+        &self,
+        ctx: &SpaceContext,
+        cut: &PublishedCut,
+        mut permit: LiveReadPermit,
+        note: &NoteId,
+        revision: &RevisionId,
+    ) -> Result<(), PortError> {
+        if !ctx.auth().can_access_space_wide(&ctx.scope().space_id)
+            && !permit.revision_unchanged_since(note, cut.cut.projected_seq)
+        {
+            let head = permit.head();
+            drop(permit);
+            Box::pin(self.canonical.get_note_metadata(
+                ctx.clone(),
+                GetNote {
+                    note: note.clone(),
+                    revision: Some(revision.clone()),
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            ))
+            .await?;
+            permit = next_visibility_batch(cut, ctx, head).await?;
+        }
+        ensure_active(&permit, ctx, note)
     }
 
     pub(super) async fn resolve_view_folder(
@@ -893,7 +915,10 @@ impl ProjectionEngine {
                     true,
                 ))
                 .await?;
-            (candidates, permit.head(), origins)
+            let head = permit.head();
+            self.authorize_view_revision(ctx, cut, permit, &request.view.note, view_revision)
+                .await?;
+            (candidates, head, origins)
         };
         let mut exact = BTreeMap::new();
         for (id, row) in &state.overlay {
@@ -925,6 +950,9 @@ impl ProjectionEngine {
                 && row.note.lifecycle == Lifecycle::Active
                 && !location.trashed
                 && recorded_visible(&permit, ctx, &row.note, location)
+                && origins
+                    .get(&row.note.rev_id)
+                    .is_none_or(|origin| origin_visible(ctx, origin))
             {
                 candidates.add(*id);
             }
@@ -1292,13 +1320,15 @@ impl ProjectionEngine {
             };
             let listed = overlay_covers.as_ref().is_none_or(|covers| {
                 !covers.contains(*id)
-                    && location
-                        .note_project(row.note.doc_class, row.note.memory_slot.as_ref())
-                        .is_some()
+                    && location.note_partition(row.note.doc_class, row.note.memory_slot.as_ref())
+                        != NotePartition::SpaceService
             });
             if live
                 && listed
                 && recorded_visible(&permit, ctx, &row.note, location)
+                && origins
+                    .get(&row.note.rev_id)
+                    .is_none_or(|origin| origin_visible(ctx, origin))
                 && query.lifecycle.includes(effective)
                 && query.classes.contains(&row.note.doc_class)
                 && folder_match
@@ -1979,7 +2009,7 @@ const VISIBILITY_BATCH: usize = 32;
 
 /// A pinned Space skill can move under a different project. Check the pins
 /// before both the equal-head and change-journal shortcuts.
-pub(super) async fn verify_keeper_pins(
+async fn verify_keeper_pins(
     index: &IndexView,
     cut: &PublishedCut,
     ctx: &SpaceContext,
@@ -2054,8 +2084,13 @@ pub(super) async fn verify_keeper_pins(
 
 pub(super) type RevisionOrigins = BTreeMap<RevisionId, (ResourceFacts, Lifecycle)>;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn current_bitmap(
+fn origin_visible(ctx: &SpaceContext, (facts, lifecycle): &(ResourceFacts, Lifecycle)) -> bool {
+    *lifecycle != Lifecycle::Purged && ctx.auth().can_view_resource(facts).is_ok()
+}
+
+/// Check historical placements before returning rows or deriving edges.
+/// Link pages check live visibility per endpoint and need no full rescan.
+pub(super) async fn recorded_bitmap(
     engine: &ProjectionEngine,
     index: &IndexView,
     cut: &PublishedCut,
@@ -2063,7 +2098,6 @@ pub(super) async fn current_bitmap(
     mut permit: LiveReadPermit,
     mut bitmap: Bitmap,
     lifecycle: LifecycleMask,
-    plain_only: bool,
 ) -> Result<(Bitmap, LiveReadPermit, RevisionOrigins), PortError> {
     let head = permit.head();
     let mut origins = RevisionOrigins::new();
@@ -2095,16 +2129,36 @@ pub(super) async fn current_bitmap(
                     ids.to_vec(),
                 )
                 .await?;
-            for (revision, (facts, lifecycle)) in rows {
-                if lifecycle == Lifecycle::Purged || ctx.auth().can_view_resource(&facts).is_err() {
-                    let note = facts.note.as_ref().ok_or_else(stale)?;
+            for (revision, origin) in rows {
+                if !origin_visible(ctx, &origin) {
+                    let note = origin.0.note.as_ref().ok_or_else(stale)?;
                     bitmap.remove(index.dense_id(note).ok_or_else(stale)?);
-                } else {
-                    origins.insert(revision, (facts, lifecycle));
                 }
+                // A rank-only overlay can select this very revision again.
+                origins.insert(revision, origin);
             }
         }
         permit = next_visibility_batch(cut, ctx, head).await?;
+    }
+    Ok((bitmap, permit, origins))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn current_bitmap(
+    engine: &ProjectionEngine,
+    index: &IndexView,
+    cut: &PublishedCut,
+    ctx: &SpaceContext,
+    permit: LiveReadPermit,
+    bitmap: Bitmap,
+    lifecycle: LifecycleMask,
+    plain_only: bool,
+) -> Result<(Bitmap, LiveReadPermit, RevisionOrigins), PortError> {
+    let (mut bitmap, mut permit, origins) =
+        recorded_bitmap(engine, index, cut, ctx, permit, bitmap, lifecycle).await?;
+    let head = permit.head();
+    if head == cut.cut.projected_seq || bitmap.is_empty() {
+        return Ok((bitmap, permit, origins));
     }
     // Re-seek the bounded journal on each permit. Its range iterator skips
     // the already checked prefix without cloning identities or visiting it.
@@ -2826,9 +2880,7 @@ impl Snapshot {
                     .ctx
                     .auth()
                     .can_access_space_wide(&self.cut.scope.space_id)
-                    || permit
-                        .revisions_since(self.cut.canonical_seq)
-                        .is_some_and(|mut changes| !changes.any(|changed| changed == &note)))
+                    || permit.revision_unchanged_since(&note, self.cut.canonical_seq))
                     && ensure_active(permit, &self.ctx, &note).is_ok()
             })
     }

@@ -62,6 +62,11 @@ async fn lens(
 }
 
 pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+    Box::pin(rank_and_view_revisions(store, runtime)).await;
+    Box::pin(project_listings(store, runtime)).await;
+}
+
+async fn project_listings(store: &CanonicalStore, runtime: &ProjectorRuntime) {
     let (scope, owner) = open_space(store).await;
     let root_folder = store
         .resolve_folder_path(owner.clone(), None, String::new())
@@ -92,9 +97,8 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     let api = folder(store, &owner, Some(docs.clone()), "api", false)
         .await
         .unwrap();
-    let root_note = create_note(store, &owner, None, "ordinary", "# Ordinary".into())
-        .await
-        .note;
+    let ordinary = create_note(store, &owner, None, "before-mark", "# Ordinary".into()).await;
+    let root_note = ordinary.note.clone();
     let team_note = create_note(store, &owner, Some(team.clone()), "news", "# News".into())
         .await
         .note;
@@ -150,6 +154,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     let reader = engine.note_reads();
     {
         let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+        let edited = rename(store, &owner, &ordinary, "ordinary").await;
         let mark = store.mark_project(owner.clone(), mark).await.unwrap();
         let mut query = listing(&root);
         query.classes = [DocClass::UserDoc].into();
@@ -158,7 +163,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
             .list_notes(
                 owner.clone(),
                 ReadRequest::Open {
-                    query,
+                    query: query.clone(),
                     causal: CausalBasis::Await(watermarks),
                 },
             )
@@ -167,6 +172,25 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
         assert!(page.children.incomplete);
         assert_eq!(page.total, 3);
         assert_eq!(page.children.items.len(), 3);
+        // The published partition is still ordinary, outside any project.
+        let exact = reader
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query,
+                    causal: CausalBasis::Exact(ReceiptSet::new(vec![edited.receipt]).unwrap()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.total, 3);
+        assert!(
+            exact
+                .children
+                .items
+                .iter()
+                .any(|row| row.path == "ordinary.md")
+        );
     }
     sync(store, runtime, &scope).await;
     let team_pat = project_pat(&owner, &team);
@@ -494,4 +518,230 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
             .unwrap()
             .is_some()
     );
+}
+
+async fn rename(
+    store: &CanonicalStore,
+    owner: &SpaceContext,
+    note: &NoteRevision,
+    slug: &str,
+) -> notarium_core::ports::Committed<NoteRevision> {
+    let mut request = mutation(
+        owner,
+        notarium_core::ports::RenameNote {
+            note: note.note.clone(),
+            slug: slug.into(),
+            title: None,
+            plan: None,
+        },
+    );
+    request.preconditions.revision = Some(note.revision.clone());
+    store.rename_note(owner.clone(), request).await.unwrap()
+}
+
+async fn rank_and_view_revisions(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+    use notarium_core::ports::{NoteLinkDirection, RankNeighbor};
+    let (scope, owner) = open_space(store).await;
+    let team = folder(store, &owner, None, "team", true).await.unwrap();
+    let docs = folder(store, &owner, None, "docs", true).await.unwrap();
+    let api = folder(store, &owner, Some(docs), "api", false)
+        .await
+        .unwrap();
+    let (view, definition) = create_view(
+        store,
+        &owner,
+        &api,
+        "board",
+        "board",
+        "{scope: project}",
+        "group_by: status\nfilter: {exists: status}\n",
+    )
+    .await;
+    let other = create_note(
+        store,
+        &owner,
+        Some(team.clone()),
+        "news",
+        "---\nstatus: todo\n---\n# News".into(),
+    )
+    .await;
+    let card = create_note(
+        store,
+        &owner,
+        Some(api.clone()),
+        "plan",
+        format!("---\nstatus: todo\n---\n# Plan\n[[{}]]", other.note),
+    )
+    .await;
+    let mut movement = mutation(
+        &owner,
+        MoveFolder {
+            folder: api.clone(),
+            new_parent: Some(team.clone()),
+        },
+    );
+    movement.preconditions.revision = Some(
+        store
+            .resolve_folder_path(owner.clone(), Some(api), String::new())
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+    );
+    store.move_folder(owner.clone(), movement).await.unwrap();
+    sync(store, runtime, &scope).await;
+    let engine = runtime.engine();
+    let reader = engine.note_reads();
+    let pat = project_pat(&owner, &team);
+    let open = |causal| ReadRequest::Open {
+        query: ViewQuery {
+            view: view.clone(),
+            filter: all(),
+            sort: None,
+            group_by: None,
+            limit: PageLimit::new(1).unwrap(),
+        },
+        causal,
+    };
+    let limit = PageLimit::new(5).unwrap();
+    let incoming = || {
+        engine.note_links(
+            pat.clone(),
+            &other.note,
+            NoteLinkDirection::Incoming,
+            None,
+            limit,
+        )
+    };
+    assert_eq!(incoming().await.unwrap().links.len(), 1);
+    let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+    let ranked = store
+        .move_board_card(
+            owner.clone(),
+            mutation(
+                &owner,
+                MoveBoardCard {
+                    view: view.clone(),
+                    note: card.note.clone(),
+                    group: group("todo"),
+                    before: Some(RankNeighbor {
+                        note: other.note.clone(),
+                        expected_rank: RankExpectation::Absent,
+                    }),
+                    after: None,
+                    fields: BTreeMap::new(),
+                    expected_note: card.revision.clone(),
+                    expected_view: definition.revision.clone(),
+                    expected_rank: RankExpectation::Absent,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let exact = CausalBasis::Exact(ReceiptSet::new(vec![ranked.receipt]).unwrap());
+    // Changing only the rank leaves the card current in Team.
+    let list = |causal| {
+        reader.list_notes(
+            pat.clone(),
+            ReadRequest::Open {
+                query: listing(&team),
+                causal,
+            },
+        )
+    };
+    assert_eq!(list(causal()).await.unwrap().total, 3);
+    assert_eq!(list(exact.clone()).await.unwrap().total, 3);
+    assert!(
+        engine
+            .acquire_snapshot(pat.clone(), causal())
+            .await
+            .unwrap()
+            .lookup(&card.note)
+            .unwrap()
+            .is_some()
+    );
+    let first = engine
+        .query_view(pat.clone(), open(exact.clone()))
+        .await
+        .unwrap();
+    let cursor = first.rows.next.unwrap();
+    rename(store, &owner, &card, "revised").await;
+    // The rank receipt still selects the old text, now historical in Docs.
+    let rows = list(exact.clone()).await.unwrap();
+    assert_eq!(rows.total, 2);
+    assert!(
+        rows.children
+            .items
+            .iter()
+            .all(|row| row.document.reference().note_id != card.note)
+    );
+    let limited = engine
+        .query_view(pat.clone(), open(exact.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        limited.rows.items[0]
+            .card
+            .document
+            .provenance()
+            .reference()
+            .note_id,
+        other.note
+    );
+    assert!(limited.rows.next.is_none());
+    assert!(incoming().await.unwrap().links.is_empty());
+    assert!(matches!(
+        engine
+            .note_links(
+                pat.clone(),
+                &card.note,
+                NoteLinkDirection::Outgoing,
+                None,
+                limit
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert_eq!(
+        engine
+            .note_links(
+                owner.clone(),
+                &card.note,
+                NoteLinkDirection::Outgoing,
+                None,
+                limit
+            )
+            .await
+            .unwrap()
+            .links
+            .len(),
+        1
+    );
+    assert!(
+        engine
+            .query_view(owner.clone(), open(exact))
+            .await
+            .unwrap()
+            .rows
+            .next
+            .is_some()
+    );
+    // A prepared plan cannot outlive access to its defining revision.
+    let changed = rename(store, &owner, &definition, "revised-board").await;
+    assert!(matches!(
+        engine
+            .query_view(pat.clone(), ReadRequest::Continue { cursor })
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let fresh = engine
+        .query_view(
+            pat,
+            open(CausalBasis::Exact(
+                ReceiptSet::new(vec![changed.receipt]).unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh.view_revision, changed.value.revision);
 }

@@ -236,6 +236,8 @@ struct LiveState {
     changes_after: SpaceSeq,
     last_folder_change: SpaceSeq,
     note_changes: VecDeque<(SpaceSeq, NoteId)>,
+    // Point lookups on a held snapshot must not scan the journal per edge.
+    last_revision: HashMap<NoteId, SpaceSeq>,
     peak_private_bytes: usize,
 }
 
@@ -342,6 +344,7 @@ impl LiveState {
             changes_after,
             last_folder_change: changes_after,
             note_changes: VecDeque::new(),
+            last_revision: HashMap::new(),
             peak_private_bytes: 0,
         };
         state.peak_private_bytes = state.allocated_capacity();
@@ -399,12 +402,22 @@ impl LiveState {
     fn record_revisions<'a>(&mut self, head: SpaceSeq, notes: impl Iterator<Item = &'a NoteId>) {
         for note in notes {
             if self.note_changes.len() == MAX_TRACKED_CHANGES
-                && let Some((seq, _)) = self.note_changes.pop_front()
+                && let Some((seq, expired)) = self.note_changes.pop_front()
             {
                 self.changes_after = self.changes_after.max(seq);
+                if self.last_revision.get(&expired) == Some(&seq) {
+                    self.last_revision.remove(&expired);
+                }
             }
+            self.last_revision.insert(note.clone(), head);
             self.note_changes.push_back((head, note.clone()));
         }
+    }
+
+    fn revision_unchanged_since(&self, note: &NoteId, cut: SpaceSeq) -> bool {
+        self.changes_after <= cut
+            && cut <= self.record.last_seq
+            && self.last_revision.get(note).is_none_or(|seq| *seq <= cut)
     }
 
     fn folder_slot(&mut self, id: FolderId) -> Result<u32, PortError> {
@@ -550,6 +563,7 @@ impl LiveState {
         self.folder_slots = HashMap::new();
         self.folders = Vec::new();
         self.note_changes = VecDeque::new();
+        self.last_revision = HashMap::new();
     }
 
     fn enforce_limit(&mut self) -> Result<(), PortError> {
@@ -594,6 +608,7 @@ impl LiveState {
             + table(&self.delta, 80)
             + self.note_changes.capacity() * size_of::<(SpaceSeq, NoteId)>()
             + self.note_changes.len() * 40
+            + table(&self.last_revision, 40)
             + size_of::<Gate>()
             + size_of::<LiveState>()
             + 256
@@ -1173,6 +1188,11 @@ impl LiveReadPermit {
             return None;
         }
         self.revisions_since(cut)
+    }
+
+    /// False also covers a gap in the bounded revision history.
+    pub fn revision_unchanged_since(&self, note: &NoteId, cut: SpaceSeq) -> bool {
+        self.state().revision_unchanged_since(note, cut)
     }
 
     /// Notes written since a cut, independent of ancestor changes. A gap
@@ -2086,7 +2106,22 @@ mod fence_concurrency_tests {
 
         // Active gate with strong_count == 2: must NOT evict.
         let active_gate = fence.gate_or_insert(&space);
-        let record = SpaceRecord {
+        let record = active_record(&space);
+        *active_gate.write().await =
+            GateData::Active(Box::new(LiveState::new(record, None).unwrap()));
+        fence.cleanup_empty_gate(&space, &active_gate);
+        assert!(
+            fence
+                .topology
+                .read()
+                .unwrap()
+                .get(&space)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &active_gate))
+        );
+    }
+
+    fn active_record(space: &SpaceId) -> SpaceRecord {
+        SpaceRecord {
             space: Space {
                 id: space.clone(),
                 kind: notarium_core::auth::SpaceKind::Shared,
@@ -2102,17 +2137,33 @@ mod fence_concurrency_tests {
             active_epoch: LeaseEpoch::new(1).unwrap(),
             last_seq: SpaceSeq::ZERO,
             created_at: notarium_core::value::Timestamp::from_unix_parts(1, 0).unwrap(),
-        };
-        *active_gate.write().await =
-            GateData::Active(Box::new(LiveState::new(record, None).unwrap()));
-        fence.cleanup_empty_gate(&space, &active_gate);
-        assert!(
-            fence
-                .topology
-                .read()
-                .unwrap()
-                .get(&space)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &active_gate))
-        );
+        }
+    }
+
+    #[test]
+    fn bounded_revision_index_preserves_newer_edits_and_rejects_gaps() {
+        let mut state = LiveState::new(active_record(&SpaceId::from_bytes([1; 16])), None).unwrap();
+        let initial = state.allocated_capacity();
+        let repeated = NoteId::from_bytes([0xff; 16]);
+        let first = SpaceSeq::new(1).unwrap();
+        let second = SpaceSeq::new(2).unwrap();
+        state.record_revisions(first, [&repeated].into_iter());
+        state.record_revisions(second, [&repeated].into_iter());
+        let others: Vec<_> = (0..MAX_TRACKED_CHANGES)
+            .map(|id| NoteId::from_bytes((id as u128).to_be_bytes()))
+            .collect();
+        state.record_revisions(second, others[1..].iter());
+        state.record.last_seq = second;
+        assert_eq!(state.last_revision.len(), MAX_TRACKED_CHANGES);
+        assert!(!state.revision_unchanged_since(&others[0], SpaceSeq::ZERO));
+        assert!(state.revision_unchanged_since(&others[0], first));
+        assert!(!state.revision_unchanged_since(&repeated, first));
+        assert!(state.revision_unchanged_since(&repeated, second));
+        assert!(state.allocated_capacity() > initial);
+        state.enforce_limit().unwrap();
+        state.record_revisions(second, others[..1].iter());
+        assert!(!state.last_revision.contains_key(&repeated));
+        state.release_private_memory();
+        assert_eq!(state.allocated_capacity(), initial);
     }
 }

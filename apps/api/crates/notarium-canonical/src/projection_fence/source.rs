@@ -189,13 +189,16 @@ pub(super) async fn seed(
     }
 }
 
+// A board rank change emits a note event but can leave the text head
+// untouched. Only a new head (or removal) invalidates its prior revision.
 const NOTES_DELTA: &str = "WITH notes AS (
     SELECT DISTINCT entity_id AS note_id FROM change_log
     WHERE space_id=$1 AND space_seq>$2 AND space_seq<=$3 AND entity_type='note'
 )
 SELECT n.note_id, h.parent_folder_id, COALESCE(h.doc_class,'user-doc'),
        COALESCE(h.lifecycle_state,'purged'), COALESCE(h.memory_slot_kind = 'project', FALSE)
-FROM notes n LEFT JOIN note_heads h ON h.space_id=$1 AND h.note_id=n.note_id";
+FROM notes n LEFT JOIN note_heads h ON h.space_id=$1 AND h.note_id=n.note_id
+WHERE h.note_id IS NULL OR h.updated_seq>$2";
 
 const FOLDERS_DELTA: &str = "SELECT folder_id, parent_folder_id, lifecycle_state,
     write_lock_json IS NOT NULL, is_project <> 0, slug_fold = $1

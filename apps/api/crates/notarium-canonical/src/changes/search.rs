@@ -24,7 +24,7 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, PrincipalId, RevisionId, SpaceSeq},
     model::{HistoryScope, Lifecycle, NoteRef},
-    ports::{CallBudget, PageLimit, ServiceAuthority, ServicePurpose, SpaceContext},
+    ports::{CallBudget, NoteRevision, PageLimit, ServiceAuthority, ServicePurpose, SpaceContext},
     query::{FieldObservation, FieldValue},
     receipt::{
         ChangeCursor, OverlayDecision, OverlayRowVersion, ReceiptSet, TrustedMutationEffect,
@@ -378,6 +378,8 @@ impl CanonicalStore {
                                 &target.note_id,
                                 target.revision,
                                 &auth_for_tx,
+                                filter_cut,
+                                &live_visible[&target.note_id].revision,
                             )
                             .await?
                         };
@@ -523,7 +525,7 @@ impl CanonicalStore {
         authority: &ServiceAuthority,
         budget: CallBudget,
         scope: HistoryScope,
-        note: NoteId,
+        target: NoteRevision,
         project: Option<FolderId>,
     ) -> Result<bool, PortError> {
         authority.require(ServicePurpose::Search)?;
@@ -531,9 +533,16 @@ impl CanonicalStore {
             Box::pin(async move {
                 let space = active_space(tx, &scope).await?;
                 let mut live = FolderAncestryCache::default();
-                Ok(live_search_facts(tx, &space, &note, &mut live)
+                Ok(live
+                    .live_note_facts(tx, &space.space, &target.note, false)
                     .await?
-                    .is_some_and(|facts| facts.project == project))
+                    .is_some_and(|current| {
+                        current.revision == target.revision
+                            && current.lifecycle == Lifecycle::Active
+                            && current.facts.class != DocClass::EncryptedNote
+                            && live.all_active(&space.space.id, &current.facts.ancestor_folders)
+                            && current.facts.project == project
+                    }))
             })
         })
         .await
@@ -719,17 +728,20 @@ impl CanonicalStore {
                                 meta.lifecycle,
                             )
                             .await?;
-                        pending.push(PendingNote {
-                            access,
-                            meta,
-                            revision: revision.revision_id,
-                            actor: revision.revision_actor,
-                            digest,
-                            facts,
-                            space_service: ancestry.space_service,
-                            active_ancestry: historical
-                                .all_active(&space.space.id, &ancestry.ancestors),
-                        });
+                        pending.push((
+                            revision.visibility_seq,
+                            PendingNote {
+                                access,
+                                meta,
+                                revision: revision.revision_id,
+                                actor: revision.revision_actor,
+                                digest,
+                                facts,
+                                space_service: ancestry.space_service,
+                                active_ancestry: historical
+                                    .all_active(&space.space.id, &ancestry.ancestors),
+                            },
+                        ));
                     }
                     Ok((cutoff, keys, pending, next_after))
                 })
@@ -737,10 +749,13 @@ impl CanonicalStore {
             .await?;
 
         let mut loaded = BTreeMap::new();
-        let mut requires_head = std::collections::BTreeSet::new();
-        for note in pending {
+        let mut requires_head = BTreeMap::new();
+        for (recorded_at, note) in pending {
             if note.access.requires_head {
-                requires_head.insert(note.meta.note_id.clone());
+                requires_head.insert(
+                    note.meta.note_id.clone(),
+                    (recorded_at, note.meta.memory_slot.clone()),
+                );
             }
             budget.remaining = deadline.remaining(&budget)?;
             if let Some(note) = self.load_search_carrier(&scope, &budget, note).await? {
@@ -774,19 +789,36 @@ impl CanonicalStore {
                         check_seed(tx, &space, cutoff).await?;
                     }
                     let live = live_search_batch(tx, &space, &ids).await?;
+                    let mut origins = HistoricalFolderCache::default();
+                    let folders = FolderAncestryCache::default();
                     for (key, row) in &mut rows {
                         if let Some(note) = row {
                             if let Some(head) = live.get(key) {
-                                if requires_head.contains(key)
-                                    && note.document.revision() != &head.revision
-                                {
-                                    return Err(DomainError::validation(
-                                        ValidationReason::CursorStale,
-                                    )
-                                    .into());
+                                let is_head = note.document.revision() == &head.revision;
+                                // A concurrent edit during CAS is not a purge.
+                                // Preserve the pinned lexical cut and add the
+                                // historical boundary before the row can leave.
+                                if !is_head && let Some((at, slot)) = requires_head.get(key) {
+                                    let (facts, ancestry) = origins
+                                        .build_resource_facts_at_cut_tx(
+                                            tx,
+                                            &scope_for_tx,
+                                            &space.space,
+                                            *at,
+                                            &folders,
+                                            &note.parent_folder_id,
+                                            note.document.class(),
+                                            slot.as_ref(),
+                                            Some(key.clone()),
+                                            false,
+                                        )
+                                        .await?;
+                                    note.document
+                                        .bind_original(facts, ancestry.folder_lifecycle)?;
                                 }
-                                note.remote_indexable &=
-                                    head.active && head.facts.project == note.enclosing_project;
+                                note.remote_indexable &= is_head
+                                    && head.active
+                                    && head.facts.project == note.enclosing_project;
                                 note.document
                                     .bind_current(head.facts.clone(), Lifecycle::Active)?;
                             } else {
@@ -875,6 +907,8 @@ async fn load_exact_note(
     note: &NoteId,
     revision: RevisionId,
     auth: &EngineAuthContext,
+    filter_cut: Option<SpaceSeq>,
+    head: &RevisionId,
 ) -> Result<Option<(PendingNote, String)>, PortError> {
     const SQL: &str = "SELECT metadata_msgpack, visibility_seq, actor_id FROM revisions
         WHERE space_id = $1 AND rev_id = $2 AND entity_type = 'note' AND entity_key = $3
@@ -916,7 +950,10 @@ async fn load_exact_note(
             "active note is missing its carrier",
         )
     })?;
-    let cutoff = i64_to_space_seq(visibility)?;
+    let recorded_at = i64_to_space_seq(visibility)?;
+    // A rank-only receipt may select text older than the structural cut.
+    // Overlay planning excludes folder changes from that cut to the receipt.
+    let cutoff = filter_cut.unwrap_or(recorded_at).max(recorded_at);
     let mut history = FolderAncestryCache::at_cut(&space.scope, cutoff);
     let (facts, ancestry) = history
         .build_resource_facts_tx(
@@ -934,6 +971,22 @@ async fn load_exact_note(
     {
         return Ok(None);
     }
+    let access = HistoricalFolderCache::default()
+        .revision_access_tx(
+            tx,
+            space,
+            &history,
+            cutoff,
+            recorded_at,
+            &revision == head,
+            &facts,
+            meta.memory_slot.as_ref(),
+            meta.lifecycle,
+        )
+        .await?;
+    if !access.visible_to(auth) {
+        return Ok(None);
+    }
     let mut path = if ancestry.folder_path.is_empty() {
         format!("{}.md", meta.slug)
     } else {
@@ -944,7 +997,7 @@ async fn load_exact_note(
     }
     Ok(Some((
         PendingNote {
-            access: RevisionAccess::default(),
+            access,
             meta,
             revision,
             actor: PrincipalId::parse(&actor)?,
@@ -1129,24 +1182,6 @@ async fn live_search_batch(
         );
     }
     Ok(live)
-}
-
-async fn live_search_facts(
-    tx: &mut BackendConn<'_>,
-    space: &SpaceRecord,
-    note: &NoteId,
-    live: &mut FolderAncestryCache,
-) -> Result<Option<ResourceFacts>, PortError> {
-    Ok(live
-        .live_note_facts(tx, &space.space, note, false)
-        .await?
-        .and_then(|current| {
-            let facts = current.facts;
-            (current.lifecycle == Lifecycle::Active
-                && facts.class != DocClass::EncryptedNote
-                && live.all_active(&space.space.id, &facts.ancestor_folders))
-            .then_some(facts)
-        }))
 }
 
 #[cfg(test)]

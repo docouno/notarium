@@ -707,7 +707,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 &search.authority,
                 search.budget.clone(),
                 scope.clone(),
-                nested_note.clone(),
+                nested_created.value.clone(),
                 None,
             )
             .await
@@ -719,7 +719,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 &search.authority,
                 search.budget.clone(),
                 scope.clone(),
-                nested_note.clone(),
+                nested_created.value.clone(),
                 Some(keeper_project.clone()),
             )
             .await
@@ -749,7 +749,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 &search.authority,
                 search.budget.clone(),
                 scope.clone(),
-                nested_note.clone(),
+                nested_created.value.clone(),
                 None,
             )
             .await
@@ -762,7 +762,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 &search.authority,
                 search.budget.clone(),
                 scope.clone(),
-                nested_note.clone(),
+                nested_created.value.clone(),
                 Some(keeper_project.clone()),
             )
             .await

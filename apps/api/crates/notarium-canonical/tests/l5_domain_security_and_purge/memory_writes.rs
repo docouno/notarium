@@ -96,9 +96,19 @@ pub(super) async fn check(
         )
         .input,
     );
+    let mut invalid = revise.clone();
+    invalid.preconditions.schema_revision = Some(None);
+    assert_validation_err(
+        &store.append_memory(ctx.clone(), invalid.clone()).await,
+        ValidationReason::InvalidState,
+    );
     let (a, b) = tokio::join!(
         store.append_memory(ctx.clone(), revise.clone()),
         store.append_memory(ctx.clone(), revise),
+    );
+    assert_validation_err(
+        &store.append_memory(ctx.clone(), invalid).await,
+        ValidationReason::InvalidState,
     );
     let a = a.unwrap();
     let b = b.unwrap();

@@ -489,7 +489,10 @@ impl Embedder {
         let target = self.target.clone();
         let canonical = services.deps.canonical.clone();
         let authority = services.authority.clone();
-        let note = document.reference().note_id.clone();
+        let note = notarium_core::ports::NoteRevision {
+            note: document.reference().note_id.clone(),
+            revision: document.revision().clone(),
+        };
         services
             .remote_scheduler
             .submit_batch(priority, budget.clone(), move |budget| async move {
