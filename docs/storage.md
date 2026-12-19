@@ -286,8 +286,9 @@ without loading its snapshot or update log.
 For a file without an identity header, a sequence of paired rename events
 must lead back to the same file identity and the current database binding.
 An intermediate name can be temporary or already reused. If a later watcher
-window has pending changes to a new path or its parent, the worker waits
-for those events before assigning a new identity.
+window has pending changes to a path or its parent, the worker waits for
+those events before importing the file or editing the note bound there.
+A rename over another note's path must preserve both revisions.
 The canonical writer resolves or creates each folder under that binding in
 one command. The vault reuses resolved folders during the current pass.
 If the original directory cannot be inspected, the worker defers the
@@ -341,7 +342,10 @@ an atomic exchange publishes the replacement while the private archive
 retains the displaced inode. Ordinary replacements report retained captures in
 vault status. Conversions return
 `CleanupPending` while disposal is unconfirmed, including when a displaced
-file disappears during recovery. The archive writes no plaintext copy.
+file disappears during recovery. If an intermediate conversion reappears
+after its successor was planned, recovery records the verified file identity
+in that plan before retiring the earlier operation. The archive writes no
+plaintext copy.
 `Complete` requires safe retirement of the displaced inode.
 Rebinding does not certify publication or cleanup in the previous directory.
 A replay reports outstanding work there without touching that directory.

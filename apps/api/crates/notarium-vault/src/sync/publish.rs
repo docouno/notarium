@@ -893,10 +893,15 @@ impl Worker<'_> {
         reason: ConflictReason,
         preserved: Option<PathBuf>,
     ) -> Result<(), VaultError> {
+        if preserved.is_none() && self.revoke_missing_slot(intent)? {
+            return Ok(());
+        }
+        self.conflict(&intent.target, reason, preserved)
+    }
+
+    fn revoke_missing_slot(&mut self, intent: &Intent) -> Result<bool, VaultError> {
         let path = intent.target.to_string_lossy();
-        if preserved.is_none()
-            && matches!(&intent.action, Action::Publish(action)
-                if action.purpose == PublishPurpose::Conversion && action.staged.is_some())
+        if matches!(&intent.action, Action::Publish(action) if action.staged.is_some())
             && let Some(previous) = self.journal.conflicts().get(path.as_ref())
             && let Some(saved) = &previous.preserved_path
             && saved.file_name() == publication::slot(intent)?.file_name()
@@ -906,9 +911,9 @@ impl Worker<'_> {
                 reason: ConflictReason::UnresolvedPublication,
                 preserved_path: None,
             })?;
-            return Ok(());
+            return Ok(true);
         }
-        self.conflict(&intent.target, reason, preserved)
+        Ok(false)
     }
 
     fn recover_stage_if_missing(&mut self, intent: &mut Intent) -> Result<bool, VaultError> {
@@ -1007,6 +1012,9 @@ impl Worker<'_> {
                             ConflictReason::UnresolvedPublication,
                             preserved,
                         )?;
+                        return Ok(Abandon::ConflictRecorded);
+                    }
+                    if preserved.is_none() && self.revoke_missing_slot(intent)? {
                         return Ok(Abandon::ConflictRecorded);
                     }
                     return Ok(Abandon::Active(preserved));
@@ -2017,7 +2025,7 @@ impl Worker<'_> {
                     && action.expected.as_ref().is_some_and(|old| same_file(&handoff.observation.file, old)))
             })
             .cloned();
-        let current_conversion = self
+        let mut current_conversion = self
             .journal
             .intents_at(target)
             .find(|intent| {
@@ -2046,7 +2054,6 @@ impl Worker<'_> {
             })
             .cloned()
             .collect();
-        let planned = current_conversion.is_some();
         let mut transfer = None;
         let mut applied_successor = None;
         let mut installed_expected = None;
@@ -2123,14 +2130,14 @@ impl Worker<'_> {
                     transfer = Some((prior, captured));
                     Some(stamp)
                 }
-            } else if let Some(current) = current_conversion {
+            } else if let Some(current) = &current_conversion {
                 let Action::Publish(action) = &current.action else {
                     unreachable!("selected a conversion publication");
                 };
                 let expected = action.expected.clone();
-                match publication::recover_published(self.vault, &current) {
+                match publication::recover_published(self.vault, current) {
                     Ok(Some(Placement::Applied { stamp, captured })) => {
-                        applied_successor = Some((current, stamp, captured));
+                        applied_successor = Some((current.clone(), stamp, captured));
                         None
                     }
                     Ok(Some(Placement::Conflict(path))) => {
@@ -2170,9 +2177,18 @@ impl Worker<'_> {
                 }
             }
         };
-        if applied_successor.is_none()
+        // An intermediate file can reappear after the successor was planned.
+        // Persist its verified stamp before retiring the only witness to it.
+        if transfer.is_some()
+            && let Some(plan) = &mut current_conversion
+            && let Action::Publish(action) = &mut plan.action
+            && action.expected != expected
+        {
+            action.expected.clone_from(&expected);
+            self.journal.save_intent(plan)?;
+        } else if applied_successor.is_none()
             && (transfer.is_some() || !prior_conversions.is_empty())
-            && !planned
+            && current_conversion.is_none()
         {
             // Persist the successor conversion plan carrying the transferred
             // expected stamp before retiring any prior intent.

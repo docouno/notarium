@@ -2717,19 +2717,25 @@ mod tests {
                 None,
             )
             .unwrap();
+        worker.watcher.take();
         fs::write(env.root.join("Alpha.md"), "# Replacement Alpha\n").unwrap();
         let cursor_before = worker
             .store
             .vault_head(&test_context(&env.scope))
             .await
             .unwrap();
-        worker
-            .process_dirty(Dirty {
-                paths: HashSet::from([PathBuf::from("Alpha.md"), PathBuf::from("alpha.md")]),
-                ..Dirty::default()
-            })
-            .await
-            .unwrap();
+        let mut window = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let window = worker.watcher.next().await;
+                if window.paths.contains(Path::new("Alpha.md")) {
+                    break window;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        window.paths.insert(PathBuf::from("alpha.md"));
+        worker.process_dirty(window).await.unwrap();
         assert!(!worker.journal.conflicts().contains_key("alpha.md"));
         assert!(worker.retry_paths.contains(Path::new("Alpha.md")));
         worker.process_dirty(Dirty::default()).await.unwrap();
@@ -3086,6 +3092,19 @@ mod tests {
         assert_eq!(conflict.reason, ConflictReason::UnresolvedPublication);
         assert_eq!(conflict.preserved_path.as_deref(), Some(slot.as_path()));
 
+        if abs_target.is_dir() {
+            fs::remove_dir(&abs_target).unwrap();
+        } else {
+            fs::remove_file(&abs_target).unwrap();
+        }
+        let moved = env.root.join("lost.bak");
+        fs::rename(&abs_slot, &moved).unwrap();
+        worker.recover_publications(&[]).await.unwrap();
+        let conflict = &worker.journal.conflicts()["displaced.md"];
+        assert_eq!(conflict.reason, ConflictReason::UnresolvedPublication);
+        assert_eq!(conflict.preserved_path, None);
+        assert_eq!(fs::read(&moved).unwrap(), b"displaced-user-bytes");
+
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }
@@ -3156,6 +3175,50 @@ mod tests {
         worker.clear_conflict(path).unwrap();
         worker.report(SyncPhase::Watching);
         assert!(worker.status.borrow().conflicts.is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_rename_over_a_binding_preserves_both_revisions() {
+        let env = TestEnv::open().await;
+        let start = env.create("start", 174, "# Source\n").await;
+        let end = env.create("end", 175, "# Existing\n").await;
+        let mut worker = env.open_worker().await;
+        worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        worker.watcher.take();
+        let ctx = test_context(&env.scope);
+        let before = env.store.vault_head(&ctx).await.unwrap();
+        let target = env.root.join("end.md");
+        fs::write(&target, fs::read(&target).unwrap()).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        assert!(first.paths.contains(Path::new("end.md")));
+        fs::rename(env.root.join("start.md"), &target).unwrap();
+        fs::write(&target, "# Final\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !worker.watcher.has_pending_change(Path::new("end.md")) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.process_dirty(first).await.unwrap();
+        assert_eq!(env.store.vault_head(&ctx).await.unwrap(), before);
+        let second = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        worker.process_dirty(second).await.unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["end.md"].reason,
+            ConflictReason::NameCollision
+        );
+        assert_eq!(env.store.vault_head(&ctx).await.unwrap(), before);
+        assert_eq!(worker.known["start.md"].note, start);
+        assert_eq!(worker.known["end.md"].note, end);
+        assert_eq!(fs::read_to_string(target).unwrap(), "# Final\n");
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }

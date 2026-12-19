@@ -2836,6 +2836,12 @@ async fn coexisting_note_and_stale_conversion_drains_all_priors_without_orphan()
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chained_conversion_retains_original_plaintext_owner_for_cleanup_pending() {
+    check_chained_conversion(false).await;
+    check_chained_conversion(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_chained_conversion(temporarily_missing: bool) {
     use notarium_vault::filesystem::VaultDir;
 
     const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
@@ -2945,6 +2951,20 @@ async fn chained_conversion_retains_original_plaintext_owner_for_cleanup_pending
     )
     .unwrap();
 
+    if temporarily_missing {
+        // The successor can be planned while the installed intermediate
+        // ciphertext is temporarily absent. Restore the exact file on restart.
+        let saved = file.with_extension("bak");
+        fs::rename(&file, &saved).unwrap();
+        let worker = fixture.start().await;
+        let blocked = ready(&mut worker.status(), |_| true).await;
+        assert!(!blocked.conflicts.is_empty(), "{blocked:?}");
+        assert!(!file.exists());
+        assert!(slot_b_path.exists());
+        worker.shutdown().await.unwrap();
+        fs::rename(&saved, &file).unwrap();
+    }
+
     // Hold slot_b writable so Linux read-lease cleanup retains plaintext A.
     let held_plaintext = fs::OpenOptions::new()
         .read(true)
@@ -2953,10 +2973,8 @@ async fn chained_conversion_retains_original_plaintext_owner_for_cleanup_pending
         .unwrap();
 
     let worker = fixture.start().await;
-    let state = ready(&mut worker.status(), |state| {
-        disk_id(&file) == Some(note_c.clone()) && !state.conflicts.is_empty()
-    })
-    .await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    assert_eq!(disk_id(&file), Some(note_c.clone()), "{state:?}");
     assert!(
         state
             .conflicts

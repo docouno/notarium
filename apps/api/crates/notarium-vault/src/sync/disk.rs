@@ -1530,6 +1530,12 @@ impl Worker<'_> {
             // bytes unrelated to the path/candidate decision.
             return Ok(None);
         }
+        // A later window may already hold the rename that brought these
+        // bytes here, even if the destination had its own binding.
+        if candidate.source.is_none() && self.watcher.has_pending_change(&candidate.relative) {
+            self.retry_paths.insert(candidate.relative);
+            return Ok(None);
+        }
         let text = markdown(&observed)?;
         if let Some(old) = candidate.binding {
             self.prepare_edit(
@@ -1558,11 +1564,6 @@ impl Worker<'_> {
                 text,
             )
             .await?;
-            Ok(None)
-        } else if self.watcher.has_pending_change(&candidate.relative) {
-            // Wait for the rename evidence before minting an identity for
-            // bytes that may have arrived after this window was drained.
-            self.retry_paths.insert(candidate.relative);
             Ok(None)
         } else {
             self.prepare_import(candidate, text).await
