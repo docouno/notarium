@@ -19068,6 +19068,26 @@ async fn check_encrypted_export_access(
 }
 
 async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: bool) {
+    let (fixture, human, proj_id, search, proj_harness) = Box::pin(check_schema_and_mute(pg)).await;
+    Box::pin(check_ability_pagination(
+        pg, &fixture, human, proj_id, &search,
+    ))
+    .await;
+    search.shutdown().await;
+    proj_harness.shutdown().await;
+    fixture.close().await;
+}
+
+// Poll each group independently on the default test stack.
+async fn check_schema_and_mute(
+    pg: bool,
+) -> (
+    RuntimeFixture,
+    AccountContext,
+    FolderId,
+    Arc<SearchEngine>,
+    ProjectorHarness,
+) {
     use notarium_canonical::UpdateSpaceSchema;
     use notarium_core::{
         model::FolderRef,
@@ -21261,6 +21281,28 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     })
     .await;
 
+    (fixture, human, proj_id, search, proj_harness)
+}
+
+async fn check_ability_pagination(
+    pg: bool,
+    fixture: &RuntimeFixture,
+    human: AccountContext,
+    proj_id: FolderId,
+    search: &SearchEngine,
+) {
+    use notarium_core::model::FolderRef;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let owner_id = fixture.human.auth().principal().clone();
+    let personal_scope = fixture.personal_scope().await;
+    let personal_rec = fixture
+        .canonical
+        .read_space(&personal_scope.scope().space_id)
+        .await
+        .unwrap();
+    let proj_handle = format!("{}/main-proj", personal_rec.slug);
+
     // 26. `start_session` with >50 abilities returns `abilitiesTruncated: true`
     //     and an opaque `ab_` `abilitiesNextCursor` that continues cleanly via
     //     `list_abilities`, rejects non-canonical hex tokens with `CursorStale`,
@@ -21400,7 +21442,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .create_space(
             human.clone(),
             AccountMutation {
-                identity: identity(&fixture, &human, 0xCC).await,
+                identity: identity(fixture, &human, 0xCC).await,
                 input: CreateSpace {
                     id: SpaceId::from_bytes([0xC2; 16]),
                     kind: SpaceKind::Shared,
@@ -21456,7 +21498,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     );
     let listener_26b = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local_26b = super::runtime_ability_cases::loopback_provider_with_output(
-        &fixture,
+        fixture,
         &human_with_s2,
         &listener_26b,
         0xB2,
@@ -21466,7 +21508,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     .await;
     let listener_26b_alt = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local_26b_alt = super::runtime_ability_cases::loopback_provider_with_output(
-        &fixture,
+        fixture,
         &human_with_s2,
         &listener_26b_alt,
         0xB4,
@@ -21480,7 +21522,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
     };
     for (prov, seed_base) in [(&local_26b, 0xB6u8), (&local_26b_alt, 0x70u8)] {
         approve_disclosure(
-            &fixture,
+            fixture,
             &human_with_s2,
             prov,
             seed_base,
@@ -21497,7 +21539,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         )
         .await;
         approve_disclosure(
-            &fixture,
+            fixture,
             &human_with_s2,
             prov,
             seed_base.wrapping_add(4),
@@ -21506,7 +21548,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         )
         .await;
         approve_disclosure(
-            &fixture,
+            fixture,
             &human_with_s2,
             prov,
             seed_base.wrapping_add(8),
@@ -21518,7 +21560,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         )
         .await;
         approve_disclosure(
-            &fixture,
+            fixture,
             &human_with_s2,
             prov,
             seed_base.wrapping_add(12),
@@ -22158,7 +22200,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         .create_space(
             human.clone(),
             AccountMutation {
-                identity: identity(&fixture, &human, 0xCD).await,
+                identity: identity(fixture, &human, 0xCD).await,
                 input: CreateSpace {
                     id: SpaceId::from_bytes([0xC3; 16]),
                     kind: SpaceKind::Shared,
@@ -22579,7 +22621,7 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
             .update_episode(
                 human.clone(),
                 AccountMutation {
-                    identity: identity(&fixture, &human, 0xD6).await,
+                    identity: identity(fixture, &human, 0xD6).await,
                     input: EpisodeMutation::BindRole(BindEpisodeRole {
                         episode: ss_ep_id.clone(),
                         active_role: ep_after.active_role.clone().unwrap(),
@@ -23458,8 +23500,4 @@ async fn exercise_mcp_schema_fence_mute_cas_and_recent_activity_pagination(pg: b
         );
     })
     .await;
-
-    search.shutdown().await;
-    proj_harness.shutdown().await;
-    fixture.close().await;
 }

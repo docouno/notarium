@@ -112,9 +112,10 @@ A new Personal or Shared Space starts with one ordinary root folder. Use
 `mark_project` with that revision, its existing ID and a unique project slug.
 A direct human manager with Space-wide write access can mark any eligible
 folder, including the root. The operation retains the folder's path, cover
-and descendants. The mark is permanent. Archive verification checks that
-the first project revision takes effect at its creation or marking command.
-It rejects later revisions that turn a project back into an ordinary folder.
+and descendants. The mark is permanent. Archive verification matches
+each non-initial folder revision to its journal event and command boundary.
+Only creation or a single mark can introduce a project. No later revision
+can mark it again or turn it back into an ordinary folder.
 An Instance Space cannot have projects. Folder moves stay
 inside one Space and must keep every descendant within 256 edges of the root.
 The physical root always has path `""`, display name `/` and no parent.

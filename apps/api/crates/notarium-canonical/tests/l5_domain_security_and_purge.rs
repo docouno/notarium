@@ -2728,6 +2728,7 @@ async fn run_domain_and_security_suite(
             Search,
             Cards,
             ExplicitMove,
+            ExplicitMark,
         }
         for (index, operation) in [
             (94, RenameReader::Seed),
@@ -2736,6 +2737,7 @@ async fn run_domain_and_security_suite(
             (118, RenameReader::Search),
             (119, RenameReader::Cards),
             (120, RenameReader::ExplicitMove),
+            (121, RenameReader::ExplicitMark),
         ] {
             let isolated = sample_folder_id(index);
             let (_, revision, _) = store
@@ -2772,22 +2774,46 @@ async fn run_domain_and_security_suite(
                 )
                 .await
                 .unwrap();
-            let mark = store
-                .mark_project(
+            let mark = store.mark_project(
+                ctx.clone(),
+                next_mutation_rev(
+                    &scope,
+                    &owner,
+                    revision,
+                    notarium_core::ports::MarkProject {
+                        folder: isolated.clone(),
+                        project_slug: format!("purge-read-race-{index}"),
+                        display_name: None,
+                    },
+                ),
+            );
+            if matches!(operation, RenameReader::ExplicitMark) {
+                gate.armed.store(true, Ordering::SeqCst);
+                let fetch = store.get_note(
                     ctx.clone(),
-                    next_mutation_rev(
-                        &scope,
-                        &owner,
-                        revision,
-                        notarium_core::ports::MarkProject {
-                            folder: isolated.clone(),
-                            project_slug: format!("purge-read-race-{index}"),
-                            display_name: None,
-                        },
-                    ),
-                )
-                .await
-                .unwrap();
+                    GetNote {
+                        note: doomed.clone(),
+                        revision: Some(created.value.revision.clone()),
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                );
+                let promote = async {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        gate.received.notified(),
+                    )
+                    .await
+                    .expect("the explicit read must reach storage before the mark");
+                    mark.await.unwrap();
+                    gate.resume.notify_one();
+                };
+                let (result, ()) = tokio::join!(fetch, promote);
+                let document = result.unwrap().document;
+                assert_eq!(document.revision(), &created.value.revision);
+                assert!(document.explicit_read(ctx.auth()).is_ok());
+                continue;
+            }
+            let mark = mark.await.unwrap();
             let isolated_reader = make_human_ctx(
                 &scope,
                 owner.clone(),

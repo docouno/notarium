@@ -2485,6 +2485,7 @@ async fn contract_and_seams_regressions(fixture: &RuntimeFixture, personal: &Spa
         .list_child_folders(
             personal.clone(),
             ChildFoldersRequest::Open {
+                at_seq: None,
                 folder: Some(cut_parent.reference.folder_id.clone()),
                 content: ChildFolderContent::All,
                 limit: PageLimit::new(1).unwrap(),

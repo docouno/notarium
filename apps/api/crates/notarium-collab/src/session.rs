@@ -13,7 +13,7 @@ use notarium_core::{
     auth::ResourceFacts,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{LeaseEpoch, LineageEpoch, NoteId},
+    ids::{LeaseEpoch, LineageEpoch, NoteId, RevisionId},
     model::HistoryScope,
     ports::{CallBudget, Cancellation, RevocationLease, SpaceContext},
 };
@@ -256,6 +256,7 @@ impl CollabPeerReceiver {
             lease,
             lineage,
             owner,
+            ready: None,
         } = authority
         {
             if scope != self.context.scope() {
@@ -294,34 +295,48 @@ impl CollabPeerReceiver {
             if let Some(stall) = stall_auth {
                 stall.notified().await;
             }
-            let (facts, role) = match authority {
+            // A handshake can wait in the queue while its advertised head
+            // becomes historical. Check that ID under the original project
+            // as well as today's grant before releasing it.
+            let (role, head) = match authority {
                 OutboundAuthority::Active {
                     scope,
                     role,
                     lease,
                     lineage,
                     owner,
-                } if scope == context.scope() => (
-                    store
+                    ready,
+                } if scope == context.scope() => {
+                    let facts = store
                         .read_active_room_facts(Some(&budget), scope, note, *lease, *lineage, owner)
                         .await
-                        .map(|facts| facts.resource),
-                    *role,
-                ),
-                OutboundAuthority::Admission { scope, role } if scope == context.scope() => (
-                    store
-                        .read_room_resource_facts(Some(&budget), scope, note)
-                        .await,
-                    *role,
-                ),
+                        .map_err(|error| close_for_auth_error(&error))?;
+                    if !is_authorized(context, *role, &facts.resource) {
+                        return Err(SessionClose::POLICY);
+                    }
+                    let Some(head) = ready.as_ref().filter(|id| **id != facts.head_rev_id) else {
+                        return Ok(());
+                    };
+                    (*role, head)
+                }
+                OutboundAuthority::Admission { scope, role, head } if scope == context.scope() => {
+                    (*role, head)
+                }
                 _ => return Err(SessionClose::POLICY),
             };
-            let facts = facts.map_err(|error| close_for_auth_error(&error))?;
-            if is_authorized(context, role, &facts) {
-                Ok(())
-            } else {
-                Err(SessionClose::POLICY)
+            let mut read = context.with_staged_taint();
+            read.budget = budget.clone();
+            let admission = store
+                .read_note_collab_admission_meta(&read, note, Some(head))
+                .await
+                .map_err(|error| close_for_auth_error(&error))?;
+            if !context.auth().is_external_principal()
+                || admission.verified_base_rev_id.as_ref() != Some(head)
+                || role == PeerRole::Editor && !admission.can_write
+            {
+                return Err(SessionClose::POLICY);
             }
+            Ok(())
         };
         let res = timeout(budget.remaining, check)
             .await
@@ -377,9 +392,11 @@ pub(crate) enum OutboundAuthority {
         lease: LeaseEpoch,
         lineage: LineageEpoch,
         owner: Arc<str>,
+        ready: Option<RevisionId>,
     },
     Admission {
         scope: HistoryScope,
+        head: RevisionId,
         role: PeerRole,
     },
 }
@@ -835,6 +852,7 @@ mod tests {
         Outgoing::new(
             vec![102],
             OutboundAuthority::Admission {
+                head: RevisionId::from_bytes([0; 16]),
                 scope: HistoryScope {
                     space_id: SpaceId::from_bytes([0; 16]),
                     incarnation: HistoryIncarnation::from_bytes([0; 16]),
@@ -1088,6 +1106,7 @@ mod tests {
             .send(
                 vec![1, 2, 3],
                 OutboundAuthority::Admission {
+                    head: RevisionId::from_bytes([0; 16]),
                     scope: scope.clone(),
                     role: PeerRole::Editor,
                 },
@@ -1108,6 +1127,7 @@ mod tests {
             .send(
                 vec![4, 5, 6],
                 OutboundAuthority::Admission {
+                    head: RevisionId::from_bytes([0; 16]),
                     scope,
                     role: PeerRole::Editor,
                 },
@@ -1147,6 +1167,7 @@ mod tests {
             .send(
                 vec![7, 8, 9],
                 OutboundAuthority::Admission {
+                    head: RevisionId::from_bytes([0; 16]),
                     scope,
                     role: PeerRole::Editor,
                 },

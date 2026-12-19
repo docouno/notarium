@@ -464,12 +464,12 @@ impl StructuralReadPort for Projection {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SeedPageAttempt {
     pub after: Option<NoteId>,
     scope: HistoryScope,
     cutoff: Option<SpaceSeq>,
-    limit: PageLimit,
+    pub limit: PageLimit,
     request: RequestId,
 }
 
@@ -569,7 +569,7 @@ impl SearchCarrierReadPort for ControlledCarriers {
                 limit,
                 request: budget.request.clone(),
             });
-            if attempts.len() == 2 {
+            if matches!(attempts.len(), 2 | 3) {
                 return Box::pin(async {
                     Err(notarium_canonical::codec::deadline_not_committed(
                         "seed_page_deadline",
@@ -577,7 +577,7 @@ impl SearchCarrierReadPort for ControlledCarriers {
                     ))
                 });
             }
-            PageLimit::new(2).unwrap()
+            PageLimit::new(limit.get().min(2)).unwrap()
         } else {
             limit
         };

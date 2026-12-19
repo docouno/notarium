@@ -220,6 +220,7 @@ pub(super) async fn list_children(
                 let result = async {
                     let (base, content, after, at_seq, limit) = match request {
                         ChildFoldersRequest::Open {
+                            at_seq,
                             folder,
                             content,
                             limit,
@@ -227,7 +228,7 @@ pub(super) async fn list_children(
                             folder.unwrap_or_else(|| space.root_folder_id.clone()),
                             content,
                             None,
-                            None,
+                            at_seq,
                             limit,
                         ),
                         ChildFoldersRequest::Continue { cursor, limit } => {

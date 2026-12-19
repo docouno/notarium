@@ -539,7 +539,16 @@ struct RoomLease {
 
 impl RoomLease {
     fn authority(&self, role: PeerRole) -> OutboundAuthority {
+        self.outbound(role, None)
+    }
+
+    fn outbound(
+        &self,
+        role: PeerRole,
+        ready: Option<notarium_core::ids::RevisionId>,
+    ) -> OutboundAuthority {
         OutboundAuthority::Active {
+            ready,
             scope: self.scope.clone(),
             role,
             lease: self.epoch,
@@ -1025,7 +1034,10 @@ impl Room {
             fm_writable: self.carrier.fm_writable,
         };
         if outbound
-            .send(ready.encode(), self.lease.authority(role))
+            .send(
+                ready.encode(),
+                self.lease.outbound(role, Some(ready.current_rev_id)),
+            )
             .is_err()
             || outbound
                 .send(

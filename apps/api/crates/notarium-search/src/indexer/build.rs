@@ -19,7 +19,7 @@ use notarium_core::{
     error::{CommitEffect, PortError},
     ids::{ChatThreadId, ContentDigest, FolderId, NoteId, ThreadEntrySeq},
     model::Lifecycle,
-    ports::{Cancellation, PageLimit},
+    ports::{CallBudget, Cancellation, PageLimit},
     receipt::ChangeCursor,
 };
 use std::{
@@ -349,7 +349,7 @@ async fn seed_vectors(
         if cancel.is_cancelled() {
             return Err(ModelError::Embedding(EmbeddingError::Cancelled));
         }
-        let page = note_page_raw(services, cancel, cutoff, after).await?;
+        let page = note_page_raw(services, cancel, cutoff, after, 100).await?;
         for note in page.notes {
             if cancel.is_cancelled() {
                 return Err(ModelError::Embedding(EmbeddingError::Cancelled));
@@ -651,7 +651,7 @@ async fn seed_notes(
 ) -> Result<(), IndexError> {
     let mut after = None;
     loop {
-        let page = note_page_raw(cx.services, &cx.handle.stop, cutoff, after).await?;
+        let page = note_page_raw(cx.services, &cx.handle.stop, cutoff, after, 100).await?;
         let before = folders.len();
         let mut prepared = Vec::with_capacity(page.notes.len());
         for note in page.notes {
@@ -696,14 +696,58 @@ async fn seed_notes(
     }
 }
 
+fn smaller_page(size: usize) -> usize {
+    if size > 8 { 8 } else { 1 }
+}
+
+// As for seeding, retain a single deadline and cut. A batch that times
+// out is safe to subdivide because these are read-only index inputs.
+pub(super) async fn selected_notes(
+    services: &Services,
+    budget: CallBudget,
+    cutoff: &ChangeCursor,
+    mut ids: &[NoteId],
+) -> Result<Vec<(NoteId, Option<SearchIndexedNote>)>, IndexError> {
+    let clock = Clock::new(&budget)?;
+    let mut limit = ids.len();
+    let mut rows = Vec::with_capacity(ids.len());
+    while !ids.is_empty() {
+        let (batch, rest) = ids.split_at(limit.min(ids.len()));
+        match services
+            .deps
+            .carriers
+            .read_note_documents_at_cutoff(
+                services.authority.clone(),
+                clock.remaining()?,
+                cutoff.scope.clone(),
+                cutoff.after,
+                batch.to_vec(),
+            )
+            .await
+        {
+            Err(PortError::DeadlineExceeded(failure))
+                if failure.effect() == CommitEffect::NotCommitted && batch.len() > 1 =>
+            {
+                limit = smaller_page(batch.len());
+            }
+            result => {
+                rows.extend(result?);
+                ids = rest;
+            }
+        }
+    }
+    Ok(rows)
+}
+
 pub(super) async fn note_page_raw(
     services: &Services,
     cancel: &Cancellation,
     cutoff: &ChangeCursor,
     after: Option<NoteId>,
+    page_size: u16,
 ) -> Result<crate::ports::SearchNotesSeedPage, IndexError> {
     let clock = Clock::new(&new_budget(cancel))?;
-    let limit = PageLimit::new(100)?;
+    let mut limit = PageLimit::new(page_size)?;
     let page = clock
         .within(async {
             let mut retries = 0;
@@ -724,7 +768,10 @@ pub(super) async fn note_page_raw(
                     Err(PortError::DeadlineExceeded(failure))
                         if failure.effect() == CommitEffect::NotCommitted && retries < 2 =>
                     {
+                        // Retain the same cut and cursor, but allow a deep
+                        // branch to use a full canonical read window.
                         retries += 1;
+                        limit = PageLimit::new(smaller_page(usize::from(limit.get())) as u16)?;
                         tokio::time::sleep(Duration::from_millis(25 * retries)).await;
                     }
                     result => return result,

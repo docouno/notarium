@@ -3813,14 +3813,22 @@ impl StructuralReadPort for ProjectionEngine {
                     historical.canonical_seq = historical.projected_seq;
                     let mut cards = Vec::with_capacity(notes.len());
                     let mut remaining = MAX_BATCH_METADATA_BYTES;
-                    for batch in notes.chunks(200) {
-                        append_cards(
-                            &mut cards,
-                            self.canonical
-                                .hydrate_cards(staged.clone(), historical.clone(), batch.to_vec())
-                                .await?,
-                            &mut remaining,
-                        )?;
+                    // Unrelated changes can force even a current page through
+                    // historical paths. A moved chain may need the whole read
+                    // window. Retry only the unfinished suffix in that case.
+                    let mut pending = notes.as_slice();
+                    let mut limit = 8;
+                    while !pending.is_empty() {
+                        let (batch, rest) = pending.split_at(limit.min(pending.len()));
+                        let page = self.canonical
+                            .hydrate_cards(staged.clone(), historical.clone(), batch.to_vec())
+                            .await;
+                        if matches!(page, Err(PortError::DeadlineExceeded(_))) && batch.len() > 1 {
+                            limit = 1;
+                            continue;
+                        }
+                        append_cards(&mut cards, page?, &mut remaining)?;
+                        pending = rest;
                     }
                     let (permit, _admission) = self
                         .finalize_delivery(

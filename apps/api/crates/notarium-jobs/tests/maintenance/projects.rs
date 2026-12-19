@@ -166,17 +166,23 @@ pub(super) async fn exercise(
         .await
         .unwrap();
     disposition(store, ctx, &obsolete.note.note_id, DeleteDisposition::Purge).await;
-    store
-        .ensure_folder_path(
-            ctx.clone(),
-            mutation(
-                ctx,
-                EnsureFolderPath {
-                    base: None,
-                    path: "Named".into(),
-                },
-            ),
-        )
+    let (_, ordinary, _) = store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: ctx.scope().clone(),
+            active_epoch: store
+                .read_space(&ctx.scope().space_id)
+                .await
+                .unwrap()
+                .active_epoch,
+            folder_id: FolderId::from_bytes(codec::ordered_id_16().unwrap()),
+            parent: None,
+            slug: "Named".into(),
+            display_name: "Named".into(),
+            is_project: false,
+            project_slug: None,
+            actor: ctx.auth().principal().clone(),
+            timestamp: None,
+        })
         .await
         .unwrap();
     let nested = store
@@ -231,6 +237,7 @@ pub(super) async fn exercise(
         &renamed.revision,
         &project.archived.revision,
         &first.revision,
+        &ordinary,
     )
     .await;
     reject_purged_binding(&path, scratch, target).await;
@@ -306,6 +313,7 @@ async fn reject_root_revisions(
     renamed: &RevisionId,
     archived: &RevisionId,
     previous_memory: &RevisionId,
+    ordinary: &RevisionId,
 ) {
     let col = |c| column_index("revisions", c);
     let initial_root = |row: &[PostgresSpoolValue]| {
@@ -319,6 +327,7 @@ async fn reject_root_revisions(
         Some(marked),
         Some(archived),
         Some(previous_memory),
+        Some(ordinary),
         Some(renamed),
     ] {
         let corrupt = |bytes: &[u8]| {
@@ -331,6 +340,13 @@ async fn reject_root_revisions(
             let RevisionMetadataPayload::Folder(f) = &mut envelope.payload else {
                 unreachable!()
             };
+            if rev == Some(ordinary) {
+                // A create can start a project, but then a later mark cannot.
+                assert!(!f.is_project);
+                f.is_project = true;
+                f.project_slug = Some("long-display-name".into());
+                return envelope.encode().unwrap();
+            }
             assert!(f.is_root);
             match rev {
                 None => {

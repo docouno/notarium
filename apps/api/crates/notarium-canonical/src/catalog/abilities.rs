@@ -594,13 +594,19 @@ pub(super) async fn list_space_abilities(
         .await
 }
 
+struct ProjectAbilities {
+    items: Vec<AbilitySummary>,
+    remaining_bytes: usize,
+    remaining_rows: i64,
+}
+
 async fn batch_scan_project_abilities_tx(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     space: &SpaceRecord,
     folder_ids: &[FolderId],
     ancestry_cache: &mut FolderAncestryCache,
-    out: &mut Vec<AbilitySummary>,
+    out: &mut ProjectAbilities,
 ) -> Result<(), PortError> {
     if folder_ids.is_empty()
         || !auth
@@ -626,8 +632,7 @@ async fn batch_scan_project_abilities_tx(
             None
         };
     let ab_ids: Vec<&str> = folder_ids.iter().map(FolderId::as_str).collect();
-    let mut remaining = MAX_BATCH_METADATA_BYTES;
-    let fetch_limit = MAX_PROJECT_ABILITIES_BATCH + 1;
+    let fetch_limit = out.remaining_rows + 1;
     type RawAbility = (
         String,
         String,
@@ -749,13 +754,14 @@ async fn batch_scan_project_abilities_tx(
             internal_not_committed("sqlite_list_project_abilities", error.to_string())
         }
     })? {
-        charge_metadata(&mut remaining, row.8.as_ref().map_or(0, Vec::len))?;
+        charge_metadata(&mut out.remaining_bytes, row.8.as_ref().map_or(0, Vec::len))?;
         rows.push(row);
     }
     drop(stream);
-    if rows.len() > MAX_PROJECT_ABILITIES_BATCH as usize {
+    if rows.len() > out.remaining_rows as usize {
         return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
     }
+    out.remaining_rows -= rows.len() as i64;
     let mut per_folder: BTreeMap<FolderId, usize> = BTreeMap::new();
     for (parent_raw, note_raw, slug, class_raw, rev_raw, digest_raw, lc_raw, seq_raw, meta_bytes) in
         rows
@@ -797,7 +803,7 @@ async fn batch_scan_project_abilities_tx(
         )
         .await?
         {
-            out.push(summary);
+            out.items.push(summary);
         }
     }
     Ok(())
@@ -814,92 +820,111 @@ pub(super) async fn list_project_abilities(
     if projects.is_empty() {
         return Ok(Vec::new());
     }
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
-    store
-        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let Some(grant) = auth.spaces().get(&scope.space_id) else {
-                    return Err(DomainError::ResourceNotFound.into());
-                };
-                if grant.read_classes.is_empty() {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                if space.space.lifecycle != SpaceLifecycle::Active {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                if space.space.kind == SpaceKind::Instance
-                    || !grant.read_classes.contains(&DocClass::Skill)
-                {
-                    return Ok(Vec::new());
-                }
-                let mut unique_projects = projects;
-                unique_projects.retain(|id| auth.can_access_project(&scope.space_id, id));
-                unique_projects.sort_unstable();
-                unique_projects.dedup();
-                let mut cache = FolderAncestryCache::default();
-                cache
-                    .preload_batch_tx(tx, &space.scope.space_id, &unique_projects)
-                    .await?;
-                let mut eligible_projects = Vec::new();
-                for project_id in &unique_projects {
-                    let anc = match cache
-                        .load_ancestry_tx(tx, &space.scope.space_id, project_id, true)
-                        .await
-                    {
-                        Ok(anc) => anc,
-                        Err(PortError::Domain(
-                            DomainError::ResourceNotFound | DomainError::AccessDenied,
-                        )) => continue,
-                        Err(error) => return Err(error),
-                    };
-                    if anc.project.as_ref() == Some(project_id)
-                        && auth
-                            .can_view_folder(&space.space, anc.project.as_ref())
-                            .is_ok()
-                    {
-                        eligible_projects.push(project_id.clone());
+    let Some(grant) = ctx.auth().spaces().get(&ctx.scope().space_id) else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    if grant.read_classes.is_empty() {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let skills = grant.read_classes.contains(&DocClass::Skill);
+    let mut projects = projects;
+    projects.retain(|id| ctx.auth().can_access_project(&ctx.scope().space_id, id));
+    projects.sort_unstable();
+    projects.dedup();
+
+    // Select existing ability directories before loading potentially deep
+    // chains. Every page must still represent one canonical state.
+    let deadline =
+        crate::domain::common::CommandDeadline::start(&ctx.budget, "list_project_abilities");
+    let mut budget = ctx.budget.clone();
+    let mut out = ProjectAbilities {
+        items: Vec::new(),
+        remaining_bytes: MAX_BATCH_METADATA_BYTES,
+        remaining_rows: MAX_PROJECT_ABILITIES_BATCH,
+    };
+    let mut pending = None;
+    let mut cut = None;
+    loop {
+        budget.remaining = deadline.remaining(&ctx.budget)?;
+        let scope = ctx.scope().clone();
+        let auth = ctx.auth().clone();
+        let requested = std::mem::take(&mut projects);
+        let (page, rest, seq) = store
+            .with_read_tx_budget(Some(&budget), |tx| {
+                Box::pin(async move {
+                    let space = load_space_record(tx, &scope.space_id).await?;
+                    space.scope.check(&scope)?;
+                    if space.space.lifecycle != SpaceLifecycle::Active {
+                        return Err(DomainError::ResourceNotFound.into());
                     }
-                }
-                if eligible_projects.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let ab_rows = load_active_abilities_folders_batch_tx(
-                    tx,
-                    &space.scope.space_id,
-                    &space.root_folder_id,
-                    &eligible_projects,
-                )
-                .await?;
-                let mut folder_ids = Vec::with_capacity(ab_rows.len());
-                for ab_row in ab_rows.into_values() {
-                    folder_ids.push(ab_row.folder_id.clone());
-                    cache.insert_preloaded_row(space.scope.space_id.clone(), ab_row);
-                }
-                let mut out = Vec::new();
-                batch_scan_project_abilities_tx(
-                    tx,
-                    &auth,
-                    &space,
-                    &folder_ids,
-                    &mut cache,
-                    &mut out,
-                )
-                .await?;
-                out.sort_by(|a, b| {
-                    a.reference
-                        .scope
-                        .precedence()
-                        .cmp(&b.reference.scope.precedence())
-                        .then_with(|| a.name.cmp(&b.name))
-                        .then_with(|| a.reference.identity.cmp(&b.reference.identity))
-                });
-                Ok(out)
+                    if cut.is_some_and(|seq| seq != space.last_seq) {
+                        return Err(DomainError::validation(ValidationReason::CursorStale).into());
+                    }
+                    if space.space.kind == SpaceKind::Instance || !skills {
+                        return Ok((out, None, space.last_seq));
+                    }
+                    let mut dirs = match pending {
+                        Some(dirs) => dirs,
+                        None => load_active_abilities_folders_batch_tx(
+                            tx,
+                            &scope.space_id,
+                            &space.root_folder_id,
+                            &requested,
+                        )
+                        .await?
+                        .into_iter(),
+                    };
+                    let batch: Vec<_> = dirs.by_ref().take(8).collect();
+                    let parents: Vec<_> = batch.iter().map(|(id, _)| id.clone()).collect();
+                    let mut cache = FolderAncestryCache::default();
+                    cache
+                        .preload_batch_tx(tx, &scope.space_id, &parents)
+                        .await?;
+                    let mut folders = Vec::with_capacity(parents.len());
+                    for (project_id, row) in batch {
+                        let anc = match cache
+                            .load_ancestry_tx(tx, &scope.space_id, &project_id, true)
+                            .await
+                        {
+                            Ok(anc) => anc,
+                            Err(PortError::Domain(
+                                DomainError::ResourceNotFound | DomainError::AccessDenied,
+                            )) => continue,
+                            Err(error) => return Err(error),
+                        };
+                        if anc.project.as_ref() == Some(&project_id)
+                            && auth
+                                .can_view_folder(&space.space, anc.project.as_ref())
+                                .is_ok()
+                        {
+                            folders.push(row.folder_id.clone());
+                            cache.insert_preloaded_row(scope.space_id.clone(), row);
+                        }
+                    }
+                    batch_scan_project_abilities_tx(
+                        tx, &auth, &space, &folders, &mut cache, &mut out,
+                    )
+                    .await?;
+                    Ok((out, (dirs.len() > 0).then_some(dirs), space.last_seq))
+                })
             })
-        })
-        .await
+            .await?;
+        out = page;
+        if rest.is_none() {
+            break;
+        }
+        pending = rest;
+        cut = Some(seq);
+    }
+    out.items.sort_by(|a, b| {
+        a.reference
+            .scope
+            .precedence()
+            .cmp(&b.reference.scope.precedence())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.reference.identity.cmp(&b.reference.identity))
+    });
+    Ok(out.items)
 }
 
 pub(super) async fn ability_summary(

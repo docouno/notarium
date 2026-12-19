@@ -124,6 +124,7 @@ async fn mark_root(store: &CanonicalStore, space: &SpaceRecord, ctx: &SpaceConte
         .list_child_folders(
             ctx.clone(),
             ChildFoldersRequest::Open {
+                at_seq: None,
                 folder: None,
                 content: ChildFolderContent::All,
                 limit,
@@ -176,6 +177,7 @@ async fn mark_root(store: &CanonicalStore, space: &SpaceRecord, ctx: &SpaceConte
             .list_child_folders(
                 ctx.clone(),
                 ChildFoldersRequest::Open {
+                    at_seq: None,
                     folder: Some(service.reference.folder_id.clone()),
                     content: ChildFolderContent::Project,
                     limit,
@@ -196,6 +198,7 @@ async fn mark_root(store: &CanonicalStore, space: &SpaceRecord, ctx: &SpaceConte
         .list_child_folders(
             limited.clone(),
             ChildFoldersRequest::Open {
+                at_seq: None,
                 folder: None,
                 content: ChildFolderContent::All,
                 limit,
@@ -258,6 +261,7 @@ async fn private_paths(
         .list_child_folders(
             team.clone(),
             ChildFoldersRequest::Open {
+                at_seq: None,
                 folder: Some(id(1)),
                 content: ChildFolderContent::All,
                 limit,

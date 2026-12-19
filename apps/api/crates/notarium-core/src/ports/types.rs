@@ -114,6 +114,8 @@ pub struct FolderSnapshot {
 #[derive(Clone, Debug)]
 pub enum ChildFoldersRequest {
     Open {
+        /// Reject structural changes since a companion note page was selected.
+        at_seq: Option<SpaceSeq>,
         folder: Option<FolderId>,
         content: ChildFolderContent,
         limit: PageLimit,

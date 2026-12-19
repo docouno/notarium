@@ -648,14 +648,17 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     AND c.command_kind IN ('append_chat','consume_chat_input')) ELSE 0 END,t.kind,
                 r.visibility_seq,r.space_seq,r.parent_rev_id IS NOT NULL,s.space_kind,s.owner_id,
                 n.memory_slot_kind IS NOT NULL,
-                CASE WHEN r.entity_type='folder' AND r.visibility_seq=r.space_seq THEN EXISTS (
-                  SELECT 1 FROM change_commands cmd INDEXED BY uq_change_commands_last_seq
-                  JOIN change_log l ON l.space_id=cmd.space_id AND l.space_seq=cmd.last_seq
-                  WHERE cmd.space_id=r.space_id AND cmd.history_incarnation=r.history_incarnation
-                    AND cmd.last_seq=r.space_seq AND cmd.first_seq=r.space_seq
-                    AND cmd.command_kind=CASE WHEN r.parent_rev_id IS NULL THEN 'create_folder' ELSE 'mark_project' END
+                CASE WHEN r.entity_type='folder' AND r.space_seq>0 THEN (
+                  SELECT cmd.command_kind FROM change_log l
+                  JOIN change_commands cmd INDEXED BY uq_change_commands_last_seq
+                    ON cmd.space_id=l.space_id AND cmd.last_seq=l.command_last_seq
+                   AND cmd.command_id=l.command_id AND cmd.history_incarnation=r.history_incarnation
+                  WHERE l.space_id=r.space_id AND l.space_seq=r.space_seq
+                    AND l.command_last_seq=r.visibility_seq
                     AND l.entity_type='folder' AND l.entity_id=r.entity_key AND l.rev_id=r.rev_id
-                ) ELSE 0 END
+                    AND (cmd.command_kind NOT IN ('mark_project','create_folder')
+                         OR cmd.first_seq=cmd.last_seq)
+                ) END
          FROM revisions r LEFT JOIN spaces s ON s.space_id=r.space_id
          LEFT JOIN note_heads n ON r.entity_type='note' AND n.space_id=r.space_id AND n.note_id=r.entity_key
          LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3
@@ -663,12 +666,11 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
          LEFT JOIN chat_entries e INDEXED BY idx_chat_entries_created_change
            ON e.space_id=r.space_id AND e.created_space_seq=r.space_seq
              AND e.thread_id=CASE WHEN r.entity_type='thread' THEN r.entity_key END
-         ORDER BY r.space_id, r.entity_type, r.entity_key",
+         ORDER BY r.space_id DESC, r.entity_type DESC, r.entity_key DESC, r.visibility_seq, r.space_seq",
     ).map_err(sql_error)?;
     // Stream idx_revisions_entity_vis_seq. Keep one folder's history at a time.
     let mut previous_folder = None;
     let mut history = ProjectHistory::default();
-    let mut valid_start = true;
     let mut revision_count = 0;
     let mut rows = all.query([]).map_err(sql_error)?;
     while let Some(row) = rows.next().map_err(sql_error)? {
@@ -750,21 +752,20 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 )?;
                 let id = key(&[text(8)?, text(1)?]);
                 if previous_folder.replace(id) != Some(id) {
-                    if !valid_start {
-                        return Err(invalid_history());
-                    }
                     history = ProjectHistory::default();
-                    valid_start = true;
                 }
-                if history.observe(folder.is_project, order)? {
-                    valid_start = row.get(25).map_err(sql_error)?;
+                let first = history.observe(folder.is_project, order)?;
+                if order.1 > 0 {
+                    let kind = row
+                        .get::<_, Option<String>>(25)
+                        .map_err(sql_error)?
+                        .ok_or_else(invalid_history)?;
+                    FolderCommand::from_kind(&kind)
+                        .check(first, row.get(21).map_err(sql_error)?)?;
                 }
             }
             _ => {}
         }
-    }
-    if !valid_start {
-        return Err(invalid_history());
     }
     ranks::sqlite(db, cancellation)?;
     let mut heads = db.prepare(
@@ -970,12 +971,41 @@ impl ProjectHistory {
     }
 }
 
-// Revisions precede commands and events in the spool. Keep one pending
-// transition per project in the current folder partition.
-struct ProjectStart {
+// A mark and the first project revision must witness one another. Only
+// creation can skip the ordinary state.
+#[derive(Clone, Copy)]
+enum FolderCommand {
+    Create,
+    Mark,
+    Other,
+}
+
+impl FolderCommand {
+    fn from_kind(kind: &str) -> Self {
+        match kind {
+            "create_folder" => Self::Create,
+            "mark_project" => Self::Mark,
+            _ => Self::Other,
+        }
+    }
+
+    fn check(self, first: bool, has_parent: bool) -> Result<(), PortError> {
+        match self {
+            Self::Create if !has_parent => Ok(()),
+            Self::Mark if first && has_parent => Ok(()),
+            Self::Other if !first => Ok(()),
+            _ => Err(invalid_history()),
+        }
+    }
+}
+
+// Revisions precede commands and events. Keep only the current entity
+// partition and discard each witness as its event is checked.
+struct FolderChange {
     revision: Key,
-    command_kind: Option<&'static str>,
-    command: Option<Key>,
+    visibility: i64,
+    has_parent: bool,
+    command: Option<(FolderCommand, Key)>,
 }
 
 #[derive(Default)]
@@ -1001,7 +1031,7 @@ struct NoteRevision {
 #[derive(Default)]
 pub(super) struct Histories {
     entities: BTreeMap<Key, Entity>,
-    project_starts: BTreeMap<Key, ProjectStart>,
+    folder_changes: BTreeMap<Key, FolderChange>,
     note_revisions: BTreeMap<Key, NoteRevision>,
     effects: BTreeMap<Key, changes::EffectSource>,
     effect_owners: BTreeSet<(Key, Key)>,
@@ -1095,7 +1125,7 @@ struct CollabBounds {
 impl Histories {
     pub(super) fn len(&self) -> usize {
         self.entities.len()
-            + self.project_starts.len()
+            + self.folder_changes.len()
             + self.note_revisions.len()
             + self.effects.len()
             + self.effect_owners.len()
@@ -1363,21 +1393,20 @@ impl Partition<'_> {
                 == r.int(const { col("change_commands", "last_seq") })?
             && (!self.history.schemas.is_empty()
                 || !self.history.thread_changes.is_empty()
-                || !self.history.project_starts.is_empty())
+                || !self.history.folder_changes.is_empty())
         {
             let space = r.text(const { col("change_commands", "space_id") })?;
             let last_seq = r.int(const { col("change_commands", "last_seq") })?;
             match r.text(const { col("change_commands", "command_kind") })? {
                 kind @ ("mark_project" | "create_folder") => {
-                    if let Some(start) = self
+                    if let Some(change) = self
                         .history
-                        .project_starts
+                        .folder_changes
                         .get_mut(&sequence_key(space, last_seq))
-                        && start.command_kind == Some(kind)
                     {
-                        start.command = Some(key(&[
-                            r.text(const { col("change_commands", "command_id") })?
-                        ]));
+                        let command =
+                            key(&[r.text(const { col("change_commands", "command_id") })?]);
+                        change.command = Some((FolderCommand::from_kind(kind), command));
                     }
                 }
                 "update_space_schema" => {
@@ -1402,23 +1431,39 @@ impl Partition<'_> {
             }
         }
         if table == "change_log"
-            && !self.history.project_starts.is_empty()
+            && !self.history.folder_changes.is_empty()
             && r.text(const { col("change_log", "entity_type") })? == "folder"
         {
-            let id = sequence_key(
-                r.text(const { col("change_log", "space_id") })?,
-                r.int(const { col("change_log", "space_seq") })?,
-            );
-            if let Some(start) = self.history.project_starts.remove(&id)
-                && (start.command
-                    != Some(key(&[r.text(const { col("change_log", "command_id") })?]))
-                    || start.revision
-                        != key(&[
-                            r.text(const { col("change_log", "entity_id") })?,
-                            r.text(const { col("change_log", "rev_id") })?,
-                        ]))
+            let space = r.text(const { col("change_log", "space_id") })?;
+            let seq = r.int(const { col("change_log", "space_seq") })?;
+            if let Some(change) = self
+                .history
+                .folder_changes
+                .remove(&sequence_key(space, seq))
             {
-                return Err(invalid_history());
+                let owner = r.text(const { col("change_log", "entity_id") })?;
+                let revision = r.text(const { col("change_log", "rev_id") })?;
+                if change.visibility != r.int(const { col("change_log", "command_last_seq") })?
+                    || change.revision != key(&[owner, revision])
+                {
+                    return Err(invalid_history());
+                }
+                let command = if let Some((kind, expected)) = change.command {
+                    if expected != key(&[r.text(const { col("change_log", "command_id") })?]) {
+                        return Err(invalid_history());
+                    }
+                    kind
+                } else {
+                    FolderCommand::Other
+                };
+                let first = self
+                    .history
+                    .entities
+                    .get(&key(&[space, "folder", owner]))
+                    .and_then(|state| state.project.as_ref())
+                    .ok_or_else(invalid_history)?
+                    .first_project;
+                command.check(first == Some((change.visibility, seq)), change.has_parent)?;
             }
         }
         if table == "change_log"
@@ -1712,28 +1757,18 @@ impl Partition<'_> {
                 let order = (visibility_seq, space_seq);
                 if let RevisionMetadataPayload::Folder(folder) = &value {
                     let history = state.project.get_or_insert_default();
-                    let previous = history.first_project;
-                    if history.observe(folder.is_project, order)? {
-                        if let Some((_, seq)) = previous {
-                            self.history
-                                .project_starts
-                                .remove(&sequence_key(space, seq));
-                        }
-                        let command_kind =
-                            if r.is_null(const { col("revisions", "parent_rev_id") })? {
-                                "create_folder"
-                            } else {
-                                "mark_project"
-                            };
-                        let start = ProjectStart {
+                    history.observe(folder.is_project, order)?;
+                    if space_seq > 0 {
+                        let change = FolderChange {
                             revision: key(&[owner, rev]),
-                            command_kind: (visibility_seq == space_seq).then_some(command_kind),
+                            visibility: visibility_seq,
+                            has_parent: !r.is_null(const { col("revisions", "parent_rev_id") })?,
                             command: None,
                         };
                         if self
                             .history
-                            .project_starts
-                            .insert(sequence_key(space, space_seq), start)
+                            .folder_changes
+                            .insert(sequence_key(space, space_seq), change)
                             .is_some()
                         {
                             return Err(invalid_history());
@@ -1948,7 +1983,7 @@ impl Partition<'_> {
             || !self.history.effects.is_empty()
             || !self.history.effect_owners.is_empty()
             || !self.history.schemas.is_empty()
-            || !self.history.project_starts.is_empty()
+            || !self.history.folder_changes.is_empty()
             || self.history.input_targets.values().any(|&consume| consume)
             || self
                 .history

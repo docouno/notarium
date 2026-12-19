@@ -29,6 +29,8 @@ use std::{
 };
 
 const MAX_CHAT_PAGES: usize = 8;
+// Bound independent folder paths in each canonical read transaction.
+const HYDRATE_BATCH: usize = 8;
 
 pub(super) struct NoteAdmission<'a> {
     pub context: &'a SpaceContext,
@@ -389,7 +391,6 @@ impl SearchEngine {
         // compact excerpts before dropping each full document body. When recall
         // pass-1 packing is already saturated, stop before hydrating further
         // batches.
-        const HYDRATE_BATCH: usize = 16;
         const MAX_HYDRATED_BATCH_BYTES: u64 = 16 * 1024 * 1024;
         const MAX_HYDRATED_EXCERPT_BYTES: usize = 16 * 1024 * 1024;
         let mut hits = Vec::new();
@@ -405,8 +406,9 @@ impl SearchEngine {
             (recall.tokens, cap, 0usize)
         });
         let mut ordered = std::collections::VecDeque::from(ordered);
+        let mut batch_limit = HYDRATE_BATCH;
         'batches: while !ordered.is_empty() {
-            let window_len = HYDRATE_BATCH.min(ordered.len());
+            let window_len = batch_limit.min(ordered.len());
             let mut projected_positions = Vec::new();
             let mut projected_ids = Vec::new();
             let mut projected_targets = Vec::new();
@@ -433,7 +435,14 @@ impl SearchEngine {
                         projected_targets,
                         MAX_HYDRATED_BATCH_BYTES,
                     )
-                    .await?;
+                    .await;
+                if matches!(documents, Err(PortError::DeadlineExceeded(_)))
+                    && projected_ids.len() > 1
+                {
+                    batch_limit = 1;
+                    continue;
+                }
+                let documents = documents?;
                 if documents.is_empty() || documents.len() > projected_ids.len() {
                     return Err(internal("canonical_search_batch"));
                 }
@@ -600,21 +609,32 @@ impl SearchEngine {
             if visibility_head != initial_head {
                 // A former head can become historical after its carrier was
                 // read. Recheck exact metadata without tainting rejected hits.
-                check_ctx.budget = clock.remaining()?;
-                let requests = hits
-                    .iter()
-                    .map(|hit| {
-                        let source = hit.card.document.provenance();
-                        GetNote {
-                            note: source.reference().note_id.clone(),
-                            revision: Some(source.revision().clone()),
-                            causal: CausalBasis::Await(Default::default()),
-                        }
-                    })
-                    .collect();
-                let fresh = canonical
-                    .get_note_metadata_batch(check_ctx.with_staged_taint(), requests)
-                    .await?;
+                let mut fresh = Vec::with_capacity(hits.len());
+                let mut batch_limit = HYDRATE_BATCH;
+                while fresh.len() < hits.len() {
+                    let batch = &hits[fresh.len()..(fresh.len() + batch_limit).min(hits.len())];
+                    check_ctx.budget = clock.remaining()?;
+                    let requests = batch
+                        .iter()
+                        .map(|hit| {
+                            let source = hit.card.document.provenance();
+                            GetNote {
+                                note: source.reference().note_id.clone(),
+                                revision: Some(source.revision().clone()),
+                                causal: CausalBasis::Await(Default::default()),
+                            }
+                        })
+                        .collect();
+                    match canonical
+                        .get_note_metadata_batch(check_ctx.with_staged_taint(), requests)
+                        .await
+                    {
+                        Err(PortError::DeadlineExceeded(_)) if batch.len() > 1 => batch_limit = 1,
+                        Ok(rows) if rows.len() == batch.len() => fresh.extend(rows),
+                        Ok(_) => return Err(internal("canonical_metadata_batch")),
+                        Err(err) => return Err(err),
+                    }
+                }
                 for ((allowed, hit), revision) in flags.iter_mut().zip(&hits).zip(fresh) {
                     *allowed &= revision.is_some_and(|meta| {
                         hit.card.document.provenance().covers_revision(&meta)

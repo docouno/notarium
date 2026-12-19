@@ -1569,6 +1569,7 @@ async fn exercise_two_phase_space_boundary_reads(pg: bool) {
             .list_child_folders(
                 SpaceContext::new(auth_children.clone(), scope.clone(), budget()).unwrap(),
                 ChildFoldersRequest::Open {
+                    at_seq: None,
                     folder: None,
                     content: ChildFolderContent::All,
                     limit: PageLimit::new(10).unwrap(),

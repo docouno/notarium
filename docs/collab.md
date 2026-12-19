@@ -95,6 +95,8 @@ client can use the current Markdown and a verified base revision, when
 available, for a three-way merge. The server verifies the base against the
 same note and Space in the same history. A historical base is confirmed
 only when the reader can see both the recorded and current placements.
+If the advertised head becomes historical while a Ready or Mismatch frame
+is queued, delivery applies the same check to that revision.
 Restore can change the incarnation even when a note retains the same
 numerical lineage.
 

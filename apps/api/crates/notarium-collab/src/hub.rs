@@ -2132,12 +2132,13 @@ fn send_lineage_mismatch(
     outbound.finish(
         LineageMismatch {
             current_history_incarnation: admission.scope.incarnation,
-            current_rev_id: admission.head_rev_id,
+            current_rev_id: admission.head_rev_id.clone(),
             current_lineage_epoch,
             verified_base_rev_id: admission.verified_base_rev_id,
         }
         .encode(),
         OutboundAuthority::Admission {
+            head: admission.head_rev_id,
             scope: admission.scope,
             role,
         },

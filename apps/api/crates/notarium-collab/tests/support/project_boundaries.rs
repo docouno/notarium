@@ -1,13 +1,19 @@
 use std::time::Duration;
 
 use notarium_canonical::{CanonicalRuntime, CanonicalStore, CreateFolderSpec, LiveNoteStatus};
-use notarium_collab::{CollabConfig, CollabHub, SessionClose, SessionEvent, wire::PeerRole};
+use notarium_collab::{
+    CollabConfig, CollabHub, SessionClose, SessionEvent,
+    wire::{LineageHello, PeerRole},
+};
 use notarium_core::{
     DomainError,
     auth::SpaceRole,
     error::PortError,
     ids::{FolderId, InstallationId, NoteId, PrincipalId},
-    ports::{Cancellation, MarkProject, MoveFolder, NoteWritePort, ServicePurpose, SpaceContext},
+    ports::{
+        Cancellation, MarkProject, MoveFolder, NoteWritePort, RenameNote, ServicePurpose,
+        SpaceContext,
+    },
 };
 use tokio::time::timeout;
 
@@ -91,6 +97,7 @@ async fn check_room(store: &CanonicalStore, hub: &CollabHub, owner: &SpaceContex
     let note = create_note(store, owner, 74, "Base.\n", Some(loose.clone()))
         .await
         .note;
+    let offline = create_note(store, owner, 79, "Offline.\n", Some(loose.clone())).await;
     let base = note_head(store, owner, &note).await.0;
     let projection = maintenance_ctx(ServicePurpose::Projection);
     let live = store
@@ -154,6 +161,41 @@ async fn check_room(store: &CanonicalStore, hub: &CollabHub, owner: &SpaceContex
             );
             mark.preconditions.revision = Some(revision);
             store.mark_project(owner.clone(), mark).await.unwrap();
+
+            // The old head is visible when admission queues the mismatch.
+            // Wait until input closes, then supersede it before delivery.
+            let mut peer = open(hub, next, &offline.note).await;
+            peer.send(
+                LineageHello::Reconnect {
+                    client_history_incarnation: scope.incarnation,
+                    client_lineage_epoch: ready.lineage_epoch,
+                    client_base_rev_id: Some(offline.revision.clone()),
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+            wait_until(async || peer.send(empty_sync()).await.is_err()).await;
+            let renamed = store
+                .rename_note(
+                    owner.clone(),
+                    mutation(
+                        owner,
+                        RenameNote {
+                            note: offline.note.clone(),
+                            slug: "after-admission".into(),
+                            title: None,
+                            plan: None,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_ne!(renamed.value.revision, offline.revision);
+            assert!(matches!(
+                recv(&mut peer).await,
+                SessionEvent::Close(SessionClose::POLICY)
+            ));
         } else {
             // A submitted edit is still waiting for WAL admission at the move.
             // Unlike the acknowledged prefix, it must never reach storage.

@@ -16,7 +16,7 @@ use notarium_core::{
     classes::{ClassEgressFence, DocClass, SearchContent},
     ids::{ChatThreadId, ContentDigest, FolderId, NoteId, SpaceSeq, ThreadEntrySeq},
     model::Lifecycle,
-    ports::{Cancellation, Change, ChangeKind, EntityId, PageLimit},
+    ports::{Cancellation, Change, ChangeKind, EntityId},
     receipt::ChangeCursor,
 };
 use std::{
@@ -151,19 +151,7 @@ pub(super) async fn apply(
     let mut updated_notes = Vec::new();
     let mut missing_or_denied = Vec::new();
     for ids in active.chunks(200) {
-        for (id, carrier) in cx
-            .services
-            .deps
-            .carriers
-            .read_note_documents_at_cutoff(
-                cx.services.authority.clone(),
-                cx.budget(),
-                cutoff.scope.clone(),
-                cutoff.after,
-                ids.to_vec(),
-            )
-            .await?
-        {
+        for (id, carrier) in build::selected_notes(cx.services, cx.budget(), &cutoff, ids).await? {
             if let Some(row) = carrier
                 && let Some(content) = build::prepare_note(cx, &row)
             {
@@ -400,35 +388,18 @@ pub(super) async fn run_embed_batch(
 
     let (was_full_sweep, mut next_sweep_after, items) = match &mode {
         EmbedBatchMode::DirtyNotes(ids) => {
-            let rows = services
-                .deps
-                .carriers
-                .read_note_documents_at_cutoff(
-                    services.authority.clone(),
-                    new_budget(&cancel),
-                    cutoff.scope.clone(),
-                    cutoff.after,
-                    ids.clone(),
-                )
-                .await?;
+            let rows = build::selected_notes(&services, new_budget(&cancel), &cutoff, ids).await?;
             (false, None, rows)
         }
         EmbedBatchMode::FullSweep { after } => {
-            let page = services
-                .deps
-                .carriers
-                .read_searchable_notes_seed_page(
-                    services.authority.clone(),
-                    new_budget(&cancel),
-                    cutoff.scope.clone(),
-                    Some(cutoff.after),
-                    after.clone(),
-                    PageLimit::new(REPAIR_CARRIER_PAGE as u16)?,
-                )
-                .await?;
-            if page.cutoff != cutoff {
-                return Err(IndexError::Inconsistent);
-            }
+            let page = build::note_page_raw(
+                &services,
+                &cancel,
+                &cutoff,
+                after.clone(),
+                REPAIR_CARRIER_PAGE as u16,
+            )
+            .await?;
             let rows = page
                 .notes
                 .into_iter()

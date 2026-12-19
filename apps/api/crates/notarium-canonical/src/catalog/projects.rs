@@ -127,16 +127,33 @@ async fn live_project_ancestry_tx(
 
 // Existence, aliases and provider headers must fit one snapshot. Walk
 // parent keys in the database, without transporting paths or descriptions.
+// A point lookup should touch only its ancestors. When distinct parents
+// outnumber the depth limit, even deduplicated walks can revisit a shared
+// prefix thousands of times. Switch to one indexed traversal from the root.
 // As in FolderChain, only the Space-level .abilities interrupts inheritance.
 macro_rules! live_projects {
     ($from:literal, $tail:literal) => {
-        concat!("WITH candidates AS MATERIALIZED (
+        concat!("WITH RECURSIVE candidates AS MATERIALIZED (
             SELECT f.folder_id, f.parent_folder_id FROM ", $from, "
             AND f.lifecycle_state='active' AND f.is_project=1
+        ), parents AS MATERIALIZED (
+            SELECT DISTINCT parent_folder_id FROM candidates
+        ), service AS (
+            SELECT folder_id FROM folder_heads
+            WHERE space_id=$1 AND parent_folder_id=$3 AND slug_fold=$4
+              AND lifecycle_state='active' AND is_root=0
+        ), live(id, depth) AS (
+            SELECT CAST($3 AS TEXT), 0 WHERE (SELECT count(*) FROM parents)>$5
+            UNION ALL
+            SELECT p.folder_id, l.depth+1 FROM live l CROSS JOIN folder_heads p
+            WHERE p.space_id=$1 AND p.parent_folder_id=l.id AND p.lifecycle_state='active'
+              AND (l.depth>0 OR p.folder_id IS DISTINCT FROM (SELECT folder_id FROM service))
+              AND l.depth<$5
         )
         SELECT folder_id FROM candidates
-        WHERE parent_folder_id IS NULL OR parent_folder_id IN (
-            SELECT c.parent_folder_id FROM (SELECT DISTINCT parent_folder_id FROM candidates) c
+        WHERE (SELECT count(*) FROM parents)<=$5
+          AND (parent_folder_id IS NULL OR parent_folder_id IN (
+            SELECT c.parent_folder_id FROM parents c
             WHERE EXISTS (
                 WITH RECURSIVE ancestors(parent, depth) AS (
                     SELECT c.parent_folder_id, 1
@@ -150,7 +167,9 @@ macro_rules! live_projects {
                 )
                 SELECT 1 FROM ancestors WHERE parent IS NULL
             )
-        ) ", $tail)
+        ))
+        UNION ALL
+        SELECT id FROM live WHERE id IN (SELECT folder_id FROM candidates) ", $tail)
     };
 }
 
@@ -586,4 +605,64 @@ impl ProjectScan {
         }
         Ok(true)
     }
+}
+
+#[test]
+fn shared_project_prefix_is_visited_once_per_catalog_scan() {
+    use rusqlite::{Connection, StatementStatus, params};
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+        .unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         WITH RECURSIVE n(i) AS (
+           VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<1024
+         ), folders(id, parent, project) AS (
+           VALUES ('root', NULL, 0), ('visible', 'root', 1)
+           UNION ALL SELECT 'p'||i, CASE WHEN i=1 THEN 'root' ELSE 'p'||(i-1) END, 0
+               FROM n WHERE i<=250
+           UNION ALL SELECT 'child'||i, 'p250', 0 FROM n
+           UNION ALL SELECT 'project'||i, 'child'||i, 1 FROM n
+         )
+         INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,
+             slug,slug_fold,display_name,is_project,project_slug,project_slug_fold,
+             lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+         SELECT 's',id,parent,parent IS NULL,id,id,id,project,
+             CASE WHEN project THEN id END,CASE WHEN project THEN id END,
+             'active',1,'rev',0,0,0,0 FROM folders;",
+    ).unwrap();
+    let scan = || {
+        let mut stmt = db
+            .prepare(live_projects!(
+                "folder_heads f WHERE f.space_id=$1 AND f.project_archived=$2",
+                ""
+            ))
+            .unwrap();
+        let ids = stmt
+            .query_map(
+                params![
+                    "s",
+                    0,
+                    "root",
+                    ABILITIES_FOLDER_SLUG,
+                    MAX_FOLDER_DEPTH as i64
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let steps = stmt.get_status(StatementStatus::VmStep);
+        // Walking the same 250 ancestors 1024 times takes millions of steps.
+        assert!(steps < 500_000, "{steps} steps");
+        ids
+    };
+    assert_eq!(scan().len(), 1025);
+    db.execute(
+        "UPDATE folder_heads SET lifecycle_state='trashed' WHERE folder_id='p1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(scan(), ["visible"]);
 }

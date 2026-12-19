@@ -390,6 +390,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             None
         };
         let mut cover = None;
+        let mut note_cut = None;
         if allow_user_doc && let Some(request) = request {
             let refreshed_scope = call.refresh_space(&scope)?;
             let page = call
@@ -416,15 +417,14 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     .items
                     .iter()
                     .any(|card| !card.path.starts_with(&prefix))
-                    || page
-                        .page
-                        .as_ref()
-                        .map(|note| &note.document.reference().note_id)
-                        != folder.cover_note.as_ref()
+                    || page.page.as_ref().is_some_and(|note| {
+                        Some(&note.document.reference().note_id) != folder.cover_note.as_ref()
+                    })
                 {
                     return Err(invalid(ValidationReason::CursorStale));
                 }
             }
+            note_cut = Some(page.children.projected_seq);
             cover = page.page;
             if external {
                 total = Some(page.total);
@@ -523,6 +523,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     limit,
                 },
                 None => ChildFoldersRequest::Open {
+                    at_seq: note_cut,
                     folder: Some(folder.reference.folder_id.clone()),
                     content: if target.project.is_some() {
                         ChildFolderContent::Project

@@ -19339,6 +19339,7 @@ async fn folder_move_large_view_and_session_rotation_seams(
         .list_child_folders(
             s2_sc.clone(),
             ChildFoldersRequest::Open {
+                at_seq: None,
                 folder: Some(s2_p3_id.clone()),
                 content: ChildFolderContent::All,
                 limit: PageLimit::new(1).unwrap(),

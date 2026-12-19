@@ -723,7 +723,7 @@ impl CanonicalStore {
                     let live = live_search_batch(tx, &space, &keys).await?;
                     let visible = live.keys().cloned().collect::<Vec<_>>();
                     let revisions = notes_at_batch(tx, &scope_for_tx, cutoff, &visible).await?;
-                    let mut historical = FolderAncestryCache::at_cut(&scope_for_tx, cutoff);
+                    let folders = FolderAncestryCache::default();
                     let mut pending = Vec::with_capacity(revisions.len());
                     let mut origins = HistoricalFolderCache::default();
                     for revision in revisions.into_values() {
@@ -739,10 +739,13 @@ impl CanonicalStore {
                                 "active note is missing its carrier",
                             )
                         })?;
-                        let (facts, ancestry) = historical
-                            .build_resource_facts_tx(
+                        let (facts, ancestry) = origins
+                            .build_resource_facts_at_cut_tx(
                                 tx,
+                                &scope_for_tx,
                                 &space.space,
+                                cutoff,
+                                &folders,
                                 &meta.parent_folder_id,
                                 meta.doc_class,
                                 meta.memory_slot.as_ref(),
@@ -757,7 +760,7 @@ impl CanonicalStore {
                             .revision_access_tx(
                                 tx,
                                 &space,
-                                &historical,
+                                &folders,
                                 cutoff,
                                 revision.visibility_seq,
                                 revision.revision_id == head.revision,
@@ -774,8 +777,7 @@ impl CanonicalStore {
                             digest,
                             facts,
                             space_service: ancestry.space_service,
-                            active_ancestry: historical
-                                .all_active(&space.space.id, &ancestry.ancestors),
+                            active_ancestry: ancestry.folder_lifecycle == Lifecycle::Active,
                         });
                     }
                     Ok((cutoff, keys, pending, next_after))

@@ -276,7 +276,30 @@ async fn exercise(pg: bool) {
     )
     .await;
 
-    tree.move_loose(store, &space).await;
+    super::real_reads::wait_projected(&fixture, &space).await;
+    let (entered, resume) = fixture.projections.pause_child_folders();
+    let opening = call(
+        &fixture,
+        &reader,
+        79,
+        "list_notes",
+        json!({"project":team_handle}),
+    );
+    let relocate = async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        tree.move_loose(store, &space).await;
+        resume.send(()).unwrap();
+    };
+    let (page, ()) = tokio::join!(opening, relocate);
+    assert_eq!(
+        page.map(|response| response.structured_content),
+        Err(PortError::Domain(DomainError::validation(
+            notarium_core::error::ValidationReason::CursorStale
+        )))
+    );
     check_counts(
         &fixture,
         &space,

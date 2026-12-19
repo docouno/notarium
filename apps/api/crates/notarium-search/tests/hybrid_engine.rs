@@ -347,7 +347,12 @@ async fn run_scenario(store: Arc<CanonicalStore>, root: DataRoot, tag: u8) {
         .unwrap();
     assert!(attempts[0].after.is_none());
     assert!(attempts[1].after.is_some());
-    assert_eq!(attempts[1], attempts[2], "resume the same seed page");
+    let mut retry = attempts[1].clone();
+    assert_eq!(retry.limit.get(), 100);
+    for (attempt, limit) in [(&attempts[2], 8), (&attempts[3], 1)] {
+        retry.limit = PageLimit::new(limit).unwrap();
+        assert_eq!(&retry, attempt, "only the page capacity may change");
+    }
     assert!(before_lag.active_model.is_some());
     let vectors = root.search(&scope.space_id, SearchIndexKind::Vector);
     let old_vectors = files(&vectors);

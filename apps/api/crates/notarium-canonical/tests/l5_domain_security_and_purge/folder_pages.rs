@@ -418,6 +418,7 @@ pub(super) async fn check(
         .list_child_folders(
             ctx.clone(),
             ChildFoldersRequest::Open {
+                at_seq: None,
                 folder: Some(batch_parent.folder_id.clone()),
                 content: ChildFolderContent::All,
                 limit: PageLimit::new(100).unwrap(),

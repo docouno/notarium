@@ -196,7 +196,10 @@ Search checks live note visibility after asynchronous hydration and before
 returning results. The card and excerpts share the hydrated revision's
 placement checks, including the original project if the note changed
 during hydration. Mixed results recheck the selected chat entries if the
-canonical head changes during that final check.
+canonical head changes during that final check. When a deep history exceeds
+one short read transaction, the indexer retries a smaller page at the same
+cut. Query hydration and final revision checks keep the request deadline
+while subdividing unfinished batches.
 
 ## Embeddings
 

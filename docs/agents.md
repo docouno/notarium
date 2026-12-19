@@ -103,12 +103,13 @@ Explicit note targets also retain their observed project assignments. Preview
 shows these as `linkTargets`. Each new write verifies the assignments and
 checks the caller's access to the targets. Receipt replay checks current
 readability without rewriting the approved content.
-Creation and move proposals check the full destination depth after resolving
-an optional project prefix. The 256-folder limit includes the project and
-its ancestors below the Space root. A live relative path takes precedence
-over a pasted prefix under the caller's read grant. The tool then checks
-the destination under the project's write grant. A fixed memory slot cannot
-be offered as a move proposal.
+Creation and move proposals check the full destination depth. The 256-folder
+limit includes the project and its ancestors below the Space root. For
+creation, a live relative path takes precedence over a pasted project prefix
+under the caller's read grant. The destination must also pass the write check.
+For a project-scoped provider, `move_note` requires the visible project prefix
+and strips it before resolving the destination. A Space-wide provider uses
+a Space-relative path. A fixed memory slot cannot be offered as a move proposal.
 
 `project` accepts a Space slug for a marked root, or
 `<space>/<project-slug>` for any project in that Space. The project slug is
@@ -157,8 +158,9 @@ continuation stores with per-principal quotas inside the global cap
 binds caller authority, folder, filter criteria and projection cut. Moving
 the selected folder or revising its visible ancestors invalidates the cursor
 even when all child folders have already been returned. The first page
-can also return `cursor_stale` if a concurrent move gives its notes, cover
-and child folders different paths. Reopen the directory in that case.
+checks the direct children against the selected note page's cut. A concurrent
+rename or move can return `cursor_stale` even when the parent stays in place.
+Reopen the directory in that case.
 `list_abilities` binds caller authority, effective Space grants, egress target,
 resolved target Space/project, filter criteria, and Space `HistoryIncarnation`
 over live catalog reads. Both return `cursor_scope_mismatch` on same-Space

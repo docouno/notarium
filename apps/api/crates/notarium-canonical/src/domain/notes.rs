@@ -8017,10 +8017,9 @@ pub(super) async fn get_note_impl(
             recheck_note_read(store, &ctx, &note, (!historical).then_some(&rev_id))
                 .await
                 .map_err(|err| record_failure("current_authorization", err))?;
-        // An explicitly requested head may now be historical. Its original
-        // placement and the new head have both passed the final read check.
-        let requires_head_placement = !(historical || explicit && original.is_some());
-        if requires_head_placement
+        // An explicit ID pins the revision across both a folder move and
+        // a new head. The selected and current placements are checked above.
+        if !explicit
             && (live.facts.class != recorded_facts.class
                 || live.facts.project != recorded_facts.project)
         {
@@ -8681,7 +8680,6 @@ pub(crate) async fn hydrate_cards_impl(
                 let inner: Result<_, PortError> = async {
                     let valid_cut = validate_snapshot_cutoff_tx(tx, &scope, Some(cut_seq)).await?;
                     let mut folder_cache = FolderAncestryCache::default();
-                    let mut historical = FolderAncestryCache::at_cut(&scope, valid_cut);
                     let mut origins = super::common::HistoricalFolderCache::default();
                     let fenced = super::common::load_purge_fenced_notes_batch_tx(
                         tx,
@@ -8789,10 +8787,13 @@ pub(crate) async fn hydrate_cards_impl(
                             out.push(None);
                             continue;
                         }
-                        let (snap_facts, ancestors) = match historical
-                            .build_resource_facts_tx(
+                        let (snap_facts, ancestors) = match origins
+                            .build_resource_facts_at_cut_tx(
                                 tx,
+                                &scope,
                                 &space_rec.space,
+                                valid_cut,
+                                &folder_cache,
                                 &nm.parent_folder_id,
                                 nm.doc_class,
                                 nm.memory_slot.as_ref(),
