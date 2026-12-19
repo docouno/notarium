@@ -233,9 +233,11 @@ pub(super) async fn exercise(
         &path,
         scratch,
         target,
-        &marked.revision,
-        &renamed.revision,
-        &project.archived.revision,
+        [
+            &marked.revision,
+            &renamed.revision,
+            &project.archived.revision,
+        ],
         &first.revision,
         &ordinary,
     )
@@ -309,9 +311,7 @@ async fn reject_root_revisions(
     path: &Path,
     scratch: &Path,
     target: &RestoreTarget,
-    marked: &RevisionId,
-    renamed: &RevisionId,
-    archived: &RevisionId,
+    [marked, renamed, archived]: [&RevisionId; 3],
     previous_memory: &RevisionId,
     ordinary: &RevisionId,
 ) {
