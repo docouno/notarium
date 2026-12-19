@@ -632,12 +632,20 @@ pub(super) fn clean_slot(
         return Ok(SlotCleanup::Retained);
     }
     before_unlink()?;
-    if !linux::read_lease_intact(&file)? || !still_names(parent, name, &file)? {
-        return Ok(SlotCleanup::Retained);
-    }
-    match parent.remove_file(name) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SlotCleanup::Retained),
-        result => result?,
+    // A refused unlink is a known retention, distinct from a failed
+    // durability barrier after a successful unlink.
+    let unlink = || {
+        if !linux::read_lease_intact(&file)? || !still_names(parent, name, &file)? {
+            return Ok(false);
+        }
+        parent.remove_file(name)?;
+        Ok(true)
+    };
+    match unlink() {
+        Ok(true) => {}
+        Ok(false) => return Ok(SlotCleanup::Retained),
+        Err(error) if super::path_error(&error) => return Ok(SlotCleanup::Retained),
+        Err(error) => return Err(error),
     }
     sync_dir(parent)?;
     Ok(SlotCleanup::Removed)

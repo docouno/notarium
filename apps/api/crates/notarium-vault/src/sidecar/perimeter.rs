@@ -597,6 +597,18 @@ mod tests {
         let requests = [
             (call(Method::GET, "/api/greeting"), StatusCode::UNAUTHORIZED),
             (
+                Request::get("/api/greeting")
+                    .header(HOST, AUTHORITY)
+                    .header(ORIGIN, SidecarOrigin::NativeDevelopment.as_str())
+                    .header(AUTHORIZATION, format!("Bearer {TOKEN}")),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                call(Method::GET, "/api/greeting")
+                    .header(AUTHORIZATION, format!("Bearer B{}", &TOKEN[1..])),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
                 call(Method::GET, "http://example.com/api/greeting")
                     .header(AUTHORIZATION, format!("Bearer {TOKEN}")),
                 StatusCode::FORBIDDEN,

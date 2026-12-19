@@ -1503,7 +1503,9 @@ fn retire(
         match vault.clean_capture_durable(slot, stamp, disposing, before_unlink)? {
             CaptureCleanup::Removed => {}
             CaptureCleanup::Absent if disposing => {}
-            CaptureCleanup::Absent => retained.push((slot.to_owned(), None)),
+            CaptureCleanup::Absent | CaptureCleanup::Unlocated => {
+                retained.push((slot.to_owned(), None))
+            }
             CaptureCleanup::Retained { path, .. } => {
                 let known = path != vault.path_for_watcher().join(slot)
                     || shared_slot_present(vault, slot)?;

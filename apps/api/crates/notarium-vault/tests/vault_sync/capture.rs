@@ -350,6 +350,19 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
                     }),
                     "{before:?}"
                 );
+                worker.shutdown().await.unwrap();
+                fs::rename(fixture.root.join(&slot), &moved).unwrap();
+                let worker = fixture.start().await;
+                let mut status = worker.status();
+                let before = ready(&mut status, |_| true).await;
+                assert!(
+                    before.conflicts.iter().any(|issue| {
+                        issue.reason == ConflictReason::UnresolvedPublication
+                            && issue.preserved_path.is_none()
+                    }),
+                    "{before:?}"
+                );
+                fs::rename(&moved, fixture.root.join(&slot)).unwrap();
                 fs::write(&target, &edited).unwrap();
                 ready(&mut status, |state| {
                     state.work.parsed_carriers > before.work.parsed_carriers

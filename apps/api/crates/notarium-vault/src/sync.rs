@@ -306,6 +306,7 @@ struct PathWaiters {
 struct HandoffTracker {
     purge_paths: HashSet<String>,
     conversion_sources: HashMap<NoteId, PathBuf>,
+    conversion_paths: HashSet<PathBuf>,
     attempted: BTreeMap<PathBuf, SpaceSeq>,
     through: Option<SpaceSeq>,
     index: disk::HandoffIndex,
@@ -400,6 +401,14 @@ impl<'a> Worker<'a> {
             }
         };
         let journal = Journal::open(roots.private_dir(), &binding).map_err(VaultError::Journal)?;
+        #[cfg(unix)]
+        let journal = {
+            let mut journal = journal;
+            journal
+                .revalidate_disposals(vault)
+                .map_err(VaultError::Journal)?;
+            journal
+        };
         let has_prior_bindings = store
             .has_prior_vault_bindings(&config.context, &binding)
             .await?;
@@ -746,18 +755,10 @@ impl<'a> Worker<'a> {
                                 .any(|intent| self.needs_publication_recovery(intent)))
                 })
             }
-        }) || (!self.journal.captures().is_empty() && {
-            let dirty_keys: HashSet<PathBuf> = dirty.paths.iter().map(|p| watcher_key(p)).collect();
-            let touched = |path: &Path| {
-                watcher_key(path)
-                    .ancestors()
-                    .any(|p| dirty_keys.contains(p))
-            };
-            self.journal.captures().values().any(|capture| {
-                ((capture.unlocated || !capture.parked) && touched(&capture.slot))
-                    || (self.inventory_incomplete && touched(&capture.target))
-            })
-        }) {
+        }) || self
+            .journal
+            .capture_touched(&dirty.paths, self.inventory_incomplete)
+        {
             return true;
         }
         let (slot_touched, examined) = self.journal.has_slot_under(&dirty.paths);
@@ -3107,6 +3108,91 @@ mod tests {
         env.runtime.shutdown().await.unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consecutive_windows_preserve_a_headerless_rename_through_a_missing_name() {
+        let env = TestEnv::open().await;
+        let note = env.create("start", 174, "# Source\n").await;
+        let mut worker = env.open_worker().await;
+        worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        worker.watcher.take();
+        let middle = env.root.join("middle.md");
+        let end = env.root.join("end.md");
+        fs::rename(env.root.join("start.md"), &middle).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        assert_eq!(first.renames.len(), 1);
+        fs::rename(&middle, &end).unwrap();
+        fs::write(&end, "# Final\n").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !worker.watcher.has_pending_events() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.process_dirty(first).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
+            .await
+            .unwrap();
+        assert_eq!(second.renames.len(), 1);
+        worker.process_dirty(second).await.unwrap();
+        assert_eq!(worker.known["end.md"].note, note);
+        assert!(worker.journal.moves_for(&note).next().is_none());
+        assert!(!middle.exists());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_revokes_disposal_before_a_reobserved_capture_can_disappear() {
+        use crate::journal::{ArchivedCapture, CaptureOwner};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let operation = random_digest().unwrap();
+        let target = PathBuf::from("folder/note.md");
+        worker.vault.create_dir_all(Path::new("folder")).unwrap();
+        let slot = VaultDir::operation_slot(&target, &operation.to_hex()).unwrap();
+        let expected = worker.vault.stage(&target, &slot, b"saved").unwrap();
+        let recovery = env.roots.data_root().root().join("vault-recovery");
+        fs::DirBuilder::new().mode(0o700).create(&recovery).unwrap();
+        let private = recovery.join(slot.file_name().unwrap());
+        fs::rename(env.root.join(&slot), &private).unwrap();
+        worker
+            .journal
+            .set_capture(ArchivedCapture {
+                operation,
+                target,
+                slot,
+                expected,
+                retained_at: private.clone(),
+                unlocated: false,
+                parked: true,
+                disposing: true,
+                owner: CaptureOwner::Note(NoteId::from_bytes([175; 16])),
+            })
+            .unwrap();
+        drop(worker);
+
+        let mut worker = env.open_worker().await;
+        assert!(!worker.journal.is_disposing(operation));
+        let folder = HashSet::from([PathBuf::from("FOLDER")]);
+        assert!(!worker.journal.capture_touched(&folder, false));
+        assert!(worker.journal.capture_touched(&folder, true));
+        fs::rename(private, recovery.join("saved")).unwrap();
+        worker.recover_captures(None).unwrap();
+        assert!(worker.journal.captures()[&operation].unlocated);
+        assert!(worker.journal.capture_touched(&folder, false));
+        worker.journal.clear_capture(operation).unwrap();
+        assert!(!worker.journal.capture_touched(&folder, true));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
     fn journal_dir(env: &TestEnv, worker: &Worker<'_>) -> PathBuf {
         env.roots
             .data_root()
@@ -3116,7 +3202,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn first_publish_recovers_after_a_partial_stage_is_removed() {
+    async fn first_publish_recovers_after_a_partial_stage_is_resolved() {
+        for complete in [false, true] {
+            recover_first_stage(complete).await;
+        }
+    }
+
+    async fn recover_first_stage(complete: bool) {
         let env = TestEnv::open().await;
         let note = env.create("first", 170, "# First\n").await;
         let mut worker = env.open_worker().await;
@@ -3169,7 +3261,11 @@ mod tests {
         fs::write(record, saved).unwrap();
         drop(worker);
 
-        fs::remove_file(env.root.join(&slot)).unwrap();
+        if complete {
+            fs::write(env.root.join(&slot), &bytes).unwrap();
+        } else {
+            fs::remove_file(env.root.join(&slot)).unwrap();
+        }
         let mut worker = env.open_worker().await;
         worker.reconcile_all(&mut Dirty::default()).await.unwrap();
         assert_eq!(fs::read_to_string(env.root.join(target)).unwrap(), bytes);

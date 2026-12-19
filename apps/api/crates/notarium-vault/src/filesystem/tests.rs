@@ -507,7 +507,7 @@ pub(super) fn before_clean_slot(path: &Path) {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cleanup_reports_a_parked_capture_that_disappeared_before_disposal_as_absent() {
+fn cleanup_reports_a_parked_capture_that_disappeared_before_disposal_as_unlocated() {
     let fixture = Fixture::new();
     let roots = fixture.open();
     let vault = roots.vault().unwrap();
@@ -520,7 +520,7 @@ fn cleanup_reports_a_parked_capture_that_disappeared_before_disposal_as_absent()
             panic!("disposal callback called for an absent capture")
         })
         .unwrap();
-    assert!(matches!(cleanup, CaptureCleanup::Absent));
+    assert!(matches!(cleanup, CaptureCleanup::Unlocated));
     assert!(!REMOVE_BEFORE_CLEAN.get());
 }
 
@@ -607,7 +607,33 @@ fn cleanup_rechecks_the_private_slot_after_the_disposal_callback() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cleanup_reports_absence_when_the_disposal_callback_removes_the_slot() {
+fn refused_unlink_retains_the_private_capture() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let slot = slot();
+    let expected = vault.stage(path(), &slot, b"captured").unwrap();
+    let recovery = fixture.data.root().join("vault-recovery");
+    let parked = recovery.join(&slot);
+    let cleanup = vault.clean_capture_durable(&slot, &expected, false, || {
+        fs::set_permissions(&recovery, fs::Permissions::from_mode(0o500))
+    });
+    fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700)).unwrap();
+    if matches!(cleanup, Ok(CaptureCleanup::Removed)) {
+        // Privileged test processes may bypass the directory mode.
+        assert!(!parked.exists());
+        return;
+    }
+    assert!(
+        matches!(cleanup.unwrap(), CaptureCleanup::Retained { path, parked: true } if path == parked)
+    );
+    assert_eq!(fs::read(parked).unwrap(), b"captured");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_reports_loss_when_the_disposal_callback_removes_the_slot() {
     let fixture = Fixture::new();
     let roots = fixture.open();
     let vault = roots.vault().unwrap();
@@ -618,7 +644,7 @@ fn cleanup_reports_absence_when_the_disposal_callback_removes_the_slot() {
     let cleanup = vault
         .clean_capture_durable(&slot, &expected, false, || fs::remove_file(parked))
         .unwrap();
-    assert!(matches!(cleanup, CaptureCleanup::Absent));
+    assert!(matches!(cleanup, CaptureCleanup::Unlocated));
 }
 
 #[cfg(unix)]

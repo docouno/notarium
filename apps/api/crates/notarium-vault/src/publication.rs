@@ -162,6 +162,17 @@ pub(crate) fn recover_stage_stamp(
     }
 }
 
+pub(crate) fn has_stage_conflict(journal: &Journal, intent: &Intent) -> io::Result<bool> {
+    let stage = slot(intent)?;
+    Ok(journal
+        .conflicts()
+        .get(intent.target.to_string_lossy().as_ref())
+        .is_some_and(|issue| {
+            issue.reason == ConflictReason::ChangedWhilePublishing
+                && issue.preserved_path.as_ref() == Some(&stage)
+        }))
+}
+
 /// A no-replace preparation without any remaining file can be staged again.
 pub(crate) fn is_empty_preparation(
     vault: &VaultDir,
@@ -178,14 +189,7 @@ pub(crate) fn is_empty_preparation(
     if action.staged.is_none() {
         // Keep ordinary name collisions stable. A partial first write can
         // block its own retry only while its exact slot still exists.
-        if !journal
-            .conflicts()
-            .get(intent.target.to_string_lossy().as_ref())
-            .is_some_and(|issue| {
-                issue.reason == ConflictReason::ChangedWhilePublishing
-                    && issue.preserved_path.as_ref() == Some(&stage)
-            })
-        {
+        if !has_stage_conflict(journal, intent)? {
             return Ok(false);
         }
     } else if vault.entry_kind(&intent.target)?.is_some() {

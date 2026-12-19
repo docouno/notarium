@@ -27,6 +27,8 @@ pub(crate) enum CaptureCleanup {
     Removed,
     /// The exact slot was absent, without proof that its inode was removed.
     Absent,
+    /// A private capture observed during this attempt disappeared before unlink.
+    Unlocated,
     /// An absolute path for the operator to inspect. Data may still change if
     /// an editor holds the inode open.
     Retained {
@@ -226,7 +228,7 @@ impl VaultDir {
                 let outcome = match present(dir.symlink_metadata(name)) {
                     Ok(None) => {
                         sync_dir(&dir)?;
-                        return Ok(CaptureCleanup::Absent);
+                        return Ok(CaptureCleanup::Unlocated);
                     }
                     Ok(Some(metadata)) if entry_kind(&metadata) == EntryKind::File => {
                         #[cfg(all(test, target_os = "linux"))]
@@ -274,9 +276,8 @@ impl VaultDir {
                         })
                     }
                     Ok(None) => {
-                        // A pending disposal can settle once the missing name is durable.
                         sync_dir(&dir)?;
-                        Ok(CaptureCleanup::Absent)
+                        Ok(CaptureCleanup::Unlocated)
                     }
                     #[cfg(windows)]
                     Err(error) if platform::is_delete_pending_name_error(&error) => {

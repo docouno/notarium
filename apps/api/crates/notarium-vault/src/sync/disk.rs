@@ -385,14 +385,10 @@ impl Worker<'_> {
                                 .get(directory.to_string_lossy().as_ref())
                                 .is_some_and(|issue| issue.reason == ConflictReason::UnsafePath)
                             && !self.journal.blocks_input(&directory)
-                            && (self.handoffs.conversion_sources.is_empty() || {
-                                let key = watcher_key(&directory);
-                                !self
-                                    .handoffs
-                                    .conversion_sources
-                                    .values()
-                                    .any(|target| target == &key)
-                            })
+                            && !self
+                                .handoffs
+                                .conversion_paths
+                                .contains(&watcher_key(&directory))
                         {
                             self.clear_conflict(&directory)?;
                         }
@@ -470,14 +466,12 @@ impl Worker<'_> {
             for intent in self.journal.intents() {
                 unseen.remove(intent.target.to_string_lossy().as_ref());
             }
-            if !self.handoffs.conversion_sources.is_empty() {
+            if !self.handoffs.conversion_paths.is_empty() {
                 unseen.retain(|name| {
-                    let key = watcher_key(Path::new(name));
                     !self
                         .handoffs
-                        .conversion_sources
-                        .values()
-                        .any(|target| target == &key)
+                        .conversion_paths
+                        .contains(&watcher_key(Path::new(name)))
                 });
             }
             for name in unseen {
@@ -859,27 +853,22 @@ impl Worker<'_> {
             })
             .collect();
         paths.extend(previous_targets);
+        let mut targets = HashSet::new();
         if !renames.is_empty() {
-            // Project the known source paths through the event history. An
-            // inaccessible destination may have contributed no inventory.
-            let mut forward = RenameIndex::new();
-            for (index, (from, to)) in renames.iter().rev().enumerate() {
-                forward
-                    .entry(from.clone())
-                    .or_default()
-                    .push((index, to.clone()));
-            }
-            let targets: Vec<_> = paths
-                .iter()
-                .filter_map(|path| paired_source(path, &forward))
-                .filter(|target| self.importable_note(target))
-                .collect();
-            paths.extend(targets);
+            // Only final destinations can continue in the next watcher window.
+            let forward = rename_index(renames.iter().rev().map(|(from, to)| (from, to)));
+            targets.extend(
+                paths
+                    .iter()
+                    .filter_map(|path| paired_source(path, &forward))
+                    .filter(|target| self.importable_note(target)),
+            );
+            paths.extend(targets.iter().cloned());
         }
         if paths.is_empty() {
             return Ok(());
         }
-        self.admit_paths(paths, renames, matched_notes, allow_delete)
+        self.admit_paths(paths, renames, targets, matched_notes, allow_delete)
             .await
     }
 
@@ -887,14 +876,12 @@ impl Worker<'_> {
         &mut self,
         paths: HashSet<PathBuf>,
         renames: Vec<(PathBuf, PathBuf)>,
+        targets: HashSet<PathBuf>,
         matched_notes: BTreeSet<NoteId>,
         allow_delete: bool,
     ) -> Result<(), VaultError> {
         let loss = self.watcher.loss();
-        let mut pairs = RenameIndex::new();
-        for (index, (from, to)) in renames.into_iter().enumerate() {
-            pairs.entry(to).or_default().push((index, from));
-        }
+        let pairs = rename_index(renames.iter().map(|(from, to)| (to, from)));
         // Only the current event stream has an order. Several unresolved
         // moves may name the same destination after a restart.
         let mut previous: HashMap<PathBuf, Vec<VaultObservation>> = HashMap::new();
@@ -950,6 +937,15 @@ impl Worker<'_> {
                 match classify_file(read, missing_alias)? {
                     FileClassification::Observed(observed) => observed,
                     FileClassification::Missing => {
+                        // The next rename may already have removed this name.
+                        // Retain its origin for one retry, still requiring the
+                        // final inode and the absence of the bound source.
+                        if targets.contains(&relative) && !origins.is_empty() {
+                            for old in &origins {
+                                self.remember_pair(old, &relative, false, false)?;
+                            }
+                            self.retry_paths.insert(relative.clone());
+                        }
                         if let Some(binding) = binding
                             && binding.path.relative == path.relative
                         {
@@ -2400,7 +2396,13 @@ impl Worker<'_> {
     }
 }
 
-type RenameIndex = HashMap<PathBuf, Vec<(usize, PathBuf)>>;
+type RenameIndex = HashMap<PathBuf, Vec<RenameStep>>;
+
+struct RenameStep {
+    index: usize,
+    before: usize,
+    from: PathBuf,
+}
 
 fn covered_by(path: &Path, prefixes: &HashSet<PathBuf>) -> bool {
     path.ancestors()
@@ -2442,31 +2444,75 @@ fn conflict_copy(issue: &crate::journal::DiskConflict) -> Option<&Path> {
         .flatten()
 }
 
-// Walk backwards in event order, including moves of a containing directory.
-// The strictly decreasing position bounds the walk even when names are reused.
+fn preceding<'a, 'p>(
+    path: &'p Path,
+    renames: &'a RenameIndex,
+    before: usize,
+) -> Option<(&'a RenameStep, &'p Path)> {
+    path.ancestors()
+        .filter_map(|to| {
+            let history = renames.get(to)?;
+            let end = history.partition_point(|step| step.index < before);
+            Some((history[..end].last()?, path.strip_prefix(to).ok()?))
+        })
+        .max_by_key(|(step, _)| step.index)
+}
+
+// Collapse consecutive moves once for the whole window. A rename of a
+// child can override its parent's history, so keep that boundary intact.
+fn rename_index<'a>(moves: impl Iterator<Item = (&'a PathBuf, &'a PathBuf)>) -> RenameIndex {
+    let mut renames = RenameIndex::new();
+    let mut parents = HashSet::new();
+    for (index, (to, from)) in moves.enumerate() {
+        let (before, source) = if !parents.contains(from.as_path())
+            && let Some((prior, suffix)) = preceding(from, &renames, index)
+            && suffix.as_os_str().is_empty()
+        {
+            (prior.before, prior.from.clone())
+        } else {
+            (index, from.clone())
+        };
+        parents.extend(to.ancestors().skip(1));
+        renames.entry(to.clone()).or_default().push(RenameStep {
+            index,
+            before,
+            from: source,
+        });
+    }
+    renames
+}
+
 fn paired_source(path: &Path, renames: &RenameIndex) -> Option<PathBuf> {
     let mut before = usize::MAX;
     let mut source = None;
-    loop {
-        let current = source.as_deref().unwrap_or(path);
-        let Some((index, from, suffix)) = current
-            .ancestors()
-            .filter_map(|to| {
-                let history = renames.get(to)?;
-                let end = history.partition_point(|(index, _)| *index < before);
-                let (index, from) = history[..end].last()?;
-                Some((*index, from, current.strip_prefix(to).ok()?))
-            })
-            .max_by_key(|(index, ..)| *index)
-        else {
-            return source;
-        };
-        before = index;
+    while let Some((step, suffix)) = preceding(source.as_deref().unwrap_or(path), renames, before) {
+        before = step.before;
         source = Some(if suffix.as_os_str().is_empty() {
-            from.clone()
+            step.from.clone()
         } else {
-            from.join(suffix)
+            step.from.join(suffix)
         });
+    }
+    source
+}
+
+#[test]
+fn rename_history_collapses_chains_and_respects_child_overrides() {
+    let paths: Vec<_> = (0..4096).map(|i| PathBuf::from(i.to_string())).collect();
+    let index = rename_index(paths.iter().skip(1).zip(&paths));
+    assert!(index.values().all(|steps| steps[0].before == 0));
+    assert_eq!(
+        paired_source(Path::new("4095/x"), &index).unwrap(),
+        Path::new("0/x")
+    );
+    let moves = [("b", "a"), ("b/x", "z"), ("c", "b"), ("d", "c"), ("c", "e")]
+        .map(|(to, from)| (PathBuf::from(to), PathBuf::from(from)));
+    let index = rename_index(moves.iter().map(|(to, from)| (to, from)));
+    for (target, source) in [("d/x", "z"), ("d/y", "a/y"), ("c/x", "e/x")] {
+        assert_eq!(
+            paired_source(Path::new(target), &index).unwrap(),
+            Path::new(source)
+        );
     }
 }
 

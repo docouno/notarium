@@ -246,7 +246,8 @@ pub(crate) struct Journal {
     intents_by_identity: HashMap<ContentDigest, BTreeSet<ContentDigest>>,
     captures: HashMap<ContentDigest, ArchivedCapture>,
     captures_by_identity: HashMap<ContentDigest, BTreeSet<ContentDigest>>,
-    captures_by_path: HashMap<PathBuf, BTreeSet<ContentDigest>>,
+    captures_by_path: BTreeMap<PathBuf, BTreeSet<ContentDigest>>,
+    capture_slots: BTreeSet<PathBuf>,
     captures_by_note: HashMap<NoteId, BTreeSet<ContentDigest>>,
     conflicts: BTreeMap<String, DiskConflict>,
     conflicts_by_key: BTreeMap<PathBuf, BTreeSet<String>>,
@@ -322,7 +323,8 @@ impl Journal {
             intents_by_identity: HashMap::new(),
             captures: HashMap::new(),
             captures_by_identity: HashMap::new(),
-            captures_by_path: HashMap::new(),
+            captures_by_path: BTreeMap::new(),
+            capture_slots: BTreeSet::new(),
             captures_by_note: HashMap::new(),
             conflicts: BTreeMap::new(),
             conflicts_by_key: BTreeMap::new(),
@@ -496,17 +498,7 @@ impl Journal {
 
     fn index_intent(&mut self, intent: &Intent, insert: bool) {
         let path = watcher_key(&intent.target);
-        if insert {
-            self.intents_by_path
-                .entry(path)
-                .or_default()
-                .insert(intent.id);
-        } else if let Some(ids) = self.intents_by_path.get_mut(&path) {
-            ids.remove(&intent.id);
-            if ids.is_empty() {
-                self.intents_by_path.remove(&path);
-            }
-        }
+        index_path(&mut self.intents_by_path, path, intent.id, insert);
         if let Ok(slot) = crate::publication::slot(intent) {
             let slot_key = watcher_key(&slot);
             if insert {
@@ -1054,12 +1046,38 @@ impl Journal {
             capture.operation,
             insert,
         );
-        index(
+        index_path(
             &mut self.captures_by_path,
-            capture.target.clone(),
+            watcher_key(&capture.target),
             capture.operation,
             insert,
         );
+        if capture.unlocated || !capture.parked {
+            let slot = watcher_key(&capture.slot);
+            if insert {
+                self.capture_slots.insert(slot);
+            } else {
+                self.capture_slots.remove(&slot);
+            }
+        }
+    }
+
+    pub fn capture_touched(&self, paths: &HashSet<PathBuf>, include_targets: bool) -> bool {
+        if self.capture_slots.is_empty() && (!include_targets || self.captures_by_path.is_empty()) {
+            return false;
+        }
+        minimal_watcher_prefixes(paths).into_iter().any(|key| {
+            self.capture_slots
+                .range(key.clone()..)
+                .next()
+                .is_some_and(|p| p.starts_with(&key))
+                || (include_targets
+                    && self
+                        .captures_by_path
+                        .range(key.clone()..)
+                        .next()
+                        .is_some_and(|(p, _)| p.starts_with(&key)))
+        })
     }
 
     pub fn clear_capture(&mut self, operation: ContentDigest) -> io::Result<()> {
@@ -1087,12 +1105,13 @@ impl Journal {
             .contains_key(&file_identity(&identity))
     }
 
-    pub fn captures_at(&self, path: &Path) -> impl Iterator<Item = &ArchivedCapture> {
+    pub fn captures_at<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a ArchivedCapture> {
         self.captures_by_path
-            .get(path)
+            .get(&watcher_key(path))
             .into_iter()
             .flatten()
             .map(|id| &self.captures[id])
+            .filter(move |capture| capture.target == path)
     }
 
     pub fn captures_with_identity(
@@ -1104,6 +1123,29 @@ impl Journal {
             .into_iter()
             .flatten()
             .map(|id| &self.captures[id])
+    }
+
+    // A private entry observed on replay disproves a completed unlink.
+    // Revoke the old marker before any later SQL or filesystem work can
+    // lose that observation. Windows can still have a delete pending.
+    #[cfg(unix)]
+    pub fn revalidate_disposals(&mut self, vault: &crate::filesystem::VaultDir) -> io::Result<()> {
+        let mut pending = Vec::new();
+        for intent in self.intents.values().filter(|intent| intent.disposing) {
+            pending.push((intent.id, crate::publication::slot(intent)?));
+        }
+        pending.extend(
+            self.captures
+                .values()
+                .filter(|c| c.disposing)
+                .map(|c| (c.operation, c.slot.clone())),
+        );
+        for (operation, slot) in pending {
+            if !matches!(vault.recovered_capture(&slot), Ok(None)) {
+                self.set_disposing(operation, false)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn set_disposing(&mut self, operation: ContentDigest, disposing: bool) -> io::Result<()> {
@@ -1169,6 +1211,22 @@ fn minimal_watcher_prefixes(paths: &std::collections::HashSet<PathBuf>) -> Vec<P
         }
     }
     minimal
+}
+
+fn index_path(
+    paths: &mut BTreeMap<PathBuf, BTreeSet<ContentDigest>>,
+    path: PathBuf,
+    id: ContentDigest,
+    insert: bool,
+) {
+    if insert {
+        paths.entry(path).or_default().insert(id);
+    } else if let Some(ids) = paths.get_mut(&path) {
+        ids.remove(&id);
+        if ids.is_empty() {
+            paths.remove(&path);
+        }
+    }
 }
 
 fn index<K: Eq + std::hash::Hash, I: Ord>(

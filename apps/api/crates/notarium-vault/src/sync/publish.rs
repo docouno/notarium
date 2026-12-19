@@ -1380,13 +1380,11 @@ impl Worker<'_> {
                 .get(&operation)
                 .is_some_and(|capture| capture.parked);
         let journal = &mut self.journal;
-        let mut attempted = false;
         let cleanup =
             self.vault
                 .clean_capture_durable(&captured.path, &captured.stamp, parked, || {
                     // Journal errors are fatal even when their underlying I/O kind
                     // also occurs during access to shared vault paths.
-                    attempted = true;
                     journal
                         .set_disposing(operation, true)
                         .map_err(std::io::Error::other)
@@ -1396,9 +1394,10 @@ impl Worker<'_> {
         // the retained file subsequently disappears. Windows can still
         // have a verified delete pending on the final handle.
         #[cfg(unix)]
-        if matches!(cleanup, Ok(CaptureCleanup::Retained { .. }))
-            || (attempted && matches!(cleanup, Ok(CaptureCleanup::Absent)))
-        {
+        if matches!(
+            cleanup,
+            Ok(CaptureCleanup::Retained { .. } | CaptureCleanup::Unlocated)
+        ) {
             journal
                 .set_disposing(operation, false)
                 .map_err(VaultError::Journal)?;
@@ -1407,8 +1406,8 @@ impl Worker<'_> {
             Ok(CaptureCleanup::Removed) => None,
             // A previous location, even in private recovery, cannot prove
             // that a missing inode was safely retired.
-            Ok(CaptureCleanup::Absent) if disposing && !attempted => None,
-            Ok(CaptureCleanup::Absent) => Some((shared, true, false)),
+            Ok(CaptureCleanup::Absent) if disposing => None,
+            Ok(CaptureCleanup::Absent | CaptureCleanup::Unlocated) => Some((shared, true, false)),
             Ok(CaptureCleanup::Retained { path, parked }) => {
                 let unlocated = !parked
                     && path == shared
@@ -1689,6 +1688,8 @@ impl Worker<'_> {
                 self.withdraw_handoff(path, handoff)?;
             }
         }
+        self.handoffs.conversion_paths =
+            self.handoffs.conversion_sources.values().cloned().collect();
         Ok(converted)
     }
 
@@ -2304,16 +2305,31 @@ impl Worker<'_> {
             && !self.encrypted_destination(&intent.target, &desired.note)?
         {
             let slot = publication::slot(intent)?;
-            let preserved = match publication::capture_if_changed(self.vault, &slot, stage) {
-                Ok(path) => path,
-                Err(error) if path_error(&error) => None,
+            let reason = ConflictReason::UnresolvedPublication;
+            match publication::capture_if_changed(self.vault, &slot, stage) {
+                // Only supersede a location recorded for this operation. Its
+                // unique slot name survives the move into private recovery.
+                Ok(None)
+                    if self
+                        .journal
+                        .conflicts()
+                        .get(intent.target.to_string_lossy().as_ref())
+                        .is_some_and(|prior| {
+                            prior.reason == reason
+                                && prior.preserved_path.as_deref().and_then(Path::file_name)
+                                    == slot.file_name()
+                        }) =>
+                {
+                    self.journal.set_conflict(DiskConflict {
+                        path: intent.target.to_string_lossy().into_owned(),
+                        reason,
+                        preserved_path: None,
+                    })?;
+                }
+                Ok(path) => self.conflict(&intent.target, reason, path)?,
+                Err(error) if path_error(&error) => self.conflict(&intent.target, reason, None)?,
                 Err(error) => return Err(error.into()),
-            };
-            self.conflict(
-                &intent.target,
-                ConflictReason::UnresolvedPublication,
-                preserved,
-            )?;
+            }
             return Ok(true);
         }
         let slot = publication::slot(intent)?;
@@ -2472,8 +2488,21 @@ impl Worker<'_> {
                                 preserved,
                             )?;
                         }
-                    } else if !self.recover_stage_if_missing(&mut intent)? {
-                        continue;
+                    } else if self.recover_stage_if_missing(&mut intent)?
+                        && let Action::Publish(action) = &intent.action
+                        && action.expected.is_none()
+                        && action.staged.is_some()
+                        && publication::has_stage_conflict(&self.journal, &intent)?
+                    {
+                        // Only the verified stage can resolve its own partial-write conflict.
+                        match publication::stage_status(self.vault, &intent) {
+                            Ok(publication::StageStatus::Unapplied) => {
+                                self.clear_conflict(&intent.target)?;
+                            }
+                            Ok(publication::StageStatus::Active(_)) => {}
+                            Err(error) if path_error(&error) => {}
+                            Err(error) => return Err(error.into()),
+                        }
                     }
                 }
                 Ok(Some(Placement::Conflict(path))) => {
