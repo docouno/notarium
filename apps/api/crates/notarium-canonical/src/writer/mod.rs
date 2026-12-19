@@ -3164,7 +3164,7 @@ pub(crate) fn visibility_windows(
                 after: *persisted_initial_seq,
                 through: *effective_cut,
                 changes: if persisted_initial_seq < effective_cut {
-                    *changes
+                    changes.clone()
                 } else {
                     crate::projection_fence::VisibilityChanges::default()
                 },

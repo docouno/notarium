@@ -280,6 +280,7 @@ async fn apply_change(
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
             let key = normalize_slug_key(&r.name)?;
+            validate_project_display_name(&r.name)?;
             if key != after.slug_fold
                 && ((after.parent_folder_id.as_ref() == Some(&live.root_folder_id)
                     && (is_reserved_folder(&after.slug_fold) || is_reserved_folder(&key)))
@@ -415,6 +416,75 @@ fn check_move(
     Ok(())
 }
 
+// Keep the full partial-index predicate explicit. After ANALYZE SQLite
+// can otherwise scan every unrelated document for an empty directory.
+fn mark_skill_query(postgres: bool) -> &'static str {
+    macro_rules! query {
+        ($index:literal) => {
+            concat!(
+                "SELECT EXISTS(SELECT 1 FROM folder_heads AS f
+                 WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.slug_fold=$3
+                   AND f.lifecycle_state <> 'purged'
+                   AND EXISTS(SELECT 1 FROM note_heads AS n ",
+                $index,
+                " WHERE n.space_id=$1 AND n.parent_folder_id=f.folder_id
+                    AND n.doc_class='skill' AND n.doc_class <> 'user-doc'
+                    AND n.lifecycle_state <> 'purged'))"
+            )
+        };
+    }
+    if postgres {
+        query!("")
+    } else {
+        query!("INDEXED BY idx_note_heads_non_user_docs")
+    }
+}
+
+#[test]
+fn empty_ability_directory_ignores_unrelated_documents() {
+    use rusqlite::{Connection, StatementStatus, named_params};
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO spaces VALUES('s',zeroblob(16),'f0','s','s','shared','owner','active',1,10000,0,'{}',0,0);
+         INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+             is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+         VALUES ('s','f0',NULL,1,'root','root','root',0,'active',1,'r',1,1,0,0),
+                ('s','t','f0',0,'T','t','T',0,'active',1,'rt',1,1,0,0),
+                ('s','dir','t',0,'.abilities','.abilities','.abilities',0,'active',1,'ra',1,1,0,0);
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5000)
+         INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+             head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,created_at_sec,
+             created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+         SELECT 's','n'||i,'f0','n'||i,'n'||i,'t','t','user-doc','r'||i,zeroblob(32),1,
+             'active',1,1,0,0,0,0,'a' FROM n;"
+    ).unwrap();
+    for (setup, expected) in [
+        ("", false),
+        ("ANALYZE", false),
+        (
+            "UPDATE note_heads SET doc_class='skill', lifecycle_state='trashed', parent_folder_id='dir' WHERE note_id='n1'",
+            true,
+        ),
+    ] {
+        db.execute_batch(setup).unwrap();
+        let mut query = db.prepare(mark_skill_query(false)).unwrap();
+        let found: bool = query
+            .query_row(
+                named_params! {"$1":"s", "$2":"t", "$3":".abilities"},
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, expected);
+        let steps = query.get_status(StatementStatus::VmStep);
+        assert!(
+            steps < 500,
+            "ability probe took {steps} VM steps after {setup}"
+        );
+    }
+}
+
 async fn check_mark_ability_directory(
     tx: &mut BackendConn<'_>,
     live: &SpaceRecord,
@@ -428,12 +498,7 @@ async fn check_mark_ability_directory(
             WHERE space_id=$1 AND parent_folder_id=$2 AND slug_fold=$3
               AND lifecycle_state <> 'purged')"
     } else {
-        "SELECT EXISTS(SELECT 1 FROM folder_heads AS f
-            WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.slug_fold=$3
-              AND f.lifecycle_state <> 'purged'
-              AND EXISTS(SELECT 1 FROM note_heads AS n
-                         WHERE n.space_id=$1 AND n.parent_folder_id=f.folder_id
-                           AND n.doc_class='skill' AND n.lifecycle_state <> 'purged'))"
+        mark_skill_query(tx.is_postgres())
     };
     let conflict: bool = on_backend!(tx, |conn| sqlx::query_scalar(sql)
         .bind(live.space.id.as_str())

@@ -984,10 +984,11 @@ fn build_create_note_core_intent(
                 if let Some(step) = &confirmed {
                     let mut folders = FolderAncestryCache::default();
                     for (target, project) in step.create_link_targets() {
-                        let (facts, _, _) = folders
+                        let facts = folders
                             .live_note_facts(tx, &live_space.space, target, true)
                             .await?
-                            .ok_or(DomainError::ResourceNotFound)?;
+                            .ok_or(DomainError::ResourceNotFound)?
+                            .facts;
                         if &facts.project != project {
                             return Err(DomainError::ResourceNotFound.into());
                         }
@@ -5185,10 +5186,11 @@ async fn authorize_link_target_tx(
     };
     match target {
         LinkTarget::Note(target_nid) => {
-            let (tfacts, _, _) = FolderAncestryCache::default()
+            let tfacts = FolderAncestryCache::default()
                 .live_note_facts(tx, &space.space, target_nid, true)
                 .await?
-                .ok_or(DomainError::ResourceNotFound)?;
+                .ok_or(DomainError::ResourceNotFound)?
+                .facts;
             check_project(&tfacts)?;
             let target_taint = auth.check_read(&tfacts)?;
             if has_target_title {
@@ -7671,6 +7673,8 @@ impl NoteFieldsRead {
 /// An explicit read of the current revision therefore uses the same placement
 /// as an unversioned read. Older revisions require both placements.
 struct AuthorizedRevision {
+    current_ability_scope: Option<notarium_core::ports::AbilityScope>,
+    fixed_memory: bool,
     revision: RevisionId,
     recorded: ResourceFacts,
     lifecycle: Lifecycle,
@@ -7735,6 +7739,11 @@ async fn authorized_revision_tx(
         return Err(DomainError::ResourceNotFound.into());
     }
     boundary.merge(auth.check_read(&live_facts)?);
+    let current_ability_scope = if live_head.doc_class == DocClass::Skill {
+        live_ancestry.ability_scope(&space_rec.space)
+    } else {
+        None
+    };
 
     let target_rev_id = request.revision.as_ref().unwrap_or(&live_head.head_rev_id);
     let historical = target_rev_id != &live_head.head_rev_id;
@@ -7807,6 +7816,8 @@ async fn authorized_revision_tx(
     }
     let parent = (nm.parent_folder_id != space_rec.root_folder_id).then_some(nm.parent_folder_id);
     Ok(AuthorizedRevision {
+        current_ability_scope,
+        fixed_memory: nm.memory_slot.is_some(),
         revision: target_rev_id.clone(),
         recorded: facts,
         lifecycle,
@@ -7844,6 +7855,8 @@ pub(super) async fn get_note_metadata_tx(
         metadata.bind_current(current, lifecycle)?;
     }
     Ok(NoteMetadataSnapshot {
+        current_ability_scope: read.current_ability_scope,
+        fixed_memory: read.fixed_memory,
         metadata,
         parent: read.parent,
         byte_size: read.byte_size,
@@ -8000,11 +8013,13 @@ pub(super) async fn get_note_impl(
         })?;
 
         ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-        let (current, live_lifecycle, recheck_taint) = recheck_note_read(store, &ctx, &note, false)
-            .await
-            .map_err(|err| record_failure("current_authorization", err))?;
+        let (live, original, recheck_taint) =
+            recheck_note_read(store, &ctx, &note, (!historical).then_some(&rev_id))
+                .await
+                .map_err(|err| record_failure("current_authorization", err))?;
         if !historical
-            && (current.class != recorded_facts.class || current.project != recorded_facts.project)
+            && (live.facts.class != recorded_facts.class
+                || live.facts.project != recorded_facts.project)
         {
             recheck_taint.discard();
             return Err(DomainError::ResourceNotFound.into());
@@ -8021,11 +8036,15 @@ pub(super) async fn get_note_impl(
             content,
             digest,
         )?;
-        document.bind_current(current, live_lifecycle)?;
+        if let Some((facts, lifecycle)) = original {
+            document.bind_original(facts, lifecycle)?;
+        }
+        document.bind_current(live.facts, live.lifecycle)?;
 
         deadline.remaining(&ctx.budget)?;
         Ok((
             NoteSnapshot {
+                current_ability_scope: live.ability_scope,
                 document,
                 parent: parent_opt,
                 byte_size,
@@ -8412,18 +8431,19 @@ pub(crate) async fn recheck_note_read(
     store: &CanonicalStore,
     ctx: &SpaceContext,
     note: &NoteId,
-    active_only: bool,
+    expected_head: Option<&RevisionId>,
 ) -> Result<
     (
-        notarium_core::auth::ResourceFacts,
-        Lifecycle,
-        notarium_core::auth::PendingTaint,
+        super::common::LiveNoteFacts,
+        Option<(ResourceFacts, Lifecycle)>,
+        PendingTaint,
     ),
     PortError,
 > {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
     let note = note.clone();
+    let expected_head = expected_head.cloned();
     store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
@@ -8432,13 +8452,27 @@ pub(crate) async fn recheck_note_read(
                 if space.space.lifecycle != SpaceLifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let mut cache = FolderAncestryCache::default();
-                let (facts, lifecycle, _) = cache
-                    .live_note_facts(tx, &space.space, &note, active_only)
+                let live = FolderAncestryCache::default()
+                    .live_note_facts(tx, &space.space, &note, false)
                     .await?
                     .ok_or(DomainError::ResourceNotFound)?;
-                let read_taint = auth.check_read(&facts)?;
-                Ok((facts, lifecycle, read_taint))
+                let mut taint = auth.check_read(&live.facts)?;
+                // A concurrent edit can turn the selected head into a historical
+                // revision while the CAS read runs outside the transaction.
+                let original =
+                    if let Some(revision) = expected_head.filter(|id| id != &live.revision) {
+                        let request = GetNote {
+                            note,
+                            revision: Some(revision),
+                            causal: CausalBasis::Await(Default::default()),
+                        };
+                        let read =
+                            authorized_revision_tx(tx, &space, &auth, &request, &mut taint).await?;
+                        Some((read.recorded, read.lifecycle))
+                    } else {
+                        None
+                    };
+                Ok((live, original, taint))
             })
         })
         .await
@@ -8645,6 +8679,7 @@ pub(crate) async fn hydrate_cards_impl(
                     let valid_cut = validate_snapshot_cutoff_tx(tx, &scope, Some(cut_seq)).await?;
                     let mut folder_cache = FolderAncestryCache::default();
                     let mut historical = FolderAncestryCache::at_cut(&scope, valid_cut);
+                    let mut origins = super::common::HistoricalFolderCache::default();
                     let fenced = super::common::load_purge_fenced_notes_batch_tx(
                         tx,
                         &scope.space_id,
@@ -8677,6 +8712,7 @@ pub(crate) async fn hydrate_cards_impl(
                                 .is_ok()
                                 .then(|| Arc::new(meta.title));
                             CardRevision {
+                                recorded_at: revision.visibility_seq,
                                 revision_id: revision.revision_id,
                                 parent_folder_id: meta.parent_folder_id,
                                 lifecycle: meta.lifecycle,
@@ -8785,7 +8821,24 @@ pub(crate) async fn hydrate_cards_impl(
                         } else {
                             auth.visible_note_path(&snap_facts, &path)?
                         };
-                        let Ok(cmeta) = ClassifiedMetadata::from_canonical(
+                        let access = origins
+                            .revision_access_tx(
+                                tx,
+                                &space_rec,
+                                &folder_cache,
+                                valid_cut,
+                                nm.recorded_at,
+                                nm.revision_id == live_head.head_rev_id,
+                                &snap_facts,
+                                nm.memory_slot.as_ref(),
+                                nm.lifecycle,
+                            )
+                            .await?;
+                        if !access.visible_to(&auth) {
+                            out.push(None);
+                            continue;
+                        }
+                        let Ok(mut cmeta) = ClassifiedMetadata::from_canonical(
                             NoteRef {
                                 space_id: scope.space_id.clone(),
                                 note_id: nid.clone(),
@@ -8798,6 +8851,10 @@ pub(crate) async fn hydrate_cards_impl(
                             out.push(None);
                             continue;
                         };
+                        if let Some(original) = access.original {
+                            let (facts, lifecycle) = *original;
+                            cmeta.bind_original(facts, lifecycle)?;
+                        }
                         // Count each visible slot, even when titles are shared until delivery.
                         charge_metadata(&mut output_remaining, nm.title_len + path.len())?;
                         // Re-read an uncached title once, after admission, at the same
@@ -8817,6 +8874,7 @@ pub(crate) async fn hydrate_cards_impl(
                         out.push(Some((
                             nid,
                             SearchMetadataPlan {
+                                requires_head: access.requires_head,
                                 metadata: cmeta,
                                 title,
                                 path,
@@ -8911,7 +8969,7 @@ pub(crate) async fn hydrate_cards_impl(
                 .iter()
                 .filter_map(|slot| slot.as_ref().map(|(nid, _, _)| nid.clone()))
                 .collect();
-            let live_recheck: BTreeMap<NoteId, (notarium_core::auth::ResourceFacts, Lifecycle)> =
+            let live_recheck: BTreeMap<NoteId, (ResourceFacts, RevisionId)> =
                 if loaded_ids.is_empty() {
                     BTreeMap::new()
                 } else {
@@ -8967,7 +9025,7 @@ pub(crate) async fn hydrate_cards_impl(
                                         Err(err) => return Err(err),
                                     };
                                     if auth.can_view_resource(&facts).is_ok() {
-                                        ok_map.insert(nid, (facts, head.lifecycle));
+                                        ok_map.insert(nid, (facts, head.head_rev_id));
                                     }
                                 }
                                 Ok(ok_map)
@@ -8983,11 +9041,15 @@ pub(crate) async fn hydrate_cards_impl(
                     hydrated.push(None);
                     continue;
                 };
-                let Some((live, lifecycle)) = live_recheck.get(&nid).cloned() else {
+                let Some((live, revision)) = live_recheck.get(&nid).cloned() else {
                     hydrated.push(None);
                     continue;
                 };
-                plan.metadata.bind_current(live, lifecycle)?;
+                if plan.requires_head && plan.metadata.revision() != &revision {
+                    hydrated.push(None);
+                    continue;
+                }
+                plan.metadata.bind_current(live, Lifecycle::Active)?;
                 let Ok((document, item_taint)) =
                     ClassEgressFence::search_metadata_staged(plan.metadata, ctx.auth())
                 else {
@@ -9021,6 +9083,7 @@ pub(crate) async fn hydrate_cards_impl(
 }
 
 struct CardRevision {
+    recorded_at: SpaceSeq,
     revision_id: RevisionId,
     parent_folder_id: notarium_core::ids::FolderId,
     lifecycle: Lifecycle,
@@ -9034,6 +9097,7 @@ struct CardRevision {
 }
 
 struct SearchMetadataPlan {
+    requires_head: bool,
     metadata: ClassifiedMetadata,
     title: Arc<String>,
     path: String,

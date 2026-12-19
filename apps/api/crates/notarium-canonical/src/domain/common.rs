@@ -2298,7 +2298,69 @@ pub(crate) struct HistoricalFolderCache {
     intervals: HashMap<(SpaceId, FolderId), Vec<HistoricalFolderInterval>>,
 }
 
+/// A revision still at the head follows folder moves. Once superseded it
+/// also requires access at write time, even when the requested cut is later.
+#[derive(Clone, Default)]
+pub(crate) struct RevisionAccess {
+    pub requires_head: bool,
+    pub original: Option<Box<(ResourceFacts, Lifecycle)>>,
+}
+
+impl RevisionAccess {
+    pub fn visible_to(&self, auth: &EngineAuthContext) -> bool {
+        self.original.as_deref().is_none_or(|(facts, lifecycle)| {
+            *lifecycle != Lifecycle::Purged && auth.can_view_resource(facts).is_ok()
+        })
+    }
+}
+
 impl HistoricalFolderCache {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn revision_access_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        space: &crate::SpaceRecord,
+        folders: &FolderAncestryCache,
+        cutoff: SpaceSeq,
+        recorded_at: SpaceSeq,
+        is_head: bool,
+        selected: &ResourceFacts,
+        slot: Option<&MemorySlotBinding>,
+        lifecycle: Lifecycle,
+    ) -> Result<RevisionAccess, PortError> {
+        if recorded_at == cutoff || is_head {
+            return Ok(RevisionAccess {
+                requires_head: recorded_at != cutoff,
+                original: None,
+            });
+        }
+        let parent = selected
+            .ancestor_folders
+            .first()
+            .ok_or(DomainError::ResourceNotFound)?;
+        let (original, ancestry) = self
+            .build_resource_facts_at_cut_tx(
+                tx,
+                &space.scope,
+                &space.space,
+                recorded_at,
+                folders,
+                parent,
+                selected.class,
+                slot,
+                selected.note.clone(),
+                false,
+            )
+            .await?;
+        Ok(RevisionAccess {
+            requires_head: false,
+            original: Some(Box::new((
+                original,
+                combine_lifecycle(lifecycle, ancestry.folder_lifecycle),
+            ))),
+        })
+    }
+
     async fn load_row_at_cut_opt(
         &mut self,
         tx: &mut BackendConn<'_>,
@@ -2433,6 +2495,13 @@ async fn next_folder_revision_seq_tx(
     raw.map(crate::codec::i64_to_space_seq)
         .transpose()
         .map_err(Into::into)
+}
+
+pub(crate) struct LiveNoteFacts {
+    pub facts: ResourceFacts,
+    pub lifecycle: Lifecycle,
+    pub revision: RevisionId,
+    pub ability_scope: Option<AbilityScope>,
 }
 
 impl FolderAncestryCache {
@@ -2666,7 +2735,7 @@ impl FolderAncestryCache {
         space: &Space,
         note: &NoteId,
         active_only: bool,
-    ) -> Result<Option<(ResourceFacts, Lifecycle, RevisionId)>, PortError> {
+    ) -> Result<Option<LiveNoteFacts>, PortError> {
         // Rechecks after blob reads or before event delivery need the current placement
         // and revision together with the purge fence, without large title keys.
         #[derive(sqlx::FromRow)]
@@ -2727,7 +2796,17 @@ impl FolderAncestryCache {
         if effective == Lifecycle::Purged || (active_only && effective != Lifecycle::Active) {
             return Ok(None);
         }
-        Ok(Some((facts, effective, revision)))
+        let ability_scope = if facts.class == DocClass::Skill {
+            anc.ability_scope(space)
+        } else {
+            None
+        };
+        Ok(Some(LiveNoteFacts {
+            facts,
+            lifecycle: effective,
+            revision,
+            ability_scope,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4263,14 +4342,14 @@ async fn live_note_facts_need_only_placement_revision_and_purge_fence() {
         .await
         .unwrap();
     let mut cache = FolderAncestryCache::default();
-    let (facts, lifecycle, head) = cache
+    let live = cache
         .live_note_facts(&mut BackendConn::Sqlite(&mut conn), &space, &note, true)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(facts.project, Some(root));
-    assert_eq!(lifecycle, Lifecycle::Active);
-    assert_eq!(head, revision);
+    assert_eq!(live.facts.project, Some(root));
+    assert_eq!(live.lifecycle, Lifecycle::Active);
+    assert_eq!(live.revision, revision);
 
     sqlx::query("INSERT INTO revision_purge_fences SELECT space_id, note_id FROM note_heads")
         .execute(&mut conn)

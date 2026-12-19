@@ -823,6 +823,32 @@ async fn reserved_directories(store: &CanonicalStore, ctx: &SpaceContext) {
             ValidationReason::InvalidState,
         );
     }
+    let rename = next_mutation(
+        scope,
+        owner,
+        RenameFolder {
+            folder: ordinary.folder_id.clone(),
+            name: "\u{a0}".into(),
+        },
+    );
+    let result = store.rename_folder(ctx.clone(), rename.clone()).await;
+    assert_validation_err(&result, ValidationReason::InvalidPathComponent);
+    assert_eq!(
+        get(store, ctx, &ordinary.folder_id).await.revision,
+        revision
+    );
+    let mut ensure = next_mutation(
+        scope,
+        owner,
+        notarium_core::ports::EnsureFolderPath {
+            base: None,
+            path: "parent/\u{3000}".into(),
+        },
+    );
+    let result = store.ensure_folder_path(ctx.clone(), ensure.clone()).await;
+    assert_validation_err(&result, ValidationReason::InvalidPathComponent);
+    ensure.input.path = "parent/child".into();
+    store.ensure_folder_path(ctx.clone(), ensure).await.unwrap();
     let (hidden, _, _) = store
         .create_folder(folder(ctx, 23, Some(&ordinary.folder_id), ".Abilities"))
         .await

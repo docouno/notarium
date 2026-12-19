@@ -784,11 +784,10 @@ fn project_prefix_digest(
 }
 
 /// Prefer a live relative folder over stripping an optional pasted prefix.
-/// Compare the authored path with the grant used to read it, then check the
-/// live suffix by folder identity under the project's narrower writer grant.
+/// Resolve ambiguity with the original reader's visibility. A narrower
+/// writer grant can hide a live nested project and redirect a write.
 async fn resolve_create_path_suffix(
     call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
     project: &ProjectRoute,
     raw_path: &str,
 ) -> Result<String, PortError> {
@@ -806,6 +805,7 @@ async fn resolve_create_path_suffix(
     }
     // A historical alias is not a live child. Verify both the depth below
     // this project and the actual component names in one lookup.
+    let scope = &call.space(project.scope.clone())?;
     let project_id = &project.reference.folder_id;
     let prefix_live = call
         .registry

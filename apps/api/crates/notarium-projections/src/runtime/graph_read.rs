@@ -193,7 +193,7 @@ impl ProjectionEngine {
             self.published_cut(ctx.scope())?
         };
         let index = self.open_index_async(&cut).await?;
-        let (head, authorized, lens, lens_tags_need_exact, lens_taint) = {
+        let (head, authorized, lens, lens_tags_need_exact, lens_taint, origins) = {
             let permit = cut.live.try_read()?;
             if !boundary_staged {
                 super::read::can_view_space_entry(&permit, ctx, &cut.root_folder_id, true)?;
@@ -212,8 +212,9 @@ impl ProjectionEngine {
             authorize_graph_entry(&permit, ctx, &cut)?;
             query.filter.validate_declared(&cut.fields)?;
             let universe = structural_universe(&index, permit.space(), ctx.auth())?;
-            let (authorized, permit) = self
+            let (authorized, permit, origins) = self
                 .await_admission(current_bitmap(
+                    self,
                     &index,
                     &cut,
                     ctx,
@@ -225,7 +226,14 @@ impl ProjectionEngine {
                 .await?;
             let (lens, tags_exact, lens_taint) =
                 lens_scope(&index, ctx, &permit, &query.tier, &authorized)?;
-            (permit.head(), authorized, lens, tags_exact, lens_taint)
+            (
+                permit.head(),
+                authorized,
+                lens,
+                tags_exact,
+                lens_taint,
+                origins,
+            )
         };
         let lens = match (lens, lens_tags_need_exact) {
             (Some(scope_bm), Some(req_tags)) => {
@@ -300,7 +308,7 @@ impl ProjectionEngine {
         for page in plan.hydration.chunks(MAX_ROWS) {
             let dense: Vec<_> = page.iter().map(|&(_, dense)| dense).collect();
             let cards = self
-                .hydrate_cards_at(ctx, &cut, &dense, &overlay, Some(head))
+                .hydrate_cards_at(ctx, &cut, &dense, &overlay, head, &origins)
                 .await?;
             if cards.len() != page.len() {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use notarium_core::{
     DomainError,
     auth::{ChatAudience, PendingTaint, PrincipalKind},
-    classes::{AbilityKind, ClassifiedMetadata, DocClass},
+    classes::{AbilityKind, DocClass},
     document::estimate_conservative_tokens,
     error::{PortError, ValidationReason},
     ids::*,
@@ -14,7 +14,7 @@ use notarium_core::{
     receipt::{AccountCommandIdentity, CausalBasis},
 };
 use notarium_syntax::{
-    ability::{FolderName, normalize_ability_name, parse_ability_frontmatter},
+    ability::{normalize_ability_name, parse_ability_frontmatter},
     carrier::Carrier,
     frontmatter,
 };
@@ -1946,26 +1946,6 @@ fn ability_instructions(body: &str) -> &str {
     notarium_syntax::lines::strip_ending(body.trim_start_matches(['\r', '\n']))
 }
 
-/// Validate the note read after catalog lookup, even when a folder move
-/// left the note revision unchanged. Identity comes from current facts.
-/// Only the directory name depends on the physical path.
-pub(super) fn matches_ability_location(
-    scope: &AbilityScope,
-    metadata: &ClassifiedMetadata,
-    provenance: Option<&NoteProvenance>,
-) -> bool {
-    let Some(directory) = provenance.and_then(|p| p.path.rsplit('/').nth(1)) else {
-        return false;
-    };
-    let root_project_directory =
-        match FolderName::classify(&notarium_syntax::unicode::lookup_key(directory)) {
-            FolderName::Abilities => false,
-            FolderName::ProjectAbilities => true,
-            _ => return false,
-        };
-    metadata.in_ability_container(scope, root_project_directory)
-}
-
 async fn read_ability_body(
     call: &ToolCallContext<'_>,
     summary: &AbilitySummary,
@@ -2017,11 +1997,7 @@ async fn read_ability_body(
                 || snapshot.document.revision() != &summary.reference.revision
                 || snapshot.document.lifecycle() != Lifecycle::Active
                 || metadata.current_lifecycle() != Lifecycle::Active
-                || !matches_ability_location(
-                    &summary.reference.scope,
-                    &metadata,
-                    snapshot.provenance.as_ref(),
-                )
+                || snapshot.current_ability_scope.as_ref() != Some(&summary.reference.scope)
             {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -3191,7 +3167,7 @@ async fn load_pinned_role_snapshot(
                 || snapshot.document.revision() != &role.revision
                 || snapshot.document.lifecycle() != Lifecycle::Active
                 || metadata.current_lifecycle() != Lifecycle::Active
-                || !matches_ability_location(&role.scope, &metadata, snapshot.provenance.as_ref())
+                || snapshot.current_ability_scope.as_ref() != Some(&role.scope)
             {
                 if foreign {
                     call.auth.taint().mark_external_read();

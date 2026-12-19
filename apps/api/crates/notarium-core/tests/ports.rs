@@ -120,6 +120,7 @@ fn resource_facts(class: DocClass) -> ResourceFacts {
 }
 fn note_snapshot(byte: u8, class: DocClass, lifecycle: Lifecycle) -> NoteSnapshot {
     NoteSnapshot {
+        current_ability_scope: None,
         document: ClassifiedDocument::from_canonical(
             NoteRef {
                 space_id: scope(1).space_id,
@@ -208,6 +209,8 @@ impl NoteReadPort for ReadFixture {
         Box::pin(async move {
             let snapshot = self.get_note(ctx, request).await?;
             Ok(NoteMetadataSnapshot {
+                current_ability_scope: snapshot.current_ability_scope,
+                fixed_memory: false,
                 metadata: snapshot.document.metadata(),
                 parent: snapshot.parent,
                 byte_size: snapshot.byte_size,

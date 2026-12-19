@@ -134,7 +134,7 @@ async fn placement(
             let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
             let suffix = if let Some(raw) = precheck.as_ref().and_then(|p| p.draft_path) {
                 let cleaned = clean_path(raw)?;
-                super::resolve_create_path_suffix(call, &write_scope, &project, &cleaned).await?
+                super::resolve_create_path_suffix(call, &project, &cleaned).await?
             } else {
                 String::new()
             };
@@ -581,13 +581,9 @@ async fn prepare_links_journaled(
             || async {
                 let read_scope = call.refresh_space(&placement.read_scope)?;
                 let write_scope = call.refresh_space(&placement.write_scope)?;
-                let suffix = super::resolve_create_path_suffix(
-                    call,
-                    &write_scope,
-                    &placement.project,
-                    &draft.raw_path,
-                )
-                .await?;
+                let suffix =
+                    super::resolve_create_path_suffix(call, &placement.project, &draft.raw_path)
+                        .await?;
                 corpus::authorize_nearest_folder_write(
                     call,
                     &read_scope,
@@ -729,7 +725,6 @@ async fn execute(
                 || async {
                     let suffix = super::resolve_create_path_suffix(
                         call,
-                        &scope,
                         &placement.project,
                         &prepared.raw_path,
                     )
@@ -753,8 +748,7 @@ async fn execute(
         (suffix, replayed)
     } else {
         (
-            super::resolve_create_path_suffix(call, &scope, &placement.project, &prepared.raw_path)
-                .await?,
+            super::resolve_create_path_suffix(call, &placement.project, &prepared.raw_path).await?,
             false,
         )
     };

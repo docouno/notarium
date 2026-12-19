@@ -795,6 +795,13 @@ impl ProjectionEngine {
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
         let permit = cut.live.try_read()?;
+        if !ctx.auth().can_access_space_wide(&ctx.scope().space_id)
+            && permit
+                .revisions_since(cut.cut.projected_seq)
+                .is_none_or(|mut changes| changes.any(|note| note == &row.note_id))
+        {
+            return Err(stale());
+        }
         if location.trashed || !recorded_visible(&permit, ctx, row, &location) {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -867,15 +874,16 @@ impl ProjectionEngine {
             .open_index_async(cut)
             .await
             .map_err(|error| if after.is_some() { stale() } else { error })?;
-        let (mut candidates, head) = {
+        let (mut candidates, head, origins) = {
             let permit = cut.live.try_read()?;
             let entry = query::view_authorization_folder(source, folder.as_ref());
             authorize_query(&permit, ctx, &cut.root_folder_id, entry, true)?;
             let universe = query::structural_universe(&index, permit.space(), ctx.auth())?;
             let candidates =
                 query::view_source_candidates(&index, source, folder.as_ref(), universe)?;
-            let (candidates, permit) = self
+            let (candidates, permit, origins) = self
                 .await_admission(current_bitmap(
+                    self,
                     &index,
                     cut,
                     ctx,
@@ -885,7 +893,7 @@ impl ProjectionEngine {
                     true,
                 ))
                 .await?;
-            (candidates, permit.head())
+            (candidates, permit.head(), origins)
         };
         let mut exact = BTreeMap::new();
         for (id, row) in &state.overlay {
@@ -965,7 +973,7 @@ impl ProjectionEngine {
             .map(|row| row.dense_id)
             .collect::<Vec<_>>();
         let cards = self
-            .hydrate_cards_at(ctx, cut, &ids, &exact, Some(head))
+            .hydrate_cards_at(ctx, cut, &ids, &exact, head, &origins)
             .await?;
         let next = next_cursor(state, selection.has_more, &selection.rows);
         #[cfg(any(test, feature = "test-support"))]
@@ -1191,14 +1199,15 @@ impl ProjectionEngine {
             .open_index_async(cut)
             .await
             .map_err(|error| if after.is_some() { stale() } else { error })?;
-        let (mut candidates, head, entry) = {
+        let (mut candidates, head, entry, project_listing, origins) = {
             let permit = cut.live.try_read()?;
             let entry = authorize_notes(&permit, ctx, &cut.root_folder_id, query)?;
             let universe =
                 query::note_universe(&index, permit.space(), ctx.auth(), query.lifecycle)?;
             let candidates = query::note_source_candidates(&index, query, &entry, universe)?;
-            let (candidates, permit) = self
+            let (candidates, permit, origins) = self
                 .await_admission(current_bitmap(
+                    self,
                     &index,
                     cut,
                     ctx,
@@ -1208,7 +1217,14 @@ impl ProjectionEngine {
                     false,
                 ))
                 .await?;
-            (candidates, permit.head(), entry)
+            // The caller can select a newly marked folder while the published
+            // cut still predates its mark. Apply project exclusions before paging.
+            let project_listing = query.recursive
+                && query.folder.is_some()
+                && permit
+                    .active_folder_facts(&entry, false)
+                    .is_some_and(|facts| facts.project.as_ref() == Some(&entry));
+            (candidates, permit.head(), entry, project_listing, origins)
         };
         let entry_folder = if query.lifecycle.includes(Lifecycle::Active) || query.recursive {
             cut.store
@@ -1220,9 +1236,6 @@ impl ProjectionEngine {
         } else {
             None
         };
-        let project_listing = query.recursive
-            && query.folder.is_some()
-            && entry_folder.as_ref().is_some_and(|row| row.is_project);
         if project_listing {
             query::exclude_service_and_covers(&index, &mut candidates)?;
         }
@@ -1377,7 +1390,8 @@ impl ProjectionEngine {
         ensure_active_head(&permit, head)?;
         let mut rows = Vec::new();
         for planned in planned.into_iter().flatten() {
-            if let Some((metadata, row)) = planned.admit(&permit, ctx, query.lifecycle, false)?
+            if let Some((metadata, row)) =
+                planned.admit(&permit, ctx, query.lifecycle, false, &origins)?
                 && let Ok(document) = metadata.listing(ctx.auth())
             {
                 rows.push(NoteListCard {
@@ -1517,17 +1531,10 @@ impl ProjectionEngine {
         cut: &PublishedCut,
         ids: &[u32],
         overlay: &BTreeMap<u32, ProjectedNote>,
-        require_head: Option<SpaceSeq>,
+        expected_head: SpaceSeq,
+        origins: &RevisionOrigins,
     ) -> Result<Vec<Option<NoteCard>>, PortError> {
-        let fast_head_match = overlay.is_empty()
-            && match require_head {
-                Some(head) => head == cut.cut.projected_seq,
-                None => cut
-                    .live
-                    .try_read()
-                    .ok()
-                    .is_some_and(|permit| permit.head() == cut.cut.projected_seq),
-            };
+        let fast_head_match = overlay.is_empty() && expected_head == cut.cut.projected_seq;
         if fast_head_match
             && let Some(cards) = cut
                 .store
@@ -1535,68 +1542,55 @@ impl ProjectionEngine {
                 .await?
         {
             let permit = self.await_admission(cut.live.read(&ctx.budget)).await?;
-            if let Some(expected_head) = require_head {
-                ensure_active_head(&permit, expected_head)?;
-            } else if permit.space().lifecycle != SpaceLifecycle::Active {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            // Only substitute live facts as `recorded` when the live head still
-            // equals `cut.cut.projected_seq`; otherwise fall through to the
-            // historical `hydration_plan` path so `recorded` facts are verified.
-            if permit.head() == cut.cut.projected_seq {
-                return cards
-                    .into_iter()
-                    .map(|card| {
-                        let Some(card) = card else {
-                            return Ok(None);
-                        };
-                        let Some(digest) = card.content_digest else {
-                            return Ok(None);
-                        };
-                        let LiveNoteStatus::ActiveVisible(facts) =
-                            permit.classify(ctx, &card.note_id, true)?
-                        else {
-                            return Ok(None);
-                        };
-                        if card.doc_class != facts.class || card.lifecycle != Lifecycle::Active {
-                            return Err(stale());
-                        }
-                        let path = if ctx.auth().can_access_space_wide(&facts.space.id) {
-                            card.path
-                        } else {
-                            ctx.auth().visible_note_path(&facts, &card.path)?
-                        };
-                        let metadata = ClassifiedMetadata::from_canonical(
-                            NoteRef {
-                                space_id: ctx.scope().space_id.clone(),
-                                note_id: card.note_id,
-                            },
-                            card.rev_id,
-                            facts,
-                            Lifecycle::Active,
-                            digest,
-                        )?;
-                        Ok(ClassEgressFence::search_metadata(metadata, ctx.auth())
-                            .ok()
-                            .map(|document| NoteCard {
-                                document,
-                                title: card.title,
-                                path,
-                                preview: card.preview,
-                            }))
-                    })
-                    .collect();
-            }
+            ensure_active_head(&permit, expected_head)?;
+            return cards
+                .into_iter()
+                .map(|card| {
+                    let Some(card) = card else {
+                        return Ok(None);
+                    };
+                    let Some(digest) = card.content_digest else {
+                        return Ok(None);
+                    };
+                    let LiveNoteStatus::ActiveVisible(facts) =
+                        permit.classify(ctx, &card.note_id, true)?
+                    else {
+                        return Ok(None);
+                    };
+                    if card.doc_class != facts.class || card.lifecycle != Lifecycle::Active {
+                        return Err(stale());
+                    }
+                    let path = if ctx.auth().can_access_space_wide(&facts.space.id) {
+                        card.path
+                    } else {
+                        ctx.auth().visible_note_path(&facts, &card.path)?
+                    };
+                    let metadata = ClassifiedMetadata::from_canonical(
+                        NoteRef {
+                            space_id: ctx.scope().space_id.clone(),
+                            note_id: card.note_id,
+                        },
+                        card.rev_id,
+                        facts,
+                        Lifecycle::Active,
+                        digest,
+                    )?;
+                    Ok(ClassEgressFence::search_metadata(metadata, ctx.auth())
+                        .ok()
+                        .map(|document| NoteCard {
+                            document,
+                            title: card.title,
+                            path,
+                            preview: card.preview,
+                        }))
+                })
+                .collect();
         }
         let planned = self
             .hydration_plan(ctx, cut, ids, overlay, CardFields::Preview)
             .await?;
         let permit = self.await_admission(cut.live.read(&ctx.budget)).await?;
-        if let Some(expected_head) = require_head {
-            ensure_active_head(&permit, expected_head)?;
-        } else if permit.space().lifecycle != SpaceLifecycle::Active {
-            return Err(DomainError::ResourceNotFound.into());
-        }
+        ensure_active_head(&permit, expected_head)?;
         planned
             .into_iter()
             .map(|plan| {
@@ -1604,7 +1598,7 @@ impl ProjectionEngine {
                     return Ok(None);
                 };
                 let Some((metadata, row)) =
-                    plan.admit(&permit, ctx, LifecycleMask::Active, true)?
+                    plan.admit(&permit, ctx, LifecycleMask::Active, true, origins)?
                 else {
                     return Ok(None);
                 };
@@ -1691,6 +1685,7 @@ impl CardPlan {
         ctx: &SpaceContext,
         mask: LifecycleMask,
         plain: bool,
+        origins: &RevisionOrigins,
     ) -> Result<Option<(ClassifiedMetadata, CardRow)>, PortError> {
         let Some((current, live_cycle)) =
             current_facts(permit, ctx, &self.row.note_id, mask, plain)?
@@ -1732,6 +1727,9 @@ impl CardPlan {
             lifecycle,
             digest,
         )?;
+        if let Some((original, lifecycle)) = origins.get(&self.row.rev_id) {
+            metadata.bind_original(original.clone(), *lifecycle)?;
+        }
         if metadata.bind_current(current, live_cycle).is_err() {
             return Ok(None);
         }
@@ -2054,7 +2052,11 @@ pub(super) async fn verify_keeper_pins(
     }
 }
 
+pub(super) type RevisionOrigins = BTreeMap<RevisionId, (ResourceFacts, Lifecycle)>;
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn current_bitmap(
+    engine: &ProjectionEngine,
     index: &IndexView,
     cut: &PublishedCut,
     ctx: &SpaceContext,
@@ -2062,14 +2064,47 @@ pub(super) async fn current_bitmap(
     mut bitmap: Bitmap,
     lifecycle: LifecycleMask,
     plain_only: bool,
-) -> Result<(Bitmap, LiveReadPermit), PortError> {
+) -> Result<(Bitmap, LiveReadPermit, RevisionOrigins), PortError> {
     let head = permit.head();
+    let mut origins = RevisionOrigins::new();
     if cut.cut.projected_seq < permit.required_erasure_seq() {
         return Err(stale());
     }
     permit = verify_keeper_pins(index, cut, ctx, permit, &mut bitmap, lifecycle).await?;
-    if head == cut.cut.projected_seq {
-        return Ok((bitmap, permit));
+    if head == cut.cut.projected_seq || bitmap.is_empty() {
+        return Ok((bitmap, permit, origins));
+    }
+    // An edit after a folder move makes the projected revision historical.
+    // Filter before counting, paging or deriving edges. Carry the original
+    // assignment into cards for subsequent authorization by a narrower reader.
+    let changed = permit
+        .revisions_since(cut.cut.projected_seq)
+        .ok_or_else(stale)?
+        .filter(|note| index.dense_id(note).is_some_and(|id| bitmap.contains(id)))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if !changed.is_empty() {
+        drop(permit);
+        for ids in changed.into_iter().collect::<Vec<_>>().chunks(200) {
+            let rows = engine
+                .canonical
+                .read_projection_revision_origins(
+                    &engine.projection_context_for(ctx),
+                    ctx.scope(),
+                    cut.cut.projected_seq,
+                    ids.to_vec(),
+                )
+                .await?;
+            for (revision, (facts, lifecycle)) in rows {
+                if lifecycle == Lifecycle::Purged || ctx.auth().can_view_resource(&facts).is_err() {
+                    let note = facts.note.as_ref().ok_or_else(stale)?;
+                    bitmap.remove(index.dense_id(note).ok_or_else(stale)?);
+                } else {
+                    origins.insert(revision, (facts, lifecycle));
+                }
+            }
+        }
+        permit = next_visibility_batch(cut, ctx, head).await?;
     }
     // Re-seek the bounded journal on each permit. Its range iterator skips
     // the already checked prefix without cloning identities or visiting it.
@@ -2090,7 +2125,7 @@ pub(super) async fn current_bitmap(
             remaining
         };
         if remaining <= VISIBILITY_BATCH {
-            return Ok((bitmap, permit));
+            return Ok((bitmap, permit, origins));
         }
         offset += VISIBILITY_BATCH;
         drop(permit);
@@ -2106,7 +2141,7 @@ pub(super) async fn current_bitmap(
             }
         }
         if ids.peek().is_none() {
-            return Ok((allowed, permit));
+            return Ok((allowed, permit, origins));
         }
         drop(permit);
         permit = next_visibility_batch(cut, ctx, head).await?;
@@ -2784,7 +2819,18 @@ impl Snapshot {
         self.index
             .note_id(self.index.dense(id))
             .ok()
-            .is_some_and(|note| ensure_active(permit, &self.ctx, &note).is_ok())
+            .is_some_and(|note| {
+                // A retained synchronous snapshot cannot fetch a newly
+                // historical placement. Reopen to admit that revision.
+                (self
+                    .ctx
+                    .auth()
+                    .can_access_space_wide(&self.cut.scope.space_id)
+                    || permit
+                        .revisions_since(self.cut.canonical_seq)
+                        .is_some_and(|mut changes| !changes.any(|changed| changed == &note)))
+                    && ensure_active(permit, &self.ctx, &note).is_ok()
+            })
     }
 
     fn live_edges<'a>(
@@ -2898,6 +2944,25 @@ impl Snapshot {
             if head == self.cut.canonical_seq {
                 return Ok((rows, head));
             }
+            // In a retained project snapshot, suppress newly historical
+            // entries once per batch instead of scanning the journal per ID.
+            let scoped = !self
+                .ctx
+                .auth()
+                .can_access_space_wide(&self.cut.scope.space_id);
+            if scoped {
+                let Some(changes) = permit.revisions_since(self.cut.canonical_seq) else {
+                    return Err(stale());
+                };
+                for note in changes {
+                    if let Some(id) = self.index.dense_id(note) {
+                        rows.remove(id);
+                    }
+                }
+                if permit.note_changes_since(self.cut.canonical_seq).is_some() {
+                    return Ok((rows, head));
+                }
+            }
             // Fast path: when the bounded live change journal covers
             // `(self.cut.canonical_seq..=head]`, check only the changed notes in
             // `VISIBILITY_BATCH` slices instead of rescanning the full bitmap.
@@ -2974,7 +3039,8 @@ impl Snapshot {
                 }
                 next = raw[count - 1].checked_add(1);
                 for &id in &raw[..count] {
-                    if self.visible_under(&permit, id) {
+                    let note = self.index.note_id(self.index.dense(id))?;
+                    if ensure_active(&permit, &self.ctx, &note).is_ok() {
                         verified.add(id);
                     }
                 }
@@ -3367,8 +3433,9 @@ impl StructuralReadPort for ProjectionEngine {
                         .commit(staged.auth());
                     let universe =
                         query::structural_universe(&index, permit.space(), staged.auth())?;
-                    let (visible, permit) = self
+                    let (visible, permit, _) = self
                         .await_admission(current_bitmap(
+                            self,
                             &index,
                             &cut,
                             &staged,
@@ -3544,6 +3611,7 @@ impl StructuralReadPort for ProjectionEngine {
                     if let Ok(current) = self.published_cut(staged.scope())
                         && current.cut.generation == snapshot.generation
                         && current.cut.projected_seq == snapshot.projected_seq
+                        && snapshot.projected_seq == head
                     {
                         let fast_staged = ctx.with_staged_taint();
                         let hydrated = async {
@@ -3557,7 +3625,7 @@ impl StructuralReadPort for ProjectionEngine {
                             let mut remaining = MAX_BATCH_METADATA_BYTES;
                             for batch in keys.chunks(200) {
                                 let page = self.hydrate_cards_at(
-                                    &fast_staged, &current, batch, &BTreeMap::new(), None,
+                                    &fast_staged, &current, batch, &BTreeMap::new(), head, &RevisionOrigins::new(),
                                 ).await;
                                 // This estimate precedes admission. Canonical can
                                 // skip hidden titles before charging visible slots.
@@ -3573,7 +3641,7 @@ impl StructuralReadPort for ProjectionEngine {
                                 }
                             }
                             let mut cards = cards.into_iter();
-                            let mut result: Vec<Option<NoteCard>> = slots
+                            let result: Vec<Option<NoteCard>> = slots
                                 .into_iter()
                                 .map(|slot| slot.and_then(|_| cards.next().flatten()))
                                 .collect();
@@ -3597,14 +3665,10 @@ impl StructuralReadPort for ProjectionEngine {
                                 permit.root_folder_id(),
                                 true,
                             )?;
+                            // A superseded revision may need its original project.
+                            // Canonical hydration resolves that additional boundary.
                             if permit.head() != head {
-                                for (card, id) in result.iter_mut().zip(&notes) {
-                                    if card.is_some()
-                                        && ensure_active(&permit, &fast_staged, id).is_err()
-                                    {
-                                        *card = None;
-                                    }
-                                }
+                                return Ok(None);
                             }
                             Ok::<_, PortError>(Some(result))
                         }
@@ -3660,6 +3724,15 @@ impl StructuralReadPort for ProjectionEngine {
                     }
                     if historical.projected_seq < permit.required_erasure_seq() {
                         return Err(stale());
+                    }
+                    if permit.head() != head {
+                        // Each canonical page was authorized independently.
+                        // A later edit can invalidate an earlier page.
+                        let mut changed = permit.revisions_since(head).ok_or_else(stale)?;
+                        let requested: BTreeSet<_> = notes.iter().collect();
+                        if changed.any(|id| requested.contains(id)) {
+                            return Err(stale());
+                        }
                     }
                     authorize_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
                     for (card, id) in cards.iter_mut().zip(notes) {

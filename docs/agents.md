@@ -105,7 +105,10 @@ checks the caller's access to the targets. Receipt replay checks current
 readability without rewriting the approved content.
 Creation and move proposals check the full destination depth after resolving
 an optional project prefix. The 256-folder limit includes the project and
-its ancestors below the Space root.
+its ancestors below the Space root. A live relative path takes precedence
+over a pasted prefix under the caller's read grant. The tool then checks
+the destination under the project's write grant. A fixed memory slot cannot
+be offered as a move proposal.
 
 `project` accepts a Space slug for a marked root, or
 `<space>/<project-slug>` for any project in that Space. The project slug is

@@ -53,19 +53,30 @@ pub enum AbilityKind {
 
 #[derive(Clone, Eq, PartialEq)]
 struct DocumentFacts {
+    // Selected placement (at the requested cut), the write-time placement
+    // of an older revision, and the current placement can all differ.
     recorded: ResourceFacts,
+    original: Option<Box<(ResourceFacts, Lifecycle)>>,
     current: Option<Box<(ResourceFacts, Lifecycle)>>,
 }
 impl DocumentFacts {
     fn new(recorded: ResourceFacts) -> Self {
         Self {
             recorded,
+            original: None,
             current: None,
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = &ResourceFacts> {
-        std::iter::once(&self.recorded).chain(self.current.as_deref().map(|(facts, _)| facts))
+        std::iter::once(&self.recorded).chain(self.additional().map(|(facts, _)| facts))
+    }
+
+    fn additional(&self) -> impl Iterator<Item = &(ResourceFacts, Lifecycle)> {
+        self.original
+            .as_deref()
+            .into_iter()
+            .chain(self.current.as_deref())
     }
 
     fn current(&self) -> &ResourceFacts {
@@ -90,6 +101,24 @@ impl DocumentFacts {
                 project: current.project.clone(),
             },
         }
+    }
+
+    fn bind_original(
+        &mut self,
+        recorded_lifecycle: Lifecycle,
+        facts: ResourceFacts,
+        lifecycle: Lifecycle,
+    ) -> DomainResult<()> {
+        if self.original.is_some()
+            || self.recorded.space.id != facts.space.id
+            || self.recorded.note != facts.note
+        {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        if self.recorded != facts || recorded_lifecycle != lifecycle {
+            self.original = Some(Box::new((facts, lifecycle)));
+        }
+        Ok(())
     }
 
     fn bind_current(
@@ -142,25 +171,22 @@ impl DocumentFacts {
 
     fn check_taint(&self, auth: &EngineAuthContext) -> DomainResult<crate::auth::PendingTaint> {
         let mut taint = auth.check_read(&self.recorded)?;
-        if let Some((current, _)) = self.current.as_deref() {
-            taint.merge(auth.check_read(current)?);
+        for (facts, _) in self.additional() {
+            taint.merge(auth.check_read(facts)?);
         }
         Ok(taint)
     }
 
     fn can_view(&self, auth: &EngineAuthContext) -> DomainResult<()> {
-        if let Some((current, _)) = self.current.as_deref() {
-            auth.can_view_resource(current)?;
-        }
-        auth.can_view_resource(&self.recorded)
+        self.iter()
+            .try_for_each(|facts| auth.can_view_resource(facts))
     }
 
     fn is_purged(&self, lifecycle: Lifecycle) -> bool {
         lifecycle == Lifecycle::Purged
             || self
-                .current
-                .as_deref()
-                .is_some_and(|(_, now)| *now == Lifecycle::Purged)
+                .additional()
+                .any(|(_, state)| *state == Lifecycle::Purged)
     }
 
     fn check_egress(&self, lifecycle: Lifecycle) -> DomainResult<()> {
@@ -174,9 +200,8 @@ impl DocumentFacts {
         }
         if lifecycle != Lifecycle::Active
             || self
-                .current
-                .as_deref()
-                .is_some_and(|(_, now)| *now != Lifecycle::Active)
+                .additional()
+                .any(|(_, state)| *state != Lifecycle::Active)
         {
             return Err(DomainError::ResourceNotFound);
         }
@@ -263,6 +288,14 @@ impl ClassifiedMetadata {
             digest,
         })
     }
+    /// Retain the additional write-time boundary of a historical snapshot.
+    pub fn bind_original(
+        &mut self,
+        facts: ResourceFacts,
+        lifecycle: Lifecycle,
+    ) -> DomainResult<()> {
+        self.facts.bind_original(self.lifecycle, facts, lifecycle)
+    }
     pub fn bind_current(&mut self, facts: ResourceFacts, lifecycle: Lifecycle) -> DomainResult<()> {
         self.facts.bind_current(self.lifecycle, facts, lifecycle)
     }
@@ -322,42 +355,6 @@ impl ClassifiedMetadata {
                     && facts.project.is_some()
                     && facts.ancestor_folders.contains(&project.folder_id)
             })
-    }
-    /// Validate the observed directory kind against the unabridged folder
-    /// chain. Only a project on the Space root uses its own directory name.
-    pub fn in_ability_container(
-        &self,
-        scope: &crate::ports::AbilityScope,
-        root_project_directory: bool,
-    ) -> bool {
-        use crate::ports::AbilityScope;
-        self.facts.iter().all(|facts| {
-            let directly_under_root = facts.ancestor_folders.len() == 2;
-            facts.class == DocClass::Skill
-                && match scope {
-                    AbilityScope::Project(project) => {
-                        facts.space.kind != SpaceKind::Instance
-                            && directly_under_root == root_project_directory
-                            && facts.space.id == project.space_id
-                            && facts.project.as_ref() == Some(&project.folder_id)
-                            && facts.ancestor_folders.get(1) == Some(&project.folder_id)
-                    }
-                    AbilityScope::Space(space) => {
-                        directly_under_root
-                            && !root_project_directory
-                            && facts.space.kind != SpaceKind::Instance
-                            && &facts.space.id == space
-                            && facts.project.is_none()
-                    }
-                    AbilityScope::Instance => {
-                        directly_under_root
-                            && !root_project_directory
-                            && facts.space.kind == SpaceKind::Instance
-                            && facts.project.is_none()
-                    }
-                    AbilityScope::System => false,
-                }
-        })
     }
     pub fn can_view(&self, auth: &EngineAuthContext) -> DomainResult<()> {
         self.facts.can_view(auth)
@@ -434,6 +431,14 @@ impl ClassifiedDocument {
             content,
             digest,
         })
+    }
+    /// Retain the additional write-time boundary of a historical snapshot.
+    pub fn bind_original(
+        &mut self,
+        facts: ResourceFacts,
+        lifecycle: Lifecycle,
+    ) -> DomainResult<()> {
+        self.facts.bind_original(self.lifecycle, facts, lifecycle)
     }
     pub fn bind_current(&mut self, facts: ResourceFacts, lifecycle: Lifecycle) -> DomainResult<()> {
         self.facts.bind_current(self.lifecycle, facts, lifecycle)
@@ -1075,7 +1080,10 @@ impl BranchEgressScope {
         let current = facts.current();
         // A historical disclosure crossing a project boundary cannot be
         // replayed under the current project's grant alone.
-        if facts.recorded.project != current.project {
+        if facts
+            .iter()
+            .any(|placement| placement.project != current.project)
+        {
             self.space_metadata.insert(reference.space_id.clone());
         }
         self.insert_note_witness(NoteEgressWitness {

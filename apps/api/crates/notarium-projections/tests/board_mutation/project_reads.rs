@@ -78,7 +78,6 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
         },
     );
     mark.preconditions.revision = Some(root_folder.revision);
-    store.mark_project(owner.clone(), mark).await.unwrap();
 
     let abilities = folder(store, &owner, None, ".abilities", false)
         .await
@@ -99,9 +98,8 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     let team_note = create_note(store, &owner, Some(team.clone()), "news", "# News".into())
         .await
         .note;
-    let nested_note = create_note(store, &owner, Some(api.clone()), "plan", "# Plan".into())
-        .await
-        .note;
+    let nested = create_note(store, &owner, Some(api.clone()), "plan", "# Plan".into()).await;
+    let nested_note = nested.note;
     let service = create_note(
         store,
         &owner,
@@ -150,6 +148,27 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     sync(store, runtime, &scope).await;
     let engine = runtime.engine();
     let reader = engine.note_reads();
+    {
+        let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+        let mark = store.mark_project(owner.clone(), mark).await.unwrap();
+        let mut query = listing(&root);
+        query.classes = [DocClass::UserDoc].into();
+        let watermarks = notarium_core::receipt::AwaitWatermarks::from_receipts([mark.receipt]);
+        let page = reader
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query,
+                    causal: CausalBasis::Await(watermarks),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.children.incomplete);
+        assert_eq!(page.total, 3);
+        assert_eq!(page.children.items.len(), 3);
+    }
+    sync(store, runtime, &scope).await;
     let team_pat = project_pat(&owner, &team);
     let docs_pat = project_pat(&owner, &docs);
     let root_pat = project_pat(&owner, &root);
@@ -374,7 +393,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     store.move_folder(owner.clone(), movement).await.unwrap();
     sync(store, runtime, &scope).await;
     assert!(matches!(
-        reader.project_note_counts(owner, project, causal(), Some(bootstrap.cut_seq)).await,
+        reader.project_note_counts(owner.clone(), project, causal(), Some(bootstrap.cut_seq)).await,
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::CursorStale
     ));
@@ -393,7 +412,10 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
         docs_cut.folder_subtree_set(&api).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    let current = engine.acquire_snapshot(team_pat, causal()).await.unwrap();
+    let current = engine
+        .acquire_snapshot(team_pat.clone(), causal())
+        .await
+        .unwrap();
     assert!(
         current
             .folder_descendants(&team)
@@ -402,4 +424,74 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
             .contains(&api)
     );
     assert!(current.lookup(&nested_note).unwrap().is_some());
+    {
+        let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+        let mut rename = mutation(
+            &owner,
+            notarium_core::ports::RenameNote {
+                note: nested_note.clone(),
+                slug: "revised".into(),
+                title: None,
+                plan: None,
+            },
+        );
+        rename.preconditions.revision = Some(nested.revision);
+        store.rename_note(owner.clone(), rename).await.unwrap();
+        // The published cut still shows the moved folder, but the selected
+        // revision was written in Docs and is no longer the current head.
+        assert!(current.lookup(&nested_note).unwrap().is_none());
+        let cards = engine
+            .hydrate(
+                team_pat.clone(),
+                current.cut().clone(),
+                vec![nested_note.clone()],
+            )
+            .await
+            .unwrap();
+        assert!(cards[0].is_none());
+        let rows = reader
+            .list_notes(
+                team_pat.clone(),
+                ReadRequest::Open {
+                    query: listing(&team),
+                    causal: causal(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.total, 2);
+        assert!(
+            rows.children
+                .items
+                .iter()
+                .all(|row| row.document.reference().note_id != nested_note)
+        );
+        let broad = reader
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query: listing(&team),
+                    causal: causal(),
+                },
+            )
+            .await
+            .unwrap();
+        let old = broad
+            .children
+            .items
+            .iter()
+            .find(|row| row.document.reference().note_id == nested_note)
+            .unwrap();
+        assert!(old.document.provenance().can_view(team_pat.auth()).is_err());
+    }
+    sync(store, runtime, &scope).await;
+    assert!(
+        engine
+            .acquire_snapshot(team_pat, causal())
+            .await
+            .unwrap()
+            .lookup(&nested_note)
+            .unwrap()
+            .is_some()
+    );
 }

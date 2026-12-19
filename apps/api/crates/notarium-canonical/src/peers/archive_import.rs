@@ -89,6 +89,7 @@ pub struct ImportProgress {
 
 /// Use the same reserved paths when building a plan and when applying it.
 pub fn import_folder_key(slug: &str, root_child: bool) -> Result<String, PortError> {
+    notarium_syntax::ability::validate_project_display_name(slug)?;
     let key = normalize_slug_key(slug)?;
     if notarium_syntax::ability::is_reserved_path_component(&key, root_child) {
         return Err(invalid(ValidationReason::UnsupportedArchiveEntry));

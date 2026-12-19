@@ -145,12 +145,12 @@ impl<'a> ChangeVisibility<'a> {
             } else {
                 false
             }
-        } else if let Some((facts, _, _)) = self
+        } else if let Some(live) = self
             .live
             .live_note_facts(tx, &self.space.space, note, false)
             .await?
         {
-            self.auth.can_view_resource(&facts).is_ok()
+            self.auth.can_view_resource(&live.facts).is_ok()
         } else {
             false
         };

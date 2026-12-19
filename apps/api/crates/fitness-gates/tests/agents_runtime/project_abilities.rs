@@ -53,9 +53,11 @@ async fn check(pg: bool) {
             .unwrap()
             .is_none()
     );
+    reject_scope_transfer(&fixture.canonical, &ctx, ".abilities", ".project-abilities").await;
     let role = create(&fixture, 2, role_args(&space, "Space")).await;
     let root = json!({"kind":"project", "project":slug});
     let home = create(&fixture, 3, role_args(&root, "Root")).await;
+    reject_scope_transfer(&fixture.canonical, &ctx, ".project-abilities", ".abilities").await;
     let root_skill = create(&fixture, 4, skill_args(&root, "Root")).await;
     assert_ne!(root_skill["noteId"], shared["noteId"]);
     assert_ne!(home["noteId"], role["noteId"]);
@@ -274,6 +276,76 @@ async fn check_catalog(
     )
     .await
     .unwrap();
+}
+
+async fn reject_scope_transfer(store: &CanonicalStore, ctx: &SpaceContext, from: &str, to: &str) {
+    let source = store
+        .resolve_folder_path(ctx.clone(), None, from.into())
+        .await
+        .unwrap()
+        .unwrap();
+    let rename = mutation(
+        ctx,
+        RenameFolder {
+            folder: source.reference.folder_id.clone(),
+            name: to.into(),
+        },
+    );
+    let invalid = |result: Result<_, PortError>| {
+        assert!(
+            matches!(result, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState)
+        );
+    };
+    invalid(store.rename_folder(ctx.clone(), rename).await);
+    let unchanged = store
+        .resolve_folder_path(ctx.clone(), None, from.into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.revision, source.revision);
+    if let Some(other) = store
+        .resolve_folder_path(ctx.clone(), None, to.into())
+        .await
+        .unwrap()
+    {
+        for (index, (src, dst)) in [(&source, &other), (&other, &source)]
+            .into_iter()
+            .enumerate()
+        {
+            let path = format!("{}/child-{index}", src.path);
+            let child = store
+                .ensure_folder_path(
+                    ctx.clone(),
+                    mutation(
+                        ctx,
+                        EnsureFolderPath {
+                            base: None,
+                            path: path.clone(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap()
+                .folder;
+            let mv = mutation(
+                ctx,
+                MoveFolder {
+                    folder: child.folder_id.clone(),
+                    new_parent: Some(dst.reference.folder_id.clone()),
+                },
+            );
+            invalid(store.move_folder(ctx.clone(), mv).await);
+            assert_eq!(
+                store
+                    .resolve_folder_path(ctx.clone(), None, path)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reference,
+                child
+            );
+        }
+    }
 }
 
 fn daily_role(ctx: &SpaceContext, root: &FolderRef) -> Mutation<CreateNoteAt> {
@@ -566,6 +638,14 @@ async fn check_move(
             replay.err()
         );
     }
+
+    // The edit was planned after the directory move. Its source revision
+    // was still written under Docs, where this owner can also read it.
+    let in_destination = json!({"ref":skill["ref"], "instructions":"Changed in destination"});
+    let edit_here = || call(fixture, human, 43, "edit_ability", in_destination.clone());
+    let committed = edit_here().await.unwrap();
+    let repeated = edit_here().await.unwrap();
+    assert_eq!(repeated.structured_content, committed.structured_content);
 
     // Neither the project row nor its ability folder changes when an
     // ancestor is trashed. All three catalog paths must notice the change.

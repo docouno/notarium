@@ -340,8 +340,22 @@ impl Room {
         request_start: tokio::time::Instant,
         fatal: &mut Option<PortError>,
     ) -> Result<(), PortError> {
-        match self.checkpoint(&self.budget()).await {
-            Ok(()) => {}
+        let outcome = self.checkpoint(&self.budget()).await;
+        self.checkpoint_result(context, request_start, fatal, outcome)
+            .await
+    }
+
+    async fn checkpoint_result(
+        &mut self,
+        context: &SpaceContext,
+        request_start: tokio::time::Instant,
+        fatal: &mut Option<PortError>,
+        outcome: Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        match outcome {
+            // Even the last failed settlement can name a new revision. Never
+            // forward that identity before checking the command's own grant.
+            Ok(()) | Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {}
             Err(error) => {
                 if is_fatal_room_error(&error) {
                     *fatal = Some(error.clone());
@@ -369,7 +383,7 @@ impl Room {
         command_budget(context, request_start)?;
         self.recheck_peer_access(&facts);
         context.auth().authorize_direct_write(&facts, &facts)?;
-        Ok(())
+        outcome.map_err(|_| self.conflict().into())
     }
 
     fn conflict(&self) -> DomainError {

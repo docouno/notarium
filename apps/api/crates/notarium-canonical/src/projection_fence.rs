@@ -150,8 +150,11 @@ impl StoppedProjectionOwner {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct VisibilityChanges {
+    // Edits can supersede a revision without changing live placement.
+    // Carry their IDs so an edit-only batch still needs no storage refresh.
+    edits: Vec<NoteId>,
     pub notes: bool,
     pub folders: bool,
     pub purges: bool,
@@ -161,6 +164,7 @@ pub(crate) struct VisibilityChanges {
 impl VisibilityChanges {
     pub(crate) const fn all() -> Self {
         Self {
+            edits: Vec::new(),
             notes: true,
             folders: true,
             purges: true,
@@ -168,7 +172,7 @@ impl VisibilityChanges {
         }
     }
 
-    pub(crate) const fn erasures(self) -> bool {
+    pub(crate) const fn erasures(&self) -> bool {
         self.purges || self.redactions
     }
 
@@ -176,7 +180,10 @@ impl VisibilityChanges {
         let mut out = Self::default();
         for ev in events {
             match (ev.entity_type.as_str(), ev.op_kind.as_str()) {
-                ("note", "edit" | "rename") => {}
+                ("note", "edit" | "rename") => match NoteId::parse(&ev.entity_id) {
+                    Ok(id) => out.edits.push(id),
+                    Err(_) => out.notes = true,
+                },
                 ("note", _) => out.notes = true,
                 ("folder", _) => out.folders = true,
                 _ => {}
@@ -192,6 +199,12 @@ impl VisibilityChanges {
 
     pub(crate) fn merge(&mut self, other: Self) {
         self.notes |= other.notes;
+        // A storage refresh already reads all note IDs in the window.
+        if self.notes {
+            self.edits.clear();
+        } else {
+            self.edits.extend(other.edits);
+        }
         self.folders |= other.folders;
         self.purges |= other.purges;
         self.redactions |= other.redactions;
@@ -221,6 +234,7 @@ struct LiveState {
     folder_slots: HashMap<FolderId, u32>,
     folders: Vec<FolderNode>,
     changes_after: SpaceSeq,
+    last_folder_change: SpaceSeq,
     note_changes: VecDeque<(SpaceSeq, NoteId)>,
     peak_private_bytes: usize,
 }
@@ -326,6 +340,7 @@ impl LiveState {
             folder_slots: HashMap::new(),
             folders: Vec::new(),
             changes_after,
+            last_folder_change: changes_after,
             note_changes: VecDeque::new(),
             peak_private_bytes: 0,
         };
@@ -376,17 +391,19 @@ impl LiveState {
 
     fn change_notes(&mut self, head: SpaceSeq, notes: &[NoteRow], has_folder_changes: bool) {
         if has_folder_changes {
-            self.changes_after = head;
-            self.note_changes.clear();
-            return;
+            self.last_folder_change = head;
         }
+        self.record_revisions(head, notes.iter().map(|note| &note.id));
+    }
+
+    fn record_revisions<'a>(&mut self, head: SpaceSeq, notes: impl Iterator<Item = &'a NoteId>) {
         for note in notes {
             if self.note_changes.len() == MAX_TRACKED_CHANGES
                 && let Some((seq, _)) = self.note_changes.pop_front()
             {
                 self.changes_after = self.changes_after.max(seq);
             }
-            self.note_changes.push_back((head, note.id.clone()));
+            self.note_changes.push_back((head, note.clone()));
         }
     }
 
@@ -1152,6 +1169,15 @@ impl LiveReadPermit {
         &self,
         cut: SpaceSeq,
     ) -> Option<impl ExactSizeIterator<Item = &NoteId>> {
+        if cut < self.state().last_folder_change {
+            return None;
+        }
+        self.revisions_since(cut)
+    }
+
+    /// Notes written since a cut, independent of ancestor changes. A gap
+    /// means the caller cannot assume a projected revision is still current.
+    pub fn revisions_since(&self, cut: SpaceSeq) -> Option<impl ExactSizeIterator<Item = &NoteId>> {
         let state = self.state();
         (state.changes_after <= cut && cut <= state.record.last_seq).then(|| {
             let first = state.note_changes.partition_point(|(seq, _)| *seq <= cut);
@@ -1274,7 +1300,7 @@ impl LiveWriteSet {
                 None
             }
             Some(window) if state.record.last_seq == window.after => {
-                Some((window.changes, Some(window.through)))
+                Some((window.changes.clone(), Some(window.through)))
             }
             _ => Some((VisibilityChanges::all(), None)),
         }
@@ -1334,6 +1360,13 @@ impl LiveWriteSet {
                 .iter()
                 .find(|window| window.scope == state.record.scope)
             {
+                if state.record.last_seq == window.after && !window.changes.edits.is_empty() {
+                    state.record_revisions(window.through, window.changes.edits.iter());
+                    if state.enforce_limit().is_err() {
+                        state.release_private_memory();
+                        continue;
+                    }
+                }
                 if window.changes.erasures() {
                     state.required_erasure_seq = state.required_erasure_seq.max(window.through);
                 }

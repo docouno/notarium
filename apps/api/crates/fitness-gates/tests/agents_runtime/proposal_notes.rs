@@ -567,6 +567,28 @@ pub(super) async fn pending_note_action_in(
     tool: &str,
     arguments: Value,
 ) -> (ConfirmProposedDiff, Value) {
+    try_pending_note_action_in(
+        fixture,
+        (personal, project),
+        provider,
+        model_id,
+        tag,
+        tool,
+        arguments,
+    )
+    .await
+    .unwrap()
+}
+
+pub(super) async fn try_pending_note_action_in(
+    fixture: &RuntimeFixture,
+    (personal, project): (&SpaceContext, Option<&FolderRef>),
+    provider: &ProviderResourceId,
+    model_id: &ModelProfileId,
+    tag: u8,
+    tool: &str,
+    arguments: Value,
+) -> Result<(ConfirmProposedDiff, Value), PortError> {
     let owner = &fixture.human;
     let scope = personal.scope();
     let actor = owner.auth().principal();
@@ -674,8 +696,7 @@ pub(super) async fn pending_note_action_in(
             tool,
             arguments,
         )
-        .await
-        .unwrap();
+        .await?;
     assert_eq!(result.structured_content["outcome"], "approvalRequired");
     let proposal = result.proposal().unwrap();
     let entry = fixture
@@ -703,7 +724,7 @@ pub(super) async fn pending_note_action_in(
         )
         .await
         .unwrap();
-    (
+    Ok((
         ConfirmProposedDiff {
             source: scope.clone(),
             thread,
@@ -711,5 +732,5 @@ pub(super) async fn pending_note_action_in(
             proposal: proposal.id(),
         },
         result.structured_content,
-    )
+    ))
 }

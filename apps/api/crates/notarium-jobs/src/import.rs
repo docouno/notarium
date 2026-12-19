@@ -1747,6 +1747,14 @@ mod tests {
                 invalid(ValidationReason::UnsupportedArchiveEntry),
             );
         }
+        assert_eq!(
+            prepare(
+                zip(&[("ok/\u{a0}/note.md", "# Note")]),
+                &scratch.0.join("blank-folder"),
+            )
+            .unwrap_err(),
+            invalid(ValidationReason::InvalidPathComponent),
+        );
         prepare(
             zip(&[("team/.project-abilities/note.md", "# Note")]),
             &scratch.0.join("ordinary-nested-folder"),

@@ -500,11 +500,7 @@ impl<'a> Reader<'a> {
         let metadata = snapshot.document.metadata();
         if snapshot.document.reference() != note_ref
             || snapshot.document.revision() != &summary.reference.revision
-            || !super::ability_tools::matches_ability_location(
-                &summary.reference.scope,
-                &metadata,
-                snapshot.provenance.as_ref(),
-            )
+            || snapshot.current_ability_scope.as_ref() != Some(&summary.reference.scope)
             || snapshot.document.lifecycle() != Lifecycle::Active
             || metadata.current_lifecycle() != Lifecycle::Active
         {

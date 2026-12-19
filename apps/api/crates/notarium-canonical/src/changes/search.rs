@@ -7,7 +7,8 @@ use crate::{
         internal_not_committed,
     },
     domain::common::{
-        CommandDeadline, FolderAncestryCache, extract_note_preview, load_note_heads_batch_tx,
+        CommandDeadline, FolderAncestryCache, HistoricalFolderCache, RevisionAccess,
+        extract_note_preview, load_note_heads_batch_tx,
     },
     projection_read::{map_notes_at_batch, notes_at_batch},
     runtime::{
@@ -53,6 +54,7 @@ pub struct SearchNotesSeedPage {
 
 #[derive(Clone)]
 struct PendingNote {
+    access: RevisionAccess,
     meta: NoteRevisionMetadata,
     revision: RevisionId,
     actor: PrincipalId,
@@ -83,6 +85,7 @@ pub struct SearchDocumentTarget {
 }
 
 struct SearchTargetNote {
+    requires_head: bool,
     note: SearchIndexedNote,
     path: String,
     space_service: bool,
@@ -217,13 +220,14 @@ impl CanonicalStore {
                 let space = active_space(tx, &scope).await?;
                 validate_snapshot_cutoff_tx(tx, &scope, Some(cutoff)).await?;
                 let mut live = live_search_batch(tx, &space, &notes).await?;
-                live.retain(|_, (facts, active)| *active && auth.can_view_resource(facts).is_ok());
+                live.retain(|_, head| head.active && auth.can_view_resource(&head.facts).is_ok());
                 let ids: Vec<_> = live.keys().cloned().collect();
                 let mut projected = BTreeMap::new();
-                load_projected_search_rows(tx, &space, cutoff, &ids, &auth, &mut projected).await?;
+                load_projected_search_rows(tx, &space, cutoff, &ids, &live, &auth, &mut projected)
+                    .await?;
                 let mut metadata = BTreeMap::new();
                 for ((_, id), row) in projected {
-                    let Some((current, _)) = live.remove(&id) else {
+                    let Some(current) = live.remove(&id) else {
                         continue;
                     };
                     let mut card = ClassifiedMetadata::from_canonical(
@@ -236,7 +240,11 @@ impl CanonicalStore {
                         Lifecycle::Active,
                         row.digest,
                     )?;
-                    card.bind_current(current, Lifecycle::Active)?;
+                    if let Some(original) = row.access.original {
+                        let (facts, lifecycle) = *original;
+                        card.bind_original(facts, lifecycle)?;
+                    }
+                    card.bind_current(current.facts, Lifecycle::Active)?;
                     if let Ok(card) = ClassEgressFence::search_preflight(card, &auth) {
                         metadata.insert(id, card);
                     }
@@ -320,19 +328,15 @@ impl CanonicalStore {
                             unique_ids.push(target.note_id.clone());
                         }
                     }
-                    let live_map = live_search_batch(tx, &space, &unique_ids).await?;
-                    let live_visible: std::collections::BTreeSet<NoteId> = live_map
-                        .into_iter()
-                        .filter_map(|(id, (facts, active_ancestry))| {
-                            (active_ancestry && auth_for_tx.can_view_resource(&facts).is_ok())
-                                .then_some(id)
-                        })
-                        .collect();
+                    let mut live_visible = live_search_batch(tx, &space, &unique_ids).await?;
+                    live_visible.retain(|_, head| {
+                        head.active && auth_for_tx.can_view_resource(&head.facts).is_ok()
+                    });
 
                     let mut projected_by_cut = BTreeMap::<SpaceSeq, Vec<NoteId>>::new();
                     for target in &targets {
                         if let Some(cutoff) = target.projected_at
-                            && live_visible.contains(&target.note_id)
+                            && live_visible.contains_key(&target.note_id)
                         {
                             projected_by_cut
                                 .entry(cutoff)
@@ -350,6 +354,7 @@ impl CanonicalStore {
                             &space,
                             cutoff,
                             &note_ids,
+                            &live_visible,
                             &auth_for_tx,
                             &mut projected_rows,
                         )
@@ -358,7 +363,7 @@ impl CanonicalStore {
 
                     let mut slots = Vec::with_capacity(targets.len());
                     for target in targets {
-                        let mut row = if !live_visible.contains(&target.note_id) {
+                        let mut row = if !live_visible.contains_key(&target.note_id) {
                             None
                         } else if let Some(cutoff) = target.projected_at {
                             projected_rows
@@ -430,9 +435,11 @@ impl CanonicalStore {
                         item_budget.remaining = deadline_ref.remaining(&item_budget)?;
                         let fields = std::mem::take(&mut pending.meta.evaluated_fields);
                         let space_service = pending.space_service;
+                        let requires_head = pending.access.requires_head;
                         self.load_search_carrier(&scope_cl, &item_budget, pending)
                             .await?
                             .map(|note| SearchTargetNote {
+                                requires_head,
                                 note,
                                 path,
                                 space_service,
@@ -462,13 +469,23 @@ impl CanonicalStore {
                 }
                 let live = live_search_batch(tx, &space, &ids).await?;
                 for (key, row) in &mut rows {
-                    let Some(SearchTargetNote { note, .. }) = row else {
+                    let Some(SearchTargetNote {
+                        note,
+                        requires_head,
+                        ..
+                    }) = row
+                    else {
                         continue;
                     };
                     match live.get(key) {
-                        Some((facts, true)) if auth.can_view_resource(facts).is_ok() => {
+                        Some(head)
+                            if head.active
+                                && auth.can_view_resource(&head.facts).is_ok()
+                                && (!*requires_head
+                                    || note.document.revision() == &head.revision) =>
+                        {
                             note.document
-                                .bind_current(facts.clone(), Lifecycle::Active)?;
+                                .bind_current(head.facts.clone(), Lifecycle::Active)?;
                         }
                         _ => *row = None,
                     }
@@ -657,10 +674,11 @@ impl CanonicalStore {
                         Notes::Selected(keys) => (keys, None),
                     };
                     let live = live_search_batch(tx, &space, &keys).await?;
-                    let visible = live.into_keys().collect::<Vec<_>>();
+                    let visible = live.keys().cloned().collect::<Vec<_>>();
                     let revisions = notes_at_batch(tx, &scope_for_tx, cutoff, &visible).await?;
                     let mut historical = FolderAncestryCache::at_cut(&scope_for_tx, cutoff);
                     let mut pending = Vec::with_capacity(revisions.len());
+                    let mut origins = HistoricalFolderCache::default();
                     for revision in revisions.into_values() {
                         let meta = revision.metadata;
                         if meta.lifecycle != Lifecycle::Active
@@ -685,7 +703,24 @@ impl CanonicalStore {
                                 false,
                             )
                             .await?;
+                        let head = live
+                            .get(&meta.note_id)
+                            .ok_or(DomainError::ResourceNotFound)?;
+                        let access = origins
+                            .revision_access_tx(
+                                tx,
+                                &space,
+                                &historical,
+                                cutoff,
+                                revision.visibility_seq,
+                                revision.revision_id == head.revision,
+                                &facts,
+                                meta.memory_slot.as_ref(),
+                                meta.lifecycle,
+                            )
+                            .await?;
                         pending.push(PendingNote {
+                            access,
                             meta,
                             revision: revision.revision_id,
                             actor: revision.revision_actor,
@@ -702,7 +737,11 @@ impl CanonicalStore {
             .await?;
 
         let mut loaded = BTreeMap::new();
+        let mut requires_head = std::collections::BTreeSet::new();
         for note in pending {
+            if note.access.requires_head {
+                requires_head.insert(note.meta.note_id.clone());
+            }
             budget.remaining = deadline.remaining(&budget)?;
             if let Some(note) = self.load_search_carrier(&scope, &budget, note).await? {
                 loaded.insert(note.note_id.clone(), note);
@@ -737,11 +776,19 @@ impl CanonicalStore {
                     let live = live_search_batch(tx, &space, &ids).await?;
                     for (key, row) in &mut rows {
                         if let Some(note) = row {
-                            if let Some((facts, active_ancestry)) = live.get(key) {
+                            if let Some(head) = live.get(key) {
+                                if requires_head.contains(key)
+                                    && note.document.revision() != &head.revision
+                                {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorStale,
+                                    )
+                                    .into());
+                                }
                                 note.remote_indexable &=
-                                    *active_ancestry && facts.project == note.enclosing_project;
+                                    head.active && head.facts.project == note.enclosing_project;
                                 note.document
-                                    .bind_current(facts.clone(), Lifecycle::Active)?;
+                                    .bind_current(head.facts.clone(), Lifecycle::Active)?;
                             } else {
                                 *row = None;
                             }
@@ -778,7 +825,7 @@ impl CanonicalStore {
         let text = String::from_utf8(bytes)
             .map_err(|_| internal_not_committed("search_note_utf8", "note carrier is not UTF-8"))?;
         let enclosing_project = pending.facts.project.clone();
-        let document = ClassifiedDocument::from_canonical(
+        let mut document = ClassifiedDocument::from_canonical(
             NoteRef {
                 space_id: scope.space_id.clone(),
                 note_id: pending.meta.note_id.clone(),
@@ -789,6 +836,10 @@ impl CanonicalStore {
             text,
             pending.digest,
         )?;
+        if let Some(original) = pending.access.original {
+            let (facts, lifecycle) = *original;
+            document.bind_original(facts, lifecycle)?;
+        }
         Ok(Some(SearchIndexedNote {
             note_id: pending.meta.note_id,
             document,
@@ -893,6 +944,7 @@ async fn load_exact_note(
     }
     Ok(Some((
         PendingNote {
+            access: RevisionAccess::default(),
             meta,
             revision,
             actor: PrincipalId::parse(&actor)?,
@@ -910,6 +962,7 @@ async fn load_projected_search_rows(
     space: &SpaceRecord,
     cutoff: SpaceSeq,
     notes: &[NoteId],
+    live: &BTreeMap<NoteId, SearchHead>,
     auth: &EngineAuthContext,
     rows: &mut BTreeMap<(SpaceSeq, NoteId), PendingNote>,
 ) -> Result<(), PortError> {
@@ -924,11 +977,17 @@ async fn load_projected_search_rows(
         meta.raw_fields = None;
         meta.evaluated_fields.clear();
         meta.diagnostics = Vec::new();
-        (meta, revision.revision_id, revision.revision_actor)
+        (
+            meta,
+            revision.revision_id,
+            revision.revision_actor,
+            revision.visibility_seq,
+        )
     })
     .await?;
     let mut historical = FolderAncestryCache::at_cut(&space.scope, cutoff);
-    for (note_id, (meta, revision, actor)) in revisions {
+    let mut origins = HistoricalFolderCache::default();
+    for (note_id, (meta, revision, actor, recorded_at)) in revisions {
         if meta.lifecycle != Lifecycle::Active || meta.doc_class == DocClass::EncryptedNote {
             continue;
         }
@@ -951,9 +1010,29 @@ async fn load_projected_search_rows(
         {
             continue;
         }
+        let Some(head) = live.get(&note_id) else {
+            continue;
+        };
+        let access = origins
+            .revision_access_tx(
+                tx,
+                space,
+                &historical,
+                cutoff,
+                recorded_at,
+                revision == head.revision,
+                &facts,
+                meta.memory_slot.as_ref(),
+                meta.lifecycle,
+            )
+            .await?;
+        if !access.visible_to(auth) {
+            continue;
+        }
         rows.insert(
             (cutoff, note_id),
             PendingNote {
+                access,
                 meta,
                 revision,
                 actor,
@@ -992,11 +1071,17 @@ async fn check_seed(
 
 /// Resolve current visibility in one head/fence batch, sharing ancestry
 /// across every note in the same folder and keeping historical facts separate.
+struct SearchHead {
+    facts: ResourceFacts,
+    revision: RevisionId,
+    active: bool,
+}
+
 async fn live_search_batch(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     notes: &[NoteId],
-) -> Result<BTreeMap<NoteId, (ResourceFacts, bool)>, PortError> {
+) -> Result<BTreeMap<NoteId, SearchHead>, PortError> {
     if notes.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -1036,10 +1121,11 @@ async fn live_search_batch(
             .await?;
         live.insert(
             id,
-            (
+            SearchHead {
                 facts,
-                folders.all_active(&space.space.id, &ancestry.ancestors),
-            ),
+                revision: head.head_rev_id,
+                active: folders.all_active(&space.space.id, &ancestry.ancestors),
+            },
         );
     }
     Ok(live)
@@ -1054,8 +1140,9 @@ async fn live_search_facts(
     Ok(live
         .live_note_facts(tx, &space.space, note, false)
         .await?
-        .and_then(|(facts, lifecycle, _)| {
-            (lifecycle == Lifecycle::Active
+        .and_then(|current| {
+            let facts = current.facts;
+            (current.lifecycle == Lifecycle::Active
                 && facts.class != DocClass::EncryptedNote
                 && live.all_active(&space.space.id, &facts.ancestor_folders))
             .then_some(facts)
@@ -1186,7 +1273,9 @@ async fn projected_search_candidates_drop_carrier_fields_before_admission() {
         .with_read_tx(|tx| {
             Box::pin(async move {
                 let mut rows = BTreeMap::new();
-                load_projected_search_rows(tx, &space, cutoff, &notes, &auth, &mut rows).await?;
+                let live = live_search_batch(tx, &space, &notes).await?;
+                load_projected_search_rows(tx, &space, cutoff, &notes, &live, &auth, &mut rows)
+                    .await?;
                 Ok(rows)
             })
         })

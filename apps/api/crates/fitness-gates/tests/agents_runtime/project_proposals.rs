@@ -44,10 +44,86 @@ async fn exercise(pg: bool) {
     )
     .await;
     Box::pin(project_paths(&fixture, &ctx, &tree, &local, &slug)).await;
+    Box::pin(ambiguous_project_path(&fixture, &ctx, &tree, &slug)).await;
     Box::pin(memory_targets(&fixture, &ctx, &tree, &local, &slug)).await;
     Box::pin(stale_assignments(&fixture, &ctx, &tree, &local, &slug)).await;
     Box::pin(folder_receipts(&fixture, &ctx, &tree, &slug)).await;
     fixture.close().await;
+}
+
+async fn ambiguous_project_path(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    slug: &str,
+) {
+    let store = &fixture.canonical;
+    let base = Some(tree.team.folder_id.clone());
+    for path in ["Team/sub", "sub"] {
+        store
+            .ensure_folder_path(
+                ctx.clone(),
+                mutation(
+                    ctx,
+                    EnsureFolderPath {
+                        base: base.clone(),
+                        path: path.into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    for (key, path) in [(156, "Team/sub"), (157, "Team")] {
+        let target = store
+            .resolve_folder_path(ctx.clone(), base.clone(), path.into())
+            .await
+            .unwrap()
+            .unwrap();
+        let mark = MarkProject {
+            folder: target.reference.folder_id.clone(),
+            project_slug: format!("inner-{key}"),
+            display_name: None,
+        };
+        store
+            .mark_project(
+                ctx.clone(),
+                change(store, ctx, &target.reference, mark).await,
+            )
+            .await
+            .unwrap();
+        let seq = store
+            .read_space(&ctx.scope().space_id)
+            .await
+            .unwrap()
+            .last_seq;
+        let result = call(
+            fixture,
+            &fixture.human,
+            key,
+            "create_note",
+            json!({
+                "project": format!("{slug}/team"), "path":path, "title":"Inner", "body":"Nested"
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ),
+            "{path}: {:?}",
+            result.err()
+        );
+        assert_eq!(
+            store
+                .read_space(&ctx.scope().space_id)
+                .await
+                .unwrap()
+                .last_seq,
+            seq
+        );
+    }
 }
 
 async fn project_paths(
@@ -932,4 +1008,19 @@ async fn memory_targets(
         .await
         .unwrap();
     assert_eq!(applied.result["noteId"], root_slot["noteId"]);
+    for (tag, destination) in [(160, "Child"), (164, "")] {
+        let result = super::proposal_note_cases::try_pending_note_action_in(
+            fixture,
+            (ctx, None),
+            &local.resource.id,
+            &local.model,
+            tag,
+            "move_note",
+            json!({"ref":root_slot["noteId"], "toFolder":destination}),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) if diagnostic.reason == ValidationReason::InvalidState)
+        );
+    }
 }

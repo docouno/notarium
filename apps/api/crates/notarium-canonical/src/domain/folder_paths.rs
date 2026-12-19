@@ -1746,6 +1746,8 @@ async fn insert_child(
     create_project_abilities: bool,
 ) -> Result<BatchEventDraft, PortError> {
     check_new_child(space, auth, parent, folded, create_project_abilities)?;
+    // The physical leaf becomes the new folder's display name.
+    notarium_syntax::ability::validate_project_display_name(slug)?;
     let revision = new_revision_id()?;
     let (sec, nsec) = encode_timestamp_parts(now);
     let scope = &space.scope;

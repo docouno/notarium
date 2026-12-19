@@ -760,7 +760,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
         }
     };
 
-    let post_res: Result<(ClassifiedDocument, notarium_core::auth::PendingTaint), PortError> = async {
+    let post_res: Result<_, PortError> = async {
         let raw_bytes = match (eager_raw_bytes, deferred_plan) {
             (Some((pub_id, outcome)), _) => {
                 ctx.budget.remaining =
@@ -801,9 +801,9 @@ pub(crate) async fn get_note_sqlite_local_fast(
 
         ctx.budget.remaining =
             caller_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (live_facts, live_lifecycle, recheck_taint) =
-            crate::domain::notes::recheck_note_read(store, &ctx, &request.note, false).await?;
-        if live_facts.class != initial_facts.class || live_facts.project != initial_facts.project {
+        let (live, original, recheck_taint) =
+            crate::domain::notes::recheck_note_read(store, &ctx, &request.note, Some(&rev_id)).await?;
+        if live.facts.class != initial_facts.class || live.facts.project != initial_facts.project {
             recheck_taint.discard();
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -819,11 +819,14 @@ pub(crate) async fn get_note_sqlite_local_fast(
             content,
             digest,
         )?;
-        document.bind_current(live_facts, live_lifecycle)?;
-        Ok((document, recheck_taint))
+        if let Some((facts, lifecycle)) = original {
+            document.bind_original(facts, lifecycle)?;
+        }
+        document.bind_current(live.facts, live.lifecycle)?;
+        Ok((document, live.ability_scope, recheck_taint))
     }
     .await;
-    let (document, recheck_taint) = match post_res {
+    let (document, current_ability_scope, recheck_taint) = match post_res {
         Ok(found) => found,
         Err(err) => {
             drop(_active_read_permit);
@@ -857,6 +860,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
 
     boundary.commit(ctx.auth());
     Ok(NoteSnapshot {
+        current_ability_scope,
         document,
         parent: parent_opt,
         byte_size,

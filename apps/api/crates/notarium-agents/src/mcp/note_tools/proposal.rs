@@ -1900,6 +1900,9 @@ pub(in crate::mcp) async fn plan_proposal(
             let (route, scope, _, before) =
                 observe_note_for_proposal(owner, provider, &input.target.note, None, false).await?;
             let before = before.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            if before.fixed_memory {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
             let slug = note_slug(before.provenance.as_ref())?;
             let class = before.metadata.class();
             let provider_scope = provider

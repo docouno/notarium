@@ -222,13 +222,9 @@ pub(in crate::mcp::note_tools) async fn prepare(
         let plan = async {
             let draft = PreparedDraft::new(owner, &place, draft?, folder_page, index as u16, None)?;
             assert_absent_id(owner, &place.write_scope, &draft.note).await?;
-            let relative_path = super::super::resolve_create_path_suffix(
-                owner,
-                &place.write_scope,
-                &place.project,
-                &draft.raw_path,
-            )
-            .await?;
+            let relative_path =
+                super::super::resolve_create_path_suffix(provider, &place.project, &draft.raw_path)
+                    .await?;
             let (anchor, tail) = resolve_destination(
                 owner,
                 provider,

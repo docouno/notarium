@@ -61,6 +61,8 @@ pub struct Committed<T> {
 }
 #[derive(Clone, Debug)]
 pub struct NoteSnapshot {
+    /// Current catalog placement, independent of the requested revision's path.
+    pub current_ability_scope: Option<super::AbilityScope>,
     pub document: ClassifiedDocument,
     pub parent: Option<FolderId>,
     pub byte_size: u64,
@@ -71,6 +73,10 @@ pub struct NoteSnapshot {
 /// Metadata-only view of one committed note revision without hydrating its body blob.
 #[derive(Clone, Debug)]
 pub struct NoteMetadataSnapshot {
+    /// Current catalog placement, independent of the requested revision's path.
+    pub current_ability_scope: Option<super::AbilityScope>,
+    /// Fixed memory slots cannot be moved between folders.
+    pub fixed_memory: bool,
     pub metadata: ClassifiedMetadata,
     pub parent: Option<FolderId>,
     pub byte_size: u64,

@@ -341,6 +341,18 @@ async fn check_checkpoint(store: &CanonicalStore) {
                 Instant::now()
             };
             let mut fatal = None;
+            if matches!(mode, Caller::OtherProject) {
+                let conflict = room.conflict();
+                let rejected = room
+                    .checkpoint_result(&caller, started, &mut fatal, Err(conflict.into()))
+                    .await;
+                assert!(matches!(
+                    rejected,
+                    Err(PortError::Domain(DomainError::ResourceNotFound))
+                ));
+                assert!(room.first_dirty.is_some());
+                assert!(fatal.is_none());
+            }
             let result = room
                 .checkpoint_for_command(&caller, started, &mut fatal)
                 .await;

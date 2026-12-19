@@ -34,8 +34,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    Kind, ToolCallContext, corpus, invalid, matches_ability_location, parse_explicit_identity,
-    scope_json, session, validate_summary,
+    Kind, ToolCallContext, corpus, invalid, parse_explicit_identity, scope_json, session,
+    validate_summary,
 };
 use crate::abilities::is_reserved_ability_name;
 
@@ -367,7 +367,7 @@ async fn verify_ability_replay_write(
     };
     if observed.metadata.lifecycle() == Lifecycle::Purged
         || observed.metadata.current_lifecycle() == Lifecycle::Purged
-        || !matches_ability_location(scope, &observed.metadata, observed.provenance.as_ref())
+        || observed.current_ability_scope.as_ref() != Some(scope)
     {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -677,11 +677,7 @@ async fn load_saved_edit_source(
     let metadata = snapshot.document.metadata();
     if metadata.lifecycle() == Lifecycle::Purged
         || metadata.current_lifecycle() == Lifecycle::Purged
-        || !matches_ability_location(
-            &saved.version.scope,
-            &metadata,
-            snapshot.provenance.as_ref(),
-        )
+        || snapshot.current_ability_scope.as_ref() != Some(&saved.version.scope)
     {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -756,11 +752,7 @@ async fn load_mute_only_metadata(
                 Err(err) if corpus::hidden(&err) => return Ok((String::new(), None, Vec::new())),
                 Err(err) => return Err(err),
             };
-            if !matches_ability_location(
-                &version.scope,
-                &snapshot.document.metadata(),
-                snapshot.provenance.as_ref(),
-            ) {
+            if snapshot.current_ability_scope.as_ref() != Some(&version.scope) {
                 return Err(DomainError::ResourceNotFound.into());
             }
             let source = match snapshot.document.explicit_read(space_ctx.auth()) {
@@ -1026,7 +1018,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
             let scope = summary.reference.scope;
             if snapshot.document.lifecycle() != Lifecycle::Active
                 || metadata.current_lifecycle() != Lifecycle::Active
-                || !matches_ability_location(&scope, &metadata, snapshot.provenance.as_ref())
+                || snapshot.current_ability_scope.as_ref() != Some(&scope)
             {
                 return Err(DomainError::ResourceNotFound.into());
             }

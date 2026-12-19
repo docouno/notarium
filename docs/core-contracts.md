@@ -153,7 +153,7 @@ also checks that the original rendering contains no hidden ancestors under the
 current grant and consent. If a folder proof or note path reveals parents above
 the project, its derivatives retain a Space-wide metadata requirement. The same
 requirement applies when a historical note belongs to different projects at the
-recorded and current cuts. Each derived chat entry records its branch's monotonic
+selected, write-time and current placements. Each derived chat entry records its branch's monotonic
 `BranchEgressScope` (disclosed classes, project confinement and bounded
 note/folder egress witnesses) alongside `compacts_through` on compaction
 summaries and temporal redaction checks comparing `chat_entries.redacted_at_seq`
@@ -309,7 +309,10 @@ the cutoff from which durable change-log consumption resumes. Each note must be
 visible at the cutoff and at delivery. If the selected revision has become
 historical, its project at recording time must also be visible. A move alone
 does not turn a live head into history. If a head changes during hydration
-and needs that additional check, the reader must restart the seed.
+and needs that additional check, the reader must restart the seed. Cards,
+search candidates and search results enforce the same three placements.
+Classified documents and metadata retain those boundaries on subsequent
+reads, including when a Space-wide caller hands a result to a project reader.
 Projector acknowledgements advance only through complete, durable applied
 commands within the current subscription's delivered ceiling. Interrupted pages
 resume from the last applied command boundary.

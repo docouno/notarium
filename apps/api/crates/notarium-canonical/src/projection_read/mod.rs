@@ -497,6 +497,75 @@ impl CanonicalStore {
         .await
     }
 
+    /// Reconstruct write-time placement only for notes superseded after
+    /// the published cut. No current rows, titles or bodies leave this read.
+    pub async fn read_projection_revision_origins(
+        &self,
+        ctx: &MaintenanceContext,
+        scope: &HistoryScope,
+        cutoff: SpaceSeq,
+        ids: Vec<NoteId>,
+    ) -> Result<BTreeMap<RevisionId, (notarium_core::auth::ResourceFacts, Lifecycle)>, PortError>
+    {
+        use crate::domain::common::{
+            FolderAncestryCache, HistoricalFolderCache, combine_lifecycle,
+        };
+        if ids.len() > 200 {
+            return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+        }
+        let scope = scope.clone();
+        self.with_projection_read(ctx, |tx| {
+            Box::pin(async move {
+                let space = load_space_record(tx, &scope.space_id).await?;
+                space.scope.check(&scope)?;
+                validate_cut(tx, &space, cutoff).await?;
+                let rows = map_notes_at_batch(tx, &scope, cutoff, &ids, |r| {
+                    let meta = r.metadata;
+                    (
+                        r.revision_id,
+                        r.visibility_seq,
+                        meta.parent_folder_id,
+                        meta.doc_class,
+                        meta.memory_slot,
+                        meta.lifecycle,
+                    )
+                })
+                .await?;
+                let mut history = HistoricalFolderCache::default();
+                let folders = FolderAncestryCache::default();
+                let mut origins = BTreeMap::new();
+                for (id, (revision, seq, parent, class, slot, lifecycle)) in rows {
+                    if seq == cutoff {
+                        continue;
+                    }
+                    let (facts, ancestry) = history
+                        .build_resource_facts_at_cut_tx(
+                            tx,
+                            &scope,
+                            &space.space,
+                            seq,
+                            &folders,
+                            &parent,
+                            class,
+                            slot.as_ref(),
+                            Some(id),
+                            false,
+                        )
+                        .await?;
+                    origins.insert(
+                        revision,
+                        (
+                            facts,
+                            combine_lifecycle(lifecycle, ancestry.folder_lifecycle),
+                        ),
+                    );
+                }
+                Ok(origins)
+            })
+        })
+        .await
+    }
+
     /// Reads only metadata for a bounded set of notes at a retained command cut.
     pub async fn read_projection_note_metadata_batch(
         &self,

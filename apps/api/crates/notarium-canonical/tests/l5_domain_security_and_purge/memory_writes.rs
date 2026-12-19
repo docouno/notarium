@@ -823,6 +823,41 @@ async fn check_move_history(
                 .map(|row| row.document.revision().clone())
         }
     };
+    let seq = movement.receipt.seq();
+    let snapshot = SnapshotCut {
+        scope: ctx.scope().clone(),
+        generation: ProjectionGeneration::new(1).unwrap(),
+        canonical_seq: seq,
+        projected_seq: seq,
+    };
+    let check_cut = async |visible: bool| {
+        let target = notarium_canonical::changes::search::SearchDocumentTarget {
+            note_id: note.clone(),
+            revision: head.revision.clone().unwrap(),
+            projected_at: Some(seq),
+        };
+        let cards = store
+            .hydrate_cards(nested_ctx.clone(), snapshot.clone(), vec![note.clone()])
+            .await
+            .unwrap();
+        let hits = store
+            .read_authorized_documents_for_search(nested_ctx.clone(), vec![target])
+            .await
+            .unwrap();
+        let metadata = store
+            .read_search_candidate_metadata(&nested_ctx, seq, vec![note.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                cards[0].is_some(),
+                hits[0].is_some(),
+                metadata.contains_key(&note)
+            ),
+            (visible, visible, visible)
+        );
+    };
+    check_cut(true).await;
     assert_eq!(seeded(nested_ctx.clone()).await, head.revision);
     let read = store
         .get_note(nested_ctx.clone(), head.clone())
@@ -881,6 +916,29 @@ async fn check_move_history(
     // The pinned cut is unchanged, but this revision now belongs to history.
     assert_eq!(seeded(ctx.clone()).await, head.revision);
     assert_eq!(seeded(nested_ctx.clone()).await, None);
+    check_cut(false).await;
+    // A broad read must retain the placement needed for subsequent narrow reads.
+    let ChangeReadResult::Seed(seed) = store
+        .read_changes(
+            ctx.clone(),
+            ChangeRead::Seed {
+                scope: ctx.scope().clone(),
+                cutoff: Some(seq),
+                limit: PageLimit::new(200).unwrap(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected seed")
+    };
+    let row = seed
+        .notes
+        .into_iter()
+        .find(|row| row.document.reference().note_id == note)
+        .unwrap();
+    assert!(row.document.explicit_read(nested_ctx.auth()).is_err());
+    assert!(row.document.explicit_read(ctx.auth()).is_ok());
     assert_hidden(store.get_note(nested_ctx.clone(), head).await);
     let old_meta = store.get_note_metadata(ctx.clone(), old).await.unwrap();
     assert_eq!(old_meta.provenance.unwrap().project.as_ref(), Some(&team));

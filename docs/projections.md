@@ -117,7 +117,15 @@ can see both. A grant for `team` stops before `team/docs`. A grant for
 `team/docs` receives paths such as `docs/api/plan.md`. These boundaries apply
 to folder traversal, note cards, project views and graph lenses. Folder reads
 check the assignment at the snapshot cut and again at delivery. Project
-queries exclude Space services even for a Space-wide reader.
+queries exclude Space services even for a Space-wide reader. Recursive
+listings apply this rule as soon as the folder becomes a project, including
+when the published cut still precedes the mark.
+
+When publication lags, the bounded revision journal identifies notes that
+have changed since the cut, including edits and renames. Only superseded
+revisions need their write-time placement checked before counting, paging
+or graph traversal. A gap in that journal requires a fresh cut. A retained
+project snapshot hides newly superseded entries until it is reopened.
 
 Recursive listings of a selected project and `project_note_counts` exclude
 all folder covers from the child notes. The selected folder's visible cover
