@@ -1298,6 +1298,16 @@ async fn active_session_defers_only_its_missing_file_even_without_an_interceptor
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn active_session_defers_a_disk_edit_without_stalling_the_feed() {
+    check_deferred_edit(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_dirty_session_defers_only_its_disk_edit_until_settlement() {
+    check_deferred_edit(true).await;
+}
+
+async fn check_deferred_edit(dirty: bool) {
+    use notarium_canonical::{AppendCollabUpdate, CollabCarrierSettlement, CollabSettlementActor};
     let fixture = Fixture::open().await;
     let note = fixture.create("source", 101).await;
     let source = fixture.root.join("source.md");
@@ -1309,7 +1319,32 @@ async fn active_session_defers_a_disk_edit_without_stalling_the_feed() {
     worker.shutdown().await.unwrap();
 
     let ctx = context(&fixture.scope);
-    let close = open_session(&fixture, &note).await;
+    let mut close = open_session(&fixture, &note).await;
+    if dirty {
+        fixture
+            .store
+            .append_collab_update(
+                &ctx.budget,
+                AppendCollabUpdate {
+                    scope: fixture.scope.clone(),
+                    note: note.clone(),
+                    owner_id: close.owner_id.clone().unwrap(),
+                    expected_lease: close.expected_lease,
+                    expected_lineage: close.expected_lineage,
+                    update_seq: 1,
+                    update_bytes: vec![42],
+                },
+            )
+            .await
+            .unwrap();
+        let closed = fixture
+            .store
+            .close_collab_session(&ctx.budget, close.clone())
+            .await
+            .unwrap();
+        assert!(closed.carrier_dirty);
+        close.expected_lease = closed.lease_epoch;
+    }
     let edited = fs::read_to_string(&source)
         .unwrap()
         .replace("Initial words.", "Disk edit.");
@@ -1321,7 +1356,12 @@ async fn active_session_defers_a_disk_edit_without_stalling_the_feed() {
         assert_unblocked(&fixture, &mut status, &note),
     )
     .await
-    .expect("the active room must not block sibling publication");
+    .unwrap_or_else(|_| {
+        panic!(
+            "the room blocked sibling publication: {:?}",
+            *status.borrow()
+        )
+    });
     assert_eq!(fs::read_to_string(&source).unwrap(), edited);
     let held = fixture
         .store
@@ -1331,6 +1371,32 @@ async fn active_session_defers_a_disk_edit_without_stalling_the_feed() {
         .unwrap();
     assert_eq!(held.carrier, "# Start\n\nInitial words.\n");
 
+    if dirty {
+        let active = fixture
+            .store
+            .open_collab_session(
+                &ctx.budget,
+                OpenCollabSession {
+                    scope: fixture.scope.clone(),
+                    note: note.clone(),
+                    owner_id: close.owner_id.clone().unwrap(),
+                    expected_carrier_rev: held.note.revision,
+                    expected_lease: Some(close.expected_lease),
+                    expected_lineage: Some(close.expected_lineage),
+                    initial_yrs_snapshot: None,
+                    allow_fenced_recovery: false,
+                },
+            )
+            .await
+            .unwrap();
+        close.expected_lease = active.lease_epoch;
+        close.final_yrs_snapshot = Some(vec![42]);
+        close.compacted_through_update_seq = Some(0);
+        close.carrier_settlement = Some(CollabCarrierSettlement {
+            actor: CollabSettlementActor::writer(ctx.auth().clone()),
+            carrier: held.carrier,
+        });
+    }
     fixture
         .store
         .close_collab_session(&ctx.budget, close)

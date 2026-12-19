@@ -999,6 +999,16 @@ impl Worker<'_> {
             match publication::stage_status(self.vault, intent) {
                 Ok(publication::StageStatus::Unapplied) => {}
                 Ok(publication::StageStatus::Active(preserved)) => {
+                    // A superseded conversion still owns its displaced slot.
+                    // Refresh that evidence before handing off to another head.
+                    if action.purpose == PublishPurpose::Conversion {
+                        self.publication_conflict(
+                            intent,
+                            ConflictReason::UnresolvedPublication,
+                            preserved,
+                        )?;
+                        return Ok(Abandon::ConflictRecorded);
+                    }
                     return Ok(Abandon::Active(preserved));
                 }
                 Err(error) if path_error(&error) => {

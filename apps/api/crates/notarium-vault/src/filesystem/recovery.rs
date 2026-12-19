@@ -27,7 +27,7 @@ pub(crate) enum CaptureCleanup {
     Removed,
     /// The exact slot was absent, without proof that its inode was removed.
     Absent,
-    /// A capture seen during cleanup could no longer be located before unlink.
+    /// A capture observed in private recovery could no longer be located before unlink.
     Unlocated,
     /// An absolute path for the operator to inspect. Data may still change if
     /// an editor holds the inode open.

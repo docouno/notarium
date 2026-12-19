@@ -154,11 +154,13 @@ async fn restore_cannot_import_a_previous_generations_displaced_plaintext() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_edited_displaced_file_stays_locatable_during_conversion_replay() {
-    replay_with_displaced_plaintext(Replay::EditDisplaced).await;
+    for superseded in [false, true] {
+        replay_with_displaced_plaintext(Replay::EditDisplaced { superseded }).await;
+    }
 }
 
 enum Replay {
-    EditDisplaced,
+    EditDisplaced { superseded: bool },
     PendingNoteIntent,
     Missing,
     EditCiphertext { offline: bool },
@@ -309,7 +311,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
             ..
         }
     ));
-    if let Replay::EditDisplaced = scenario {
+    if let Replay::EditDisplaced { superseded } = scenario {
         // A late save reached the previous inode after the exchange.
         let saved = fixture.root.join(&slot);
         fs::write(&saved, "# Late save\n").unwrap();
@@ -326,6 +328,30 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
             assert_eq!(fs::read_to_string(&target).unwrap(), bytes);
             assert!(record.exists());
             worker.shutdown().await.unwrap();
+        }
+        if superseded {
+            let revision = committed.value.new_note.revision.clone();
+            fixture
+                .store
+                .mint_and_purge(
+                    ctx.clone(),
+                    Mutation {
+                        identity: identity(&fixture.scope, 104),
+                        preconditions: Preconditions {
+                            revision: Some(revision.clone()),
+                            ..Default::default()
+                        },
+                        input: MintAndPurge {
+                            old_note: successor,
+                            expected_revision: revision,
+                            new_note: NoteId::from_bytes([104; 16]),
+                            new_slug: None,
+                            encrypted_carrier: cipher,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
         }
         check_lost_conversion_slot(&fixture, &target, &saved).await;
         fixture.runtime.shutdown().await.unwrap();

@@ -243,7 +243,8 @@ impl Worker<'_> {
         let mut attempted = false;
         for note in self.deferred.clone() {
             self.check_stop()?;
-            if !self.room_pinned(&note).await? {
+            // Disk admission owns the retry until it releases this note.
+            if !self.deferred_disk.contains_key(&note) && !self.room_pinned(&note).await? {
                 attempted = true;
                 self.materialize(&note).await?;
             }

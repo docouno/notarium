@@ -980,7 +980,11 @@ impl ReservedMaterials {
                 // A crash before persisting the created identity leaves no
                 // authority to touch a partially staged or replaced entry.
                 if vault.entry_kind(&slot)?.is_some() {
-                    self.archive_slot(vault, slot, ReservedConflictKind::IncompleteStage, None)?;
+                    self.archive_slot(
+                        slot,
+                        ReservedConflictKind::IncompleteStage,
+                        SlotLocation::Shared(None),
+                    )?;
                 }
                 self.path_error_targets.remove(&record.target);
                 record.pending = None;
@@ -1032,12 +1036,11 @@ impl ReservedMaterials {
                 if let Some(err) = journal_error {
                     return Err(err);
                 }
-                for (source, preserved) in retained? {
+                for location in retained? {
                     self.archive_slot(
-                        vault,
-                        source,
+                        slot.clone(),
                         ReservedConflictKind::RetainedCapture,
-                        preserved,
+                        location,
                     )?;
                 }
                 self.path_error_targets.remove(&record.target);
@@ -1119,10 +1122,9 @@ impl ReservedMaterials {
             vault.sync_parent(&path)?;
             if expected.is_none() && slot_present {
                 self.archive_slot(
-                    vault,
                     slot.to_path_buf(),
                     ReservedConflictKind::DisplacedChange,
-                    None,
+                    SlotLocation::Shared(None),
                 )?;
             }
             record.pending = expected.map(|old| Pending::Cleanup {
@@ -1240,10 +1242,9 @@ impl ReservedMaterials {
     ) -> Result<(), MaterialError> {
         if slot_present {
             self.archive_slot(
-                vault,
                 slot.to_path_buf(),
                 ReservedConflictKind::DisplacedChange,
-                None,
+                SlotLocation::Shared(None),
             )?;
         }
         let expected = record.current.as_ref().map(|item| &item.stamp);
@@ -1251,10 +1252,9 @@ impl ReservedMaterials {
             // A missing shared slot does not prove that the displaced
             // object was retired. Keep this evidence after unbinding.
             self.archive_slot(
-                vault,
                 slot.to_path_buf(),
                 ReservedConflictKind::RetainedCapture,
-                None,
+                SlotLocation::Shared(None),
             )?;
         }
         record.flag(ReservedConflictKind::PublicationUncertain);
@@ -1342,14 +1342,14 @@ impl ReservedMaterials {
     // publication. Replay of the same slot and location is idempotent.
     fn archive_slot(
         &mut self,
-        vault: &VaultDir,
         path: PathBuf,
         kind: ReservedConflictKind,
-        preserved_path: Option<PathBuf>,
+        location: SlotLocation,
     ) -> Result<(), MaterialError> {
-        let private = preserved_path
-            .as_deref()
-            .is_some_and(|location| location != vault.path_for_watcher().join(&path));
+        let (private, preserved_path) = match location {
+            SlotLocation::Private(path) => (true, path),
+            SlotLocation::Shared(path) => (false, path),
+        };
         let entry = SlotRecord {
             scope: self.binding.scope.clone(),
             generation: self.binding.generation,
@@ -1488,7 +1488,11 @@ fn publish(
     }
 }
 
-type RetainedCaptures = Vec<(PathBuf, Option<PathBuf>)>;
+// Keep the namespace even when the file cannot be located right now.
+enum SlotLocation {
+    Shared(Option<PathBuf>),
+    Private(Option<PathBuf>),
+}
 
 fn shared_slot_present(vault: &VaultDir, slot: &Path) -> io::Result<bool> {
     match vault.entry_kind_exact(slot) {
@@ -1504,31 +1508,28 @@ fn retire(
     stamp: &FileStamp,
     disposing: bool,
     before_unlink: impl FnOnce() -> io::Result<()>,
-) -> io::Result<RetainedCaptures> {
+) -> io::Result<Vec<SlotLocation>> {
     let mut retained = Vec::new();
+    let shared = vault.path_for_watcher().join(slot);
     if !disposing && let Some(path) = vault.recovered_capture(slot)? {
-        retained.push((slot.to_owned(), Some(path)));
+        retained.push(SlotLocation::Private(Some(path)));
     } else {
         match vault.clean_capture_durable(slot, stamp, disposing, before_unlink)? {
             CaptureCleanup::Removed => {}
             CaptureCleanup::Absent if disposing => {}
-            CaptureCleanup::Absent | CaptureCleanup::Unlocated => {
-                retained.push((slot.to_owned(), None))
+            CaptureCleanup::Absent => retained.push(SlotLocation::Shared(None)),
+            CaptureCleanup::Unlocated => retained.push(SlotLocation::Private(None)),
+            CaptureCleanup::Retained { path, .. } if path == shared => {
+                let present = shared_slot_present(vault, slot)?;
+                return Ok(vec![SlotLocation::Shared(present.then_some(path))]);
             }
             CaptureCleanup::Retained { path, .. } => {
-                let known = path != vault.path_for_watcher().join(slot)
-                    || shared_slot_present(vault, slot)?;
-                retained.push((slot.to_owned(), known.then_some(path)));
+                retained.push(SlotLocation::Private(Some(path)))
             }
         }
     }
-    let shared = vault.path_for_watcher().join(slot);
-    if shared_slot_present(vault, slot)?
-        && !retained
-            .iter()
-            .any(|(_, path)| path.as_ref() == Some(&shared))
-    {
-        retained.push((slot.to_owned(), Some(shared)));
+    if shared_slot_present(vault, slot)? {
+        retained.push(SlotLocation::Shared(Some(shared)));
     }
     Ok(retained)
 }
@@ -2336,6 +2337,48 @@ mod tests {
         assert_eq!(state.conflicts().cloned().collect::<Vec<_>>(), locations);
         state.update_ability(vault, &note, desired(98)).unwrap();
         assert_eq!(fs::read(absolute).unwrap(), [98]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_locates_private_material_after_directory_access_returns() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let path = Path::new(FIELDS_SCHEMA_PATH);
+        vault.create_dir_all(path.parent().unwrap()).unwrap();
+        let slot = VaultDir::operation_slot(path, &random_digest().unwrap().to_hex()).unwrap();
+        let displaced = vault.stage(path, &slot, b"private").unwrap();
+        let recovery = roots.data_root().root().join("vault-recovery");
+        let private = recovery.join(slot.file_name().unwrap());
+        let retained = retire(vault, &slot, &displaced, false, || {
+            fs::set_permissions(&recovery, fs::Permissions::from_mode(0o400))
+        });
+        fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700)).unwrap();
+        if !private.exists() {
+            // A privileged process can still unlink under mode 0400.
+            assert!(retained.unwrap().is_empty());
+            return;
+        }
+        for location in retained.unwrap() {
+            state
+                .archive_slot(
+                    slot.clone(),
+                    ReservedConflictKind::RetainedCapture,
+                    location,
+                )
+                .unwrap();
+        }
+        drop(state);
+        fs::write(vault.path_for_watcher().join(&slot), b"unrelated").unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state.recover(vault).unwrap();
+        assert_eq!(
+            state.conflicts().next().unwrap().preserved_path.as_ref(),
+            Some(&private)
+        );
+        assert_eq!(fs::read(private).unwrap(), b"private");
     }
 
     #[cfg(target_os = "linux")]
@@ -3203,10 +3246,9 @@ mod tests {
         // Only `project2` is tracked initially: `project` / `Project` must not match it.
         state
             .archive_slot(
-                vault,
                 sibling_slot.clone(),
                 ReservedConflictKind::RetainedCapture,
-                None,
+                SlotLocation::Shared(None),
             )
             .unwrap();
         assert!(state.tracks_subtree(Path::new("project2")));
@@ -3217,10 +3259,9 @@ mod tests {
         for slot in [&project_slot, &cafe_slot, &nfd_slot] {
             state
                 .archive_slot(
-                    vault,
                     slot.clone(),
                     ReservedConflictKind::RetainedCapture,
-                    None,
+                    SlotLocation::Shared(None),
                 )
                 .unwrap();
         }

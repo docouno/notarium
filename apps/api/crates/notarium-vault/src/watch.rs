@@ -594,6 +594,13 @@ impl VaultWatch {
         self.inbox.state.lock().expect("vault watcher inbox").loss
     }
 
+    /// A later window can already own the file seen by an earlier scan.
+    pub fn has_pending_change(&self, path: &Path) -> bool {
+        let state = self.inbox.state.lock().expect("vault watcher inbox");
+        let dirty = &state.window.dirty;
+        dirty.rescan || path.ancestors().any(|name| dirty.paths.contains(name))
+    }
+
     pub fn has_pending_events(&self) -> bool {
         let state = self.inbox.state.lock().expect("vault watcher inbox");
         state.window.first.is_some()

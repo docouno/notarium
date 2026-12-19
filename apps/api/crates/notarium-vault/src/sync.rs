@@ -3181,6 +3181,11 @@ mod tests {
         worker.watcher.take();
         let middle = env.root.join(name);
         let end = env.root.join("end.md");
+        if name.ends_with(".tmp") {
+            // The first window includes this name but the next window
+            // owns the inode already visible there during the first scan.
+            fs::write(&end, "# Placeholder\n").unwrap();
+        }
         fs::rename(env.root.join("start.md"), &middle).unwrap();
         let first = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
             .await

@@ -279,9 +279,17 @@ missing note, the original binding stays in place until the move is unambiguous.
 An active collaboration room holds the published filename. The synchronizer
 checks the pin on startup. If a room blocks a disk edit, move or deletion
 before commit, the worker retries that path after release while other notes
-continue syncing. For a file without an identity header, a
-sequence of paired rename events must lead back to the same file identity
-and the current database binding. The canonical writer resolves or creates each folder under that binding in one command. The vault reuses resolved folders during the current pass.
+continue syncing. A closed room can still have edits awaiting settlement.
+The worker checks the room state and checkpoint flag for the blocked note
+without loading its snapshot or update log.
+
+For a file without an identity header, a sequence of paired rename events
+must lead back to the same file identity and the current database binding.
+An intermediate name can be temporary or already reused. If a later watcher
+window has pending changes to a new path or its parent, the worker waits
+for those events before assigning a new identity.
+The canonical writer resolves or creates each folder under that binding in
+one command. The vault reuses resolved folders during the current pass.
 If the original directory cannot be inspected, the worker defers the
 possible move until it can distinguish a move from a copy.
 The private journal also keeps a rename pair across restarts if the

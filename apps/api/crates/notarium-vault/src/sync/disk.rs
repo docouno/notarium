@@ -1559,6 +1559,11 @@ impl Worker<'_> {
             )
             .await?;
             Ok(None)
+        } else if self.watcher.has_pending_change(&candidate.relative) {
+            // Wait for the rename evidence before minting an identity for
+            // bytes that may have arrived after this window was drained.
+            self.retry_paths.insert(candidate.relative);
+            Ok(None)
         } else {
             self.prepare_import(candidate, text).await
         }
@@ -1570,7 +1575,7 @@ impl Worker<'_> {
     ) -> Result<(), VaultError> {
         for note in self.deferred_disk.keys().cloned().collect::<Vec<_>>() {
             self.check_stop()?;
-            if !self.room_pinned(&note).await?
+            if !self.room_blocks_disk_write(&note).await?
                 && let Some(previous) = self.deferred_disk.remove(&note)
             {
                 dirty.paths.insert(previous);
@@ -1607,6 +1612,16 @@ impl Worker<'_> {
             .is_some())
     }
 
+    // Only consult the durable carrier state on rejection or while waiting.
+    // A closed room can still have updates that the writer must settle.
+    async fn room_blocks_disk_write(&self, note: &NoteId) -> Result<bool, VaultError> {
+        Ok(self.room_pinned(note).await?
+            || self
+                .store
+                .vault_room_needs_settlement(&self.config.context, &self.binding, note)
+                .await?)
+    }
+
     async fn handle_room_rejection(
         &mut self,
         old: VaultObservation,
@@ -1617,7 +1632,7 @@ impl Worker<'_> {
         if matches!(&error, PortError::Unavailable(failure)
             if failure.effect() == super::CommitEffect::NotCommitted
                 && failure.retry() != super::RetryAdvice::Never)
-            && self.room_pinned(&old.note).await?
+            && self.room_blocks_disk_write(&old.note).await?
         {
             self.deferred_disk
                 .insert(old.note, old.path.relative.into());

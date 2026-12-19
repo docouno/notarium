@@ -16,7 +16,7 @@ use crate::{
     BoxFuture, CanonicalStore, SpaceRecord,
     blobs::lock_and_check_space_tx,
     codec::{i64_to_space_seq, internal_not_committed},
-    domain::common::CommandDeadline,
+    domain::common::{CommandDeadline, NoteRoomDirectWriteState, durable_note_room_state_tx},
     runtime::{load_space_record, require_command_end_tx},
     sql_exec::BackendConn,
     writer::StandaloneCommitCheck,
@@ -403,6 +403,25 @@ impl CanonicalStore {
         let note = note.clone();
         self.read_vault_state(ctx, binding, move |tx, binding| {
             Box::pin(async move { observation_for_note_tx(tx, &binding, &note).await })
+        })
+        .await
+    }
+
+    /// Check a blocked disk write without loading a room snapshot or its update log.
+    pub async fn vault_room_needs_settlement(
+        &self,
+        ctx: &SpaceContext,
+        binding: &VaultBinding,
+        note: &NoteId,
+    ) -> Result<bool, PortError> {
+        let note = note.clone();
+        self.read_vault_state(ctx, binding, move |tx, binding| {
+            Box::pin(async move {
+                Ok(
+                    durable_note_room_state_tx(tx, &binding.scope.space_id, &note).await?
+                        == NoteRoomDirectWriteState::NeedsSettlement,
+                )
+            })
         })
         .await
     }
