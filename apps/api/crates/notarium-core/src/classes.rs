@@ -468,6 +468,31 @@ impl ClassifiedDocument {
     pub fn lifecycle(&self) -> Lifecycle {
         self.lifecycle
     }
+    /// Attach the placement of a projected revision to a canonical read.
+    /// Keep both the write-time and live checks on a historical document.
+    pub fn with_projected_placement(
+        mut self,
+        selected: ResourceFacts,
+        lifecycle: Lifecycle,
+    ) -> DomainResult<Self> {
+        if selected.class != self.class() || selected.note.as_ref() != Some(&self.reference.note_id)
+        {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        if self.facts.original.is_some() {
+            return Err(DomainError::validation(ValidationReason::CursorStale));
+        }
+        let mut facts = DocumentFacts::new(selected);
+        if let Some(current) = self.facts.current {
+            facts.bind_current(lifecycle, current.0, current.1)?;
+            facts.bind_original(lifecycle, self.facts.recorded, self.lifecycle)?;
+        } else {
+            facts.bind_current(lifecycle, self.facts.recorded, self.lifecycle)?;
+        }
+        self.facts = facts;
+        self.lifecycle = lifecycle;
+        Ok(self)
+    }
     pub fn content_bytes(&self) -> usize {
         self.content.len()
     }

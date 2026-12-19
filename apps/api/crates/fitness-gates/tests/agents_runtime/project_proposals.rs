@@ -230,6 +230,35 @@ async fn project_paths(
     )
     .await;
     check_provider_display(&display);
+    // A reviewer who can only see Docs cannot attest the original chain.
+    let restricted = || {
+        AccountContext::new(
+            owner.auth().restrict_to_project(&tree.docs).unwrap(),
+            budget(),
+        )
+    };
+    let preview = fixture
+        .registry
+        .preview_proposed_diff(restricted(), create.clone())
+        .await;
+    let applied = fixture
+        .registry
+        .apply_proposed_diff(restricted(), create.clone())
+        .await;
+    assert!(
+        matches!(
+            applied,
+            Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+        ),
+        "{applied:?}"
+    );
+    assert!(
+        matches!(
+            preview,
+            Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+        ),
+        "{preview:?}"
+    );
     let preview = fixture
         .registry
         .preview_proposed_diff(owner.clone(), create.clone())
@@ -263,6 +292,13 @@ async fn project_paths(
     )
     .await;
     check_provider_display(&display);
+    assert!(matches!(
+        fixture
+            .registry
+            .preview_proposed_diff(restricted(), move_note.clone())
+            .await,
+        Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+    ));
     let moved = fixture
         .registry
         .preview_proposed_diff(owner.clone(), move_note.clone())

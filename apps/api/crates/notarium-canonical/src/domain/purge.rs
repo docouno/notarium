@@ -397,6 +397,7 @@ async fn purge_note_inner(
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "purge_note");
     debug_assert_eq!(request.input.disposition, DeleteDisposition::Purge);
     validate_mutation_identity(&ctx, &request.identity)?;
+    super::common::reject_schema_precondition(&request.preconditions)?;
     deadline
         .prepare(&ctx.budget, || store.ensure_blob_backend_ready())
         .await?;
@@ -716,9 +717,7 @@ pub(crate) async fn mint_and_purge_impl(
 ) -> Result<Committed<MintAndPurgeResult>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "mint_and_purge");
     validate_mutation_identity(&ctx, &request.identity)?;
-    if request.preconditions.ability_scope.is_some() {
-        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-    }
+    super::common::require_note_room_preconditions(&request.preconditions)?;
     if request.input.old_note == request.input.new_note {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }

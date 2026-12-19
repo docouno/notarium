@@ -78,9 +78,8 @@ pub(super) async fn append(
     let target = &input.target;
     let note = &target.note.note_id;
     let text = input.text.trim();
+    super::common::require_note_room_preconditions(&request.preconditions)?;
     if text.is_empty()
-        || request.preconditions.ability_scope.is_some()
-        || request.preconditions.schema_revision.is_some()
         || (input.mode == MemoryWriteMode::RequireAbsent
             && request.preconditions != Preconditions::default())
     {

@@ -331,6 +331,10 @@ sentinel framing inside message text, are read via `ChatPort::read_chat_proposal
 under interactive `DirectHuman` personal-owner authority (separate from
 `ChatPort::read_chat`, which reads chat entries), and are verified at commit by
 canonical storage.
+For a create or move, preview and confirmation check the destination path
+and the entire ancestor chain recorded by the proposal. A reviewer whose
+access has narrowed to part of that chain must request a new proposal.
+The displayed destination for a create remains relative to its project.
 Confirmation identifies its thread, entry and digest, and enforces the typed
 canonical effect kind recorded on the proposal row. Control revalidates
 the credential independently for read and write, so reading the tainted

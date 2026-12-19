@@ -755,11 +755,7 @@ fn verify_board_move_request(
         return Err(DomainError::AccessDenied.into());
     }
     validate_mutation_identity(ctx, &request.identity)?;
-    if request.preconditions.ability_scope.is_some()
-        || request.preconditions.schema_revision.is_some()
-    {
-        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-    }
+    super::common::require_note_room_preconditions(&request.preconditions)?;
     for (field_key, opt_val) in &request.input.fields {
         authorize_field_key(field_key)?;
         if let Some(val) = opt_val {

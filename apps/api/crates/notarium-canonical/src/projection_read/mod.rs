@@ -519,7 +519,7 @@ impl CanonicalStore {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
                 validate_cut(tx, &space, cutoff).await?;
-                let rows = map_notes_at_batch(tx, &scope, cutoff, &ids, |r| {
+                let mut rows = map_notes_at_batch(tx, &scope, cutoff, &ids, |r| {
                     let meta = r.metadata;
                     (
                         r.revision_id,
@@ -531,13 +531,30 @@ impl CanonicalStore {
                     )
                 })
                 .await?;
+                // Publication can stop between commands in a coalesced writer
+                // batch. Its journal is a superset, not proof of supersession.
+                rows.retain(|_, (_, seq, ..)| *seq != cutoff);
+                if rows.is_empty() {
+                    return Ok(BTreeMap::new());
+                }
+                let keys = rows.keys().cloned().collect::<Vec<_>>();
+                let heads =
+                    crate::domain::common::load_note_heads_batch_tx(tx, &scope.space_id, &keys)
+                        .await?;
+                rows.retain(|id, (rev, ..)| {
+                    heads.get(id).is_none_or(|head| head.head_rev_id != *rev)
+                });
+                let parents = rows
+                    .values()
+                    .map(|(_, _, parent, ..)| parent.clone())
+                    .collect::<Vec<_>>();
+                let mut folders = FolderAncestryCache::default();
+                folders
+                    .preload_batch_tx(tx, &scope.space_id, &parents)
+                    .await?;
                 let mut history = HistoricalFolderCache::default();
-                let folders = FolderAncestryCache::default();
                 let mut origins = BTreeMap::new();
                 for (id, (revision, seq, parent, class, slot, lifecycle)) in rows {
-                    if seq == cutoff {
-                        continue;
-                    }
                     let (facts, ancestry) = history
                         .build_resource_facts_at_cut_tx(
                             tx,

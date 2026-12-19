@@ -121,10 +121,11 @@ queries exclude Space services even for a Space-wide reader. Recursive
 listings apply this rule as soon as the folder becomes a project, including
 when the published cut still precedes the mark.
 
-When publication lags, the bounded revision journal identifies notes that
-have changed since the cut, including edits and renames. Only superseded
-revisions need their write-time placement checked before counting, paging
-or graph traversal. A rank change alone keeps the same note revision. An
+When publication lags, the bounded journal identifies revisions that may
+have changed. A writer batch can span several published cuts. The reader
+compares revision IDs before requiring access at write time for a superseded
+revision. It checks this access before counting, paging or graph traversal.
+A page of links checks the requested note and the endpoints on that page. A rank change alone keeps the same note revision. An
 exact receipt for that rank still needs access to the selected text if a
 later edit supersedes it. The same rule applies to link sources and the
 view definition on each page. A gap in the journal requires a fresh cut.
@@ -134,7 +135,9 @@ can check for changes without scanning the journal.
 
 Recursive listings of a selected project and `project_note_counts` exclude
 all folder covers from the child notes. The selected folder's visible cover
-has a separate page. A dedicated cover bitmap follows confirmed cover links
+has a separate page. Its path, project and fields follow the children's cut
+even if a more recent folder move left the cover revision unchanged.
+A dedicated cover bitmap follows confirmed cover links
 through edits, moves and recovery. The in-memory delta keeps these links
 separate from note replacements. After a cover change or a bulk membership
 change, recovery rebuilds from the durable SQL cut because the `L0S1` journal

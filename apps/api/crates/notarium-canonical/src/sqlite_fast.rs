@@ -645,8 +645,7 @@ pub(crate) async fn get_note_sqlite_local_fast(
                         live_head.updated_at,
                     );
                     provenance.path = auth.visible_note_path(&live_facts, &provenance.path)?;
-                    let parent_opt = (nm.parent_folder_id != space_rec.root_folder_id)
-                        .then_some(nm.parent_folder_id);
+                    let parent_opt = crate::domain::common::note_parent(Some(&auth), &live_facts, nm.parent_folder_id, &space_rec.root_folder_id);
                     let effective_lc = live_effective_lc;
 
                     let fields = if live_head.doc_class == DocClass::EncryptedNote {

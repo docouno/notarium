@@ -24,7 +24,10 @@ use notarium_core::{
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, PrincipalId, RevisionId, SpaceSeq},
     model::{HistoryScope, Lifecycle, NoteRef},
-    ports::{CallBudget, NoteRevision, PageLimit, ServiceAuthority, ServicePurpose, SpaceContext},
+    ports::{
+        CallBudget, MemorySlotBinding, NoteRevision, PageLimit, ServiceAuthority, ServicePurpose,
+        SpaceContext,
+    },
     query::{FieldObservation, FieldValue},
     receipt::{
         ChangeCursor, OverlayDecision, OverlayRowVersion, ReceiptSet, TrustedMutationEffect,
@@ -84,8 +87,60 @@ pub struct SearchDocumentTarget {
     pub projected_at: Option<SpaceSeq>,
 }
 
+struct DeferredOrigin {
+    at: SpaceSeq,
+    slot: Option<MemorySlotBinding>,
+}
+
+impl PendingNote {
+    fn deferred_origin(&self) -> Option<DeferredOrigin> {
+        self.access.deferred_origin.map(|at| DeferredOrigin {
+            at,
+            slot: self.meta.memory_slot.clone(),
+        })
+    }
+}
+
+impl SearchIndexedNote {
+    // A concurrent edit during CAS is not a purge. Keep the selected cut
+    // and bind the newly historical revision to its original placement.
+    async fn refresh_placement(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        space: &SpaceRecord,
+        head: &SearchHead,
+        deferred: Option<&DeferredOrigin>,
+        origins: &mut HistoricalFolderCache,
+    ) -> Result<(), PortError> {
+        let is_head = self.document.revision() == &head.revision;
+        if !is_head && let Some(origin) = deferred {
+            let (facts, ancestry) = origins
+                .build_resource_facts_at_cut_tx(
+                    tx,
+                    &space.scope,
+                    &space.space,
+                    origin.at,
+                    &FolderAncestryCache::default(),
+                    &self.parent_folder_id,
+                    self.document.class(),
+                    origin.slot.as_ref(),
+                    Some(self.note_id.clone()),
+                    false,
+                )
+                .await?;
+            self.document
+                .bind_original(facts, ancestry.folder_lifecycle)?;
+        }
+        self.remote_indexable &=
+            is_head && head.active && head.facts.project == self.enclosing_project;
+        self.document
+            .bind_current(head.facts.clone(), Lifecycle::Active)?;
+        Ok(())
+    }
+}
+
 struct SearchTargetNote {
-    requires_head: bool,
+    deferred: Option<DeferredOrigin>,
     note: SearchIndexedNote,
     path: String,
     space_service: bool,
@@ -437,11 +492,11 @@ impl CanonicalStore {
                         item_budget.remaining = deadline_ref.remaining(&item_budget)?;
                         let fields = std::mem::take(&mut pending.meta.evaluated_fields);
                         let space_service = pending.space_service;
-                        let requires_head = pending.access.requires_head;
+                        let deferred = pending.deferred_origin();
                         self.load_search_carrier(&scope_cl, &item_budget, pending)
                             .await?
                             .map(|note| SearchTargetNote {
-                                requires_head,
+                                deferred,
                                 note,
                                 path,
                                 space_service,
@@ -470,26 +525,24 @@ impl CanonicalStore {
                     }
                 }
                 let live = live_search_batch(tx, &space, &ids).await?;
+                let mut origins = HistoricalFolderCache::default();
                 for (key, row) in &mut rows {
-                    let Some(SearchTargetNote {
-                        note,
-                        requires_head,
-                        ..
-                    }) = row
-                    else {
+                    let Some(SearchTargetNote { note, deferred, .. }) = row else {
                         continue;
                     };
-                    match live.get(key) {
-                        Some(head)
-                            if head.active
-                                && auth.can_view_resource(&head.facts).is_ok()
-                                && (!*requires_head
-                                    || note.document.revision() == &head.revision) =>
-                        {
-                            note.document
-                                .bind_current(head.facts.clone(), Lifecycle::Active)?;
-                        }
-                        _ => *row = None,
+                    let Some(head) = live
+                        .get(key)
+                        .filter(|head| head.active && auth.can_view_resource(&head.facts).is_ok())
+                    else {
+                        *row = None;
+                        continue;
+                    };
+                    note.refresh_placement(tx, &space, head, deferred.as_ref(), &mut origins)
+                        .await?;
+                    if note.document.revision() != &head.revision
+                        && note.document.metadata().can_view(&auth).is_err()
+                    {
+                        *row = None;
                     }
                 }
                 Ok(rows)
@@ -728,20 +781,17 @@ impl CanonicalStore {
                                 meta.lifecycle,
                             )
                             .await?;
-                        pending.push((
-                            revision.visibility_seq,
-                            PendingNote {
-                                access,
-                                meta,
-                                revision: revision.revision_id,
-                                actor: revision.revision_actor,
-                                digest,
-                                facts,
-                                space_service: ancestry.space_service,
-                                active_ancestry: historical
-                                    .all_active(&space.space.id, &ancestry.ancestors),
-                            },
-                        ));
+                        pending.push(PendingNote {
+                            access,
+                            meta,
+                            revision: revision.revision_id,
+                            actor: revision.revision_actor,
+                            digest,
+                            facts,
+                            space_service: ancestry.space_service,
+                            active_ancestry: historical
+                                .all_active(&space.space.id, &ancestry.ancestors),
+                        });
                     }
                     Ok((cutoff, keys, pending, next_after))
                 })
@@ -749,13 +799,10 @@ impl CanonicalStore {
             .await?;
 
         let mut loaded = BTreeMap::new();
-        let mut requires_head = BTreeMap::new();
-        for (recorded_at, note) in pending {
-            if note.access.requires_head {
-                requires_head.insert(
-                    note.meta.note_id.clone(),
-                    (recorded_at, note.meta.memory_slot.clone()),
-                );
+        let mut deferred = BTreeMap::new();
+        for note in pending {
+            if let Some(origin) = note.deferred_origin() {
+                deferred.insert(note.meta.note_id.clone(), origin);
             }
             budget.remaining = deadline.remaining(&budget)?;
             if let Some(note) = self.load_search_carrier(&scope, &budget, note).await? {
@@ -790,37 +837,17 @@ impl CanonicalStore {
                     }
                     let live = live_search_batch(tx, &space, &ids).await?;
                     let mut origins = HistoricalFolderCache::default();
-                    let folders = FolderAncestryCache::default();
                     for (key, row) in &mut rows {
                         if let Some(note) = row {
                             if let Some(head) = live.get(key) {
-                                let is_head = note.document.revision() == &head.revision;
-                                // A concurrent edit during CAS is not a purge.
-                                // Preserve the pinned lexical cut and add the
-                                // historical boundary before the row can leave.
-                                if !is_head && let Some((at, slot)) = requires_head.get(key) {
-                                    let (facts, ancestry) = origins
-                                        .build_resource_facts_at_cut_tx(
-                                            tx,
-                                            &scope_for_tx,
-                                            &space.space,
-                                            *at,
-                                            &folders,
-                                            &note.parent_folder_id,
-                                            note.document.class(),
-                                            slot.as_ref(),
-                                            Some(key.clone()),
-                                            false,
-                                        )
-                                        .await?;
-                                    note.document
-                                        .bind_original(facts, ancestry.folder_lifecycle)?;
-                                }
-                                note.remote_indexable &= is_head
-                                    && head.active
-                                    && head.facts.project == note.enclosing_project;
-                                note.document
-                                    .bind_current(head.facts.clone(), Lifecycle::Active)?;
+                                note.refresh_placement(
+                                    tx,
+                                    &space,
+                                    head,
+                                    deferred.get(key),
+                                    &mut origins,
+                                )
+                                .await?;
                             } else {
                                 *row = None;
                             }
@@ -953,7 +980,11 @@ async fn load_exact_note(
     let recorded_at = i64_to_space_seq(visibility)?;
     // A rank-only receipt may select text older than the structural cut.
     // Overlay planning excludes folder changes from that cut to the receipt.
-    let cutoff = filter_cut.unwrap_or(recorded_at).max(recorded_at);
+    let cutoff = match filter_cut {
+        Some(cut) => cut.max(recorded_at),
+        None if &revision == head => space.last_seq,
+        None => recorded_at,
+    };
     let mut history = FolderAncestryCache::at_cut(&space.scope, cutoff);
     let (facts, ancestry) = history
         .build_resource_facts_tx(

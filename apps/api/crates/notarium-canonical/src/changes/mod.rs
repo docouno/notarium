@@ -1549,9 +1549,12 @@ impl CanonicalStore {
                                     collected_notes.push(PendingSeedNote {
                                         note_id: note_meta.note_id,
                                         revision_id: rev_rec.revision_id,
-                                        parent: (note_meta.parent_folder_id
-                                            != space_rec.root_folder_id)
-                                            .then_some(note_meta.parent_folder_id),
+                                        parent: crate::domain::common::note_parent(
+                                            auth_in.as_ref(),
+                                            &snap_facts,
+                                            note_meta.parent_folder_id,
+                                            &space_rec.root_folder_id,
+                                        ),
                                         facts: snap_facts,
                                         recorded_lifecycle,
                                         access,
@@ -1746,7 +1749,7 @@ impl CanonicalStore {
                     let (facts, lifecycle) = *original;
                     doc.bind_original(facts, lifecycle)?;
                 }
-                requires_head.push(pending.access.requires_head);
+                requires_head.push(pending.access.deferred_origin.is_some());
                 hydrated_notes.push(NoteSnapshot {
                     current_ability_scope: None,
                     document: doc,

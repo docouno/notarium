@@ -2725,11 +2725,13 @@ async fn run_domain_and_security_suite(
             Seed,
             Note,
             Index,
+            Search,
         }
         for (index, operation) in [
             (94, RenameReader::Seed),
             (96, RenameReader::Note),
             (117, RenameReader::Index),
+            (118, RenameReader::Search),
         ] {
             let isolated = sample_folder_id(index);
             let (_, revision, _) = store
@@ -2833,6 +2835,30 @@ async fn run_domain_and_security_suite(
             };
             // At delivery, the old head is historical and was recorded outside
             // this reader's project. Reopening at the same cut must omit it.
+            if matches!(operation, RenameReader::Search) {
+                let fetch = store.read_authorized_documents_for_search(
+                    ctx.clone(),
+                    vec![notarium_canonical::changes::search::SearchDocumentTarget {
+                        note_id: doomed.clone(),
+                        revision: created.value.revision.clone(),
+                        projected_at: Some(mark.receipt.seq()),
+                    }],
+                );
+                let (result, _) = tokio::join!(fetch, rename);
+                let document = result
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .expect("owner retains access to the selected revision");
+                assert_eq!(document.revision(), &created.value.revision);
+                assert!(
+                    document
+                        .metadata()
+                        .can_view(isolated_reader.auth())
+                        .is_err()
+                );
+                continue;
+            }
             if matches!(operation, RenameReader::Index) {
                 let search = support::maintenance_ctx(notarium_core::ports::ServicePurpose::Search);
                 let fetch = store.read_note_documents_at_cutoff(
@@ -3523,6 +3549,12 @@ async fn run_purge_and_mint_suite(
     assert!(!minted.replayed);
     assert!(minted_replay.replayed);
     assert_eq!(minted.receipt, minted_replay.receipt);
+    let mut invalid = mint_mut.clone();
+    invalid.preconditions.schema_revision = Some(None);
+    assert_validation_err(
+        &store.mint_and_purge(ctx.clone(), invalid).await,
+        ValidationReason::InvalidState,
+    );
 
     // Calling `mint_and_purge` with a read-only viewer context must fail uniformly with
     // `SpaceReadOnly` across live, already-purged, and nonexistent notes (no purge-existence

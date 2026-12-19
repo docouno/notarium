@@ -52,12 +52,12 @@ use crate::{
         CommandDeadline, FolderAncestryCache, NoteHeadRow, SpaceSchemaRevision,
         StoredCommittedLinkV1, StoredCommittedNotePlacementV1, StoredCommittedNoteRevV1,
         StoredCommittedSchemaRevV1, StoredExternalObsOutcomeV1, UpdateSpaceSchema,
-        active_note_sibling_exists_tx, build_resource_facts_tx, check_collab_only_preconditions_tx,
-        check_collab_preconditions_tx, derive_command_identity_spec,
-        enforce_abilities_folder_note_cap_tx, extract_agent_run_from_auth, insert_note_alias_tx,
-        is_note_room_active_tx, load_current_space_schema_tx, load_folder_ancestry_tx,
-        load_note_head_row_opt_tx, load_note_head_row_tx, note_rank_version_digest,
-        upsert_agent_run_head_tx, validate_mutation_identity,
+        active_note_sibling_exists_tx, build_resource_facts_tx, check_collab_preconditions_tx,
+        derive_command_identity_spec, enforce_abilities_folder_note_cap_tx,
+        extract_agent_run_from_auth, insert_note_alias_tx, is_note_room_active_tx,
+        load_current_space_schema_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
+        load_note_head_row_tx, note_rank_version_digest, upsert_agent_run_head_tx,
+        validate_mutation_identity,
     },
     runtime::{
         insert_revision_row, is_note_purge_fenced_tx, load_space_record,
@@ -1647,7 +1647,7 @@ pub(crate) async fn edit_note_impl(
                                 }
                                 .into());
                             }
-                            check_collab_only_preconditions_tx(
+                            check_collab_preconditions_tx(
                                 tx,
                                 &scope_p1.space_id,
                                 &nid_p1,
@@ -2094,18 +2094,8 @@ pub(crate) fn build_carrier_replacement_intent(
                     }
                     .into());
                 }
-                if matches!(operation, CarrierReplacement::Edit) {
-                    check_collab_only_preconditions_tx(
-                        tx,
-                        &scope_cl.space_id,
-                        &note_id,
-                        &preconditions,
-                    )
+                check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
                     .await?;
-                } else {
-                    check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
-                        .await?;
-                }
                 let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
                 if matches!(operation, CarrierReplacement::Edit) {
                     check_schema_revision_precondition(
@@ -2408,6 +2398,7 @@ async fn delete_impl(
     } else {
         validate_mutation_identity(&ctx, &request.identity)?;
     }
+    super::common::reject_schema_precondition(&request.preconditions)?;
     let space_rec = deadline
         .prepare(&ctx.budget, || {
             store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
@@ -2936,6 +2927,7 @@ pub(crate) async fn move_note_impl(
 ) -> Result<Committed<NoteRevision>, PortError> {
     let deadline = super::common::CommandDeadline::start(&ctx.budget, "move_note");
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
+    super::common::reject_schema_precondition(&request.preconditions)?;
     validate_confirmed_move(
         &ctx,
         &request.input.note,
@@ -3017,6 +3009,7 @@ pub(crate) async fn move_note_to_impl(
 ) -> Result<Committed<NotePlacement>, PortError> {
     let deadline = super::common::CommandDeadline::start(&ctx.budget, "move_note");
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
+    super::common::reject_schema_precondition(&request.preconditions)?;
     validate_confirmed_move(
         &ctx,
         &request.input.note,
@@ -3749,6 +3742,7 @@ pub(crate) async fn rename_note_impl(
 ) -> Result<Committed<NoteRevision>, PortError> {
     let deadline = super::common::CommandDeadline::start(&ctx.budget, "rename_note");
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
+    super::common::reject_schema_precondition(&request.preconditions)?;
     if request.input.title.is_some() && request.input.plan.is_some() {
         return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
     }
@@ -4277,10 +4271,13 @@ fn validate_batch_item(ctx: &SpaceContext, item: &Mutation<BatchItem>) -> Result
     } else {
         validate_mutation_identity(ctx, &item.identity)?;
     }
-    if let BatchItem::Create(cr) = &item.input {
-        validate_create_preconditions(&item.preconditions, cr.class)?;
+    match &item.input {
+        BatchItem::Create(cr) => validate_create_preconditions(&item.preconditions, cr.class),
+        BatchItem::Move(_) | BatchItem::Delete(_) => {
+            super::common::reject_schema_precondition(&item.preconditions)
+        }
+        BatchItem::Edit(_) => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) async fn accept_batch_impl(
@@ -4827,13 +4824,8 @@ fn build_batch_edit_intent(
                     }
                     .into());
                 }
-                check_collab_only_preconditions_tx(
-                    tx,
-                    &scope_cl.space_id,
-                    &note_id,
-                    &preconditions,
-                )
-                .await?;
+                check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
+                    .await?;
                 let current_schema = load_current_space_schema_tx(tx, &scope_cl.space_id).await?;
                 check_schema_revision_precondition(
                     &current_schema,
@@ -5139,6 +5131,7 @@ pub(crate) async fn link_impl(
 ) -> Result<Committed<Link>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "link");
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
+    super::common::reject_schema_precondition(&request.preconditions)?;
     let link_line = validate_and_format_link_line(&request.input)?;
 
     let idemp = link_identity(&ctx, &request, &link_line);
@@ -5555,6 +5548,7 @@ async fn prepare_link_batch_item_unstaged(
     deadline: CommandDeadline,
 ) -> Result<PreparedLinkBatchStep, PortError> {
     super::common::validate_confirmable_mutation_identity(ctx, &item.identity)?;
+    super::common::reject_schema_precondition(&item.preconditions)?;
     let line = validate_and_format_link_line(&item.input)?;
     let spec = link_identity(ctx, &item, &line);
     if receipts.contains_key(item.identity.key.as_str()) {
@@ -6203,6 +6197,7 @@ impl CanonicalStore {
             input,
         };
         validate_mutation_identity(&ctx, &request.identity)?;
+        super::common::reject_schema_precondition(&request.preconditions)?;
         let idemp = external_observation_identity(&ctx, &request);
         if let Some(replayed) =
             replay_external_observation(self, &ctx, deadline, &request.input, &idemp).await?
@@ -6272,6 +6267,7 @@ pub(crate) async fn accept_external_observation_impl(
         super::common::CommandDeadline::start(&ctx.budget, "accept_external_observation");
     let budget = ctx.budget.clone();
     validate_mutation_identity(&ctx, &request.identity)?;
+    super::common::reject_schema_precondition(&request.preconditions)?;
     let idemp = external_observation_identity(&ctx, &request);
 
     if let Some(replayed) =
@@ -6988,9 +6984,7 @@ pub(crate) async fn update_space_schema_impl(
     let deadline =
         crate::domain::common::CommandDeadline::start(&ctx.budget, "update_space_schema");
     validate_mutation_identity(&ctx, &request.identity)?;
-    if request.preconditions.ability_scope.is_some() {
-        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-    }
+    super::common::require_note_room_preconditions(&request.preconditions)?;
     let slug_fold = normalize_slug_key(&request.input.slug)?;
     let (descriptor_msgpack, descriptor_fp) = encode_schema_descriptor(&request.input.schema)?;
     let info = analyze_and_prepare_carrier_async(
@@ -7814,7 +7808,12 @@ async fn authorized_revision_tx(
     if !auth.can_access_space_wide(&scope.space_id) {
         provenance.path = auth.visible_note_path(&facts, &provenance.path)?;
     }
-    let parent = (nm.parent_folder_id != space_rec.root_folder_id).then_some(nm.parent_folder_id);
+    let parent = super::common::note_parent(
+        Some(auth),
+        &facts,
+        nm.parent_folder_id,
+        &space_rec.root_folder_id,
+    );
     Ok(AuthorizedRevision {
         current_ability_scope,
         fixed_memory: nm.memory_slot.is_some(),
@@ -8874,7 +8873,7 @@ pub(crate) async fn hydrate_cards_impl(
                         out.push(Some((
                             nid,
                             SearchMetadataPlan {
-                                requires_head: access.requires_head,
+                                requires_head: access.deferred_origin.is_some(),
                                 metadata: cmeta,
                                 title,
                                 path,

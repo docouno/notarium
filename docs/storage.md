@@ -316,7 +316,9 @@ cannot transfer contents across the two root catalog boundaries.
 Catalog helpers (`list_space_abilities`, `ability_summary`,
 `pin_schedule_abilities`) inspect live ability notes and pin exact
 note revisions for runtime activation and scheduled Keepers without mutating
-branch taint on metadata lookups.
+branch taint on metadata lookups. A project Keeper with an explicit grant
+to a Space skill can read it without obtaining the containing folder ID.
+Note snapshots, metadata and seed pages omit that parent.
 
 Mutation conflicts carry a current revision or room details only after the
 store checks the caller's access to that resource. Batch items use the same

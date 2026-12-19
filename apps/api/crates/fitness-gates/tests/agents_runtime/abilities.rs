@@ -1350,6 +1350,31 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
     else {
         panic!("expected project-scoped keeper claim to succeed with approved Space-scoped role");
     };
+    let approved = notarium_core::ports::GetNote {
+        note: slug_role_note.clone(),
+        revision: None,
+        causal: notarium_core::receipt::CausalBasis::Await(Default::default()),
+    };
+    let keeper_scope = || {
+        SpaceContext::new(
+            proj_keeper_ctx.auth().clone(),
+            shared.history.clone(),
+            budget(),
+        )
+        .unwrap()
+    };
+    let role = fixture
+        .canonical
+        .get_note(keeper_scope(), approved.clone())
+        .await
+        .unwrap();
+    let meta = fixture
+        .canonical
+        .get_note_metadata(keeper_scope(), approved)
+        .await
+        .unwrap();
+    assert_eq!(role.parent, None);
+    assert_eq!(meta.parent, None);
     let proj_keeper_acc = AccountContext::new(proj_keeper_ctx.auth().clone(), budget());
     let proj_keeper_target = EgressTarget::InAppProvider {
         provider: local.resource.id.clone(),

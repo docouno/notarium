@@ -62,6 +62,7 @@ async fn lens(
 }
 
 pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+    Box::pin(folder_page_during_move(store, runtime)).await;
     Box::pin(rank_and_view_revisions(store, runtime)).await;
     Box::pin(project_listings(store, runtime)).await;
 }
@@ -537,6 +538,122 @@ async fn rename(
     );
     request.preconditions.revision = Some(note.revision.clone());
     store.rename_note(owner.clone(), request).await.unwrap()
+}
+
+async fn folder_page_during_move(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+    let (scope, owner) = open_space(store).await;
+    let team = folder(store, &owner, None, "team", true).await.unwrap();
+    let docs = folder(store, &owner, None, "docs", true).await.unwrap();
+    let api = folder(store, &owner, Some(docs.clone()), "api", false)
+        .await
+        .unwrap();
+    let cover = store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: NoteId::from_bytes(random_bytes()),
+                    parent: Some(api.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: COVER.into(),
+                    folder_page: true,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let child = create_note(store, &owner, Some(api.clone()), "plan", "# Plan".into()).await;
+    sync(store, runtime, &scope).await;
+    let engine = runtime.engine();
+    let pause = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+    let mut movement = mutation(
+        &owner,
+        MoveFolder {
+            folder: api.clone(),
+            new_parent: Some(team.clone()),
+        },
+    );
+    movement.preconditions.revision = Some(
+        store
+            .resolve_folder_path(owner.clone(), Some(api.clone()), String::new())
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+    );
+    let moved = store.move_folder(owner.clone(), movement).await.unwrap();
+    let reader = engine.note_reads();
+    let list = |ctx| {
+        reader.list_notes(
+            ctx,
+            ReadRequest::Open {
+                query: listing(&api),
+                causal: causal(),
+            },
+        )
+    };
+    let broad = list(owner.clone()).await.unwrap();
+    assert_eq!(broad.children.items[0].path, "docs/api/plan.md");
+    let page = broad.page.unwrap();
+    let provenance = page.provenance.unwrap();
+    let pat = project_pat(&owner, &team);
+    let narrow = list(pat.clone()).await.unwrap();
+    assert!(narrow.children.items.is_empty());
+    assert_eq!(provenance.path, "docs/api/index.md");
+    assert_eq!(provenance.project, Some(docs));
+    assert!(provenance.folder_page);
+    assert!(page.document.metadata().can_view(pat.auth()).is_err());
+    assert!(narrow.page.is_none());
+    drop(pause);
+    sync(store, runtime, &scope).await;
+    assert_eq!(
+        list(pat.clone())
+            .await
+            .unwrap()
+            .page
+            .unwrap()
+            .provenance
+            .unwrap()
+            .path,
+        "team/api/index.md"
+    );
+
+    // A coalesced journal window can include writes already in the cut.
+    // Only a different head requires access to the original project.
+    let projection = super::super::projection_context();
+    let origins = || {
+        store.read_projection_revision_origins(
+            &projection,
+            &scope,
+            moved.receipt.seq(),
+            vec![child.note.clone()],
+        )
+    };
+    assert!(origins().await.unwrap().is_empty());
+    let mut pause = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+    rename(store, &owner, &child, "revised").await;
+    tokio::time::timeout(Duration::from_secs(5), pause.reached())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(origins().await.unwrap().contains_key(&child.revision));
+    // The edit to an unrelated child cannot affect the cover's outgoing links.
+    store.reset_projection_read_metrics_for_test();
+    let links = engine
+        .note_links(
+            owner,
+            &cover.note,
+            notarium_core::ports::NoteLinkDirection::Outgoing,
+            None,
+            PageLimit::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(links.links.is_empty());
+    assert_eq!(store.projection_read_metrics_for_test().transactions, 0);
 }
 
 async fn rank_and_view_revisions(store: &CanonicalStore, runtime: &ProjectorRuntime) {

@@ -376,11 +376,13 @@ following fields, in addition to its command-specific input.
 
 | Operation | Accepted envelope fields |
 | --- | --- |
-| Edit, trash, restore, purge, mint-and-purge, move or rename an existing note, append memory, link, accept an external observation, move a board card, update the Space schema note | `revision`, `lease`, `lineage` on the target or source note |
+| Edit an existing note | `revision`, `lease`, `lineage` and an optional `schema_revision` on the edit |
+| Trash, restore, purge, mint-and-purge, move or rename an existing note, append memory, link, accept an external observation, move a board card, update the Space schema note | `revision`, `lease`, `lineage` on the target or source note |
 | Move or rename a folder, rename a project, fork or append to a chat, consume pending input, redact a chat entry | `revision` on the folder or thread |
 | Mark a folder as a project or change its archive state | Required `revision` on the existing folder |
 | Create a note (including atomic folder creation) or chat, roll back an agent run, create or cancel a content job | Empty envelope |
 
+Memory appends that require an absent note take an empty envelope.
 Ability authoring also binds the observed `ability_scope` to the command.
 The writer checks that scope on both execution and replay. A versioned mute
 uses `AbilityVersion` to bind scope and revision together.

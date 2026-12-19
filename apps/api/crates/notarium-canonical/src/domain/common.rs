@@ -1015,13 +1015,27 @@ pub(crate) fn require_empty_preconditions(pre: &Preconditions) -> Result<(), Por
     Ok(())
 }
 
+/// Only an edit may predicate a write on the Space field schema.
+pub(crate) fn reject_schema_precondition(pre: &Preconditions) -> Result<(), PortError> {
+    if pre.schema_revision.is_some() {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    Ok(())
+}
+
+/// These commands operate on a note and its room, outside ability authoring.
+pub(crate) fn require_note_room_preconditions(pre: &Preconditions) -> Result<(), PortError> {
+    reject_schema_precondition(pre)?;
+    if pre.ability_scope.is_some() {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    Ok(())
+}
+
 /// Folders and chat threads have revisions, but do not own a collaborative note room.
 pub(crate) fn require_revision_only(pre: &Preconditions) -> Result<(), PortError> {
-    if pre.lease.is_some()
-        || pre.lineage.is_some()
-        || pre.schema_revision.is_some()
-        || pre.ability_scope.is_some()
-    {
+    require_note_room_preconditions(pre)?;
+    if pre.lease.is_some() || pre.lineage.is_some() {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     Ok(())
@@ -2052,6 +2066,20 @@ impl FolderAncestryFacts {
     }
 }
 
+/// An individual Space skill approval does not grant access to its directory.
+pub(crate) fn note_folders_visible(auth: &EngineAuthContext, facts: &ResourceFacts) -> bool {
+    facts.project.is_some() || auth.can_access_space_wide(&facts.space.id)
+}
+
+pub(crate) fn note_parent(
+    auth: Option<&EngineAuthContext>,
+    facts: &ResourceFacts,
+    parent: FolderId,
+    root: &FolderId,
+) -> Option<FolderId> {
+    (&parent != root && auth.is_none_or(|a| note_folders_visible(a, facts))).then_some(parent)
+}
+
 /// Transaction-scoped memoization cache for `folder_heads` rows and computed `FolderAncestryFacts`
 /// so multi-item read transactions (`recent_activity`, `read_changes`, `hydrate_cards`, `ChangeSeed`)
 /// resolve 256-deep folder chains in `O(unique folders)` instead of `O(items * depth)` SQL queries.
@@ -2302,7 +2330,8 @@ pub(crate) struct HistoricalFolderCache {
 /// also requires access at write time, even when the requested cut is later.
 #[derive(Clone, Default)]
 pub(crate) struct RevisionAccess {
-    pub requires_head: bool,
+    /// Resolve this placement if the selected head changes during hydration.
+    pub deferred_origin: Option<SpaceSeq>,
     pub original: Option<Box<(ResourceFacts, Lifecycle)>>,
 }
 
@@ -2330,7 +2359,7 @@ impl HistoricalFolderCache {
     ) -> Result<RevisionAccess, PortError> {
         if recorded_at == cutoff || is_head {
             return Ok(RevisionAccess {
-                requires_head: recorded_at != cutoff,
+                deferred_origin: (recorded_at != cutoff).then_some(recorded_at),
                 original: None,
             });
         }
@@ -2353,7 +2382,7 @@ impl HistoricalFolderCache {
             )
             .await?;
         Ok(RevisionAccess {
-            requires_head: false,
+            deferred_origin: None,
             original: Some(Box::new((
                 original,
                 combine_lifecycle(lifecycle, ancestry.folder_lifecycle),
@@ -3309,19 +3338,9 @@ pub(crate) async fn upsert_agent_run_head_tx(
     Ok(run_rev)
 }
 
+/// Request shape is checked before receipt lookup. Lease and lineage
+/// depend on the authoritative room state inside the transaction.
 pub(crate) async fn check_collab_preconditions_tx(
-    tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
-    note_id: &NoteId,
-    preconditions: &Preconditions,
-) -> Result<(), PortError> {
-    if preconditions.schema_revision.is_some() {
-        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-    }
-    check_collab_only_preconditions_tx(tx, space_id, note_id, preconditions).await
-}
-
-pub(crate) async fn check_collab_only_preconditions_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     note_id: &NoteId,

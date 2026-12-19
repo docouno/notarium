@@ -147,12 +147,10 @@ async fn note_metadata_with_digest(
         )
         .await?;
     auth.can_view_resource(&facts)?;
-    // A Keeper can read an explicitly approved Space skill even if its grant
-    // excludes the containing folder. This exception reveals no folder IDs.
-    let visible = if facts.project.is_none() && !auth.can_access_space_wide(&space.space.id) {
-        0
-    } else {
+    let visible = if crate::domain::common::note_folders_visible(auth, &facts) {
         auth.visible_ancestor_count(&space.space.id, &facts.ancestor_folders)?
+    } else {
+        0
     };
     facts.ancestor_folders.truncate(visible);
     Ok((

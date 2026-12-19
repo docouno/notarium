@@ -48,8 +48,10 @@ before shutting down canonical storage.
   audience. Final delivery verifies note visibility and chat branch access at
   a consistent canonical head. If that head advances during the query, search
   rechecks the exact note revisions in a metadata batch and drops hits whose
-  cards or excerpts no longer cover the required placements. It applies the
-  exact taint masks of both
+  cards or excerpts no longer cover the required placements. If the selected
+  revision becomes historical during a blob read, the reader adds its
+  write-time placement and checks access again. A rename alone need not
+  remove an authorized match. Search applies the exact taint masks of both
   returned chats and any lookahead chat overflow witness that marks the result
   `truncated = true`.
 - For provider-recipient search and recall, the output limit counts notes

@@ -178,7 +178,9 @@ pub(in crate::mcp) async fn describe_proposal(
         PreparedNoteAction::Move {
             destination, class, ..
         } => {
-            change["destination"] = destination.describe(reviewer, &scope, *class).await?;
+            change["destination"] = destination
+                .describe(reviewer, &scope, &scope, *class)
+                .await?;
         }
         PreparedNoteAction::Rename { title, slug, .. } => {
             change["newTitle"] = json!(title);
@@ -1573,7 +1575,7 @@ impl Destination {
         self.tail.is_empty().then_some(&self.anchor)
     }
 
-    pub(super) async fn checked_anchor(
+    async fn checked_anchor(
         &self,
         call: &ToolCallContext<'_>,
         scope: &SpaceContext,
@@ -1584,14 +1586,11 @@ impl Destination {
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
         corpus::authorize_folder_direct_write(call, scope, &self.anchor, class).await?;
-        let visible = scope
-            .auth()
-            .visible_ancestor_count(&self.anchor.space_id, &self.ancestors)?;
         if current.revision != self.revision
             || current.project != self.project
-            || self.ancestors.len() != self.ancestor_revisions.len()
-            || current.ancestor_folders != self.ancestors[..visible]
-            || current.ancestor_revisions != self.ancestor_revisions[..visible]
+            || current.path != self.path
+            || current.ancestor_folders != self.ancestors
+            || current.ancestor_revisions != self.ancestor_revisions
         {
             return Err(DomainError::RevisionConflict {
                 current: current.revision,
@@ -1605,15 +1604,21 @@ impl Destination {
     pub(super) async fn describe(
         &self,
         reviewer: &mut ToolCallContext<'_>,
-        scope: &SpaceContext,
+        approval: &SpaceContext,
+        display: &SpaceContext,
         class: DocClass,
     ) -> Result<Value, PortError> {
-        let anchor = self.checked_anchor(reviewer, scope, class).await?;
-        let project = super::note_destination_project(scope, &anchor, &self.tail, class)?;
-        let proof = corpus::folder_metadata_proof(reviewer, scope, &anchor).await?;
+        // Confirmation binds the original chain. Only the displayed path
+        // and its proof may be relative to a narrower project.
+        let anchor = self.checked_anchor(reviewer, approval, class).await?;
+        let project = super::note_destination_project(display, &anchor, &self.tail, class)?;
+        let visible = display
+            .auth()
+            .visible_ancestor_count(&anchor.reference.space_id, &anchor.ancestor_folders)?;
+        let proof = corpus::folder_metadata_proof(reviewer, display, &anchor).await?;
         if proof.revision != anchor.revision
-            || proof.ancestor_folders != anchor.ancestor_folders
-            || proof.ancestor_revisions != anchor.ancestor_revisions
+            || proof.ancestor_folders != anchor.ancestor_folders[..visible]
+            || proof.ancestor_revisions != anchor.ancestor_revisions[..visible]
         {
             return Err(DomainError::RevisionConflict {
                 current: proof.revision,

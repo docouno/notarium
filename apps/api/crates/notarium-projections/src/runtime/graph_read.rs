@@ -388,7 +388,7 @@ impl ProjectionEngine {
         let index = self.open_index_async(&cut).await?;
         // Stage Space-boundary taint BEFORE comparing against live erasure/head cuts
         // so stale-cut probes against foreign Spaces cannot act as zero-taint oracles.
-        let (issued_cut, dense, recorded_visible) = {
+        let (issued_cut, dense, universe) = {
             let permit = cut.live.try_read()?;
             if !boundary_staged {
                 super::read::can_view_space_entry(&permit, ctx, &cut.root_folder_id, true)?;
@@ -407,6 +407,13 @@ impl ProjectionEngine {
             authorize_graph_entry(&permit, ctx, &cut)?;
             let dense = index.dense_id(note).ok_or(DomainError::ResourceNotFound)?;
             let universe = structural_universe(&index, permit.space(), ctx.auth())?;
+            if !universe.contains(dense) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            // Authorize the requested node even when it has no edges. Other
+            // endpoints are checked only as their links enter the page.
+            let mut requested = Bitmap::new();
+            requested.add(dense);
             let (recorded_visible, permit, _) = self
                 .await_admission(super::read::recorded_bitmap(
                     self,
@@ -414,7 +421,7 @@ impl ProjectionEngine {
                     &cut,
                     ctx,
                     permit,
-                    universe,
+                    requested,
                     LifecycleMask::Active,
                 ))
                 .await?;
@@ -422,7 +429,7 @@ impl ProjectionEngine {
                 return Err(DomainError::ResourceNotFound.into());
             }
             authorize_plain_note(&permit, ctx, note)?;
-            (issued_cut, dense, recorded_visible)
+            (issued_cut, dense, universe)
         };
         let address = match direction {
             NoteLinkDirection::Outgoing => LinkAddress::Source(dense),
@@ -458,6 +465,27 @@ impl ProjectionEngine {
             if permit.head() != issued_cut.canonical_seq {
                 return Err(stale());
             }
+            let mut endpoints = Bitmap::new();
+            for row in &rows {
+                endpoints.add(row.src_dense_id);
+                if let Some(target) = row.resolved_dense_id {
+                    endpoints.add(target);
+                }
+            }
+            endpoints.remove(dense);
+            endpoints.and_inplace(&universe);
+            let (mut recorded_visible, permit, _) = self
+                .await_admission(super::read::recorded_bitmap(
+                    self,
+                    &index,
+                    &cut,
+                    ctx,
+                    permit,
+                    endpoints,
+                    LifecycleMask::Active,
+                ))
+                .await?;
+            recorded_visible.add(dense);
             for row in rows {
                 let Some(source) =
                     visible_note_id(&index, &recorded_visible, &permit, ctx, row.src_dense_id)?

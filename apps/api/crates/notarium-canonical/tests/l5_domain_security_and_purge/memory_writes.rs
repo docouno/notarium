@@ -841,17 +841,20 @@ async fn check_move_history(
         projected_seq: seq,
     };
     let check_cut = async |visible: bool| {
-        let target = notarium_canonical::changes::search::SearchDocumentTarget {
+        let target = |projected_at| notarium_canonical::changes::search::SearchDocumentTarget {
             note_id: note.clone(),
             revision: head.revision.clone().unwrap(),
-            projected_at: Some(seq),
+            projected_at,
         };
         let cards = store
             .hydrate_cards(nested_ctx.clone(), snapshot.clone(), vec![note.clone()])
             .await
             .unwrap();
         let hits = store
-            .read_authorized_documents_for_search(nested_ctx.clone(), vec![target])
+            .read_authorized_documents_for_search(
+                nested_ctx.clone(),
+                vec![target(Some(seq)), target(None)],
+            )
             .await
             .unwrap();
         let metadata = store
@@ -862,9 +865,10 @@ async fn check_move_history(
             (
                 cards[0].is_some(),
                 hits[0].is_some(),
+                hits[1].is_some(),
                 metadata.contains_key(&note)
             ),
-            (visible, visible, visible)
+            (visible, visible, visible, visible)
         );
     };
     check_cut(true).await;

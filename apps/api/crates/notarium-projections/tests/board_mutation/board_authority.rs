@@ -2948,6 +2948,52 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     };
     let keeper = keeper_for(project);
     let home_keeper = keeper_for(home.reference.folder_id.clone());
+    let request = |revision| notarium_core::ports::GetNote {
+        note: skill.clone(),
+        revision,
+        causal: causal(),
+    };
+    for reader in [&keeper, &home_keeper] {
+        let read = store.get_note(reader.clone(), request(None)).await.unwrap();
+        assert_eq!(read.parent, None);
+        assert_eq!(read.provenance.unwrap().path, ".abilities/shared-skill.md");
+        let meta = store
+            .get_note_metadata(
+                reader.clone(),
+                request(Some(created.value.revision.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta.parent, None);
+        let seed = store
+            .read_changes(
+                reader.clone(),
+                ChangeRead::Seed {
+                    scope: scope.clone(),
+                    cutoff: None,
+                    limit: PageLimit::new(200).unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        let ChangeReadResult::Seed(seed) = seed else {
+            panic!("expected seed")
+        };
+        let row = seed
+            .notes
+            .iter()
+            .find(|row| row.document.reference().note_id == skill)
+            .unwrap();
+        assert_eq!(row.parent, None);
+    }
+    assert_eq!(
+        store
+            .get_note(author.clone(), request(None))
+            .await
+            .unwrap()
+            .parent,
+        Some(shared.clone())
+    );
     let runtime = ProjectorRuntime::start_sqlite(
         store.clone(),
         super::projection_context(),

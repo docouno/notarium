@@ -1378,33 +1378,10 @@ impl ProjectionEngine {
                         .await?
                 }
             };
-            let cover_live_active = {
-                let permit = cut.live.try_read()?;
-                current_facts(&permit, ctx, &cover_id, LifecycleMask::Active, false)?.is_some()
-            };
-            if cover_live_active
-                && let Some(row) = cover_row.filter(|row| row.lifecycle == Lifecycle::Active)
+            if let Some(row) = cover_row
+                .filter(|row| row.lifecycle == Lifecycle::Active && row.parent_folder_id == entry)
             {
-                match self
-                    .canonical
-                    .get_note(
-                        ctx.clone(),
-                        GetNote {
-                            note: cover_id,
-                            revision: Some(row.rev_id),
-                            causal: CausalBasis::Await(Default::default()),
-                        },
-                    )
-                    .await
-                {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(PortError::Domain(
-                        DomainError::ResourceNotFound
-                        | DomainError::AccessDenied
-                        | DomainError::CrossSpaceTainted,
-                    )) => None,
-                    Err(error) => return Err(error),
-                }
+                Box::pin(self.folder_cover(ctx, cut, head, row)).await?
             } else {
                 None
             }
@@ -1442,6 +1419,64 @@ impl ProjectionEngine {
             children: cursor_page(state, head, rows, next),
             total: selection.total,
         })
+    }
+
+    async fn folder_cover(
+        &self,
+        ctx: &SpaceContext,
+        cut: &PublishedCut,
+        head: SpaceSeq,
+        row: ProjectedNote,
+    ) -> Result<Option<NoteSnapshot>, PortError> {
+        // A folder move can change a head's path without changing its revision.
+        // On a lagging cut, authorize the same placement as the children before
+        // asking canonical for the content and its current/history checks.
+        let placement = if cut.cut.projected_seq != head {
+            let location = self
+                .try_location(cut, &row.parent_folder_id)
+                .await?
+                .ok_or_else(stale)?;
+            let permit = cut.live.try_read()?;
+            ensure_active_head(&permit, head)?;
+            let facts = recorded_facts(&permit, &row, &location);
+            if location.trashed || ctx.auth().can_view_resource(&facts).is_err() {
+                return Ok(None);
+            }
+            let mut path = location.display_path;
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&row.slug);
+            path.push_str(".md");
+            Some((ctx.auth().visible_note_path(&facts, &path)?, facts))
+        } else {
+            None
+        };
+        let request = GetNote {
+            note: row.note_id,
+            revision: Some(row.rev_id),
+            causal: CausalBasis::Await(Default::default()),
+        };
+        let mut snapshot = match self.canonical.get_note(ctx.clone(), request).await {
+            Ok(snapshot) => snapshot,
+            Err(PortError::Domain(
+                DomainError::ResourceNotFound
+                | DomainError::AccessDenied
+                | DomainError::CrossSpaceTainted,
+            )) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if let Some((path, facts)) = placement {
+            let provenance = snapshot.provenance.as_mut().ok_or_else(stale)?;
+            provenance.path = path;
+            provenance.project = facts.project.clone();
+            provenance.folder_page = true;
+            snapshot.document = snapshot
+                .document
+                .with_projected_placement(facts, row.lifecycle)?;
+            snapshot.fields = records::decode(&row.evaluated_fields_msgpack)?;
+        }
+        Ok(Some(snapshot))
     }
 
     async fn load_card_folders(
@@ -1828,6 +1863,21 @@ fn row_tags(row: &ProjectedNote) -> Result<Vec<String>, PortError> {
     Ok(records::effective_tags(&inline, raw.as_ref()))
 }
 
+fn recorded_facts(
+    permit: &LiveReadPermit,
+    note: &ProjectedNote,
+    location: &records::FolderLocation,
+) -> ResourceFacts {
+    ResourceFacts {
+        space: permit.space().clone(),
+        class: note.doc_class,
+        project: location.note_project(note.doc_class, note.memory_slot.as_ref()),
+        ancestor_folders: location.ids.clone(),
+        folder_write_locked: location.write_locked,
+        note: Some(note.note_id.clone()),
+    }
+}
+
 fn recorded_visible(
     permit: &LiveReadPermit,
     ctx: &SpaceContext,
@@ -1835,14 +1885,7 @@ fn recorded_visible(
     location: &records::FolderLocation,
 ) -> bool {
     ctx.auth()
-        .can_view_resource(&ResourceFacts {
-            space: permit.space().clone(),
-            class: note.doc_class,
-            project: location.note_project(note.doc_class, note.memory_slot.as_ref()),
-            ancestor_folders: location.ids.clone(),
-            folder_write_locked: location.write_locked,
-            note: Some(note.note_id.clone()),
-        })
+        .can_view_resource(&recorded_facts(permit, note, location))
         .is_ok()
 }
 
@@ -2111,15 +2154,33 @@ pub(super) async fn recorded_bitmap(
     // An edit after a folder move makes the projected revision historical.
     // Filter before counting, paging or deriving edges. Carry the original
     // assignment into cards for subsequent authorization by a narrower reader.
-    let changed = permit
-        .revisions_since(cut.cut.projected_seq)
-        .ok_or_else(stale)?
-        .filter(|note| index.dense_id(note).is_some_and(|id| bitmap.contains(id)))
-        .cloned()
-        .collect::<BTreeSet<_>>();
+    let changed = {
+        let revisions = permit
+            .revisions_since(cut.cut.projected_seq)
+            .ok_or_else(stale)?;
+        if bitmap.cardinality() < revisions.len() as u64 {
+            // A link page can be much smaller than the pending journal.
+            let mut changed = BTreeSet::new();
+            for dense in bitmap.iter() {
+                let note = index.note_id(index.dense(dense))?;
+                if !permit.revision_unchanged_since(&note, cut.cut.projected_seq) {
+                    changed.insert(note);
+                }
+            }
+            changed
+        } else {
+            revisions
+                .filter(|note| index.dense_id(note).is_some_and(|id| bitmap.contains(id)))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        }
+    };
     if !changed.is_empty() {
         drop(permit);
-        for ids in changed.into_iter().collect::<Vec<_>>().chunks(200) {
+        // Each candidate can expand to a separate chain of up to 256
+        // folders. Keep individual canonical transactions within their budget.
+        const ORIGIN_BATCH: usize = 32;
+        for ids in changed.into_iter().collect::<Vec<_>>().chunks(ORIGIN_BATCH) {
             let rows = engine
                 .canonical
                 .read_projection_revision_origins(
