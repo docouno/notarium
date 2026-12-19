@@ -688,6 +688,18 @@ impl Worker<'_> {
             .claim(old, relative, readable, confirmed_physical);
     }
 
+    fn defer_pair(
+        &mut self,
+        origins: &[VaultObservation],
+        relative: &Path,
+    ) -> Result<(), VaultError> {
+        for old in origins {
+            self.remember_pair(old, relative, false, false)?;
+        }
+        self.retry_paths.insert(relative.to_owned());
+        Ok(())
+    }
+
     fn remember_pair(
         &mut self,
         old: &VaultObservation,
@@ -861,7 +873,7 @@ impl Worker<'_> {
                 paths
                     .iter()
                     .filter_map(|path| paired_source(path, &forward))
-                    .filter(|target| self.importable_note(target)),
+                    .filter(|target| target.to_str().is_some()),
             );
             paths.extend(targets.iter().cloned());
         }
@@ -907,12 +919,6 @@ impl Worker<'_> {
         let mut collisions = HashSet::new();
         for relative in file_paths {
             self.check_stop()?;
-            let Ok(path) = vault_path(&relative) else {
-                self.inventory_incomplete = true;
-                self.conflict(&relative, ConflictReason::UnsafePath, None)?;
-                continue;
-            };
-            let binding = self.observation_at(&path).await?;
             let mut origins = previous.get(&relative).cloned().unwrap_or_default();
             if let Some(from) = paired_source(&relative, &pairs)
                 && from != relative
@@ -927,7 +933,37 @@ impl Worker<'_> {
                     origins.push(old);
                 }
             }
+            // The next window can already have removed or reused a destination.
+            // A temporary name participates in the chain but never in admission.
+            let continuation = targets.contains(&relative) && !origins.is_empty();
+            if !self.importable_note(&relative) {
+                if continuation {
+                    self.defer_pair(&origins, &relative)?;
+                }
+                continue;
+            }
+            let Ok(path) = vault_path(&relative) else {
+                if continuation {
+                    self.defer_pair(&origins, &relative)?;
+                }
+                self.inventory_incomplete = true;
+                self.conflict(&relative, ConflictReason::UnsafePath, None)?;
+                continue;
+            };
+            let binding = self.observation_at(&path).await?;
             let read = self.read_disk(&relative);
+            if continuation {
+                let identity = read
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map(|file| file_identity(&file.stamp.identity));
+                for old in &origins {
+                    if Some(old.file.identity) != identity {
+                        self.defer_pair(std::slice::from_ref(old), &relative)?;
+                    }
+                }
+            }
             let missing_alias = matches!(&read, Err(error) if error.kind() == io::ErrorKind::AlreadyExists)
                 && binding
                     .as_ref()
@@ -937,15 +973,6 @@ impl Worker<'_> {
                 match classify_file(read, missing_alias)? {
                     FileClassification::Observed(observed) => observed,
                     FileClassification::Missing => {
-                        // The next rename may already have removed this name.
-                        // Retain its origin for one retry, still requiring the
-                        // final inode and the absence of the bound source.
-                        if targets.contains(&relative) && !origins.is_empty() {
-                            for old in &origins {
-                                self.remember_pair(old, &relative, false, false)?;
-                            }
-                            self.retry_paths.insert(relative.clone());
-                        }
                         if let Some(binding) = binding
                             && binding.path.relative == path.relative
                         {
@@ -2462,17 +2489,19 @@ fn preceding<'a, 'p>(
 // child can override its parent's history, so keep that boundary intact.
 fn rename_index<'a>(moves: impl Iterator<Item = (&'a PathBuf, &'a PathBuf)>) -> RenameIndex {
     let mut renames = RenameIndex::new();
-    let mut parents = HashSet::new();
+    let mut last_child = HashMap::new();
     for (index, (to, from)) in moves.enumerate() {
-        let (before, source) = if !parents.contains(from.as_path())
-            && let Some((prior, suffix)) = preceding(from, &renames, index)
+        let (before, source) = if let Some((prior, suffix)) = preceding(from, &renames, index)
             && suffix.as_os_str().is_empty()
+            && last_child
+                .get(from.as_path())
+                .is_none_or(|&child| child < prior.index)
         {
             (prior.before, prior.from.clone())
         } else {
             (index, from.clone())
         };
-        parents.extend(to.ancestors().skip(1));
+        last_child.extend(to.ancestors().skip(1).map(|parent| (parent, index)));
         renames.entry(to.clone()).or_default().push(RenameStep {
             index,
             before,
@@ -2504,6 +2533,18 @@ fn rename_history_collapses_chains_and_respects_child_overrides() {
     assert_eq!(
         paired_source(Path::new("4095/x"), &index).unwrap(),
         Path::new("0/x")
+    );
+    let mut repeated = vec![("a/x", "p"), ("b/y", "q")];
+    repeated.extend([("b", "a"), ("a", "b")].into_iter().cycle().take(4094));
+    let repeated: Vec<_> = repeated
+        .into_iter()
+        .map(|(to, from)| (PathBuf::from(to), PathBuf::from(from)))
+        .collect();
+    let repeated = rename_index(repeated.iter().map(|(to, from)| (to, from)));
+    assert_eq!(repeated[Path::new("a")].last().unwrap().before, 2);
+    assert_eq!(
+        paired_source(Path::new("a/x"), &repeated).unwrap(),
+        Path::new("p")
     );
     let moves = [("b", "a"), ("b/x", "z"), ("c", "b"), ("d", "c"), ("c", "e")]
         .map(|(to, from)| (PathBuf::from(to), PathBuf::from(from)));

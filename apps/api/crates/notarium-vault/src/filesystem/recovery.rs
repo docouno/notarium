@@ -27,7 +27,7 @@ pub(crate) enum CaptureCleanup {
     Removed,
     /// The exact slot was absent, without proof that its inode was removed.
     Absent,
-    /// A private capture observed during this attempt disappeared before unlink.
+    /// A capture seen during cleanup could no longer be located before unlink.
     Unlocated,
     /// An absolute path for the operator to inspect. Data may still change if
     /// an editor holds the inode open.
@@ -268,6 +268,9 @@ impl VaultDir {
                             Err(error) if platform::is_delete_pending_name_error(&error) => {
                                 already_parked
                             }
+                            Err(error) if path_error(&error) => {
+                                return Ok(CaptureCleanup::Unlocated);
+                            }
                             Err(error) => return Err(error),
                         };
                         Ok(CaptureCleanup::Retained {
@@ -286,6 +289,9 @@ impl VaultDir {
                             parked: already_parked,
                         })
                     }
+                    // Even when the directory became inaccessible, we know
+                    // that the attempted unlink did not complete.
+                    Err(error) if path_error(&error) => Ok(CaptureCleanup::Unlocated),
                     Err(error) => Err(error),
                 }
             }

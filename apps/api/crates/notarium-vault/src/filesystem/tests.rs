@@ -608,6 +608,13 @@ fn cleanup_rechecks_the_private_slot_after_the_disposal_callback() {
 #[cfg(target_os = "linux")]
 #[test]
 fn refused_unlink_retains_the_private_capture() {
+    for mode in [0o500, 0o400] {
+        check_refused_unlink(mode);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_refused_unlink(mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     let roots = fixture.open();
@@ -617,7 +624,7 @@ fn refused_unlink_retains_the_private_capture() {
     let recovery = fixture.data.root().join("vault-recovery");
     let parked = recovery.join(&slot);
     let cleanup = vault.clean_capture_durable(&slot, &expected, false, || {
-        fs::set_permissions(&recovery, fs::Permissions::from_mode(0o500))
+        fs::set_permissions(&recovery, fs::Permissions::from_mode(mode))
     });
     fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700)).unwrap();
     if matches!(cleanup, Ok(CaptureCleanup::Removed)) {
@@ -625,9 +632,11 @@ fn refused_unlink_retains_the_private_capture() {
         assert!(!parked.exists());
         return;
     }
-    assert!(
-        matches!(cleanup.unwrap(), CaptureCleanup::Retained { path, parked: true } if path == parked)
-    );
+    match cleanup.unwrap() {
+        CaptureCleanup::Retained { path, parked: true } => assert_eq!(path, parked),
+        CaptureCleanup::Unlocated if mode == 0o400 => {}
+        _ => panic!("a refused unlink must be distinguished from absence"),
+    }
     assert_eq!(fs::read(parked).unwrap(), b"captured");
 }
 

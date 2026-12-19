@@ -55,6 +55,7 @@ impl Worker<'_> {
     }
 
     fn unpublished(&mut self, id: &NoteId, path: &Path, reason: ConflictReason) {
+        self.names_dirty = true;
         self.unpublished_names.insert(
             id.clone(),
             DiskConflict {
@@ -113,6 +114,7 @@ impl Worker<'_> {
 
     pub(super) async fn materialize(&mut self, id: &NoteId) -> Result<(), VaultError> {
         let prior_unpublished = self.unpublished_names.remove(id);
+        self.names_dirty |= prior_unpublished.is_some();
         let prior_key = prior_unpublished
             .as_ref()
             .and_then(|issue| vault_path(Path::new(&issue.path)).ok())
@@ -870,7 +872,7 @@ impl Worker<'_> {
                 } else {
                     ConflictReason::NameCollision
                 };
-                self.conflict(&target, reason, preserved)?;
+                self.publication_conflict(&intent, reason, preserved)?;
                 Ok(None)
             }
             Ok(placement) => Ok(Some((intent, placement))),
@@ -880,6 +882,33 @@ impl Worker<'_> {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    // Before and after SQL confirmation, a successful probe can revoke
+    // the location of this operation's displaced file. A different slot
+    // or an inconclusive probe must not erase a retained location.
+    fn publication_conflict(
+        &mut self,
+        intent: &Intent,
+        reason: ConflictReason,
+        preserved: Option<PathBuf>,
+    ) -> Result<(), VaultError> {
+        let path = intent.target.to_string_lossy();
+        if preserved.is_none()
+            && matches!(&intent.action, Action::Publish(action)
+                if action.purpose == PublishPurpose::Conversion && action.staged.is_some())
+            && let Some(previous) = self.journal.conflicts().get(path.as_ref())
+            && let Some(saved) = &previous.preserved_path
+            && saved.file_name() == publication::slot(intent)?.file_name()
+        {
+            self.journal.set_conflict(DiskConflict {
+                path: path.into_owned(),
+                reason: ConflictReason::UnresolvedPublication,
+                preserved_path: None,
+            })?;
+            return Ok(());
+        }
+        self.conflict(&intent.target, reason, preserved)
     }
 
     fn recover_stage_if_missing(&mut self, intent: &mut Intent) -> Result<bool, VaultError> {
@@ -2307,26 +2336,7 @@ impl Worker<'_> {
             let slot = publication::slot(intent)?;
             let reason = ConflictReason::UnresolvedPublication;
             match publication::capture_if_changed(self.vault, &slot, stage) {
-                // Only supersede a location recorded for this operation. Its
-                // unique slot name survives the move into private recovery.
-                Ok(None)
-                    if self
-                        .journal
-                        .conflicts()
-                        .get(intent.target.to_string_lossy().as_ref())
-                        .is_some_and(|prior| {
-                            prior.reason == reason
-                                && prior.preserved_path.as_deref().and_then(Path::file_name)
-                                    == slot.file_name()
-                        }) =>
-                {
-                    self.journal.set_conflict(DiskConflict {
-                        path: intent.target.to_string_lossy().into_owned(),
-                        reason,
-                        preserved_path: None,
-                    })?;
-                }
-                Ok(path) => self.conflict(&intent.target, reason, path)?,
+                Ok(path) => self.publication_conflict(intent, reason, path)?,
                 Err(error) if path_error(&error) => self.conflict(&intent.target, reason, None)?,
                 Err(error) => return Err(error.into()),
             }

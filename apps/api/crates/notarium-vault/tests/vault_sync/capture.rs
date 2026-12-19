@@ -165,6 +165,20 @@ enum Replay {
     Restore { already_archived: bool },
 }
 
+async fn check_lost_conversion_slot(fixture: &Fixture, target: &Path, saved: &Path) {
+    fs::remove_file(target).unwrap();
+    fs::rename(saved, fixture.root.join("lost.bak")).unwrap();
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        state.conflicts.iter().any(|issue| issue.path == "before.md"
+            && issue.reason == ConflictReason::UnresolvedPublication
+            && issue.preserved_path.is_none()),
+        "{state:?}"
+    );
+    worker.shutdown().await.unwrap();
+}
+
 async fn replay_with_displaced_plaintext(scenario: Replay) {
     const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
     let mut fixture = Fixture::open().await;
@@ -313,6 +327,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
             assert!(record.exists());
             worker.shutdown().await.unwrap();
         }
+        check_lost_conversion_slot(&fixture, &target, &saved).await;
         fixture.runtime.shutdown().await.unwrap();
         return;
     }
@@ -336,7 +351,20 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
                 fs::write(&target, &edited).unwrap();
                 fixture.start().await
             } else {
-                fs::remove_file(&target).unwrap();
+                let saved = fixture.root.join(&slot);
+                fs::write(&saved, "# Late save\n").unwrap();
+                let worker = fixture.start().await;
+                let state = ready(&mut worker.status(), |_| true).await;
+                assert!(
+                    state.conflicts.iter().any(|issue| issue.reason
+                        == ConflictReason::ChangedWhilePublishing
+                        && issue.preserved_path.as_ref() == Some(&slot)),
+                    "{state:?}"
+                );
+                worker.shutdown().await.unwrap();
+                check_lost_conversion_slot(&fixture, &target, &saved).await;
+                fs::rename(fixture.root.join("lost.bak"), &saved).unwrap();
+                fs::write(&saved, &plaintext.bytes).unwrap();
                 let worker = fixture.start().await;
                 let mut status = worker.status();
                 let before = ready(&mut status, |_| true).await;

@@ -353,6 +353,7 @@ struct Worker<'a> {
     unresolved_moves: disk::MoveIndex,
     prior_displacements: crate::journal::PriorDisplacements,
     unpublished_names: HashMap<NoteId, DiskConflict>,
+    names_dirty: bool,
     deferred: HashSet<NoteId>,
     waiting_for_path: HashMap<String, PathWaiters>,
     check_renames: bool,
@@ -451,6 +452,7 @@ impl<'a> Worker<'a> {
             unresolved_moves: disk::MoveIndex::default(),
             prior_displacements,
             unpublished_names: HashMap::new(),
+            names_dirty: false,
             // Startup always seeds canonical heads and rechecks live room pins.
             deferred: HashSet::new(),
             waiting_for_path: HashMap::new(),
@@ -473,12 +475,35 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    fn reported(&self, phase: SyncPhase) -> bool {
-        let last = self.status.borrow();
-        last.phase == phase && last.work == self.work && last.cursor == self.binding.cursor
+    fn conflicts_dirty(&self) -> bool {
+        self.journal.conflicts_dirty || self.reserved.conflicts_dirty || self.names_dirty
     }
 
-    fn report(&self, phase: SyncPhase) {
+    fn reported(&self, phase: SyncPhase) -> bool {
+        let last = self.status.borrow();
+        !self.conflicts_dirty()
+            && last.phase == phase
+            && last.work == self.work
+            && last.cursor == self.binding.cursor
+    }
+
+    fn report(&mut self, phase: SyncPhase) {
+        // Keep the published vector in place on ordinary watcher windows.
+        let conflicts = self.conflicts_dirty().then(|| self.collect_conflicts());
+        self.journal.conflicts_dirty = false;
+        self.reserved.conflicts_dirty = false;
+        self.names_dirty = false;
+        self.status.send_modify(|current| {
+            current.phase = phase;
+            current.cursor = self.binding.cursor;
+            current.work = self.work.clone();
+            if let Some(conflicts) = conflicts {
+                current.conflicts = conflicts;
+            }
+        });
+    }
+
+    fn collect_conflicts(&self) -> Vec<DiskConflict> {
         let mut conflicts = self
             .journal
             .conflicts()
@@ -514,13 +539,7 @@ impl<'a> Worker<'a> {
             ))
         });
         conflicts.dedup();
-        self.status.send_replace(VaultStatus {
-            phase,
-            cursor: self.binding.cursor,
-            conflicts,
-            work: self.work.clone(),
-            failure: None,
-        });
+        conflicts
     }
 
     fn conflict(
@@ -3108,15 +3127,59 @@ mod tests {
         env.runtime.shutdown().await.unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn report_reuses_unchanged_conflicts_but_refreshes_replacements() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let path = Path::new("one.md");
+        worker
+            .conflict(path, ConflictReason::InvalidCarrier, None)
+            .unwrap();
+        worker.report(SyncPhase::Watching);
+        let original = worker.status.borrow().conflicts.as_ptr() as usize;
+        worker.work.path_checks += 1;
+        worker.report(SyncPhase::Watching);
+        {
+            let status = worker.status.borrow();
+            assert_eq!(status.conflicts.as_ptr() as usize, original);
+            assert_eq!(status.work, worker.work);
+        }
+        worker
+            .conflict(path, ConflictReason::NameCollision, None)
+            .unwrap();
+        assert!(!worker.reported(SyncPhase::Watching));
+        worker.report(SyncPhase::Watching);
+        assert_eq!(
+            worker.status.borrow().conflicts[0].reason,
+            ConflictReason::NameCollision
+        );
+        worker.clear_conflict(path).unwrap();
+        worker.report(SyncPhase::Watching);
+        assert!(worker.status.borrow().conflicts.is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn consecutive_windows_preserve_a_headerless_rename_through_a_missing_name() {
+    async fn consecutive_windows_preserve_a_headerless_rename_through_a_reused_name() {
+        for (middle, reused) in [
+            ("middle.md", false),
+            ("middle.md", true),
+            ("middle.tmp", true),
+        ] {
+            check_rename_windows(middle, reused).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn check_rename_windows(name: &str, reused: bool) {
         let env = TestEnv::open().await;
         let note = env.create("start", 174, "# Source\n").await;
         let mut worker = env.open_worker().await;
         worker.reconcile_all(&mut Dirty::default()).await.unwrap();
         worker.watcher.take();
-        let middle = env.root.join("middle.md");
+        let middle = env.root.join(name);
         let end = env.root.join("end.md");
         fs::rename(env.root.join("start.md"), &middle).unwrap();
         let first = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
@@ -3124,6 +3187,9 @@ mod tests {
             .unwrap();
         assert_eq!(first.renames.len(), 1);
         fs::rename(&middle, &end).unwrap();
+        if reused {
+            fs::write(&middle, "# Other\n").unwrap();
+        }
         fs::write(&end, "# Final\n").unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             while !worker.watcher.has_pending_events() {
@@ -3140,7 +3206,12 @@ mod tests {
         worker.process_dirty(second).await.unwrap();
         assert_eq!(worker.known["end.md"].note, note);
         assert!(worker.journal.moves_for(&note).next().is_none());
-        assert!(!middle.exists());
+        assert_eq!(middle.exists(), reused);
+        if reused && name.ends_with(".md") {
+            assert_ne!(worker.known[name].note, note);
+        } else {
+            assert!(!worker.known.contains_key(name));
+        }
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }

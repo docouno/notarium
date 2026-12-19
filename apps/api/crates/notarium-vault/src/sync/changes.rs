@@ -187,6 +187,7 @@ impl Worker<'_> {
     }
 
     pub(super) async fn seed(&mut self) -> Result<bool, VaultError> {
+        self.names_dirty |= !self.unpublished_names.is_empty();
         self.unpublished_names.clear();
         // A page carries IDs only. Materialize rechecks the current head and
         // authority one file at a time. Replay from the pre-scan cutoff to

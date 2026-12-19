@@ -249,6 +249,7 @@ pub(crate) struct Journal {
     captures_by_path: BTreeMap<PathBuf, BTreeSet<ContentDigest>>,
     capture_slots: BTreeSet<PathBuf>,
     captures_by_note: HashMap<NoteId, BTreeSet<ContentDigest>>,
+    pub(crate) conflicts_dirty: bool,
     conflicts: BTreeMap<String, DiskConflict>,
     conflicts_by_key: BTreeMap<PathBuf, BTreeSet<String>>,
     pending_moves: HashMap<NoteId, BTreeMap<String, PendingMove>>,
@@ -326,6 +327,7 @@ impl Journal {
             captures_by_path: BTreeMap::new(),
             capture_slots: BTreeSet::new(),
             captures_by_note: HashMap::new(),
+            conflicts_dirty: true,
             conflicts: BTreeMap::new(),
             conflicts_by_key: BTreeMap::new(),
             pending_moves: HashMap::new(),
@@ -671,6 +673,7 @@ impl Journal {
                 .or_default()
                 .insert(path.clone());
             self.conflicts.insert(path, issue);
+            self.conflicts_dirty = true;
         }
         Ok(())
     }
@@ -681,6 +684,7 @@ impl Journal {
         }
         self.remove(&entry_name(path, "conflict"))?;
         self.conflicts.remove(path);
+        self.conflicts_dirty = true;
         let key = watcher_key(Path::new(path));
         if let Some(paths) = self.conflicts_by_key.get_mut(&key) {
             paths.remove(path);
@@ -1028,6 +1032,7 @@ impl Journal {
         }
         self.index_capture(&capture, true);
         self.captures.insert(capture.operation, capture);
+        self.conflicts_dirty = true;
         Ok(())
     }
 
@@ -1083,6 +1088,7 @@ impl Journal {
     pub fn clear_capture(&mut self, operation: ContentDigest) -> io::Result<()> {
         self.remove(&format!("{}.capture", operation.to_hex()))?;
         if let Some(old) = self.captures.remove(&operation) {
+            self.conflicts_dirty = true;
             self.index_capture(&old, false);
         }
         Ok(())

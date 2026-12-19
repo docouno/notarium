@@ -254,6 +254,7 @@ pub struct ReservedMaterials {
     // Recomputed from the current canonical bindings on each seed. Never
     // use an unrepresentable path for filesystem I/O or crash recovery.
     invalid_paths: BTreeMap<NoteId, ReservedConflict>,
+    pub(crate) conflicts_dirty: bool,
 }
 
 impl ReservedMaterials {
@@ -317,6 +318,7 @@ impl ReservedMaterials {
             path_error_targets: BTreeSet::new(),
             ready_path_errors: BTreeMap::new(),
             invalid_paths: BTreeMap::new(),
+            conflicts_dirty: true,
         })
     }
 
@@ -432,6 +434,7 @@ impl ReservedMaterials {
             let path = match validated {
                 Ok(path) => path,
                 Err(path) => {
+                    self.conflicts_dirty = true;
                     self.invalid_paths.insert(
                         note.clone(),
                         ReservedConflict {
@@ -475,7 +478,7 @@ impl ReservedMaterials {
         } else {
             None
         };
-        self.invalid_paths.remove(note);
+        self.conflicts_dirty |= self.invalid_paths.remove(note).is_some();
         self.update_ability(vault, note, desired)
     }
 
@@ -635,7 +638,7 @@ impl ReservedMaterials {
         note: &NoteId,
     ) -> Result<(), MaterialError> {
         self.update_ability(vault, note, None)?;
-        self.invalid_paths.remove(note);
+        self.conflicts_dirty |= self.invalid_paths.remove(note).is_some();
         Ok(())
     }
 
@@ -645,7 +648,9 @@ impl ReservedMaterials {
         bindings: &[NoteId],
     ) -> Result<(), MaterialError> {
         let bound: BTreeSet<_> = bindings.iter().collect();
+        let previous = self.invalid_paths.len();
         self.invalid_paths.retain(|id, _| bound.contains(id));
+        self.conflicts_dirty |= self.invalid_paths.len() != previous;
         let stale: Vec<_> = self
             .records
             .keys()
@@ -1297,6 +1302,7 @@ impl ReservedMaterials {
         self.remove_record(&record.target);
         self.paths.extend(record.watch_keys());
         if record.conflict.is_some() {
+            self.conflicts_dirty = true;
             self.conflicting.insert(record.target.clone());
         }
         self.sync_path_error_state(&record);
@@ -1323,7 +1329,7 @@ impl ReservedMaterials {
 
     fn remove_record(&mut self, target: &Target) {
         if let Some(previous) = self.records.remove(target) {
-            self.conflicting.remove(target);
+            self.conflicts_dirty |= self.conflicting.remove(target);
             for key in previous.watch_keys() {
                 if key.0 != Path::new(FIELDS_SCHEMA_PATH) {
                     self.paths.remove(&key);
@@ -1354,6 +1360,7 @@ impl ReservedMaterials {
         };
         write_record(&self.state_dir, &entry.name(), &entry, MAX_RECORD_BYTES)
             .map_err(MaterialError::Journal)?;
+        self.conflicts_dirty = true;
         self.slots.insert(
             (watcher_key(&entry.path), entry.path.clone(), private),
             entry.conflict(preserved_path),
@@ -1372,11 +1379,13 @@ impl ReservedMaterials {
             if issue.kind != ReservedConflictKind::RetainedCapture {
                 continue;
             }
-            issue.preserved_path = if *private {
+            let location = if *private {
                 vault.recovered_capture(slot)?
             } else {
                 shared_slot_present(vault, slot)?.then(|| vault.path_for_watcher().join(slot))
             };
+            self.conflicts_dirty |= issue.preserved_path != location;
+            issue.preserved_path = location;
         }
         Ok(())
     }
