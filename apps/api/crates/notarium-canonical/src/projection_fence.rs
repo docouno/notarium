@@ -27,7 +27,7 @@ use notarium_core::{
         SpaceId, SpaceSeq, ThreadEntrySeq,
     },
     model::{HistoryScope, Lifecycle},
-    ports::{CallBudget, MaintenanceContext, ServicePurpose, SpaceContext},
+    ports::{CallBudget, MaintenanceContext, NotePlacementFilter, ServicePurpose, SpaceContext},
 };
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
@@ -505,7 +505,7 @@ impl LiveState {
         start: u32,
         class: DocClass,
         mut space_service: bool,
-    ) -> Option<(ResourceFacts, bool)> {
+    ) -> Option<(ResourceFacts, bool, bool)> {
         let mut ancestors = Vec::new();
         let mut project = None;
         let mut slot = start;
@@ -541,6 +541,7 @@ impl LiveState {
                             note: note.cloned(),
                         },
                         trashed,
+                        space_service,
                     ));
                 }
                 None => return None,
@@ -1239,7 +1240,7 @@ impl LiveReadPermit {
         active_ancestors_only: bool,
     ) -> Option<ResourceFacts> {
         let slot = *state.folder_slots.get(folder)?;
-        let (facts, trashed) = state.resource_facts(None, slot, DocClass::UserDoc, false)?;
+        let (facts, trashed, _) = state.resource_facts(None, slot, DocClass::UserDoc, false)?;
         if active_ancestors_only && trashed {
             return None;
         }
@@ -1252,6 +1253,21 @@ impl LiveReadPermit {
         note: &NoteId,
         active_ancestors_only: bool,
     ) -> Result<LiveNoteStatus, PortError> {
+        self.classify_placement(
+            ctx,
+            note,
+            active_ancestors_only,
+            NotePlacementFilter::default(),
+        )
+    }
+
+    pub fn classify_placement(
+        &self,
+        ctx: &SpaceContext,
+        note: &NoteId,
+        active_ancestors_only: bool,
+        placement: NotePlacementFilter<'_>,
+    ) -> Result<LiveNoteStatus, PortError> {
         let state = self.state();
         state.record.scope.check(ctx.scope())?;
         if state.record.space.lifecycle != SpaceLifecycle::Active {
@@ -1260,12 +1276,17 @@ impl LiveReadPermit {
         let Some(head) = state.note(note) else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
-        let Some((facts, trashed)) =
+        let Some((facts, trashed, service)) =
             state.resource_facts(Some(note), head.parent, head.class, head.space_service)
         else {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
-        if active_ancestors_only && trashed {
+        if active_ancestors_only && trashed
+            || placement.exclude_space_service && service
+            || placement
+                .folder
+                .is_some_and(|id| !facts.ancestor_folders.contains(id))
+        {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }
         let effective_lifecycle = if head.lifecycle == Lifecycle::Active && !trashed {

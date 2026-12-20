@@ -50,14 +50,13 @@ use crate::{
     },
     domain::common::{
         CommandDeadline, FolderAncestryCache, NoteHeadRow, SpaceSchemaRevision,
-        StoredCommittedLinkV1, StoredCommittedNotePlacementV1, StoredCommittedNoteRevV1,
-        StoredCommittedSchemaRevV1, StoredExternalObsOutcomeV1, UpdateSpaceSchema,
-        active_note_sibling_exists_tx, build_resource_facts_tx, check_collab_preconditions_tx,
-        derive_command_identity_spec, enforce_abilities_folder_note_cap_tx,
-        extract_agent_run_from_auth, insert_note_alias_tx, is_note_room_active_tx,
-        load_current_space_schema_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
-        load_note_head_row_tx, note_rank_version_digest, upsert_agent_run_head_tx,
-        validate_mutation_identity,
+        StoredCommittedNotePlacementV1, StoredCommittedNoteRevV1, StoredCommittedSchemaRevV1,
+        StoredExternalObsOutcomeV1, UpdateSpaceSchema, active_note_sibling_exists_tx,
+        build_resource_facts_tx, check_collab_preconditions_tx, derive_command_identity_spec,
+        enforce_abilities_folder_note_cap_tx, extract_agent_run_from_auth, insert_note_alias_tx,
+        is_note_room_active_tx, load_current_space_schema_tx, load_folder_ancestry_tx,
+        load_note_head_row_opt_tx, load_note_head_row_tx, note_rank_version_digest,
+        upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{
         insert_revision_row, is_note_purge_fenced_tx, load_space_record,
@@ -5238,14 +5237,14 @@ pub(crate) async fn link_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<Link>,
-) -> Result<Committed<Link>, PortError> {
+) -> Result<Committed<NoteRevision>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "link");
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
     super::common::reject_schema_precondition(&request.preconditions)?;
     let (idemp, link_line) = prepare_link(&ctx, &request)?;
     if let Some(replayed) = deadline
         .prepare(&ctx.budget, || {
-            try_replay_completed_receipt::<StoredCommittedLinkV1>(
+            try_replay_completed_receipt::<StoredCommittedNoteRevV1>(
                 store,
                 ctx.scope(),
                 &idemp,
@@ -5264,7 +5263,7 @@ pub(crate) async fn link_impl(
         })
         .await?;
     let (stored, replayed) = deadline
-        .submit_with_replay::<StoredCommittedLinkV1>(store, &ctx.budget, intent)
+        .submit_with_replay::<StoredCommittedNoteRevV1>(store, &ctx.budget, intent)
         .await?;
     Ok(stored.into_committed(replayed))
 }
@@ -5492,7 +5491,7 @@ pub(crate) async fn link_many_impl(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
     request: LinkBatch,
-) -> Result<BatchResult<Link>, PortError> {
+) -> Result<BatchResult<NoteRevision>, PortError> {
     let budget = ctx.budget.clone();
     let deadline = super::common::CommandDeadline::start(&budget, "link_many");
     if request.items.is_empty() && ctx.confirmed_chat_step().is_some() {
@@ -5622,7 +5621,7 @@ pub(crate) async fn link_many_impl(
             .remaining(&budget)
             .map_err(|error| batch_error(error, outcomes.iter().any(has_commit_outcome)))?;
         let group = store
-            .submit_write_batch::<StoredCommittedLinkV1>(
+            .submit_write_batch::<StoredCommittedNoteRevV1>(
                 &ctx.budget,
                 &space.scope.space_id,
                 intents,
@@ -5639,7 +5638,7 @@ pub(crate) async fn link_many_impl(
     batch_results(
         outcomes,
         high_watermark,
-        StoredCommittedLinkV1::into_committed,
+        StoredCommittedNoteRevV1::into_committed,
     )
 }
 
@@ -6028,21 +6027,14 @@ fn build_link_item_intent(
                 )?;
 
                 let receipt = MutationReceiptToken::new(scope_cl.clone(), seq)?;
-                let stored_resp = StoredCommittedLinkV1::from_link(&link, receipt.clone());
-                let detail_bytes = CanonicalStore::encode_command_outcome(&stored_resp)?;
-                let sanitized_resp = StoredCommittedLinkV1 {
-                    source: link.source,
-                    target: match &link.target {
-                        LinkTarget::AuthoredName(_) => {
-                            crate::domain::common::StoredLinkTargetV1::AuthoredName(String::new())
-                        }
-                        other => crate::domain::common::StoredLinkTargetV1::from(other),
+                let stored_resp = StoredCommittedNoteRevV1 {
+                    value: NoteRevision {
+                        note: source_id.clone(),
+                        revision: new_rev.clone(),
                     },
-                    relation: link.relation,
-                    target_title: None,
                     receipt,
                 };
-                let sanitized_bytes = CanonicalStore::encode_command_outcome(&sanitized_resp)?;
+                let resp_bytes = CanonicalStore::encode_command_outcome(&stored_resp)?;
 
                 Ok(ItemCommitArtifacts {
                     command_id: cmd_id,
@@ -6057,10 +6049,10 @@ fn build_link_item_intent(
                         doc_class: Some(head.doc_class),
                     }],
                     change_payload: Some(cp),
-                    receipt_detail_blob: Some(detail_bytes.clone()),
-                    receipt_sanitized_blob: sanitized_bytes,
+                    receipt_detail_blob: None,
+                    receipt_sanitized_blob: resp_bytes.clone(),
                     receipt_owner_note_ids: owner_notes,
-                    response_bytes: detail_bytes,
+                    response_bytes: resp_bytes,
                 })
             })
         }),

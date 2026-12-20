@@ -421,12 +421,16 @@ impl StructuralReadPort for Projection {
         })
     }
 
-    fn is_live_visible<'a>(
+    fn filter_live_visible<'a>(
         &'a self,
         _: &'a SpaceContext,
-        note: &'a NoteId,
-    ) -> PortFuture<'a, bool> {
-        Box::pin(async move { Ok(self.live.read().unwrap().contains(note)) })
+        notes: &'a [NoteId],
+        _: notarium_core::ports::NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>> {
+        Box::pin(async move {
+            let live = self.live.read().unwrap();
+            Ok(notes.iter().map(|id| live.contains(id)).collect())
+        })
     }
 
     fn hydrate(

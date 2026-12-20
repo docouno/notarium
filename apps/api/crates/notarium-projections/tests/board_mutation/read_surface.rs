@@ -246,7 +246,7 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     // Poll through the first visibility batch, then commit while the reader
     // has yielded its permit for the tail. Every flag must reflect one head.
     let repeated = vec![gamma.note.clone(); 33];
-    let mut visibility = engine.filter_live_visible(&owner, &repeated);
+    let mut visibility = engine.filter_live_visible(&owner, &repeated, Default::default());
     tokio::select! {
         biased;
         result = &mut visibility => panic!("visibility check did not yield between batches: {result:?}"),

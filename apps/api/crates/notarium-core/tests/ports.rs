@@ -1147,10 +1147,18 @@ impl StructuralReadPort for StructuralFixture {
             Ok(Box::new(PinnedGraph(current)) as Box<dyn StructuralSnapshot>)
         })
     }
-    fn is_live_visible<'a>(&'a self, ctx: &'a SpaceContext, _: &'a NoteId) -> PortFuture<'a, bool> {
+    fn filter_live_visible<'a>(
+        &'a self,
+        ctx: &'a SpaceContext,
+        notes: &'a [NoteId],
+        _: notarium_core::ports::NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>> {
         Box::pin(async move {
             ctx.check_current(&self.current.lock().unwrap().cut.scope)?;
-            Ok(self.visible.load(std::sync::atomic::Ordering::SeqCst))
+            Ok(vec![
+                self.visible.load(std::sync::atomic::Ordering::SeqCst);
+                notes.len()
+            ])
         })
     }
     fn hydrate(

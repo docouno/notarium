@@ -208,13 +208,18 @@ fn reachable_projects<'a>(rows: &'a [ProjectEdge], root: &str) -> Vec<&'a str> {
 
 pub(super) enum Selection {
     Slug(String),
-    Active(usize, crate::runtime::taint::BoundaryTaint),
+    Active {
+        limit: usize,
+        primary: HistoryScope,
+        history: HistoryScope,
+        boundary: crate::runtime::taint::BoundaryTaint,
+    },
     Keys(std::vec::IntoIter<FolderId>),
 }
 
 pub(super) struct ProjectSet {
     space: Space,
-    scope: HistoryScope,
+    pub(super) scope: HistoryScope,
     through: SpaceSeq,
     ids: Vec<FolderId>,
 }
@@ -264,11 +269,26 @@ pub(super) async fn collect(
         let (found, next, last, done) = store
             .with_read_tx_budget(Some(&budget), move |tx| {
                 Box::pin(async move {
-                    let space = load_space_record(tx, &space_id).await?;
-                    if let Selection::Active(_, boundary) = &selection
-                        && opened.is_none() && space.space.lifecycle == SpaceLifecycle::Active
+                    // Validate the request before a foreign lifecycle or
+                    // pagination error can depend on the current incarnation.
+                    if let Selection::Active { primary, .. } = &selection
+                        && primary.space_id != space_id
                     {
-                        boundary.stage(auth.check_space_boundary(&space.space)?);
+                        let record = load_space_record(tx, &primary.space_id).await?;
+                        record.scope.check(primary)?;
+                        if record.space.lifecycle != SpaceLifecycle::Active {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                    }
+                    let space = load_space_record(tx, &space_id).await?;
+                    if let Selection::Active { primary, history, boundary, .. } = &selection {
+                        if primary.space_id == space_id {
+                            space.scope.check(primary)?;
+                        }
+                        space.scope.check(history)?;
+                        if opened.is_none() && space.space.lifecycle == SpaceLifecycle::Active {
+                            boundary.stage(auth.check_space_boundary(&space.space)?);
+                        }
                     }
                     let mut found = if let Some(mut found) = opened {
                         found.check(tx, &space).await?;
@@ -292,7 +312,7 @@ pub(super) async fn collect(
                         Selection::Keys(ids) => {
                             ids.take(PROJECT_BATCH).map(|id| id.to_string()).collect()
                         }
-                        Selection::Active(..) => {
+                        Selection::Active { .. } => {
                             // The disclosure snapshot rechecks authorization before delivery.
                             if auth.can_view_folder(&space.space, None).is_err() {
                                 return Ok((found, selection, after, true));
@@ -356,7 +376,7 @@ pub(super) async fn collect(
                     let done = keys.len() < PROJECT_BATCH
                         || match &selection {
                             Selection::Slug(_) => found.ids.len() > 1,
-                            Selection::Active(limit, _) => found.ids.len() > *limit,
+                            Selection::Active { limit, .. } => found.ids.len() > *limit,
                             Selection::Keys(ids) => ids.len() == 0,
                         };
                     Ok((found, selection, last.clone(), done))

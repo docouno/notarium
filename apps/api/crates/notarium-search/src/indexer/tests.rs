@@ -315,8 +315,13 @@ impl StructuralReadPort for UnusedStructural {
         Box::pin(async { unreachable!("indexer does not read structural snapshots") })
     }
 
-    fn is_live_visible<'a>(&'a self, _: &'a SpaceContext, _: &'a NoteId) -> PortFuture<'a, bool> {
-        Box::pin(async { Ok(true) })
+    fn filter_live_visible<'a>(
+        &'a self,
+        _: &'a SpaceContext,
+        notes: &'a [NoteId],
+        _: notarium_core::ports::NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>> {
+        Box::pin(async move { Ok(vec![true; notes.len()]) })
     }
 
     fn hydrate(
@@ -2673,13 +2678,13 @@ async fn search_after_embedder_idle_reloads_embedder_without_model_unavailable()
             Box::pin(async move { Ok(Box::new(snapshot) as Box<dyn StructuralSnapshot>) })
         }
 
-        fn is_live_visible<'a>(
+        fn filter_live_visible<'a>(
             &'a self,
             _: &'a SpaceContext,
-            note: &'a NoteId,
-        ) -> PortFuture<'a, bool> {
-            let visible = note == &self.note;
-            Box::pin(async move { Ok(visible) })
+            notes: &'a [NoteId],
+            _: notarium_core::ports::NotePlacementFilter<'a>,
+        ) -> PortFuture<'a, Vec<bool>> {
+            Box::pin(async move { Ok(notes.iter().map(|n| n == &self.note).collect()) })
         }
 
         fn hydrate(

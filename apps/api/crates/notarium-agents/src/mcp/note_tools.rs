@@ -193,13 +193,6 @@ pub(in crate::mcp) async fn verify_preview_endpoints(
 ) -> Result<(), PortError> {
     const PAGE: usize = 512;
     let history = scope.scope();
-    let before = if endpoints.len() > PAGE {
-        let start = session::readable_space(call, &history.space_id).await?;
-        start.history.check(history)?;
-        Some(start.last_seq)
-    } else {
-        None
-    };
     for chunk in endpoints.chunks(PAGE) {
         let requests = chunk
             .iter()
@@ -237,13 +230,6 @@ pub(in crate::mcp) async fn verify_preview_endpoints(
                 }
                 .into());
             }
-        }
-    }
-    if let Some(start) = before {
-        let end = session::readable_space(call, &history.space_id).await?;
-        end.history.check(history)?;
-        if end.last_seq != start {
-            return Err(invalid(ValidationReason::CursorStale));
         }
     }
     Ok(())

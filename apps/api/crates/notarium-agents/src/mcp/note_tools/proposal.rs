@@ -162,13 +162,20 @@ pub(in crate::mcp) async fn describe_proposal(
         reviewer,
         &scope,
         &route.note,
-        Some(route.revision.clone()),
+        None,
         CausalBasis::Await(Default::default()),
     )
     .await?;
     corpus::note_metadata(reviewer, &scope, &before.metadata).await?;
     if before.metadata.current_project().map(|p| p.folder_id) != route.project {
         return Err(DomainError::ResourceNotFound.into());
+    }
+    if before.metadata.revision() != &route.revision {
+        return Err(DomainError::RevisionConflict {
+            current: before.metadata.revision().clone(),
+            lineage: None,
+        }
+        .into());
     }
     let metadata = before
         .provenance
@@ -210,7 +217,7 @@ pub(in crate::mcp) async fn preview_proposal(
         viewer,
         &scope,
         &route.note,
-        Some(route.revision.clone()),
+        None,
         CausalBasis::Await(Default::default()),
     )
     .await?;
@@ -224,7 +231,9 @@ pub(in crate::mcp) async fn preview_proposal(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if before.document.digest() != plan.base_content_hash {
+    if before.document.revision() != &route.revision
+        || before.document.digest() != plan.base_content_hash
+    {
         return Err(DomainError::RevisionConflict {
             current: before.document.revision().clone(),
             lineage: None,

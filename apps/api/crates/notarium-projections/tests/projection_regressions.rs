@@ -436,7 +436,11 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
     assert!(!ctx_filter_miss.auth().taint().is_tainted());
     assert_eq!(
         engine
-            .filter_live_visible(&ctx_filter_miss, std::slice::from_ref(&absent_note))
+            .filter_live_visible(
+                &ctx_filter_miss,
+                std::slice::from_ref(&absent_note),
+                Default::default()
+            )
             .await
             .unwrap(),
         vec![false]

@@ -3125,7 +3125,7 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
         .await
         .unwrap();
     let mut exact = query("shiftedoverlay");
-    exact.folder = Some(project.clone());
+    // The recipient alone restricts the result, with no folder or project pin.
     exact.top_k = PageLimit::new(1).unwrap();
     exact.causal = CausalBasis::Exact(
         ReceiptSet::new([MutationReceiptToken::new(scope.clone(), overlay.last_seq).unwrap()])

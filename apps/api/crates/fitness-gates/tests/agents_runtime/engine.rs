@@ -85,6 +85,7 @@ pub struct ProjectionFixtures {
     seed: Mutex<Option<ProjectionFixture>>,
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
     before_note_read: Mutex<Option<MutationPause>>,
+    before_note_metadata: Mutex<Option<MutationPause>>,
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
     before_memory_append: Mutex<Option<MutationPause>>,
@@ -177,6 +178,10 @@ impl ProjectionFixtures {
         &self,
     ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.after_child_folders)
+    }
+
+    pub fn pause_note_metadata(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.before_note_metadata)
     }
 
     pub fn pause_note_read(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
@@ -364,7 +369,7 @@ canonical_port!(NoteWritePort;
         &self,
         ctx: SpaceContext,
         request: Mutation<Link>,
-    ) -> PortFuture<'_, Committed<Link>> {
+    ) -> PortFuture<'_, Committed<NoteRevision>> {
         Box::pin(async move {
             if let Some(err) = self.1.fail_next_link_domain.lock().unwrap().take() {
                 return Err(err.into());
@@ -388,7 +393,7 @@ canonical_port!(NoteWritePort;
         &self,
         ctx: SpaceContext,
         request: LinkBatch,
-    ) -> PortFuture<'_, BatchResult<Link>> {
+    ) -> PortFuture<'_, BatchResult<NoteRevision>> {
         Box::pin(async move {
             let should_fail = {
                 let mut slot = self.1.fail_nth_link_many_not_committed.lock().unwrap();
@@ -1004,10 +1009,17 @@ impl NoteReadPort for TestEngine {
         ctx: SpaceContext,
         request: GetNote,
     ) -> PortFuture<'_, NoteMetadataSnapshot> {
-        if let Some(real) = self.1.real.get() {
-            return real.notes.get_note_metadata(ctx, request);
-        }
-        Box::pin(self.0.get_note_metadata(ctx, request))
+        Box::pin(async move {
+            MutationPause::enter(
+                &self.1.before_note_metadata,
+                ctx.budget.cancellation.clone(),
+            )
+            .await;
+            if let Some(real) = self.1.real.get() {
+                return real.notes.get_note_metadata(ctx, request).await;
+            }
+            self.0.get_note_metadata(ctx, request).await
+        })
     }
 
     fn get_note_metadata_batch(

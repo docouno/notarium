@@ -33,6 +33,7 @@ const MAX_CHAT_PAGES: usize = 8;
 const HYDRATE_BATCH: usize = 8;
 
 pub(super) struct NoteAdmission<'a> {
+    pub placement: notarium_core::ports::NotePlacementFilter<'a>,
     pub context: &'a SpaceContext,
     pub clock: &'a Clock,
     pub cut: &'a SnapshotCut,
@@ -117,7 +118,9 @@ impl NoteAdmission<'_> {
             let ids: Vec<_> = batch.iter().map(&note).cloned().collect();
             let mut check_ctx = self.context.clone();
             check_ctx.budget = self.clock.remaining()?;
-            let flags = structural.filter_live_visible(&check_ctx, &ids).await?;
+            let flags = structural
+                .filter_live_visible(&check_ctx, &ids, self.placement)
+                .await?;
             if flags.len() != ids.len() {
                 return Err(internal("projection_live_batch"));
             }
@@ -227,7 +230,9 @@ impl NoteAdmission<'_> {
         for chunk in to_check.chunks(200) {
             let mut check_ctx = self.context.clone();
             check_ctx.budget = self.clock.remaining()?;
-            let flags = structural.filter_live_visible(&check_ctx, chunk).await?;
+            let flags = structural
+                .filter_live_visible(&check_ctx, chunk, self.placement)
+                .await?;
             if flags.len() != chunk.len() {
                 return Err(internal("projection_live_batch"));
             }
@@ -310,7 +315,6 @@ pub(super) struct Hydration<'a> {
     pub selected: Vec<Candidate>,
     pub embedder: Option<Arc<Embedder>>,
     pub top_k: usize,
-    pub scoped: bool,
     pub recall_max_notes: usize,
     pub delivery: QueryDelivery<'a>,
 }
@@ -326,12 +330,11 @@ impl SearchEngine {
             mut selected,
             embedder,
             top_k,
-            scoped,
             recall_max_notes,
             delivery,
         } = task;
         let mut truncated = selected.len() > top_k;
-        let recheck = admission.recipient.filter(|_| scoped);
+        let recheck = admission.recipient;
         selected.truncate(top_k);
         let NoteAdmission {
             context,
@@ -599,6 +602,7 @@ impl SearchEngine {
         delivery: QueryDelivery<'_>,
         chats: &mut Vec<ChatSearchHit>,
         chat_overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
+        placement: notarium_core::ports::NotePlacementFilter<'_>,
         mut visibility_head: SpaceSeq,
     ) -> Result<(Vec<SearchHit>, bool, bool), PortError> {
         if hits.is_empty() && chats.is_empty() && chat_overflow_witness.is_none() {
@@ -628,7 +632,7 @@ impl SearchEngine {
                 self.services
                     .deps
                     .structural
-                    .filter_live_visible(&check_ctx, &ids)
+                    .filter_live_visible(&check_ctx, &ids, placement)
                     .await?
             };
             if flags.len() != hits.len() {

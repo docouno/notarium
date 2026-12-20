@@ -1737,7 +1737,7 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
         )
         .await
         .unwrap();
-    let _doc_note = create_note(
+    let active_doc = create_note(
         store,
         &ab_owner,
         Some(doc_proj.clone()),
@@ -1747,6 +1747,24 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     .await;
     sync(store, runtime, &ab_scope).await;
 
+    let candidates = [space_skill_id.clone(), active_doc.note.clone()];
+    for (folder, exclude_space_service, expected) in [
+        (None, false, [true, true]),
+        (None, true, [false, true]),
+        (Some(&doc_proj), false, [false, true]),
+    ] {
+        let placement = notarium_core::ports::NotePlacementFilter {
+            folder,
+            exclude_space_service,
+        };
+        assert_eq!(
+            engine
+                .filter_live_visible(&ab_owner, &candidates, placement)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
     let ab_provider_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes(random_bytes()),
         model: ModelProfileId::from_bytes(random_bytes()),

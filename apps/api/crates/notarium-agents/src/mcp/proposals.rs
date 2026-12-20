@@ -593,12 +593,28 @@ pub(super) async fn preview(
         };
         match &envelope.action {
             ProposedAction::Notes(notes) => {
+                // Creation and moves resolve separate endpoints. Require a
+                // single Space cut across the source, destination and links.
+                let start = match notes {
+                    note_tools::PreparedNoteAction::Create(_)
+                    | note_tools::PreparedNoteAction::Move { .. } => {
+                        Some(session::readable_space(&owner, notes.target_space()).await?)
+                    }
+                    _ => None,
+                };
                 let steps = proposal_steps(&owner, &source, request.proposal);
                 preview.change =
                     Some(note_tools::describe_proposal(&mut owner, notes, &steps).await?);
                 if let Some(rendered) = note_tools::preview_proposal(&mut owner, notes).await? {
                     preview.unified_preview = Some(rendered.diff);
                     preview.unified_preview_truncated = Some(rendered.truncated);
+                }
+                if let Some(start) = start {
+                    let end = session::readable_space(&owner, notes.target_space()).await?;
+                    start.history.check(&end.history)?;
+                    if start.last_seq != end.last_seq {
+                        return Err(invalid(ValidationReason::CursorStale));
+                    }
                 }
             }
             ProposedAction::Memory(plan) => {

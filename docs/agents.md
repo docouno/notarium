@@ -69,10 +69,10 @@ read them. Folder disclosures count the encoded JSON for each requested
 occurrence. `get_my_projects` checks each Space's project list and the
 combined JSON result across Spaces against the same 128 MiB limit.
 
-For committed `link_many` items, both the change log reader and the
-receipt lookup extract the required facts from each revision as it
-arrives. Raw and evaluated fields do not accumulate across the batch.
-Provider checks also retain only the fields needed to verify each source.
+Each committed link returns the source note ID and the exact revision
+created by that command. A retry reads the same result from the command
+receipt, even if a project change has since hidden the original log entry.
+Provider checks retain only the fields needed to verify each source.
 Checking a search candidate for provider access does not load the note body.
 
 When linking by stable ID, `link` and `link_many` can add the target title
@@ -335,8 +335,9 @@ parsing up to 100 source documents for link placement. If a ready step no
 longer matches its source revision or project assignments, the whole preview
 fails. Only items rejected while preparing the plan appear as rejected items.
 Previews check all stable endpoints together per Space, including links inside
-creation proposals. Larger previews require the same Space sequence across
-metadata pages.
+creation proposals. A move or creation preview requires the same Space
+sequence across its source, destination and link checks. Previewing a
+changed source revision returns a revision conflict.
 After a folder transfer, retries of note edits, moves, renames and links
 can recover a completed receipt under current authorization even if the
 caller cannot read an earlier revision. A patch, file name or link title

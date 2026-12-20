@@ -188,23 +188,18 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
     Ok(())
 }
 
-// A cycle first appears at the cut that makes its last edge visible.
-// Follow parents at that same cut, even through later superseded folders.
+// Count the folder itself when checking a folder revision. Notes and
+// threads may occupy the deepest folder. The Space root has depth zero.
 pub(super) fn check_parent_chain(
     parent_at: &mut rusqlite::Statement<'_>,
     space: &str,
     root: &str,
-    folder: &FolderRevisionMetadata,
+    parent: &str,
     cut: i64,
+    is_folder: bool,
 ) -> Result<(), PortError> {
-    let mut next = folder.parent_folder_id.clone();
-    for _ in 0..MAX_FOLDER_DEPTH {
-        let Some(id) = next.filter(|id| id.as_str() != root) else {
-            return Ok(());
-        };
-        if id == folder.folder_id {
-            return Err(invalid_history());
-        }
+    let mut id = FolderId::parse(parent).map_err(|_| invalid_history())?;
+    for _ in usize::from(is_folder)..=MAX_FOLDER_DEPTH {
         let mut rows = parent_at
             .query(params![space, id.as_str(), cut])
             .map_err(sql_error)?;
@@ -212,6 +207,9 @@ pub(super) fn check_parent_chain(
             .next()
             .map_err(sql_error)?
             .ok_or_else(invalid_history)?;
+        if id.as_str() == root {
+            return Ok(());
+        }
         let raw = row
             .get_ref(0)
             .map_err(sql_error)?
@@ -220,7 +218,7 @@ pub(super) fn check_parent_chain(
         let RevisionMetadataPayload::Folder(parent) = metadata("folder", id.as_str(), raw)? else {
             return Err(invalid_history());
         };
-        next = parent.parent_folder_id;
+        id = parent.parent_folder_id.ok_or_else(invalid_history)?;
     }
     Err(invalid_history())
 }
@@ -242,12 +240,9 @@ impl HistoricalParents {
         space: &str,
         owner: &str,
         order: Position,
-        parent: Option<Key>,
-        included: bool,
+        parent: Option<&str>,
     ) {
-        if included && let Some(parent) = parent {
-            self.pending.insert((parent, order.0), None);
-        }
+        let parent = parent.map(|id| node_key(space, id));
         if !self.overflow {
             if self.known.len() < MAX_KEYS_PER_PARTITION {
                 self.known.insert((node_key(space, owner), order), parent);
@@ -256,6 +251,10 @@ impl HistoricalParents {
                 self.known.clear();
             }
         }
+    }
+
+    pub(super) fn require(&mut self, space: &str, folder: &str, cut: i64) {
+        self.pending.insert((node_key(space, folder), cut), None);
     }
 
     pub(in crate::db_integrity) fn pending(&self) -> usize {
@@ -292,7 +291,7 @@ impl HistoricalParents {
             } else {
                 *self
                     .known
-                    .range((node, (0, 0))..=(node, (cut, i64::MAX)))
+                    .range((node, (i64::MIN, i64::MIN))..=(node, (cut, i64::MAX)))
                     .next_back()
                     .ok_or_else(invalid_history)?
                     .1
@@ -302,21 +301,6 @@ impl HistoricalParents {
             }
         }
         Ok(())
-    }
-}
-
-impl FolderTree {
-    pub(super) fn non_root_parent(
-        &self,
-        space: &str,
-        folder: &FolderRevisionMetadata,
-    ) -> Result<Option<Key>, PortError> {
-        let root = self.space(space)?.root;
-        Ok(folder
-            .parent_folder_id
-            .as_ref()
-            .map(|p| node_key(space, p.as_str()))
-            .filter(|id| *id != root))
     }
 }
 
@@ -343,7 +327,9 @@ impl Partition<'_> {
         else {
             return Err(invalid_history());
         };
-        let parent = self.history.folders.non_root_parent(space, &folder)?;
+        let parent = folder
+            .parent_folder_id
+            .map(|id| node_key(space, id.as_str()));
         self.history
             .ancestry
             .record(node_key(space, owner), order, parent);

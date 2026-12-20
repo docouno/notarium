@@ -694,12 +694,6 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
     ).map_err(sql_error)?;
     // A historical placement must resolve on its own visibility cut, even
     // when the head has since moved to a different project.
-    let mut parent_visible = db
-        .prepare(
-            "SELECT EXISTS(SELECT 1 FROM revisions
-            WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq<=?3)",
-        )
-        .map_err(sql_error)?;
     let mut parent_at = db
         .prepare(
             "SELECT metadata_msgpack FROM revisions
@@ -742,20 +736,15 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
             .as_blob()
             .map_err(|_| invalid_history())?;
         let value = metadata(text(0)?, text(1)?, raw)?;
-        if let Some(parent) = head_link(&value)
-            && (text(0)? == "folder" && text(1)? == parent
-                || !parent_visible
-                    .query_row(
-                        rusqlite::params![
-                            text(8)?,
-                            parent,
-                            row.get::<_, i64>(19).map_err(sql_error)?
-                        ],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .map_err(sql_error)?)
-        {
-            return Err(invalid_history());
+        if let Some(parent) = head_link(&value) {
+            projects::check_parent_chain(
+                &mut parent_at,
+                text(8)?,
+                text(11)?,
+                parent,
+                row.get(19).map_err(sql_error)?,
+                text(0)? == "folder",
+            )?;
         }
         match value {
             RevisionMetadataPayload::Thread(t) => {
@@ -801,13 +790,6 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     order.0,
                     order.1,
                     row.get(21).map_err(sql_error)?,
-                )?;
-                projects::check_parent_chain(
-                    &mut parent_at,
-                    text(8)?,
-                    text(11)?,
-                    &folder,
-                    order.0,
                 )?;
                 let id = key(&[text(8)?, text(1)?]);
                 if previous_folder.replace(id) != Some(id) {
@@ -1006,8 +988,6 @@ pub(super) fn key(fields: &[&str]) -> Key {
 // Cloud spool rows can arrive in any order, including across replay passes.
 #[derive(Default)]
 struct ProjectHistory {
-    first_visible: Option<i64>,
-    required_by: Option<i64>,
     first_project: Option<(i64, i64)>,
     last_ordinary: Option<(i64, i64)>,
 }
@@ -1015,7 +995,6 @@ struct ProjectHistory {
 impl ProjectHistory {
     /// Only the earliest project revision must witness creation or mark.
     fn observe(&mut self, project: bool, order: (i64, i64)) -> Result<bool, PortError> {
-        self.first_visible = Some(self.first_visible.unwrap_or(order.0).min(order.0));
         let earlier = project && self.first_project.is_none_or(|old| order < old);
         if project {
             if earlier {
@@ -1774,8 +1753,8 @@ impl Partition<'_> {
             } else {
                 None
             };
-            // Parent references can belong to a different partition than
-            // the child. Keep only the earliest cut required of each folder.
+            // Every partition needs the historical edges, including those
+            // belonging to ancestors outside the current partition.
             if included
                 || creation
                 || carrier.is_some()
@@ -1837,36 +1816,22 @@ impl Partition<'_> {
                             .map_err(|_| invalid_history())?,
                     );
                 }
-                if let Some(parent) = head_link(&value) {
-                    if kind == "folder" && parent == owner {
-                        return Err(invalid_history());
-                    }
-                    let parent_key = key(&[space, "folder", parent]);
-                    if self.includes(&parent_key) {
-                        let history = self
-                            .history
-                            .entities
-                            .entry(parent_key)
-                            .or_default()
-                            .project
-                            .get_or_insert_default();
-                        history.required_by = Some(
-                            history
-                                .required_by
-                                .unwrap_or(visibility_seq)
-                                .min(visibility_seq),
-                        );
-                    }
-                }
-                if let RevisionMetadataPayload::Folder(f) = &value {
-                    let parent = self.history.folders.non_root_parent(space, f)?;
+                let parent = head_link(&value);
+                if kind == "folder" {
                     self.history.ancestry.observe(
                         space,
                         owner,
                         (visibility_seq, space_seq),
                         parent,
-                        self.includes(&seq),
                     );
+                }
+                if let Some(parent) = parent
+                    && self.includes(&seq)
+                {
+                    // A document can become too deep even if its direct
+                    // parent has no new revision at this visibility cut.
+                    let start = if kind == "folder" { owner } else { parent };
+                    self.history.ancestry.require(space, start, visibility_seq);
                 }
                 if creation && matches!(&value, RevisionMetadataPayload::Folder(f) if f.is_project)
                 {
@@ -2156,12 +2121,6 @@ impl Partition<'_> {
                 })
             })
             || self.history.entities.values().any(|e| {
-                if let Some(history) = &e.project
-                    && let Some(required) = history.required_by
-                    && history.first_visible.is_none_or(|first| first > required)
-                {
-                    return true;
-                }
                 if e.purged {
                     return e.requires_note_head;
                 }

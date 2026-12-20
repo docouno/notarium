@@ -644,17 +644,19 @@ impl ProviderEgressCatalogPort for CanonicalStore {
             let scan_deadline =
                 crate::domain::common::CommandDeadline::start(&ctx.budget, "project_origins");
             let boundary = BoundaryTaint::new();
-            let mut projects_by_space = BTreeMap::new();
+            let mut projects_by_space = BTreeMap::<SpaceId, projects::ProjectSet>::new();
             for origin in &request.origins {
-                if let ProviderOrigin::SpaceProjects { history, .. } = origin
-                    && !projects_by_space.contains_key(&history.space_id)
-                {
+                if let ProviderOrigin::SpaceProjects { history, .. } = origin {
+                    if let Some(found) = projects_by_space.get(&history.space_id) {
+                        found.scope.check(history)?;
+                        continue;
+                    }
                     let found = tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => return Err(cancelled()),
                         result = projects::collect(
                             self, ctx.clone(), history.space_id.clone(),
-                            projects::Selection::Active(MAX_SPACE_PROJECTS_DISCLOSURE, boundary.clone()), scan_deadline
+                            projects::Selection::Active { limit: MAX_SPACE_PROJECTS_DISCLOSURE, primary: request.primary.clone(), history: history.clone(), boundary: boundary.clone() }, scan_deadline
                         ) => match result {
                             Ok(found) => found,
                             Err(error) => return boundary.finish_err(ctx.auth(), error),
@@ -664,14 +666,18 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 }
             }
             ctx.budget.remaining = scan_deadline.remaining(&ctx.budget)?;
-            let mut guard = self
+            let guard = self
                 .pin_disclosure(
                     &ctx.budget,
                     &pin_spaces,
                     &cancellation,
                     PgDisclosureMode::ShortSnapshot,
                 )
-                .await?;
+                .await;
+            let mut guard = match guard {
+                Ok(guard) => guard,
+                Err(error) => return boundary.finish_err(ctx.auth(), error),
+            };
             let deadline = guard.snapshot_deadline;
             let snapshot_result = {
                 let mut connection = guard.connection();
@@ -2246,18 +2252,23 @@ pub(super) async fn metadata(
     ctx: AccountContext,
     source: CatalogDisclosure,
 ) -> Result<CanonicalMetadataContent, PortError> {
+    let boundary = BoundaryTaint::new();
     let mut budget = ctx.budget.clone();
     let projects = if let CatalogDisclosure::SpaceProjects(scope) = &source {
         if !ctx.auth().spaces().contains_key(&scope.space_id) {
             return Err(DomainError::ResourceNotFound.into());
         }
         let deadline = crate::domain::common::CommandDeadline::start(&budget, "space_projects");
-        let boundary = BoundaryTaint::new();
         let found = projects::collect(
             store,
             ctx.clone(),
             scope.space_id.clone(),
-            projects::Selection::Active(MAX_SPACE_PROJECTS_DISCLOSURE, boundary.clone()),
+            projects::Selection::Active {
+                limit: MAX_SPACE_PROJECTS_DISCLOSURE,
+                primary: scope.clone(),
+                history: scope.clone(),
+                boundary: boundary.clone(),
+            },
             deadline,
         )
         .await;
@@ -2271,7 +2282,7 @@ pub(super) async fn metadata(
         None
     };
     let auth = ctx.auth().clone();
-    let (tx_result, mut boundary) = store
+    let read = store
         .with_read_tx_budget(Some(&budget), move |tx| {
             Box::pin(async move {
                 match source {
@@ -2316,15 +2327,19 @@ pub(super) async fn metadata(
                 }
             })
         })
-        .await?;
-    match tx_result {
-        Ok((content, item_taint)) => {
-            boundary.merge(item_taint);
-            boundary.commit(ctx.auth());
-            Ok(content)
-        }
-        Err(err) => boundary.finish_boundary(ctx.auth(), Err(err)),
-    }
+        .await;
+    let (result, observed) = match read {
+        Ok(result) => result,
+        Err(error) => return boundary.finish_err(ctx.auth(), error),
+    };
+    boundary.stage(observed);
+    boundary.finish(
+        ctx.auth(),
+        result.map(|(content, item_taint)| {
+            boundary.stage(item_taint);
+            content
+        }),
+    )
 }
 
 pub(super) async fn folder_disclosures(

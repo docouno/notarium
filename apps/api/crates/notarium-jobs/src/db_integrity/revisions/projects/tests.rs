@@ -28,6 +28,78 @@ fn historical_parent_buckets_follow_the_latest_visible_edge() {
 }
 
 #[test]
+fn historical_parent_buckets_count_depth_at_the_document_cut() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE edges(space TEXT, id TEXT, cut INTEGER, metadata BLOB, PRIMARY KEY(space,id,cut))").unwrap();
+    let mut history = HistoricalParents::default();
+    let id = |n: usize| FolderId::from_bytes((n as u128 + 1).to_be_bytes());
+    let mut add = |n, parent: Option<usize>, cut| {
+        let folder = FolderRevisionMetadata {
+            confirmation: None,
+            folder_id: id(n),
+            parent_folder_id: parent.map(id),
+            is_root: n == 0,
+            slug: "root".into(),
+            slug_fold: "root".into(),
+            display_name: "/".into(),
+            is_project: false,
+            project_slug: None,
+            project_archived: false,
+            root_project_display_name: None,
+            description: None,
+            cover_note_id: None,
+            write_locked: false,
+            lifecycle: Lifecycle::Active,
+        };
+        let payload = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(folder))
+            .encode()
+            .unwrap();
+        db.execute(
+            "INSERT INTO edges VALUES ('s',?1,?2,?3)",
+            params![id(n).as_str(), cut, payload],
+        )
+        .unwrap();
+        let parent = parent.map(id);
+        history.observe(
+            "s",
+            id(n).as_str(),
+            (cut, cut),
+            parent.as_ref().map(FolderId::as_str),
+        );
+    };
+    add(0, None, 0);
+    for n in 1..=MAX_FOLDER_DEPTH {
+        add(n, Some(n - 1), n as i64);
+    }
+    let leaf = MAX_FOLDER_DEPTH + 1;
+    add(leaf, Some(MAX_FOLDER_DEPTH), 257);
+    // The leaf never moves. Its parent moves twice, making the leaf
+    // temporarily too deep for a document published at cut 259.
+    add(MAX_FOLDER_DEPTH, Some(MAX_FOLDER_DEPTH - 2), 257);
+    add(MAX_FOLDER_DEPTH, Some(MAX_FOLDER_DEPTH - 1), 258);
+    add(MAX_FOLDER_DEPTH, Some(0), 260);
+    let mut stmt = db.prepare("SELECT metadata FROM edges WHERE space=?1 AND id=?2 AND cut<=?3 ORDER BY cut DESC LIMIT 1").unwrap();
+    for (node, cut, valid) in [
+        (MAX_FOLDER_DEPTH, 256, true),
+        (leaf, 257, true),
+        (leaf, 259, false),
+        (leaf, 260, true),
+    ] {
+        let target = id(node);
+        assert_eq!(
+            check_parent_chain(&mut stmt, "s", id(0).as_str(), target.as_str(), cut, false).is_ok(),
+            valid
+        );
+        history.require("s", target.as_str(), cut);
+        for _ in 0..=MAX_FOLDER_DEPTH {
+            history.advance().unwrap();
+        }
+        assert_eq!(history.pending() == 0, valid);
+        history.pending.clear();
+    }
+}
+
+#[test]
 fn folder_tree_accepts_root_and_nested_projects_but_rejects_cycles_and_excess_depth() {
     let db = trusted(true).unwrap();
     db.pragma_update(None, "foreign_keys", false).unwrap();

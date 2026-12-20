@@ -15,7 +15,7 @@ use notarium_core::{
     model::{HistoryScope, Lifecycle},
     ports::{
         Committed, GetNote, Link, LinkBatch, LinkTarget, LinkTitle, Mutation, NoteMetadataSnapshot,
-        Preconditions, SpaceContext,
+        NoteRevision, Preconditions, SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
 };
@@ -516,11 +516,61 @@ async fn authorize_trashed_replay_source(
     Ok(observed.metadata.class())
 }
 
+// If a former head is outside today's grant, a fresh link may still use
+// the same admitted title. A different live title proves no such thing:
+// only an existing receipt can complete the original command.
+async fn resolve_link_label(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &NoteId,
+    revision: RevisionId,
+    expected: ContentDigest,
+    allow_trashed: bool,
+) -> Result<Option<NoteMetadataSnapshot>, PortError> {
+    let (found, historical_hidden) = match metadata_snapshot(
+        call,
+        scope,
+        note,
+        Some(revision),
+        ReceiptSet::default(),
+        allow_trashed,
+    )
+    .await
+    {
+        Ok(found) => (found, false),
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => (
+            metadata_snapshot(
+                call,
+                scope,
+                note,
+                None,
+                ReceiptSet::default(),
+                allow_trashed,
+            )
+            .await?,
+            true,
+        ),
+        Err(error) => return Err(error),
+    };
+    let title = found
+        .provenance
+        .as_ref()
+        .map(|metadata| metadata.title.trim());
+    if title.map(notarium_syntax::content_digest) == Some(expected) {
+        Ok(Some(found))
+    } else if historical_hidden {
+        Ok(None)
+    } else {
+        Err(invalid(ValidationReason::SourceMismatch))
+    }
+}
+
 async fn authorize(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     plan: &LinkPlan,
     allow_trashed_replay: bool,
+    hydrated_alias: Option<NoteMetadataSnapshot>,
 ) -> Result<DocClass, PortError> {
     let source_class = match corpus::note_in_space_preflight(call, scope, &plan.source).await {
         Ok(source) => {
@@ -577,15 +627,20 @@ async fn authorize(
             Err(error) => return Err(error),
         }
         if let Some(alias) = alias {
-            let current = metadata_snapshot(
-                call,
-                scope,
-                note,
-                Some(alias.revision.clone()),
-                ReceiptSet::default(),
-                allow_trashed_replay,
-            )
-            .await?;
+            let current = match hydrated_alias {
+                Some(found) => found,
+                None => {
+                    metadata_snapshot(
+                        call,
+                        scope,
+                        note,
+                        Some(alias.revision.clone()),
+                        ReceiptSet::default(),
+                        allow_trashed_replay,
+                    )
+                    .await?
+                }
+            };
             let title = current
                 .provenance
                 .as_ref()
@@ -611,8 +666,10 @@ async fn hydrate_journaled(
     scope: &SpaceContext,
     journaled: JournaledLinkPlan,
     edge: &LinkArgs,
+    replayed: bool,
 ) -> Result<(LinkPlan, Option<ContentDigest>), PortError> {
     let mut proof = None;
+    let mut hydrated_alias = None;
     let relation = edge.relation.trim();
     if relation.is_empty() {
         return Err(invalid(ValidationReason::SourceMismatch));
@@ -646,37 +703,23 @@ async fn hydrate_journaled(
             }
             let alias = match (alias_revision, alias_title_digest) {
                 (Some(revision), Some(expected_digest)) => {
-                    match metadata_snapshot(
-                        call,
-                        scope,
-                        &note,
-                        Some(revision.clone()),
-                        ReceiptSet::default(),
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(current) => {
-                            let title = current
-                                .provenance
-                                .as_ref()
-                                .map(|metadata| metadata.title.trim())
-                                .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
-                            if notarium_syntax::content_digest(title) != expected_digest {
-                                return Err(invalid(ValidationReason::SourceMismatch));
-                            }
-                            Some(TargetAlias {
-                                title: title.to_owned(),
-                                revision,
-                            })
-                        }
-                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                            // The live target is still admitted by authorize. Only
-                            // canonical can match the original label to a receipt.
-                            proof = Some(expected_digest);
-                            None
-                        }
-                        Err(error) => return Err(error),
+                    hydrated_alias =
+                        resolve_link_label(call, scope, &note, revision, expected_digest, replayed)
+                            .await?;
+                    if let Some(found) = &hydrated_alias {
+                        let title = found
+                            .provenance
+                            .as_ref()
+                            .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?
+                            .title
+                            .trim();
+                        Some(TargetAlias {
+                            title: title.to_owned(),
+                            revision: found.metadata.revision().clone(),
+                        })
+                    } else {
+                        proof = Some(expected_digest);
+                        None
                     }
                 }
                 (None, None) => None,
@@ -689,42 +732,36 @@ async fn hydrate_journaled(
             }
         }
     };
-    Ok((
-        LinkPlan {
-            scope: journaled.scope,
-            source: journaled.source,
-            source_project: journaled.source_project,
-            expected_revision: journaled.expected_revision,
-            relation: relation.to_owned(),
-            target,
-        },
-        proof,
-    ))
+    let plan = LinkPlan {
+        scope: journaled.scope,
+        source: journaled.source,
+        source_project: journaled.source_project,
+        expected_revision: journaled.expected_revision,
+        relation: relation.to_owned(),
+        target,
+    };
+    authorize(call, scope, &plan, replayed, hydrated_alias).await?;
+    Ok((plan, proof))
 }
 
 async fn render(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
     plan: &LinkPlan,
-    committed: Committed<Link>,
+    committed: Committed<NoteRevision>,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.link-receipt.v1";
     scope
         .scope()
         .check(committed.receipt.scope())
         .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error.into()))?;
-    if committed.value.source != plan.source {
+    if committed.value.note != plan.source {
         return Err(super::super::note_tools::post_commit_error(
             LABEL,
             invalid(ValidationReason::SourceMismatch),
         ));
     }
-    // Resolve the exact revision produced by this link command rather than
-    // reading the current tip, so an intervening manual edit's versionToken
-    // is never returned to a caller holding stale note text.
-    let exact_rev = proposal::exact_link_revision(call, scope, &plan.source, &committed.receipt)
-        .await
-        .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
+    let exact_rev = committed.value.revision;
     if matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
@@ -757,57 +794,38 @@ async fn render(
 async fn render_batch(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
-    committed_items: Vec<(usize, Prepared, Committed<Link>)>,
+    committed_items: Vec<(usize, Prepared, Committed<NoteRevision>)>,
     results: &mut [Option<Value>],
 ) -> Result<(), PortError> {
     const LABEL: &str = "notarium.mcp.link-many-batch.v1";
     if committed_items.is_empty() {
         return Ok(());
     }
-    let mut lookup_items = Vec::with_capacity(committed_items.len());
     for (_, prepared, committed) in &committed_items {
         scope
             .scope()
             .check(committed.receipt.scope())
             .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error.into()))?;
-        if committed.value.source != prepared.plan.source {
+        if committed.value.note != prepared.plan.source {
             return Err(super::super::note_tools::post_commit_error(
                 LABEL,
                 invalid(ValidationReason::SourceMismatch),
             ));
         }
-        lookup_items.push((prepared.plan.source.clone(), committed.receipt.clone()));
     }
-    let revisions = proposal::exact_link_revisions_batch(call, scope, &lookup_items)
-        .await
-        .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
-    let mut exact_revs = Vec::with_capacity(committed_items.len());
-    for (_, _, committed) in &committed_items {
-        let rev = revisions
-            .get(&committed.receipt.seq())
-            .cloned()
-            .ok_or_else(|| {
-                super::super::note_tools::post_commit_error(
-                    LABEL,
-                    invalid(ValidationReason::SourceMismatch),
-                )
-            })?;
-        exact_revs.push(rev);
-    }
-
     if matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
     ) {
         let mut requests = Vec::with_capacity(committed_items.len());
         let mut target_receipts: BTreeMap<NoteId, ReceiptSet> = BTreeMap::new();
-        for ((_, prepared, committed), exact_rev) in committed_items.iter().zip(&exact_revs) {
+        for (_, prepared, committed) in &committed_items {
             let receipts = ReceiptSet::new([committed.receipt.clone()]).map_err(|error| {
                 super::super::note_tools::post_commit_error(LABEL, error.into())
             })?;
             requests.push(GetNote {
                 note: prepared.plan.source.clone(),
-                revision: Some(exact_rev.clone()),
+                revision: Some(committed.value.revision.clone()),
                 causal: CausalBasis::Exact(receipts.clone()),
             });
             if let Target::Stable { note, .. } = &prepared.plan.target {
@@ -894,9 +912,10 @@ async fn render_batch(
                         invalid(ValidationReason::SourceMismatch),
                     ));
                 }
-                for (((index, prepared, _), exact_rev), maybe_meta) in
-                    committed_items.into_iter().zip(exact_revs).zip(metas)
+                for ((index, prepared, committed), maybe_meta) in
+                    committed_items.into_iter().zip(metas)
                 {
+                    let exact_rev = committed.value.revision;
                     let target_ok = match &prepared.plan.target {
                         Target::Stable { note, .. } => witnessed_targets.contains(note),
                         Target::Authored { .. } => true,
@@ -950,7 +969,8 @@ async fn render_batch(
             }
         }
     } else {
-        for ((index, prepared, _), exact_rev) in committed_items.into_iter().zip(exact_revs) {
+        for (index, prepared, committed) in committed_items {
+            let exact_rev = committed.value.revision;
             results[index] = Some(json!({
                 "index": index,
                 "ok": true,
@@ -964,7 +984,7 @@ async fn render_batch(
 
 async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
-    let prepared: Result<(SpaceContext, LinkPlan, Committed<Link>), PortError> = async {
+    let prepared: Result<(SpaceContext, LinkPlan, Committed<NoteRevision>), PortError> = async {
         let (journaled, replayed): (JournaledLinkPlan, bool) = call
             .journal_plan("link-route", || async {
                 let source = NoteId::parse(&input.source)?;
@@ -973,8 +993,8 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             })
             .await?;
         let scope = call.space(journaled.scope.clone())?;
-        let (plan, proof) = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
-        authorize(call, &scope, &plan, replayed).await?;
+        let (plan, proof) =
+            hydrate_journaled(call, &scope, journaled, &input.edge, replayed).await?;
         let identity = call.command_identity(&plan.scope, "link", 0);
         let committed = call
             .registry
@@ -1028,8 +1048,8 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 })
                 .await?;
             let scope = call.space(journaled.scope.clone())?;
-            let (plan, proof) = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
-            authorize(call, &scope, &plan, replayed).await?;
+            let (plan, proof) =
+                hydrate_journaled(call, &scope, journaled, &input.edge, replayed).await?;
             Ok::<_, PortError>((plan, proof))
         }
         .await;

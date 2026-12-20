@@ -299,6 +299,34 @@ async fn project_paths(
             .await,
         Err(PortError::Domain(DomainError::RevisionConflict { .. }))
     ));
+    let (entered, resume) = fixture.projections.pause_note_metadata();
+    let preview = fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), move_note.clone());
+    let (mixed, ()) = tokio::join!(preview, async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        fixture
+            .canonical
+            .ensure_folder_path(
+                ctx.clone(),
+                mutation(
+                    ctx,
+                    EnsureFolderPath {
+                        base: Some(tree.docs.folder_id.clone()),
+                        path: "DuringPreview".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    });
+    assert!(
+        matches!(mixed, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) if diagnostic.reason == ValidationReason::CursorStale)
+    );
     let moved = fixture
         .registry
         .preview_proposed_diff(owner.clone(), move_note.clone())
@@ -498,6 +526,25 @@ async fn project_paths(
         .preview_proposed_diff(owner.clone(), source_changed.clone())
         .await
         .unwrap();
+    let mut stale = vec![source_changed];
+    for (tag, tool, args) in [
+        (
+            118,
+            "rename_note",
+            json!({"ref":created.result["noteId"],"title":"Stale rename"}),
+        ),
+        (
+            122,
+            "edit_note",
+            json!({"ref":created.result["noteId"],"operation":"append","content":"Stale edit."}),
+        ),
+    ] {
+        stale.push(
+            pending_note_action(fixture, ctx, provider, model, tag, tool, args)
+                .await
+                .0,
+        );
+    }
     call(
         fixture,
         owner,
@@ -508,15 +555,17 @@ async fn project_paths(
     )
     .await
     .unwrap();
-    assert_eq!(
-        fixture
-            .registry
-            .preview_proposed_diff(owner.clone(), source_changed)
-            .await
-            .unwrap_err()
-            .code(),
-        "revision_conflict"
-    );
+    for proposal in stale {
+        assert_eq!(
+            fixture
+                .registry
+                .preview_proposed_diff(owner.clone(), proposal)
+                .await
+                .unwrap_err()
+                .code(),
+            "revision_conflict"
+        );
+    }
 }
 
 async fn stale_assignments(
@@ -729,7 +778,7 @@ async fn stale_assignments(
     // These notes will be visible in Loose without any change to their
     // revisions. The next write makes the original revision historical in Team.
     let mut ids = Vec::new();
-    for key in 220..228 {
+    for key in (220..228).chain(232..235) {
         let created = call(
             fixture,
             owner,
@@ -743,6 +792,33 @@ async fn stale_assignments(
         .await
         .unwrap();
         ids.push(created.structured_content["noteId"].clone());
+    }
+
+    let mut receipts = Vec::new();
+    for (key, tool, args) in [
+        (
+            241,
+            "link",
+            json!({"from":ids[8],"to":ids[10],"relation":"related"}),
+        ),
+        (
+            242,
+            "link_many",
+            json!({"links":[{"from":ids[9],"to":ids[10],"relation":"related"}]}),
+        ),
+    ] {
+        let first = call(fixture, owner, key, tool, args.clone())
+            .await
+            .unwrap()
+            .structured_content;
+        let item = if tool == "link" {
+            &first
+        } else {
+            &first["results"][0]
+        };
+        assert_eq!(item["ok"], true);
+        assert!(item["versionToken"].is_string());
+        receipts.push((key, tool, args, first));
     }
 
     // Change the boundary after the move has passed interactive checks
@@ -839,6 +915,20 @@ async fn stale_assignments(
         metadata(&third).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
+    // The new grant covers the live notes, but not the old Team log events.
+    let scoped = AccountContext::new(
+        ctx.auth().restrict_to_project(&tree.loose).unwrap(),
+        budget(),
+    );
+    for (key, tool, args, first) in receipts {
+        assert_eq!(
+            first,
+            call(fixture, &scoped, key, tool, args)
+                .await
+                .unwrap()
+                .structured_content
+        );
+    }
     Box::pin(retry_in_new_project(fixture, ctx, tree, local, &ids)).await;
     for path in [
         "Other/New",
@@ -930,7 +1020,8 @@ async fn retry_in_new_project(
             "link_many",
             json!({"links":[
                 {"from":ids[7],"to":ids[5],"relation":"related"},
-                {"from":ids[5],"to":ids[4],"relation":"related"}
+                {"from":ids[5],"to":ids[4],"relation":"related"},
+                {"from":ids[4],"to":ids[7],"relation":"related"}
             ]}),
         ),
     ] {
@@ -953,6 +1044,8 @@ async fn retry_in_new_project(
         if tool == "link_many" {
             assert_eq!(first["results"][0]["ok"], true, "{first}");
             assert_eq!(first["results"][1]["ok"], true, "{first}");
+            // The first step made the last target's approved label historical in Team.
+            assert_eq!(first["results"][2]["ok"], true, "{first}");
         }
         assert_eq!(run().await.unwrap().result, first, "{tool}");
     }

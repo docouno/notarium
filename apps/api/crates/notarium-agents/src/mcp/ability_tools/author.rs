@@ -12,7 +12,7 @@ use notarium_core::{
     model::{HistoryScope, Lifecycle, NoteRef},
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     ports::{
-        AbilityIdentity, AbilityScope, AbilitySummary, AbilityVersion, AccountMutation,
+        AbilityIdentity, AbilityRef, AbilityScope, AbilitySummary, AbilityVersion, AccountMutation,
         CanonicalEffect, CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, GetNote,
         MAX_ATTACHED_SKILLS, Mutation, NoteDestination, Preconditions, RenameNote, SetAbilityMute,
         SpaceContext,
@@ -1217,10 +1217,14 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
     let muted = call
         .registry
         .control
-        .list_ability_mutes(call.account())
+        .ability_mute_filter(call.account())
         .await
         .map_err(|err| super::super::note_tools::post_commit_error(EDIT_ABILITY_LABEL, err))?
-        .contains(&saved.identity);
+        .is_muted(&AbilityRef {
+            identity: saved.identity.clone(),
+            scope: saved.version.scope.clone(),
+            revision: version_token.clone(),
+        });
 
     Ok(json!({
         "outcome": "updated",

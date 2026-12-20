@@ -89,6 +89,13 @@ pub trait StructuralSnapshot: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 }
+/// Narrow current visibility using the same placement rules as the selected cut.
+#[derive(Clone, Copy, Default)]
+pub struct NotePlacementFilter<'a> {
+    pub folder: Option<&'a FolderId>,
+    pub exclude_space_service: bool,
+}
+
 pub trait StructuralReadPort: Send + Sync {
     fn acquire_snapshot(
         &self,
@@ -100,22 +107,28 @@ pub trait StructuralReadPort: Send + Sync {
         &'a self,
         ctx: &'a SpaceContext,
         note: &'a NoteId,
-    ) -> PortFuture<'a, bool>;
-    /// Return current visibility in request order. The default reads keys separately.
-    /// Final delivery must verify that the canonical head stayed stable across the batch.
+    ) -> PortFuture<'a, bool> {
+        Box::pin(async move {
+            let flags = self
+                .filter_live_visible(
+                    ctx,
+                    std::slice::from_ref(note),
+                    NotePlacementFilter::default(),
+                )
+                .await?;
+            match flags.as_slice() {
+                [flag] => Ok(*flag),
+                _ => Err(DomainError::validation(ValidationReason::InvalidState).into()),
+            }
+        })
+    }
+    /// Return current visibility and placement in request order at one live head.
     fn filter_live_visible<'a>(
         &'a self,
         ctx: &'a SpaceContext,
         notes: &'a [NoteId],
-    ) -> PortFuture<'a, Vec<bool>> {
-        Box::pin(async move {
-            let mut results = Vec::with_capacity(notes.len());
-            for note in notes {
-                results.push(self.is_live_visible(ctx, note).await?);
-            }
-            Ok(results)
-        })
-    }
+        placement: NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>>;
     /// Preserve request ordering, including absent/hidden rows.
     fn hydrate(
         &self,

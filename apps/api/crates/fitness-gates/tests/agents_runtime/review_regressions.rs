@@ -5325,7 +5325,7 @@ async fn exercise_provider_cursor_role_replay_and_handoff_slot_bounds(pg: bool) 
         )
         .await
         .unwrap();
-    let (note_entered, note_release) = fixture.projections.pause_note_read();
+    let (note_entered, note_release) = fixture.projections.pause_note_metadata();
     let bob_replay_task = tokio::spawn({
         let registry = Arc::clone(&fixture.registry);
         let auth = bob_ctx.auth().clone();

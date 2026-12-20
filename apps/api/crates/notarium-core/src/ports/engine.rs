@@ -191,9 +191,16 @@ pub trait NoteWritePort: Send + Sync {
         ctx: SpaceContext,
         request: Mutation<AppendMemory>,
     ) -> PortFuture<'_, Committed<MemoryAppendResult>>;
-    fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<Link>>;
-    fn link_many(&self, ctx: SpaceContext, request: LinkBatch)
-    -> PortFuture<'_, BatchResult<Link>>;
+    fn link(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<Link>,
+    ) -> PortFuture<'_, Committed<NoteRevision>>;
+    fn link_many(
+        &self,
+        ctx: SpaceContext,
+        request: LinkBatch,
+    ) -> PortFuture<'_, BatchResult<NoteRevision>>;
     /// Resolve the current rollback plan internally. The durable command is
     /// identified by the run, even after a successful rollback changes the plan.
     fn rollback_agent_run_by_id(

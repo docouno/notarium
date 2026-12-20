@@ -16,9 +16,9 @@ use notarium_core::{
     },
     model::{FolderRef, HistoryScope, Lifecycle},
     ports::{
-        AbilityScope, BoardMoveResult, ClosedRoomReservation, Committed, GroupKey, Link,
-        LinkTarget, MemorySlotBinding, MemoryTarget, MintAndPurgeResult, NoteRevision,
-        Preconditions, RollbackReservation, RollbackResult, RoomFenceState, SpaceContext,
+        AbilityScope, BoardMoveResult, ClosedRoomReservation, Committed, GroupKey,
+        MemorySlotBinding, MemoryTarget, MintAndPurgeResult, NoteRevision, Preconditions,
+        RollbackReservation, RollbackResult, RoomFenceState, SpaceContext,
     },
     query::FieldSchema,
     receipt::{CommandIdentity, MutationReceiptToken},
@@ -3893,80 +3893,6 @@ impl StoredCommittedFolderRevV1 {
     pub fn into_committed(self, replayed: bool) -> Committed<notarium_core::ports::FolderRevision> {
         Committed {
             value: self.value,
-            receipt: self.receipt,
-            replayed,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(
-    tag = "target_kind",
-    content = "target_data",
-    rename_all = "snake_case"
-)]
-pub(crate) enum StoredLinkTargetV1 {
-    Note(NoteId),
-    Folder(FolderId),
-    AuthoredName(String),
-}
-
-impl From<&LinkTarget> for StoredLinkTargetV1 {
-    fn from(value: &LinkTarget) -> Self {
-        match value {
-            LinkTarget::Note(id) => Self::Note(id.clone()),
-            LinkTarget::Folder(id) => Self::Folder(id.clone()),
-            LinkTarget::AuthoredName(name) => Self::AuthoredName(name.clone()),
-        }
-    }
-}
-
-impl From<StoredLinkTargetV1> for LinkTarget {
-    fn from(value: StoredLinkTargetV1) -> Self {
-        match value {
-            StoredLinkTargetV1::Note(id) => Self::Note(id),
-            StoredLinkTargetV1::Folder(id) => Self::Folder(id),
-            StoredLinkTargetV1::AuthoredName(name) => Self::AuthoredName(name),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct StoredCommittedLinkV1 {
-    pub source: NoteId,
-    pub target: StoredLinkTargetV1,
-    pub relation: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_title: Option<String>,
-    pub receipt: MutationReceiptToken,
-}
-
-impl StoredCommittedLinkV1 {
-    pub fn from_link(link: &Link, receipt: MutationReceiptToken) -> Self {
-        Self {
-            source: link.source.clone(),
-            target: StoredLinkTargetV1::from(&link.target),
-            relation: link.relation.clone(),
-            target_title: match &link.target_title {
-                Some(notarium_core::ports::LinkTitle::Text(text)) => Some(text.clone()),
-                _ => None,
-            },
-            receipt,
-        }
-    }
-
-    pub fn into_committed(self, replayed: bool) -> Committed<Link> {
-        Committed {
-            value: Link {
-                source: self.source,
-                target: self.target.into(),
-                relation: self.relation,
-                target_title: if replayed {
-                    None
-                } else {
-                    self.target_title.map(notarium_core::ports::LinkTitle::Text)
-                },
-            },
             receipt: self.receipt,
             replayed,
         }

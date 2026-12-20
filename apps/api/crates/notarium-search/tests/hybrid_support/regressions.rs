@@ -1253,17 +1253,19 @@ impl StructuralReadPort for VanishingProjection {
         })
     }
 
-    fn is_live_visible<'a>(
+    fn filter_live_visible<'a>(
         &'a self,
         ctx: &'a SpaceContext,
-        note: &'a NoteId,
-    ) -> PortFuture<'a, bool> {
+        notes: &'a [NoteId],
+        placement: notarium_core::ports::NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>> {
         Box::pin(async move {
-            if note == &self.vanished && self.hold_second_note.swap(false, Ordering::SeqCst) {
+            if notes.contains(&self.vanished) && self.hold_second_note.swap(false, Ordering::SeqCst)
+            {
                 self.second_note_started.notify_one();
                 self.resume.notified().await;
             }
-            self.inner.is_live_visible(ctx, note).await
+            self.inner.filter_live_visible(ctx, notes, placement).await
         })
     }
 

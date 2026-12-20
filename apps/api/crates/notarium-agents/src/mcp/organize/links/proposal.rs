@@ -1,8 +1,6 @@
 use notarium_core::{
     error::{CommitEffect, OperationalFailure, RetryAdvice},
-    ids::SpaceSeq,
-    ports::{ChangeKind, ChangeRead, ChangeReadResult, ChatProposalWitness, EntityId, PageLimit},
-    receipt::{ChangeCursor, MutationReceiptToken},
+    ports::ChatProposalWitness,
 };
 
 use crate::mcp::{EgressTarget, derive_digest};
@@ -97,26 +95,16 @@ async fn authorize_confirmed_link(
         Err(error) => return Err(error),
     };
     if let Target::Stable { note, alias, .. } = &plan.target {
-        let expected = alias.as_ref().map(|alias| alias.revision.clone());
-        let found =
-            match metadata_snapshot(call, scope, note, expected, ReceiptSet::default(), true).await
-            {
-                Err(PortError::Domain(DomainError::ResourceNotFound)) if alias.is_some() => {
-                    metadata_snapshot(call, scope, note, None, ReceiptSet::default(), true).await?;
-                    return Ok(alias
-                        .as_ref()
-                        .map(|alias| notarium_syntax::content_digest(&alias.title)));
-                }
-                result => result?,
-            };
         if let Some(alias) = alias {
-            let title = found
-                .provenance
-                .as_ref()
-                .map(|metadata| metadata.title.trim());
-            if title != Some(alias.title.as_str()) {
-                return Err(invalid(ValidationReason::SourceMismatch));
+            let digest = notarium_syntax::content_digest(&alias.title);
+            if resolve_link_label(call, scope, note, alias.revision.clone(), digest, true)
+                .await?
+                .is_none()
+            {
+                return Ok(Some(digest));
             }
+        } else {
+            metadata_snapshot(call, scope, note, None, ReceiptSet::default(), true).await?;
         }
     }
     Ok(None)
@@ -333,141 +321,6 @@ pub(in crate::mcp) async fn plan_links(
     Ok((planned, observed_non_primary_spaces))
 }
 
-pub(super) async fn exact_link_revisions_batch(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    items: &[(NoteId, MutationReceiptToken)],
-) -> Result<BTreeMap<SpaceSeq, RevisionId>, PortError> {
-    if items.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    const PAGE_SIZE: u16 = 200;
-    let mut expected: BTreeMap<SpaceSeq, NoteId> = BTreeMap::new();
-    for (source, receipt) in items {
-        scope.scope().check(receipt.scope())?;
-        let seq = receipt.seq();
-        if seq == SpaceSeq::ZERO {
-            return Err(invalid(ValidationReason::SourceMismatch));
-        }
-        if let Some(prev) = expected.get(&seq) {
-            if prev != source {
-                return Err(invalid(ValidationReason::SourceMismatch));
-            }
-        } else {
-            expected.insert(seq, source.clone());
-        }
-    }
-    let mut spans: Vec<(SpaceSeq, SpaceSeq)> = Vec::new();
-    for &seq in expected.keys() {
-        if let Some(last) = spans.last_mut()
-            && seq.get() == last.1.get().saturating_add(1)
-        {
-            last.1 = seq;
-        } else {
-            spans.push((seq, seq));
-        }
-    }
-    let limit = PageLimit::new(PAGE_SIZE)?;
-    let mut resolved: BTreeMap<SpaceSeq, RevisionId> = BTreeMap::new();
-    for (span_start, span_end) in spans {
-        let mut after_seq = SpaceSeq::new(span_start.get() - 1)?;
-        loop {
-            let after = ChangeCursor {
-                scope: scope.scope().clone(),
-                after: after_seq,
-            };
-            let result = call
-                .registry
-                .engine
-                .read_changes(
-                    call.refresh_space(scope)?.with_preflight_taint(),
-                    ChangeRead::Log {
-                        after,
-                        through: span_end,
-                        limit,
-                    },
-                )
-                .await?;
-            let ChangeReadResult::Log(page) = result else {
-                return Err(invalid(ValidationReason::SourceMismatch));
-            };
-            if page.cutoff != span_end || page.next.scope != *scope.scope() {
-                return Err(invalid(ValidationReason::SourceMismatch));
-            }
-            for change in page.changes {
-                let seq = change.cursor.after;
-                if let Some(expected_source) = expected.get(&seq) {
-                    if change.cursor.scope != *scope.scope()
-                        || change.command_range.first_seq != seq
-                        || change.command_range.last_seq != seq
-                        || change.entity != EntityId::Note(expected_source.clone())
-                        || change.kind != ChangeKind::Edit
-                        || change.lifecycle != Lifecycle::Active
-                    {
-                        return Err(invalid(ValidationReason::SourceMismatch));
-                    }
-                    resolved.insert(seq, change.revision);
-                }
-            }
-            if page.complete {
-                break;
-            }
-            if page.next.after <= after_seq || page.next.after > span_end {
-                return Err(invalid(ValidationReason::SourceMismatch));
-            }
-            after_seq = page.next.after;
-        }
-    }
-    if resolved.len() != expected.len() {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    Ok(resolved)
-}
-
-pub(super) async fn exact_link_revision(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    source: &NoteId,
-    receipt: &MutationReceiptToken,
-) -> Result<RevisionId, PortError> {
-    scope.scope().check(receipt.scope())?;
-    let seq = receipt.seq();
-    let after = ChangeCursor {
-        scope: receipt.scope().clone(),
-        after: SpaceSeq::new(seq.get() - 1)?,
-    };
-    let result = call
-        .registry
-        .engine
-        .read_changes(
-            call.refresh_space(scope)?.with_preflight_taint(),
-            ChangeRead::Log {
-                after,
-                through: seq,
-                limit: PageLimit::new(1)?,
-            },
-        )
-        .await?;
-    let ChangeReadResult::Log(page) = result else {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    };
-    if page.cutoff != seq || page.changes.len() != 1 || page.next.scope != *receipt.scope() {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    let change = page.changes.into_iter().next().expect("one result");
-    if change.cursor.scope != *receipt.scope()
-        || change.cursor.after != seq
-        || change.command_range.first_seq != seq
-        || change.command_range.last_seq != seq
-        || change.entity != EntityId::Note(source.clone())
-        || change.kind != ChangeKind::Edit
-        || change.lifecycle != Lifecycle::Active
-    {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    Ok(change.revision)
-}
-
 fn unknown(error: PortError) -> PortError {
     super::super::super::note_tools::batch_operational_error(
         "notarium.confirmed-link-receipt.v1",
@@ -514,7 +367,7 @@ pub(in crate::mcp) async fn describe_links(
         // recheck must stop preview, never display it as a rejected step.
         let scope = call.space(plan.scope.clone())?;
         super::super::super::note_tools::authorize_proposal_note_class(
-            authorize(call, &scope, plan, false).await?,
+            authorize(call, &scope, plan, false, None).await?,
         )?;
         let endpoints = groups.entry(&plan.scope).or_default();
         endpoints.push(PreviewEndpoint {
@@ -618,7 +471,7 @@ pub(in crate::mcp) async fn apply_links(
             );
             let persisted = call.registry.engine.link(pinned, mutation).await?;
             call.mark_committed();
-            if persisted.value.source != plan.source {
+            if persisted.value.note != plan.source || persisted.receipt.scope() != &plan.scope {
                 return Err(PortError::Unavailable(
                     OperationalFailure::new(
                         derive_digest("notarium.confirmed-link-receipt.v1", &[b"source_mismatch"]),
@@ -629,13 +482,7 @@ pub(in crate::mcp) async fn apply_links(
                     .expect("same-command retry has durable identity"),
                 ));
             }
-            // The committed note revision comes from the exact receipt event.
-            // A fresh tip read could include an intervening manual edit and
-            // accidentally authorize the next link on content never reviewed.
-            let revision = exact_link_revision(call, &scope, &plan.source, &persisted.receipt)
-                .await
-                .map_err(post_commit_link_error)?;
-            Ok::<_, PortError>(revision)
+            Ok::<_, PortError>(persisted.value.revision)
         }
         .await;
         match attempt {

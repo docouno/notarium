@@ -189,7 +189,11 @@ impl NoteWritePort for CanonicalStore {
         Box::pin(async move { memory::append(&store, ctx, request).await })
     }
 
-    fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<Link>> {
+    fn link(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<Link>,
+    ) -> PortFuture<'_, Committed<NoteRevision>> {
         let store = self.clone();
         Box::pin(async move { notes::link_impl(&store, ctx, request).await })
     }
@@ -198,7 +202,7 @@ impl NoteWritePort for CanonicalStore {
         &self,
         ctx: SpaceContext,
         request: LinkBatch,
-    ) -> PortFuture<'_, BatchResult<Link>> {
+    ) -> PortFuture<'_, BatchResult<NoteRevision>> {
         let store = self.clone();
         Box::pin(async move { notes::link_many_impl(&store, ctx, request).await })
     }

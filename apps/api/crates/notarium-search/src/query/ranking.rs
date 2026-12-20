@@ -540,7 +540,7 @@ async fn resolve_graph_notes<'a>(
                 .services
                 .deps
                 .structural
-                .filter_live_visible(&ctx, chunk)
+                .filter_live_visible(&ctx, chunk, admission.placement)
                 .await?;
             if flags.len() != chunk.len() {
                 return Err(internal("projection_live_batch"));

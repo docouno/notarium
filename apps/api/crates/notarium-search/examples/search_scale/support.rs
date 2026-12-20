@@ -941,22 +941,33 @@ impl StructuralReadPort for Projection {
         })
     }
 
-    fn is_live_visible<'a>(
+    fn filter_live_visible<'a>(
         &'a self,
         ctx: &'a SpaceContext,
-        note: &'a NoteId,
-    ) -> PortFuture<'a, bool> {
+        notes: &'a [NoteId],
+        placement: notarium_core::ports::NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>> {
         Box::pin(async move {
             let view = self.view.read().unwrap();
             ctx.check_current(&view.cut.scope)?;
-            Ok(ctx
-                .auth()
-                .spaces()
-                .get(&view.cut.scope.space_id)
-                .is_some_and(|grant| {
-                    view.visible_slot(note, grant.project_root.as_ref())
-                        .is_some()
-                }))
+            let grant = ctx.auth().spaces().get(&view.cut.scope.space_id);
+            Ok(notes
+                .iter()
+                .map(|note| {
+                    grant
+                        .and_then(|grant| view.visible_slot(note, grant.project_root.as_ref()))
+                        .is_some_and(|slot| {
+                            let parent = if (slot as usize) < view.selective_notes {
+                                &view.selective
+                            } else {
+                                &view.broad
+                            };
+                            placement
+                                .folder
+                                .is_none_or(|folder| view.in_folder(parent, folder))
+                        })
+                })
+                .collect())
         })
     }
 

@@ -1342,7 +1342,8 @@ impl Relations {
                 if partition.history.folders.pending() != 0 {
                     return Err(invalid(ValidationReason::InvalidArchive));
                 }
-                for _ in 1..MAX_FOLDER_DEPTH {
+                // Include the historical root, even for a note at maximum depth.
+                for _ in 0..=MAX_FOLDER_DEPTH {
                     if partition.history.ancestry.pending() == 0 {
                         break;
                     }

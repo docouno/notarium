@@ -121,9 +121,9 @@ impl NoteWritePort for RejectingPorts {
             ctx: SpaceContext,
             request: Mutation<AppendMemory>,
         ) -> PortFuture<'_, Committed<MemoryAppendResult>>;
-    fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<Link>>;
+    fn link(&self, ctx: SpaceContext, request: Mutation<Link>) -> PortFuture<'_, Committed<NoteRevision>>;
     fn link_many(&self, ctx: SpaceContext, request: LinkBatch)
-        -> PortFuture<'_, BatchResult<Link>>;
+        -> PortFuture<'_, BatchResult<NoteRevision>>;
     fn rollback_agent_run_by_id(
             &self,
             ctx: SpaceContext,
@@ -437,12 +437,13 @@ impl StructuralReadPort for RejectingPorts {
             notes: Vec<NoteId>,
         ) -> PortFuture<'_, Vec<Option<NoteCard>>>;
         }
-    fn is_live_visible<'a>(
+    fn filter_live_visible<'a>(
         &'a self,
         ctx: &'a SpaceContext,
-        note: &'a NoteId,
-    ) -> PortFuture<'a, bool> {
-        let _ = (ctx, note);
+        notes: &'a [NoteId],
+        _: notarium_core::ports::NotePlacementFilter<'a>,
+    ) -> PortFuture<'a, Vec<bool>> {
+        let _ = (ctx, notes);
         Box::pin(async { Err(DomainError::ResourceNotFound.into()) })
     }
 }

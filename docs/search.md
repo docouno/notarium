@@ -51,7 +51,9 @@ before shutting down canonical storage.
   cards or excerpts no longer cover the required placements. If the selected
   revision becomes historical during a blob read, the reader adds its
   write-time placement and checks access again. A project filter matches
-  the selected and current paths. An older write-time path still requires
+  the selected and current paths. The live check also enforces a requested
+  folder and the Space service exclusion for Space-wide readers. A filtering
+  recipient can trigger the same retry without a folder. An older write-time path still requires
   read access, even if it falls outside the selected subtree. A rename alone
   need not remove an authorized match. If a folder or project move removes
   candidates during selection or delivery, search retries once against the

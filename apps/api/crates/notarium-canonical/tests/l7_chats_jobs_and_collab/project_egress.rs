@@ -570,6 +570,26 @@ async fn root_and_space(store: &CanonicalStore, ctx: &SpaceContext, root: &Folde
         assert_hidden(store.disclosure(account(&scoped), source).await);
         assert_hidden(admit(store, &scoped, proof.current().origin(), Some(root)).await);
     }
+    let mut stale = ctx.scope().clone();
+    stale.incarnation = sample_incarnation(238);
+    assert_validation_err(
+        &store
+            .disclosure(
+                account(ctx),
+                CatalogDisclosure::SpaceProjects(stale.clone()),
+            )
+            .await,
+        ValidationReason::HistoryIncarnationMismatch,
+    );
+    let (mut stale_origin, _) = project_listing(store, ctx).await;
+    let ProviderOrigin::SpaceProjects { history, .. } = &mut stale_origin else {
+        unreachable!()
+    };
+    *history = stale;
+    assert_validation_err(
+        &admit(store, ctx, stale_origin, None).await,
+        ValidationReason::HistoryIncarnationMismatch,
+    );
     // The thread itself belongs to the project. Its derived payload still
     // requires every Space-level permission retained in the branch.
     for (seed, delta) in [

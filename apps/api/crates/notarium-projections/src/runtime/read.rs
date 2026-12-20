@@ -3586,48 +3586,11 @@ impl StructuralReadPort for ProjectionEngine {
         })
     }
 
-    fn is_live_visible<'a>(
-        &'a self,
-        ctx: &'a SpaceContext,
-        note: &'a NoteId,
-    ) -> PortFuture<'a, bool> {
-        Box::pin(async move {
-            within_budget(ctx, async {
-                if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                drop(self.admit_delivery(super::DeliveryAdmission::Current)?);
-                let handle = self.live_handle_async(ctx.scope(), &ctx.budget).await?;
-                let (permit, _admission) = self
-                    .finalize_delivery(
-                        &handle,
-                        &ctx.budget,
-                        super::DeliveryAdmission::Current,
-                        None,
-                    )
-                    .await?;
-                can_view_space_entry(&permit, ctx, permit.root_folder_id(), true)?;
-                let mut boundary = ctx.auth().check_space_boundary(permit.space())?;
-                match permit.classify(ctx, note, true)? {
-                    LiveNoteStatus::ActiveVisible(facts) => {
-                        boundary.merge(ctx.auth().check_read(&facts)?);
-                        boundary.commit(ctx.auth());
-                        Ok(true)
-                    }
-                    _ => {
-                        boundary.commit(ctx.auth());
-                        Ok(false)
-                    }
-                }
-            })
-            .await
-        })
-    }
-
     fn filter_live_visible<'a>(
         &'a self,
         ctx: &'a SpaceContext,
         notes: &'a [NoteId],
+        placement: notarium_core::ports::NotePlacementFilter<'a>,
     ) -> PortFuture<'a, Vec<bool>> {
         Box::pin(async move {
             within_budget(ctx, async {
@@ -3658,7 +3621,7 @@ impl StructuralReadPort for ProjectionEngine {
                         }
                         taint.stage(boundary);
                         for note in notes[results.len()..].iter().take(VISIBILITY_BATCH) {
-                            match permit.classify(ctx, note, true)? {
+                            match permit.classify_placement(ctx, note, true, placement)? {
                                 LiveNoteStatus::ActiveVisible(facts) => {
                                     taint.stage(ctx.auth().check_read(&facts)?);
                                     results.push(true);

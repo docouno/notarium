@@ -101,8 +101,10 @@ impl SearchEngine {
         delivery: QueryDelivery<'_>,
     ) -> Result<SearchResult, PortError> {
         let clock = Clock::new(&ctx.budget)?;
+        // The ranking and retry state is large. Keep it out of the
+        // deadline select and the caller's nested recall future.
         clock
-            .within(self.query_at_cut(ctx, request, delivery, &clock))
+            .within(Box::pin(self.query_at_cut(ctx, request, delivery, &clock)))
             .await
     }
 
@@ -246,17 +248,25 @@ impl SearchEngine {
             .get(&ctx.scope().space_id)
             .is_some_and(|grant| grant.project_root.is_some());
         let recipient = delivery.recipient.filter(|r| r.filters_notes());
+        let placement = notarium_core::ports::NotePlacementFilter {
+            folder: request.folder.as_ref(),
+            exclude_space_service: filter.exclude_space_service,
+        };
+        // The live projection fence checks folder and service membership
+        // without an additional metadata query for a Space-wide reader.
+        let preflight = pinned_project || recipient.is_some();
+        let scoped = preflight || placement.folder.is_some() || placement.exclude_space_service;
         let mut admission = hydrate::NoteAdmission {
+            placement,
             context: &ctx,
             clock,
             cut: &aligned.base_cut,
             overlay: &aligned.overlay,
             recipient,
-            preflight: pinned_project || recipient.is_some(),
+            preflight,
             checked: Default::default(),
             lost_admission: false,
         };
-        let scoped = request.folder.is_some() || pinned_project;
         // A recipient may reject an entire ranked prefix. Start at the ordinary
         // candidate limit (plus one overflow witness when widening is possible)
         // and only widen to `RECIPIENT_LIMIT` if recipient filtering actually
@@ -511,7 +521,6 @@ impl SearchEngine {
                     selected,
                     embedder,
                     top_k: hydrate_limit,
-                    scoped,
                     recall_max_notes: usize::from(request.top_k.get()),
                     delivery,
                 })
@@ -575,6 +584,7 @@ impl SearchEngine {
                     delivery,
                     &mut chat_hits,
                     chat_overflow_witness,
+                    placement,
                     aligned.cut.canonical_seq,
                 )
                 .await?;
@@ -599,12 +609,13 @@ impl SearchEngine {
                     aligned.overlay.extend(fresh);
                 }
                 admission = hydrate::NoteAdmission {
+                    placement,
                     context: &ctx,
                     clock,
                     cut: &aligned.base_cut,
                     overlay: &aligned.overlay,
                     recipient,
-                    preflight: true,
+                    preflight,
                     checked: Default::default(),
                     lost_admission: false,
                 };
