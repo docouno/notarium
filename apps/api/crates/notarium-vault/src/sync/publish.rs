@@ -348,9 +348,10 @@ impl Worker<'_> {
                                 !matches!(
                                     &intent.action,
                                     Action::Publish(action)
-                                        if action.desired.note == *id
-                                            && (intent.target == target
-                                                || intent.target == old_path)
+                                        if action.purpose == PublishPurpose::Note
+                                            && !action.abandoned
+                                            && action.desired.note == *id
+                                            && intent.target == target
                                 )
                             }));
                 if old_blocked {
@@ -2529,11 +2530,10 @@ impl Worker<'_> {
             &slot,
         ) {
             Ok(Placement::Applied { captured, .. }) => {
-                let clear_quarantine = action.purpose == PublishPurpose::Conversion
-                    || matches!(
-                        self.vault.matches_file_metadata(&intent.target, stage),
-                        Ok(true)
-                    );
+                let clear_quarantine = matches!(
+                    self.vault.check_stamp(&intent.target, Some(stage)),
+                    Ok(crate::filesystem::StampMatch::Matched)
+                );
                 self.finish_publication_inner(intent.clone(), captured, None, clear_quarantine)?;
             }
             Ok(Placement::Conflict(path)) => {

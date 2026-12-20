@@ -968,12 +968,13 @@ impl<'a> Worker<'a> {
             self.reconcile_all(dirty).await?
         } else {
             if refresh {
+                self.handoffs.index = disk::index_handoffs(&handoffs);
                 if self.apply_handoffs(&handoffs, Some(dirty)).await? {
                     handoffs =
                         HandoffTracker::load(&self.store, &self.config.context, &self.binding)
                             .await?;
+                    self.handoffs.index = disk::index_handoffs(&handoffs);
                 }
-                self.handoffs.index = disk::index_handoffs(&handoffs);
             }
             let complete = !self.inventory_incomplete;
             self.resume_disk_changes(dirty).await?;
@@ -1062,6 +1063,7 @@ impl<'a> Worker<'a> {
         self.recover_preparations().await?;
         let handoffs =
             HandoffTracker::load(&self.store, &self.config.context, &self.binding).await?;
+        self.handoffs.index = disk::index_handoffs(&handoffs);
         self.recover_publications(&handoffs).await?;
         self.clear_missing_copies(None)?;
         self.reserved.recover(self.vault)?;
@@ -4393,6 +4395,308 @@ mod tests {
                 preserved_path: Some(slot),
             },
             "unmatched encrypted file on an unstaged conversion intent must upgrade to ClaimedPurgedIdentity while preserving slot"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_all_indexes_handoffs_before_withdrawal_preserves_quarantine() {
+        use crate::journal::{ArchivedCapture, CaptureOwner};
+
+        let env = TestEnv::open().await;
+        let note = env.create("secret", 252, "# Secret\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+        let stamp = worker
+            .read_disk(Path::new("secret.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        // Purge the note so SQL holds a purge handoff at secret.md, and attach
+        // an unrelated unlocated capture for the same purged note on moved.md.
+        let ctx = test_context(&env.scope);
+        env.store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 253),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: note.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        worker
+            .conflict(
+                Path::new("secret.md"),
+                ConflictReason::ClaimedPurgedIdentity,
+                None,
+            )
+            .unwrap();
+        let capture_op = ContentDigest::from_bytes([0xbc; 32]);
+        worker
+            .journal
+            .set_capture(ArchivedCapture {
+                operation: capture_op,
+                target: PathBuf::from("moved.md"),
+                slot: PathBuf::from(".notarium-moved.tmp"),
+                expected: stamp,
+                retained_at: env
+                    .roots
+                    .data_root()
+                    .root()
+                    .join("vault-recovery")
+                    .join("missing"),
+                owner: CaptureOwner::Note(note),
+                parked: false,
+                unlocated: true,
+                disposing: false,
+            })
+            .unwrap();
+        drop(worker);
+
+        // Cold restart: self.handoffs.index starts empty before reconcile_all runs.
+        // apply_handoffs -> withdraw_handoff -> complete_withdrawal deletes secret.md
+        // cleanly, but must still see the indexed purge handoff's unresolved capture on moved.md.
+        let mut worker = env.open_worker().await;
+        assert!(worker.handoffs.index.is_empty());
+        let _ = worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        assert!(
+            !env.root.join("secret.md").exists(),
+            "withdraw_handoff should dispose the matching purged plaintext file"
+        );
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("secret.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "complete_withdrawal during reconcile_all must see indexed purge handoff and preserve ClaimedPurgedIdentity"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recover_confirmed_preserves_quarantine_for_modified_conversion_and_note_targets() {
+        use crate::journal::DesiredFile;
+        use std::io::{Seek, SeekFrom, Write};
+
+        const ARMOR: &str = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+
+        // (a) Conversion intent whose SQL observation is already confirmed, while disk holds
+        //     a headerless encrypted file under ClaimedPurgedIdentity.
+        let plain = env.create("conv", 254, "# Conv\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+        let plain_head = env
+            .store
+            .vault_note_head(&ctx, &plain)
+            .await
+            .unwrap()
+            .unwrap();
+        let successor = NoteId::from_bytes([255; 16]);
+        let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+        let minted = env
+            .store
+            .mint_and_purge(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 255),
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::MintAndPurge {
+                        old_note: plain,
+                        expected_revision: plain_head.revision,
+                        new_note: successor.clone(),
+                        new_slug: None,
+                        encrypted_carrier: cipher.clone(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+
+        let conv_target = Path::new("conv.md");
+        let confirmed_stamp = worker.read_disk(conv_target).unwrap().unwrap().stamp;
+        let conv_intent = crate::publication::plan(
+            &mut worker.journal,
+            conv_target.to_owned(),
+            None,
+            DesiredFile {
+                note: successor.clone(),
+                revision: minted.value.new_note.revision,
+                carrier_digest: notarium_syntax::content_digest(&cipher),
+                disk_digest: confirmed_stamp.digest,
+                conversion_path: Some(conv_target.to_owned()),
+            },
+            PublishPurpose::Conversion,
+            None,
+        )
+        .unwrap();
+        let mut conv_intent = conv_intent;
+        if let Action::Publish(action) = &mut conv_intent.action {
+            action.staged = Some(confirmed_stamp);
+        }
+        worker.journal.save_intent(&conv_intent).unwrap();
+        // Replace conv.md with a headerless encrypted carrier (passes encrypted_destination,
+        // but does NOT match the confirmed stage stamp).
+        fs::remove_file(env.root.join(conv_target)).unwrap();
+        fs::write(env.root.join(conv_target), &cipher).unwrap();
+        worker
+            .conflict(conv_target, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        assert!(worker.recover_confirmed(&conv_intent).await.unwrap());
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("conv.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "recover_confirmed must not clear ClaimedPurgedIdentity for modified conversion target"
+        );
+
+        // (b) Note intent whose target was overwritten in-place with the exact same inode,
+        //     length, and mtime, but different bytes (different digest).
+        let note = env.create("note-mod", 248, "# Alpha\n").await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+        let note_target = Path::new("note-mod.md");
+        let note_head = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let note_obs = worker.read_disk(note_target).unwrap().unwrap();
+        let note_path = env.root.join(note_target);
+        let orig_mtime = fs::metadata(&note_path).unwrap().modified().unwrap();
+        let mut alt_bytes = note_obs.bytes.clone();
+        let last = alt_bytes.len() - 2;
+        alt_bytes[last] = if alt_bytes[last] == b'a' { b'b' } else { b'a' };
+        let mut handle = fs::OpenOptions::new().write(true).open(&note_path).unwrap();
+        handle.seek(SeekFrom::Start(0)).unwrap();
+        handle.write_all(&alt_bytes).unwrap();
+        handle.set_modified(orig_mtime).unwrap();
+        drop(handle);
+
+        assert!(
+            worker
+                .vault
+                .matches_file_metadata(note_target, &note_obs.stamp)
+                .unwrap(),
+            "test setup must preserve inode, size, and mtime while changing digest"
+        );
+        let mut note_intent = crate::publication::plan(
+            &mut worker.journal,
+            note_target.to_owned(),
+            None,
+            DesiredFile {
+                note,
+                revision: note_head.note.revision,
+                carrier_digest: note_head.carrier_digest,
+                disk_digest: note_obs.stamp.digest,
+                conversion_path: None,
+            },
+            PublishPurpose::Note,
+            None,
+        )
+        .unwrap();
+        if let Action::Publish(action) = &mut note_intent.action {
+            action.staged = Some(note_obs.stamp);
+        }
+        worker.journal.save_intent(&note_intent).unwrap();
+        worker
+            .conflict(note_target, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        assert!(worker.recover_confirmed(&note_intent).await.unwrap());
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("note-mod.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "recover_confirmed must check digest (not metadata only) before clearing ClaimedPurgedIdentity"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn materialize_rename_blocks_on_conversion_intent_at_old_path() {
+        use crate::journal::DesiredFile;
+
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("old-conv", 249, "# Before\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+
+        let old_path = Path::new("old-conv.md");
+        let head = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let stamp = worker.read_disk(old_path).unwrap().unwrap().stamp;
+        let _conv_intent = crate::publication::plan(
+            &mut worker.journal,
+            old_path.to_owned(),
+            None,
+            DesiredFile {
+                note: note.clone(),
+                revision: head.note.revision,
+                carrier_digest: head.carrier_digest,
+                disk_digest: stamp.digest,
+                conversion_path: Some(old_path.to_owned()),
+            },
+            PublishPurpose::Conversion,
+            None,
+        )
+        .unwrap();
+        env.store
+            .rename_note(
+                ctx,
+                Mutation {
+                    identity: test_identity(&env.scope, 244),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: "moved-conv".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        worker.materialize(&note).await.unwrap();
+        assert!(
+            env.root.join(old_path).exists(),
+            "old_path with pending conversion intent must not be retired by SQL rename"
+        );
+        assert!(
+            !env.root.join("moved-conv.md").exists(),
+            "SQL rename must wait while a conversion intent remains at old_path"
+        );
+        assert!(
+            worker
+                .waiting_for_path
+                .get("old-conv.md")
+                .is_some_and(|w| w.publication.contains(&note)),
+            "note must be parked in waiting_for_path for old_path"
         );
         drop(worker);
         env.runtime.shutdown().await.unwrap();
