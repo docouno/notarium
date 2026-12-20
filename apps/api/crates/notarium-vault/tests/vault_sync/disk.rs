@@ -3047,3 +3047,136 @@ async fn offline_physical_move_breaks_tie_against_unreadable_prior_target() {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_unchanged_inode_after_unmaterialized_import_and_trash_mints_new_note() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let sub = fixture.root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let file = sub.join("reuse.md");
+    fs::write(&file, "# Same inode twice\n").unwrap();
+
+    // Make sub/ read+execute only so SQL import commits N1 + vault_observations
+    // while materialize cannot stage a file to write notarium-id into reuse.md.
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |state| {
+        conflict_at(state, "sub/reuse.md", ConflictReason::UnsafePath)
+    })
+    .await;
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let first_obs = fixture
+        .store
+        .vault_observation_at(&ctx, &binding, "sub/reuse.md")
+        .await
+        .unwrap()
+        .expect("SQL import must have committed before materialize failed");
+    let first_id = first_obs.note.clone();
+    assert_eq!(
+        disk_id(&file),
+        None,
+        "reuse.md must still have no notarium-id header on disk"
+    );
+    worker.shutdown().await.unwrap();
+
+    // Restore permissions, move reuse.md outside the vault on the same filesystem
+    // (preserving exact inode, digest, and mtime), and let the worker trash N1.
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    let outside = fixture._temp.0.path().join("preserved-inode.md");
+    fs::rename(&file, &outside).unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| true).await;
+    // Wait until N1 is trashed and its observation removed.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if fixture
+                .store
+                .vault_observation_for(&ctx, &binding, &first_id)
+                .await
+                .unwrap()
+                .is_none()
+                && fixture
+                    .store
+                    .vault_note_head(&ctx, &first_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("removing reuse.md must trash N1");
+
+    // Move the exact unchanged inode back to sub/reuse.md.
+    fs::rename(&outside, &file).unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |_| disk_id(&file).is_some()),
+    )
+    .await
+    .expect("returning unchanged inode must mint and materialize a new note");
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    let second_id = disk_id(&file).unwrap();
+    assert_ne!(
+        second_id, first_id,
+        "must not replay trashed receipt N1 instead of importing a new note"
+    );
+    let second_obs = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &second_id)
+        .await
+        .unwrap()
+        .expect("new note must be bound at sub/reuse.md");
+    assert_eq!(second_obs.path.relative, "sub/reuse.md");
+
+    // Genuine replay check: when an active note's import receipt replays before
+    // ID materialization, the worker must reuse that active note without minting
+    // a duplicate.
+    let genuine = sub.join("genuine.md");
+    fs::write(&genuine, "# Genuine replay\n").unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
+    worker.shutdown().await.unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |state| {
+        conflict_at(state, "sub/genuine.md", ConflictReason::UnsafePath)
+    })
+    .await;
+    let genuine_obs = fixture
+        .store
+        .vault_observation_at(&ctx, &binding, "sub/genuine.md")
+        .await
+        .unwrap()
+        .expect("SQL import must commit for sub/genuine.md");
+    let genuine_id = genuine_obs.note.clone();
+    assert_eq!(disk_id(&genuine), None);
+    worker.shutdown().await.unwrap();
+
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let recovered = ready(&mut status, |_| disk_id(&genuine).is_some()).await;
+    assert!(recovered.conflicts.is_empty(), "{recovered:?}");
+    assert_eq!(
+        disk_id(&genuine),
+        Some(genuine_id),
+        "active unmaterialized note must converge to its original ID without duplicating"
+    );
+
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

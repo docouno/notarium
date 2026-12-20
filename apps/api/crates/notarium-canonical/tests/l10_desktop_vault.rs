@@ -537,6 +537,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
                     slug: "moved".into(),
                 },
             ),
+            || true,
         )
         .await
         .unwrap();
@@ -1449,7 +1450,7 @@ async fn assert_vault_write_loses_to_coalesced_purge(edit: bool) {
                     },
                 );
                 store
-                    .move_vault_note(ctx, &binding, expected, path("moved.md"), request)
+                    .move_vault_note(ctx, &binding, expected, path("moved.md"), request, || true)
                     .await
                     .map(drop)
             }
@@ -1826,6 +1827,7 @@ async fn case_only_folder_rename_keeps_folder_and_note_identity_and_records_exac
                     slug: "nested".into(),
                 },
             ),
+            || true,
         )
         .await
         .unwrap();
@@ -2717,7 +2719,14 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
         let guarded = with_guard(&ctx, Arc::clone(&live_guard));
         async move {
             store
-                .move_vault_note(guarded, &binding, obs, path("rebind-move-dst.md"), cmd)
+                .move_vault_note(
+                    guarded,
+                    &binding,
+                    obs,
+                    path("rebind-move-dst.md"),
+                    cmd,
+                    || true,
+                )
                 .await
         }
     });
@@ -2732,6 +2741,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             move_obs.clone(),
             path("rebind-move-dst.md"),
             move_cmd.clone(),
+            || true,
         )
         .await
         .unwrap();
@@ -2742,6 +2752,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             move_obs,
             path("rebind-move-dst.md"),
             move_cmd,
+            || true,
         )
         .await
         .unwrap();
@@ -4177,6 +4188,89 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
             .await
             .unwrap(),
         Some(base_successor),
+    );
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn move_vault_note_aborts_when_watch_fence_trips() {
+    let root = TempDataRoot::new("vault-move-fence");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let note = NoteId::from_bytes([91; 16]);
+    let created = store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(
+                &ctx,
+                VaultImport {
+                    create: CreateNote {
+                        folder_page: false,
+                        note: note.clone(),
+                        parent: None,
+                        slug: "source".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Source\n".into(),
+                    },
+                    claimed_note: None,
+                    displaced_owners: Default::default(),
+                    path: path("source.md"),
+                    file: stamp("# Source\n", 91),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let expected = store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(expected.revision, created.value.revision);
+
+    let err = store
+        .move_vault_note(
+            ctx.clone(),
+            &binding,
+            expected.clone(),
+            path("target.md"),
+            mutation(
+                &ctx,
+                MoveNote {
+                    note: note.clone(),
+                    parent: None,
+                    slug: "target".into(),
+                },
+            ),
+            || false,
+        )
+        .await;
+    assert_validation_err(&err, ValidationReason::CursorStale);
+    assert_eq!(
+        store
+            .vault_observation_for(&ctx, &binding, &note)
+            .await
+            .unwrap(),
+        Some(expected),
+    );
+    assert!(
+        store
+            .vault_observation_at(&ctx, &binding, "target.md")
+            .await
+            .unwrap()
+            .is_none()
     );
 
     runtime.shutdown().await.unwrap();

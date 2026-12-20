@@ -702,6 +702,37 @@ impl VaultDir {
         Ok(self.check_stamp(path, stamp)? == StampMatch::Matched)
     }
 
+    /// Lightweight no-read check that `path` still refers to the same regular
+    /// file identity, size, and modification time as `stamp`.
+    pub(crate) fn matches_file_metadata(&self, path: &Path, stamp: &FileStamp) -> io::Result<bool> {
+        let Some((parent, name)) = present(self.parent(path))? else {
+            return Ok(false);
+        };
+        let Some(metadata) = present(parent.symlink_metadata(name))? else {
+            return Ok(false);
+        };
+        if !metadata.is_file() {
+            return Ok(false);
+        }
+        check_file_before_open(&metadata)?;
+        let mut options = OpenOptions::new();
+        options.read(true).nonblock(true).follow(FollowSymlinks::No);
+        let Some(file) = present(parent.open_with(name, &options))? else {
+            return Ok(false);
+        };
+        let actual = checked_file_metadata(&file)?;
+        platform::require_file_mount(&parent, &file)?;
+        let unix_epoch = cap_std::time::SystemTime::from_std(std::time::UNIX_EPOCH);
+        let modified = actual.modified()?;
+        let mtime_ns = match modified.duration_since(unix_epoch) {
+            Ok(duration) => duration.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        };
+        Ok(platform::file_identity(&file, &actual)? == stamp.identity
+            && actual.len() == stamp.size
+            && mtime_ns == stamp.mtime_ns)
+    }
+
     pub(crate) fn matches_retiring_alias(
         &self,
         target: &Path,

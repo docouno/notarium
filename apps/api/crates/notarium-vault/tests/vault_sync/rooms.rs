@@ -120,6 +120,7 @@ async fn vault_move_rechecks_the_active_lease_in_the_writer() {
                     slug: "target".into(),
                 },
             },
+            || true,
         )
         .await;
     assert!(
@@ -1999,6 +2000,181 @@ async fn pinned_rename_prunes_obsolete_moves_with_sibling_import_in_same_window(
         1,
         "obsolete .move records must be pruned even when sibling files publish in the same batch"
     );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headerless_move_waits_for_continuation_and_reused_target_during_room_check() {
+    headerless_move_continuation_during_room_wait(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headerless_move_fences_continuation_and_reused_target_in_canonical_writer() {
+    headerless_move_continuation_during_room_wait(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn headerless_move_continuation_during_room_wait(pause_in_canonical: bool) {
+    let fixture = Fixture::open().await;
+    let note = fixture.create("source", 133).await;
+    let source = fixture.root.join("source.md");
+    let target = fixture.root.join("target.md");
+    let final_path = fixture.root.join("final.md");
+
+    // First publish source.md so it has a durable SQL binding.
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&source).as_ref() == Some(&note)
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    struct PauseMovePin {
+        pause: PauseFirstPin,
+        store: CanonicalStore,
+    }
+
+    impl LiveCollabInterceptor for PauseMovePin {
+        fn filename_pin(&self, ctx: SpaceContext, note: NoteId) -> PortFuture<'_, FilenamePin> {
+            self.pause.filename_pin(ctx, note)
+        }
+
+        fn intercept(&self, request: InterceptedMutation) -> PortFuture<'_, InterceptionResult> {
+            let fences = self.store.room_fences();
+            Box::pin(async move {
+                let note = match &request.payload {
+                    notarium_core::ports::InterceptedPayload::EditNote { note, .. } => note,
+                    notarium_core::ports::InterceptedPayload::MoveBoardCard { card, .. } => {
+                        &card.note
+                    }
+                    notarium_core::ports::InterceptedPayload::ExternalObservation {
+                        observation,
+                        ..
+                    } => &observation.note,
+                };
+                match fences
+                    .reserve_rollback(request.context.scope(), note, request.identity)
+                    .await?
+                {
+                    RollbackReservation::Closed(res) => {
+                        Ok(InterceptionResult::ClosedRoomReservation(res))
+                    }
+                    RollbackReservation::SkippedRoomActive => panic!("unexpected active room"),
+                }
+            })
+        }
+
+        fn reserve_rollback(
+            &self,
+            ctx: SpaceContext,
+            note: NoteId,
+            identity: CommandIdentity,
+        ) -> PortFuture<'_, RollbackReservation> {
+            let fences = self.store.room_fences();
+            Box::pin(async move { fences.reserve_rollback(ctx.scope(), &note, identity).await })
+        }
+    }
+
+    // Pause either on the vault's room_pinned check (before move_vault_note)
+    // or on canonical's prepare_unpinned_move (inside move_vault_note, exercising
+    // the writer watch_fence).
+    let pause = Arc::new(PauseMovePin {
+        pause: PauseFirstPin::for_note(note.clone()),
+        store: fixture.store.clone(),
+    });
+    let worker = if pause_in_canonical {
+        fixture
+            .store
+            .register_collab_interceptor(pause.clone() as Arc<dyn LiveCollabInterceptor>)
+            .unwrap();
+        fixture.start().await
+    } else {
+        fixture
+            .start_with_collaboration(Some(pause.clone() as Arc<dyn LiveCollabInterceptor>))
+            .await
+    };
+    let mut status = worker.status();
+    ready(&mut status, |_| true).await;
+
+    // Move source -> target without a notarium-id header.
+    let lock = hold_git_lock(&fixture, &mut status).await;
+    fs::rename(&source, &target).unwrap();
+    fs::write(&target, "# Headerless moved body\n").unwrap();
+    fs::remove_file(&lock).unwrap();
+
+    pause.pause.wait().await;
+
+    // While waiting on the room, continue target -> final (still headerless)
+    // and immediately reuse target.md with a brand-new unrelated file.
+    fs::rename(&target, &final_path).unwrap();
+    fs::write(&target, "# Brand new reused target\n").unwrap();
+    pause
+        .pause
+        .resume_seed_after_event(&worker, "final.md", false)
+        .await;
+
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |_| {
+            disk_id(&final_path).as_ref() == Some(&note)
+                && disk_id(&target).is_some_and(|id| id != note)
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "move continuation did not converge (pause_in_canonical={pause_in_canonical}): final={:?}, target={:?}, status={:?}",
+            disk_id(&final_path),
+            disk_id(&target),
+            status.borrow()
+        )
+    });
+    assert!(settled.conflicts.is_empty(), "{settled:?}");
+    let reused_id = disk_id(&target).unwrap();
+    assert_ne!(reused_id, note);
+    let ctx = context(&fixture.scope);
+    let moved_note = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        moved_note.carrier.contains("Headerless moved body"),
+        "{}",
+        moved_note.carrier
+    );
+    let reused_note = fixture
+        .store
+        .read_vault_note(&ctx, &reused_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        reused_note.carrier.contains("Brand new reused target"),
+        "{}",
+        reused_note.carrier
+    );
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let moved_obs = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved_obs.path.relative, "final.md");
+    let reused_obs = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &reused_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reused_obs.path.relative, "target.md");
+    assert!(move_records(&fixture).await.is_empty());
+
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

@@ -174,6 +174,17 @@ impl Inbox {
         !state.polling && !state.backend_lost && state.loss == loss && state.window.dirty.is_empty()
     }
 
+    fn paths_quiet_since(&self, loss: u64, paths: &[PathBuf]) -> bool {
+        let state = self.state.lock().expect("vault watcher inbox");
+        if state.loss != loss || state.window.dirty.rescan {
+            return false;
+        }
+        !paths.iter().any(|path| {
+            path.ancestors()
+                .any(|name| !name.as_os_str().is_empty() && state.window.dirty.paths.contains(name))
+        })
+    }
+
     fn finish_window(state: &mut State) -> Dirty {
         let Window {
             mut dirty,
@@ -616,6 +627,19 @@ impl VaultWatch {
 
     pub fn quiet_since(&self, loss: u64) -> bool {
         self.inbox.quiet_since(loss)
+    }
+
+    pub fn paths_quiet_since(&self, loss: u64, paths: &[PathBuf]) -> bool {
+        self.inbox.paths_quiet_since(loss, paths)
+    }
+
+    pub fn path_fence(
+        &self,
+        loss: u64,
+        paths: Vec<PathBuf>,
+    ) -> impl Fn() -> bool + Send + Sync + 'static {
+        let inbox = self.inbox.clone();
+        move || inbox.paths_quiet_since(loss, &paths)
     }
 
     pub fn deletion_fence(&self, loss: u64) -> impl Fn() -> bool + Send + Sync + 'static {

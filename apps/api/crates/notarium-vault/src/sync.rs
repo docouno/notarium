@@ -2510,14 +2510,12 @@ mod tests {
         // Create an unpublished canonical note occupying slug "b" so moving a.md -> b.md hits
         // PathConflict and registers b.md in waiting_for_path["b.md"].arrivals.
         let _b_id = env.create("b", 131, "# Canonical B\n").await;
+        worker.watcher.take();
         fs::rename(env.root.join("a.md"), env.root.join("b.md")).unwrap();
-        worker
-            .process_dirty(Dirty {
-                paths: HashSet::from([PathBuf::from("a.md"), PathBuf::from("b.md")]),
-                ..Dirty::default()
-            })
+        let renamed = tokio::time::timeout(Duration::from_secs(3), worker.watcher.next())
             .await
             .unwrap();
+        worker.process_dirty(renamed).await.unwrap();
         assert!(worker.unresolved_moves.contains_key(&a_id));
         assert!(
             worker

@@ -35,6 +35,7 @@ use crate::{
 };
 
 const MAX_BATCH_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_IMPORT_REPLAY_CHAIN: usize = 64;
 
 // A stable disk pass can cover thousands of retired notes. Collapse
 // repeated evidence (including identical bodies) to one bounded lookup.
@@ -1332,7 +1333,7 @@ impl Worker<'_> {
             if candidate.clear_quarantine {
                 self.clear_conflict(&candidate.relative)?;
             }
-            if let Some(write) = self.prepare_candidate(candidate).await? {
+            if let Some(write) = self.prepare_candidate(candidate, loss).await? {
                 let size = write.byte_size();
                 if batch.len() >= usize::from(PAGE)
                     || (batch_bytes + size > MAX_BATCH_BYTES && !batch.is_empty())
@@ -1514,6 +1515,7 @@ impl Worker<'_> {
     async fn prepare_candidate(
         &mut self,
         candidate: Candidate,
+        loss: u64,
     ) -> Result<Option<Write>, VaultError> {
         let observed = match self.read_disk(&candidate.relative) {
             Ok(Some(observed)) => observed,
@@ -1562,6 +1564,7 @@ impl Worker<'_> {
                 observed.stamp.clone(),
                 candidate.carrier.asserted_id,
                 text,
+                loss,
             )
             .await?;
             Ok(None)
@@ -1642,6 +1645,61 @@ impl Worker<'_> {
         Err(error.into())
     }
 
+    fn verify_move_current(
+        &mut self,
+        old: &VaultObservation,
+        relative: &Path,
+        stamp: &FileStamp,
+        loss: u64,
+        watched: &[PathBuf],
+    ) -> Result<bool, VaultError> {
+        if self.git_busy() || !self.watcher.paths_quiet_since(loss, watched) {
+            self.retry_paths.insert(PathBuf::from(&old.path.relative));
+            self.retry_paths.insert(relative.to_owned());
+            return Ok(false);
+        }
+        if !matches!(self.source_name(old, relative)?, SourceName::Missing) {
+            self.conflict(relative, ConflictReason::CanonicalDiverged, None)?;
+            return Ok(false);
+        }
+        match self.vault.matches_file_metadata(relative, stamp) {
+            Ok(true) => {}
+            Ok(false) => {
+                // Destination changed, moved further, or was reused while
+                // awaiting room or folder checks. Preserve move claims.
+                self.retry_paths.insert(PathBuf::from(&old.path.relative));
+                self.retry_paths.insert(relative.to_owned());
+                return Ok(false);
+            }
+            Err(error) if path_error(&error) => {
+                self.conflict(relative, ConflictReason::UnsafePath, None)?;
+                return Ok(false);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        if self.watcher.is_polling() {
+            match self.vault.check_stamp(relative, Some(stamp)) {
+                Ok(crate::filesystem::StampMatch::Matched) => {}
+                Ok(crate::filesystem::StampMatch::Mismatched) => {
+                    self.retry_paths.insert(PathBuf::from(&old.path.relative));
+                    self.retry_paths.insert(relative.to_owned());
+                    return Ok(false);
+                }
+                Ok(crate::filesystem::StampMatch::Unreadable) => {
+                    self.conflict(relative, ConflictReason::UnsafePath, None)?;
+                    return Ok(false);
+                }
+                Err(error) if path_error(&error) => {
+                    self.conflict(relative, ConflictReason::UnsafePath, None)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn move_observed(
         &mut self,
         path: VaultPath,
@@ -1650,8 +1708,11 @@ impl Worker<'_> {
         stamp: FileStamp,
         claimed: Option<NoteId>,
         source: &str,
+        loss: u64,
     ) -> Result<(), VaultError> {
-        if self.git_busy() {
+        let watched = [PathBuf::from(&old.path.relative), relative.clone()];
+        if self.git_busy() || !self.watcher.paths_quiet_since(loss, &watched) {
+            self.retry_paths.insert(PathBuf::from(&old.path.relative));
             self.retry_paths.insert(relative);
             return Ok(());
         }
@@ -1662,6 +1723,9 @@ impl Worker<'_> {
         if self.room_pinned(&old.note).await? {
             self.deferred_disk
                 .insert(old.note, old.path.relative.into());
+            return Ok(());
+        }
+        if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
             return Ok(());
         }
         match self.reconcile_folder_spelling(&old.path, &path).await {
@@ -1677,12 +1741,8 @@ impl Worker<'_> {
         let Some((parent, slug)) = self.destination(&relative).await? else {
             return Ok(());
         };
-        if self.git_busy() {
-            self.retry_paths.insert(relative);
+        if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
             return Ok(());
-        }
-        if !matches!(self.source_name(&old, &relative)?, SourceName::Missing) {
-            return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
         let identity = self.identity("move", &path, &stamp, Some(&old.revision));
         let request = Mutation {
@@ -1705,6 +1765,7 @@ impl Worker<'_> {
                 old.clone(),
                 path.clone(),
                 request,
+                self.watcher.path_fence(loss, watched.to_vec()),
             )
             .await
         {
@@ -1737,6 +1798,14 @@ impl Worker<'_> {
             }
             Err(PortError::Domain(DomainError::PathConflict { .. })) => {
                 return self.wait_for_name(path.key, &relative);
+            }
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorStale
+                    && !self.watcher.paths_quiet_since(loss, &watched) =>
+            {
+                self.retry_paths.insert(PathBuf::from(&old.path.relative));
+                self.retry_paths.insert(relative);
+                return Ok(());
             }
             Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
                 let Some(current) = self
@@ -1938,12 +2007,13 @@ impl Worker<'_> {
         }
     }
 
-    async fn prepare_import(
+    async fn build_import_request(
         &mut self,
-        mut candidate: Candidate,
+        candidate: &Candidate,
         source: &str,
-    ) -> Result<Option<Write>, VaultError> {
-        let identity = self.identity("create", &candidate.path, &candidate.stamp, None);
+        prior_revision: Option<&RevisionId>,
+    ) -> Result<Option<Mutation<VaultImport>>, VaultError> {
+        let identity = self.identity("create", &candidate.path, &candidate.stamp, prior_revision);
         let note = NoteId::from_bytes(derived_id(identity.hash, "notarium v1 vault note"));
         // A readable header need not be safely patchable. Check both the
         // canonical bytes and the size of the file with its new identity
@@ -1959,23 +2029,33 @@ impl Worker<'_> {
         let Some((parent, slug)) = self.destination(&candidate.relative).await? else {
             return Ok(None);
         };
-        let request = Mutation {
+        Ok(Some(Mutation {
             identity,
             preconditions: Preconditions::default(),
             input: VaultImport {
                 create: CreateNote {
                     folder_page: false,
-                    note: note.clone(),
+                    note,
                     parent,
                     slug,
                     class,
                     carrier: prepared,
                 },
                 claimed_note: candidate.carrier.asserted_id.clone(),
-                displaced_owners: std::mem::take(&mut candidate.displaced_owners),
+                displaced_owners: candidate.displaced_owners.clone(),
                 path: candidate.path.clone(),
                 file: file_stamp(&candidate.stamp),
             },
+        }))
+    }
+
+    async fn prepare_import(
+        &mut self,
+        candidate: Candidate,
+        source: &str,
+    ) -> Result<Option<Write>, VaultError> {
+        let Some(request) = self.build_import_request(&candidate, source, None).await? else {
+            return Ok(None);
         };
         Ok(Some(Write::Import(Box::new((candidate, request)))))
     }
@@ -2150,26 +2230,99 @@ impl Worker<'_> {
 
     async fn finish_import(
         &mut self,
-        (candidate, result): (Candidate, Result<Committed<NoteRevision>, PortError>),
+        (mut candidate, mut result): (Candidate, Result<Committed<NoteRevision>, PortError>),
     ) -> Result<(), VaultError> {
-        match result {
-            Ok(committed) => {
-                self.known.remove(&candidate.path.key);
-                self.clear_conflict(&candidate.relative)?;
-                self.materialize(&committed.value.note).await
+        let mut seen = HashSet::new();
+        loop {
+            match result {
+                Ok(committed) => {
+                    if committed.replayed {
+                        let active_here = self
+                            .store
+                            .vault_observation_for(
+                                &self.config.context,
+                                &self.binding,
+                                &committed.value.note,
+                            )
+                            .await?
+                            .is_some_and(|obs| obs.path.key == candidate.path.key);
+                        if !active_here {
+                            if self
+                                .store
+                                .vault_is_purge_fenced(
+                                    &self.config.context,
+                                    &self.binding,
+                                    &committed.value.note,
+                                )
+                                .await?
+                            {
+                                return self.conflict(
+                                    &candidate.relative,
+                                    ConflictReason::ClaimedPurgedIdentity,
+                                    None,
+                                );
+                            }
+                            if !seen.insert(committed.value.note.clone())
+                                || seen.len() >= MAX_IMPORT_REPLAY_CHAIN
+                            {
+                                return self.conflict(
+                                    &candidate.relative,
+                                    ConflictReason::CanonicalDiverged,
+                                    None,
+                                );
+                            }
+                            let observed = match self.read_disk(&candidate.relative) {
+                                Ok(Some(observed)) if observed.stamp == candidate.stamp => observed,
+                                Ok(Some(_) | None) => return Ok(()),
+                                Err(error) if path_error(&error) => {
+                                    return self.conflict(
+                                        &candidate.relative,
+                                        ConflictReason::UnsafePath,
+                                        None,
+                                    );
+                                }
+                                Err(error) => return Err(error.into()),
+                            };
+                            let text = markdown(&observed)?;
+                            candidate.displaced_owners.insert(committed.value.note);
+                            let Some(request) = self
+                                .build_import_request(
+                                    &candidate,
+                                    text,
+                                    Some(&committed.value.revision),
+                                )
+                                .await?
+                            else {
+                                return Ok(());
+                            };
+                            result = self
+                                .store
+                                .import_vault_note(
+                                    self.config.context.clone(),
+                                    &self.binding,
+                                    request,
+                                )
+                                .await;
+                            continue;
+                        }
+                    }
+                    self.known.remove(&candidate.path.key);
+                    self.clear_conflict(&candidate.relative)?;
+                    return self.materialize(&committed.value.note).await;
+                }
+                Err(PortError::Domain(DomainError::PathConflict { .. })) => {
+                    return self.wait_for_name(candidate.path.key, &candidate.relative);
+                }
+                Err(PortError::Domain(error)) => {
+                    let reason = if matches!(error, DomainError::ResourceNotFound) {
+                        ConflictReason::ClaimedPurgedIdentity
+                    } else {
+                        ConflictReason::NameCollision
+                    };
+                    return self.conflict(&candidate.relative, reason, None);
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(PortError::Domain(DomainError::PathConflict { .. })) => {
-                self.wait_for_name(candidate.path.key, &candidate.relative)
-            }
-            Err(PortError::Domain(error)) => {
-                let reason = if matches!(error, DomainError::ResourceNotFound) {
-                    ConflictReason::ClaimedPurgedIdentity
-                } else {
-                    ConflictReason::NameCollision
-                };
-                self.conflict(&candidate.relative, reason, None)
-            }
-            Err(error) => Err(error.into()),
         }
     }
 

@@ -601,6 +601,9 @@ impl CanonicalStore {
         .await
     }
 
+    /// Applies a move inferred from a vault path transition only while the
+    /// watcher still confirms the observed paths. The synchronous fence runs
+    /// in the writer and must perform only a bounded in-process check.
     pub async fn move_vault_note(
         &self,
         ctx: SpaceContext,
@@ -608,6 +611,7 @@ impl CanonicalStore {
         expected: VaultObservation,
         new_path: VaultPath,
         mut request: Mutation<MoveNote>,
+        still_safe: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Committed<NoteRevision>, PortError> {
         check_path(&new_path)?;
         let target = request.input.note.clone();
@@ -617,13 +621,14 @@ impl CanonicalStore {
             parent: request.input.parent.clone(),
             slug: request.input.slug.clone(),
         };
+        let fence: WatchFence = Arc::new(still_safe);
         notes::move_note_with_vault(
             self,
             ctx,
             request,
             Some(Box::new(VaultWrite {
                 binding: binding.clone(),
-                watch_fence: None,
+                watch_fence: Some(fence),
                 change: VaultChange::Move {
                     expected,
                     destination,

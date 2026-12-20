@@ -5679,3 +5679,426 @@ async fn check_converted_name_removal(purge: bool) {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_historical_conversion_revision_delivers_newer_head_on_first_seed() {
+    use notarium_core::ports::{ExternalObservation, ExternalObservationResult, ObservedContent};
+    use notarium_vault::filesystem::VaultDir;
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let note_a = fixture.create("secret", 211).await;
+    let target = Path::new("secret.md");
+    let file = fixture.root.join(target);
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note_a.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let s0 = vault.read(target, 8192).unwrap().unwrap();
+    let base_a = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let note_b = NoteId::from_bytes([212; 16]);
+    let encrypted =
+        |title| format!("---\nclass: encrypted-note\n---\n# {title}\n\n```age\n{ARMOR}```\n");
+    let cipher_b1 = encrypted("B1");
+    let mint_b1 = fixture
+        .store
+        .mint_and_purge(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 212),
+                preconditions: Preconditions {
+                    revision: Some(base_a.note.revision.clone()),
+                    ..Default::default()
+                },
+                input: MintAndPurge {
+                    old_note: note_a.clone(),
+                    expected_revision: base_a.note.revision,
+                    new_note: note_b.clone(),
+                    new_slug: None,
+                    encrypted_carrier: cipher_b1.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let cipher_b2 = encrypted("B2 latest");
+    let digest = |body: &str| ContentDigest::from_bytes(*blake3::hash(body.as_bytes()).as_bytes());
+    let ExternalObservationResult::Committed(rev_b2) = fixture
+        .store
+        .accept_external_observation(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 213),
+                preconditions: Preconditions::default(),
+                input: ExternalObservation {
+                    note: note_b.clone(),
+                    observed_digest: digest(&cipher_b2),
+                    base_revision: mint_b1.value.new_note.revision.clone(),
+                    disk_identity: ContentDigest::from_bytes([213; 32]),
+                    content: ObservedContent::Carrier(cipher_b2.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected B2 commit");
+    };
+
+    // Simulate B1 applied on disk with plaintext A in its slot before a crash.
+    let op_b1 = ContentDigest::from_bytes([0x61; 32]);
+    let slot_b1 = VaultDir::operation_slot(target, &op_b1.to_hex()).unwrap();
+    let slot_b1_path = fixture.root.join(&slot_b1);
+    fs::rename(&file, &slot_b1_path).unwrap();
+    let bytes_b1 = carrier::materialize(&cipher_b1, DocClass::EncryptedNote, &note_b).unwrap();
+    fs::write(&file, &bytes_b1).unwrap();
+    let s_b1 = vault.read(target, 8192).unwrap().unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let intent_b1 = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_b1,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": {
+                "note": note_b,
+                "revision": mint_b1.value.new_note.revision,
+                "carrier_digest": digest(&cipher_b1),
+                "disk_digest": s_b1.stamp.digest,
+            },
+            "purpose": "Conversion",
+            "expected": s0.stamp,
+            "staged": s_b1.stamp,
+            "retire": null,
+            "abandoned": false,
+        }}
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_b1.to_hex())),
+        serde_json::to_vec(&intent_b1).unwrap(),
+    )
+    .unwrap();
+
+    // Move B1 aside so the first restart plans B2 against the same note_b ID.
+    let saved = file.with_extension("bak");
+    fs::rename(&file, &saved).unwrap();
+    let worker = fixture.start().await;
+    let blocked = ready(&mut worker.status(), |_| true).await;
+    assert!(!blocked.conflicts.is_empty(), "{blocked:?}");
+    worker.shutdown().await.unwrap();
+
+    // Restore historical revision B1 on disk while plan B2 is already in the journal.
+    fs::rename(&saved, &file).unwrap();
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    let expected_b2 = carrier::materialize(&cipher_b2, DocClass::EncryptedNote, &note_b).unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        expected_b2,
+        "first seed must deliver B2 instead of stopping at historical B1: {state:?}"
+    );
+    assert!(state.conflicts.is_empty(), "{state:?}");
+    assert!(!slot_b1_path.exists());
+    assert!(
+        fixture
+            .store
+            .vault_handoffs_page(&ctx, &binding, None, 256)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let obs = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note_b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(obs.revision, rev_b2.value.revision);
+    let remaining_intents: Vec<_> = fs::read_dir(&journal_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "intent"))
+        .collect();
+    assert!(remaining_intents.is_empty(), "{remaining_intents:?}");
+
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returned_displaced_copy_restores_address_on_readable_target() {
+    use notarium_vault::filesystem::VaultDir;
+
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let note = fixture.create("live", 214).await;
+    let target = Path::new("live.md");
+    let file = fixture.root.join(target);
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let old_stamp = vault.read(target, 8192).unwrap().unwrap().stamp;
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Seed an active Note replacement intent whose slot holds a displaced editor copy
+    // while live.md itself stays readable with a third version.
+    let op = ContentDigest::from_bytes([0x62; 32]);
+    let slot = VaultDir::operation_slot(target, &op.to_hex()).unwrap();
+    let slot_path = fixture.root.join(&slot);
+    let staged_bytes = carrier::materialize(&current.carrier, current.class, &note).unwrap();
+    let staged = vault.stage(target, &slot, staged_bytes.as_bytes()).unwrap();
+    fs::write(&slot_path, "# Displaced third version\n").unwrap();
+    fs::write(&file, "# Readable edited live target\n").unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let intent = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": {
+                "note": note,
+                "revision": current.note.revision,
+                "carrier_digest": current.carrier_digest,
+                "disk_digest": staged.digest,
+            },
+            "purpose": "Note",
+            "expected": old_stamp,
+            "staged": staged,
+            "retire": null,
+            "abandoned": false,
+        }}
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op.to_hex())),
+        serde_json::to_vec(&intent).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Displaced copy present on readable target -> conflict carries slot path.
+    let worker = fixture.start().await;
+    let first = ready(&mut worker.status(), |_| true).await;
+    let issue = first
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "live.md")
+        .expect("expected live.md conflict");
+    assert_eq!(
+        issue.preserved_path.as_deref(),
+        Some(slot.as_path()),
+        "{first:?}"
+    );
+    worker.shutdown().await.unwrap();
+
+    // 2. Displaced copy moves aside -> slot address is revoked, conflict stays blocking.
+    let parked = fixture.root.join("displaced.bak");
+    fs::rename(&slot_path, &parked).unwrap();
+    let worker = fixture.start().await;
+    let revoked = ready(&mut worker.status(), |_| true).await;
+    let issue = revoked
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "live.md")
+        .expect("conflict must remain blocking");
+    assert_eq!(issue.preserved_path, None, "{revoked:?}");
+    worker.shutdown().await.unwrap();
+
+    // 3. Displaced copy returns while live.md is still readable -> address is restored.
+    fs::rename(&parked, &slot_path).unwrap();
+    let worker = fixture.start().await;
+    let restored = ready(&mut worker.status(), |_| true).await;
+    let issue = restored
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "live.md")
+        .expect("conflict must remain blocking");
+    assert_eq!(
+        issue.preserved_path.as_deref(),
+        Some(slot.as_path()),
+        "returned displaced copy address must be restored on readable target: {restored:?}"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_withdraw_slot_revokes_only_its_own_address_and_keeps_block() {
+    use notarium_vault::filesystem::VaultDir;
+
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let note = fixture.create("retire", 215).await;
+    let target = Path::new("retire.md");
+    let file = fixture.root.join(target);
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let old_stamp = vault.read(target, 8192).unwrap().unwrap().stamp;
+
+    // Trash the note offline so recover_withdrawal attempts withdrawal, while
+    // retire.md has changed bytes and its withdraw slot holds a foreign copy.
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .delete_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 216),
+                preconditions: Preconditions {
+                    revision: Some(current.note.revision),
+                    ..Default::default()
+                },
+                input: DeleteNote {
+                    note: note.clone(),
+                    disposition: DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fs::write(&file, "# User changed retired file\n").unwrap();
+
+    let op = ContentDigest::from_bytes([0x63; 32]);
+    let w_slot = VaultDir::operation_slot(target, &op.to_hex()).unwrap();
+    let w_slot_path = fixture.root.join(&w_slot);
+    fs::write(&w_slot_path, "# Foreign withdraw slot contents\n").unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let withdraw = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op,
+        "target": target,
+        "disposing": false,
+        "action": { "Withdraw": {
+            "expected": old_stamp,
+            "owner": { "Note": note },
+        }}
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op.to_hex())),
+        serde_json::to_vec(&withdraw).unwrap(),
+    )
+    .unwrap();
+
+    // 1. With withdraw slot present -> conflict records w_slot.
+    let worker = fixture.start().await;
+    let first = ready(&mut worker.status(), |_| true).await;
+    let issue = first
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "retire.md")
+        .expect("expected retire.md conflict");
+    assert_eq!(issue.reason, ConflictReason::ChangedWhilePublishing);
+    assert_eq!(
+        issue.preserved_path.as_deref(),
+        Some(w_slot.as_path()),
+        "{first:?}"
+    );
+    worker.shutdown().await.unwrap();
+
+    // 2. Remove w_slot -> address is revoked without lifting the blocking conflict.
+    fs::remove_file(&w_slot_path).unwrap();
+    let worker = fixture.start().await;
+    let revoked = ready(&mut worker.status(), |_| true).await;
+    let issue = revoked
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "retire.md")
+        .expect("blocking conflict must remain after withdraw slot vanishes");
+    assert_eq!(issue.reason, ConflictReason::ChangedWhilePublishing);
+    assert_eq!(issue.preserved_path, None, "{revoked:?}");
+    assert!(
+        fs::read_to_string(&file).unwrap().contains("User changed"),
+        "changed user bytes must stay untouched"
+    );
+    worker.shutdown().await.unwrap();
+
+    // 3. A different preserved_path on retire.md must not be erased by this Withdraw.
+    let foreign = PathBuf::from("retire.conflict-foreign.md");
+    let conflict_file =
+        journal_dir.join(format!("{}.conflict", blake3::hash(b"retire.md").to_hex()));
+    let other_conflict = serde_json::json!({
+        "path": "retire.md",
+        "reason": "ChangedWhilePublishing",
+        "preserved_path": foreign,
+    });
+    fs::write(&conflict_file, serde_json::to_vec(&other_conflict).unwrap()).unwrap();
+    let worker = fixture.start().await;
+    let preserved = ready(&mut worker.status(), |_| true).await;
+    let issue = preserved
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "retire.md")
+        .expect("conflict must remain");
+    assert_eq!(
+        issue.preserved_path.as_deref(),
+        Some(foreign.as_path()),
+        "missing Withdraw slot must not erase another preserved address: {preserved:?}"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

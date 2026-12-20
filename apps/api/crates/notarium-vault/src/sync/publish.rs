@@ -901,14 +901,22 @@ impl Worker<'_> {
 
     fn revoke_missing_slot(&mut self, intent: &Intent) -> Result<bool, VaultError> {
         let path = intent.target.to_string_lossy();
-        if matches!(&intent.action, Action::Publish(action) if action.staged.is_some())
+        let owns_slot = match &intent.action {
+            Action::Publish(action) => action.staged.is_some(),
+            Action::Withdraw { .. } => true,
+        };
+        if owns_slot
             && let Some(previous) = self.journal.conflicts().get(path.as_ref())
             && let Some(saved) = &previous.preserved_path
             && saved.file_name() == publication::slot(intent)?.file_name()
         {
             self.journal.set_conflict(DiskConflict {
                 path: path.into_owned(),
-                reason: ConflictReason::UnresolvedPublication,
+                reason: if matches!(&intent.action, Action::Withdraw { .. }) {
+                    ConflictReason::ChangedWhilePublishing
+                } else {
+                    ConflictReason::UnresolvedPublication
+                },
                 preserved_path: None,
             })?;
             return Ok(true);
@@ -1228,8 +1236,8 @@ impl Worker<'_> {
         let captured = match result {
             Removal::Withdrawn(captured) => captured,
             Removal::Conflict(preserved) => {
-                self.conflict(
-                    &intent.target,
+                self.publication_conflict(
+                    intent,
                     ConflictReason::ChangedWhilePublishing,
                     preserved,
                 )?;
@@ -2120,16 +2128,8 @@ impl Worker<'_> {
             }
             if let (Some(idx), Some((stamp, captured))) = (applied_prior_idx, applied_prior) {
                 let prior = prior_conversions.remove(idx);
-                let Action::Publish(action) = &prior.action else {
-                    unreachable!("selected a conversion publication");
-                };
-                if &action.desired.note == successor {
-                    applied_successor = Some((prior, stamp, captured));
-                    None
-                } else {
-                    transfer = Some((prior, captured));
-                    Some(stamp)
-                }
+                transfer = Some((prior, captured));
+                Some(stamp)
             } else if let Some(current) = &current_conversion {
                 let Action::Publish(action) = &current.action else {
                     unreachable!("selected a conversion publication");
@@ -2490,6 +2490,16 @@ impl Worker<'_> {
                                 ConflictReason::UnresolvedPublication,
                                 preserved,
                             )?;
+                        } else if let Some(path) = preserved
+                            && let Some(existing) = self
+                                .journal
+                                .conflicts()
+                                .get(intent.target.to_string_lossy().as_ref())
+                            && super::disk::is_blocking_conflict(existing.reason)
+                            && existing.preserved_path.as_ref() != Some(&path)
+                        {
+                            let reason = existing.reason;
+                            self.conflict(&intent.target, reason, Some(path))?;
                         }
                         continue;
                     }
