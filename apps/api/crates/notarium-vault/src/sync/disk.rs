@@ -282,6 +282,7 @@ struct Edit {
     claimed: Option<NoteId>,
     observed_digest: ContentDigest,
     matches_projection: bool,
+    clear_quarantine: bool,
 }
 
 enum Write {
@@ -998,7 +999,7 @@ impl Worker<'_> {
                             ) && issue.preserved_path.is_none()
                                 && !self.journal.blocks_input(&relative)
                                 && (issue.reason != ConflictReason::ClaimedPurgedIdentity
-                                    || !self.has_unresolved_purge_at(&path.key, &relative, None))
+                                    || !self.has_unresolved_handoff_at(&path.key, &relative, None))
                         })
                     {
                         self.clear_conflict(&relative)?;
@@ -1353,9 +1354,6 @@ impl Worker<'_> {
                 self.write_batch(std::mem::take(&mut batch)).await?;
                 batch_bytes = 0;
             }
-            if candidate.clear_quarantine {
-                self.clear_quarantine(&candidate.relative)?;
-            }
             if let Some(write) = self.prepare_candidate(candidate, loss).await? {
                 let size = write.byte_size();
                 if batch.len() >= usize::from(PAGE)
@@ -1422,14 +1420,20 @@ impl Worker<'_> {
                 issue.reason == ConflictReason::ClaimedPurgedIdentity
                     && issue.preserved_path.is_none()
             })
-            && !self.journal.blocks_input(relative);
+            && !self.journal.blocks_input(relative)
+            && !self
+                .journal
+                .captures_at(relative)
+                .any(|capture| capture.unlocated || !capture.parked)
+            && vault_path(relative)
+                .is_ok_and(|path| !self.has_unresolved_handoff_at(&path.key, relative, None));
         if resolved {
             self.clear_conflict(relative)?;
         }
         Ok(resolved)
     }
 
-    pub(super) fn has_unresolved_purge_at(
+    pub(super) fn has_unresolved_handoff_at(
         &self,
         key: &str,
         relative: &Path,
@@ -1443,11 +1447,13 @@ impl Worker<'_> {
                 .index
                 .get(&Witness::Path(key.to_owned()))
                 .is_some_and(|claims| {
-                    claims.purge
-                        && (claims.ambiguous
-                            || claims.first.as_deref().is_some_and(|handoff| {
-                                self.has_unresolved_purge_work_excluding(handoff, exclude_intent)
-                            }))
+                    if !claims.purge {
+                        return claims.first.is_some();
+                    }
+                    claims.ambiguous
+                        || claims.first.as_deref().is_some_and(|handoff| {
+                            self.has_unresolved_purge_work_excluding(handoff, exclude_intent)
+                        })
                 })
     }
 
@@ -1459,12 +1465,17 @@ impl Worker<'_> {
         if self.journal.blocks_input(relative) {
             return true;
         }
+        let has_capture = self
+            .journal
+            .captures_at(relative)
+            .any(|capture| capture.unlocated || !capture.parked);
         let exact = relative.to_string_lossy();
         self.journal.conflicts_for_key(relative).any(|issue| {
             if allow_own_quarantine
                 && issue.reason == ConflictReason::ClaimedPurgedIdentity
                 && issue.path == exact.as_ref()
                 && issue.preserved_path.is_none()
+                && !has_capture
             {
                 return false;
             }
@@ -1615,6 +1626,7 @@ impl Worker<'_> {
                 observed.stamp.clone(),
                 candidate.carrier.asserted_id,
                 text,
+                candidate.clear_quarantine,
             )
             .await
         } else if let Some(old) = candidate.source {
@@ -1634,6 +1646,7 @@ impl Worker<'_> {
                 candidate.carrier.asserted_id,
                 text,
                 loss,
+                candidate.clear_quarantine,
             )
             .await?;
             Ok(None)
@@ -1782,6 +1795,7 @@ impl Worker<'_> {
         claimed: Option<NoteId>,
         source: &str,
         loss: u64,
+        clear_quarantine: bool,
     ) -> Result<(), VaultError> {
         let watched = [PathBuf::from(&old.path.relative), relative.clone()];
         if self.git_busy() || !self.watcher.paths_quiet_since(loss, &watched) {
@@ -1865,6 +1879,9 @@ impl Worker<'_> {
                 if attached.revision != result.value.revision {
                     return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
                 }
+                if clear_quarantine {
+                    self.clear_quarantine(&relative)?;
+                }
                 attached
             }
             Err(PortError::Domain(DomainError::ResourceNotFound)) => {
@@ -1933,6 +1950,9 @@ impl Worker<'_> {
                     }
                     Err(error) => return Err(error),
                 }
+                if clear_quarantine {
+                    self.clear_quarantine(&relative)?;
+                }
                 self.clear_disk_conflict(Path::new(&old.path.relative))?;
                 attached
             }
@@ -1942,7 +1962,7 @@ impl Worker<'_> {
             Err(error) => return self.handle_room_rejection(old, error).await,
         };
         if let Some(write) = self
-            .prepare_edit(&relative, attached, stamp, claimed, source)
+            .prepare_edit(&relative, attached, stamp, claimed, source, false)
             .await?
         {
             self.write_batch(vec![write]).await?;
@@ -1957,6 +1977,7 @@ impl Worker<'_> {
         stamp: FileStamp,
         claimed: Option<NoteId>,
         source: &str,
+        clear_quarantine: bool,
     ) -> Result<Option<Write>, VaultError> {
         if claimed.as_ref().is_some_and(|id| id != &old.note) {
             self.conflict(relative, ConflictReason::NameCollision, None)?;
@@ -1978,7 +1999,7 @@ impl Worker<'_> {
             // publication or the newer head changed frontmatter form.
             let revision = old.revision.clone();
             let digest = old.carrier_digest;
-            self.stamp_edit(relative, old, &stamp, revision, digest)
+            self.stamp_edit(relative, old, &stamp, revision, digest, clear_quarantine)
                 .await?;
             return Ok(None);
         }
@@ -2001,7 +2022,7 @@ impl Worker<'_> {
         if current.note.revision != old.revision && old.carrier_digest == carrier_digest {
             let revision = old.revision.clone();
             let digest = old.carrier_digest;
-            self.stamp_edit(relative, old, &stamp, revision, digest)
+            self.stamp_edit(relative, old, &stamp, revision, digest, clear_quarantine)
                 .await?;
             return Ok(None);
         }
@@ -2013,8 +2034,15 @@ impl Worker<'_> {
         // A copy on the same path with new bytes but the old inode metadata
         // still crosses this digest comparison and the canonical interceptor.
         if current.carrier_digest == carrier_digest {
-            self.stamp_edit(relative, old, &stamp, current.note.revision, carrier_digest)
-                .await?;
+            self.stamp_edit(
+                relative,
+                old,
+                &stamp,
+                current.note.revision,
+                carrier_digest,
+                clear_quarantine,
+            )
+            .await?;
             return Ok(None);
         }
         // A valid edit may leave no room for the projected ID. Keep the
@@ -2051,6 +2079,7 @@ impl Worker<'_> {
                 claimed,
                 observed_digest: carrier_digest,
                 matches_projection,
+                clear_quarantine,
             },
             request,
         )))))
@@ -2063,6 +2092,7 @@ impl Worker<'_> {
         stamp: &FileStamp,
         revision: RevisionId,
         carrier_digest: ContentDigest,
+        clear_quarantine: bool,
     ) -> Result<(), VaultError> {
         let note = old.note.clone();
         let actual = VaultObservation {
@@ -2074,6 +2104,9 @@ impl Worker<'_> {
         };
         match self.confirm_observation(Some(old), actual).await {
             Ok(()) => {
+                if clear_quarantine {
+                    self.clear_quarantine(relative)?;
+                }
                 self.clear_disk_conflict(relative)?;
                 self.materialize(&note).await
             }
@@ -2213,6 +2246,9 @@ impl Worker<'_> {
             Ok(ExternalObservationResult::Committed(result)) => {
                 let note = result.value.note;
                 self.clear_move_claims(&note)?;
+                if edit.clear_quarantine {
+                    self.clear_quarantine(&edit.relative)?;
+                }
                 self.clear_disk_conflict(&edit.relative)?;
                 if edit.matches_projection
                     && !result.replayed
@@ -2287,6 +2323,7 @@ impl Worker<'_> {
                                 &edit.stamp,
                                 current.note.revision,
                                 edit.observed_digest,
+                                edit.clear_quarantine,
                             )
                             .await;
                     }
@@ -2305,6 +2342,7 @@ impl Worker<'_> {
             &edit.stamp,
             revision,
             edit.observed_digest,
+            edit.clear_quarantine,
         )
         .await
     }
@@ -2398,7 +2436,8 @@ impl Worker<'_> {
                         }
                     }
                     self.known.remove(&candidate.path.key);
-                    self.clear_conflict(&candidate.relative)?;
+                    self.clear_quarantine(&candidate.relative)?;
+                    self.clear_disk_conflict(&candidate.relative)?;
                     return self.materialize(&committed.value.note).await;
                 }
                 Err(PortError::Domain(DomainError::PathConflict { .. })) => {
@@ -2770,6 +2809,7 @@ impl Worker<'_> {
             claimed: None,
             observed_digest: ContentDigest::from_bytes([0xee; 32]),
             matches_projection: false,
+            clear_quarantine: false,
         };
         self.finish_edit((
             edit,

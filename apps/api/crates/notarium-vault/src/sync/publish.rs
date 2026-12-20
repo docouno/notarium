@@ -721,38 +721,46 @@ impl Worker<'_> {
         // successor purges are always observed accurately with one indexed
         // primary-key lookup.
         let mut owner_override = None;
+        let mut clear_quarantine = true;
         if let Some(handoff) = self
             .store
             .vault_handoff_for(ctx, &self.binding, &desired.note)
             .await?
-            .filter(|handoff| handoff.new_note.is_some())
         {
-            let successor = handoff
-                .new_note
-                .as_ref()
-                .expect("checked above")
-                .note
-                .clone();
-            let conversion_owner = CaptureOwner::conversion(Some(handoff.old_note), successor);
-            // A move can leave two plaintext names until the observation
-            // commits. Both belong to the same conversion during recovery.
-            let source = Path::new(&handoff.observation.path.relative);
-            if source == intent.target {
-                // A replacement may have reached disk before SQL. Keep its
-                // proof until apply_conversion durably takes over the stamp.
-                if same_file(&handoff.observation.file, &stamp) {
-                    self.finish_publication_inner(intent, captured, Some(conversion_owner), false)?;
+            if let Some(next) = &handoff.new_note {
+                let conversion_owner =
+                    CaptureOwner::conversion(Some(handoff.old_note), next.note.clone());
+                // A move can leave two plaintext names until the observation
+                // commits. Both belong to the same conversion during recovery.
+                let source = Path::new(&handoff.observation.path.relative);
+                if source == intent.target {
+                    // A replacement may have reached disk before SQL. Keep its
+                    // proof until apply_conversion durably takes over the stamp.
+                    if same_file(&handoff.observation.file, &stamp) {
+                        self.finish_publication_inner(
+                            intent,
+                            captured,
+                            Some(conversion_owner),
+                            false,
+                        )?;
+                    }
+                    return Ok(false);
                 }
-                return Ok(false);
-            }
-            owner_override = Some(conversion_owner);
-            if let Action::Publish(action) = &mut intent.action
-                && action
-                    .retire
-                    .as_ref()
-                    .is_some_and(|(path, _)| path == source)
-            {
-                action.retire = None;
+                owner_override = Some(conversion_owner);
+                if let Action::Publish(action) = &mut intent.action
+                    && action
+                        .retire
+                        .as_ref()
+                        .is_some_and(|(path, _)| path == source)
+                {
+                    action.retire = None;
+                }
+            } else {
+                // A concurrent purge handoff can appear after the last index
+                // refresh; reload the index and preserve quarantine.
+                let handoffs = super::HandoffTracker::load(&self.store, ctx, &self.binding).await?;
+                self.handoffs.index = super::disk::index_handoffs(&handoffs);
+                clear_quarantine = false;
             }
         }
         let withdrawal_owner = owner_override
@@ -772,7 +780,7 @@ impl Worker<'_> {
         {
             self.forget_observation(old).await?;
         }
-        self.finish_publication_as(intent, captured, owner_override)?;
+        self.finish_publication_inner(intent, captured, owner_override, clear_quarantine)?;
         // During recovery, defer withdrawal execution to the post-loop pass so
         // a sibling conversion intent reuses the same planned withdrawal.
         if !defer_withdrawal {
@@ -1311,7 +1319,7 @@ impl Worker<'_> {
         let clear_quarantine = cleaned
             && matches!(self.vault.entry_kind_exact(&intent.target), Ok(None))
             && vault_path(&intent.target).is_ok_and(|path| {
-                !self.has_unresolved_purge_at(&path.key, &intent.target, Some(intent.id))
+                !self.has_unresolved_handoff_at(&path.key, &intent.target, Some(intent.id))
             });
         self.finish_intent(intent, clear_quarantine)
     }
@@ -2006,6 +2014,7 @@ impl Worker<'_> {
                                 && !self.journal.blocks_input(path))
                             || (issue.reason == ConflictReason::UnresolvedPublication
                                 && issue.preserved_path.is_none()
+                                && !self.journal.blocks_input(path)
                                 && !self.has_unresolved_purge_work(handoff))
                     })
                 {

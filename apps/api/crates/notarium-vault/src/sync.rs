@@ -4701,4 +4701,313 @@ mod tests {
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_file_on_conversion_handoff_preserves_quarantine_conflict() {
+        use notarium_core::ports::MintAndPurge;
+
+        const ARMOR: &str = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let old = env.create("a", 232, "# Old plaintext\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+
+        let old_head = env
+            .store
+            .vault_note_head(&ctx, &old)
+            .await
+            .unwrap()
+            .unwrap();
+        let successor = NoteId::from_bytes([233; 16]);
+        let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+        env.store
+            .mint_and_purge(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 233),
+                    preconditions: Preconditions::default(),
+                    input: MintAndPurge {
+                        old_note: old,
+                        expected_revision: old_head.revision,
+                        new_note: successor,
+                        new_slug: Some("enc-a".into()),
+                        encrypted_carrier: cipher,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        // Replace a.md with divergent plaintext so filter_handoffs records ClaimedPurgedIdentity,
+        // then create a competing active note for slug "a" and delete a.md.
+        fs::write(env.root.join("a.md"), "# Modified plaintext\n").unwrap();
+        let _ = worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("a.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity)
+        );
+        let _competing = env.create("a", 234, "# Competing note\n").await;
+        fs::remove_file(env.root.join("a.md")).unwrap();
+
+        let _ = worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("a.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "admit_paths Missing must not clear ClaimedPurgedIdentity while a conversion handoff is active"
+        );
+        assert!(
+            !env.root.join("a.md").exists(),
+            "competing note must not publish onto an active conversion handoff path"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unlocated_capture_blocks_resume_quarantine_and_unbound_import() {
+        use crate::journal::{ArchivedCapture, CaptureOwner};
+
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("doc", 224, "# Doc\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+
+        let doc = Path::new("doc.md");
+        let stamp = worker.read_disk(doc).unwrap().unwrap().stamp;
+        worker
+            .conflict(doc, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        let cap_doc = ContentDigest::from_bytes([0xc1; 32]);
+        worker
+            .journal
+            .set_capture(ArchivedCapture {
+                operation: cap_doc,
+                target: doc.to_owned(),
+                slot: PathBuf::from(".notarium-doc.tmp"),
+                expected: stamp.clone(),
+                retained_at: env
+                    .roots
+                    .data_root()
+                    .root()
+                    .join("vault-recovery")
+                    .join("missing-doc"),
+                owner: CaptureOwner::Note(note.clone()),
+                parked: false,
+                unlocated: true,
+                disposing: false,
+            })
+            .unwrap();
+        assert!(
+            worker.blocks_ordinary_input(doc, true),
+            "unlocated capture on doc.md must block allow_own_quarantine"
+        );
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([doc.to_owned()]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("doc.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "resume_quarantined_owner must not clear ClaimedPurgedIdentity while an unlocated capture remains"
+        );
+
+        // Unbound path with unlocated capture + ClaimedPurgedIdentity: creating a new file
+        // must neither import nor clear ClaimedPurgedIdentity.
+        let gone = Path::new("gone.md");
+        worker
+            .conflict(gone, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        let cap_gone = ContentDigest::from_bytes([0xc2; 32]);
+        worker
+            .journal
+            .set_capture(ArchivedCapture {
+                operation: cap_gone,
+                target: gone.to_owned(),
+                slot: PathBuf::from(".notarium-gone.tmp"),
+                expected: stamp,
+                retained_at: env
+                    .roots
+                    .data_root()
+                    .root()
+                    .join("vault-recovery")
+                    .join("missing-gone"),
+                owner: CaptureOwner::Note(note),
+                parked: false,
+                unlocated: true,
+                disposing: false,
+            })
+            .unwrap();
+        fs::write(env.root.join(gone), "# Fresh file on captured path\n").unwrap();
+        let head_before = env.store.vault_head(&ctx).await.unwrap();
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([gone.to_owned()]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            env.store.vault_head(&ctx).await.unwrap(),
+            head_before,
+            "fresh file on path with unlocated capture must not import"
+        );
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("gone.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "unbound arrival on path with unlocated capture must preserve ClaimedPurgedIdentity"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn candidate_clear_quarantine_waits_for_commit_and_withdraw_handoff_respects_blocks_input()
+     {
+        use crate::journal::DesiredFile;
+
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("edit-q", 225, "# Initial\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+
+        // (a) Advance canonical head so a modified owner edit diverges instead of committing.
+        let edit_path = Path::new("edit-q.md");
+        let obs = env
+            .store
+            .vault_observation_for(&ctx, &worker.binding, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        env.store
+            .accept_external_observation(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 226),
+                    preconditions: Preconditions {
+                        revision: Some(obs.revision.clone()),
+                        ..Default::default()
+                    },
+                    input: ExternalObservation {
+                        note: note.clone(),
+                        base_revision: obs.revision,
+                        observed_digest: notarium_syntax::content_digest("# Canonical head\n"),
+                        disk_identity: ContentDigest::from_bytes([226; 32]),
+                        content: ObservedContent::Carrier("# Canonical head\n".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let disk_diverged =
+            crate::carrier::materialize("# Diverged disk edit\n", DocClass::UserDoc, &note)
+                .unwrap();
+        fs::write(env.root.join(edit_path), disk_diverged).unwrap();
+        worker
+            .conflict(edit_path, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([edit_path.to_owned()]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("edit-q.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "rejected/diverged edit must not clear ClaimedPurgedIdentity before a canonical commit"
+        );
+
+        // (b) withdraw_handoff must not clear UnresolvedPublication while a case-alias intent
+        //     holds blocks_input on that key.
+        let purged = env.create("case-u", 227, "# Purge target\n").await;
+        let other = env.create("other-u", 228, "# Other\n").await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+        let other_head = env
+            .store
+            .read_vault_note(&ctx, &other)
+            .await
+            .unwrap()
+            .unwrap();
+        env.store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 229),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: purged,
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        fs::remove_file(env.root.join("case-u.md")).unwrap();
+        worker
+            .conflict(
+                Path::new("case-u.md"),
+                ConflictReason::UnresolvedPublication,
+                None,
+            )
+            .unwrap();
+        let _alias_intent = crate::publication::plan(
+            &mut worker.journal,
+            PathBuf::from("Case-U.md"),
+            None,
+            DesiredFile {
+                note: other,
+                revision: other_head.note.revision,
+                carrier_digest: other_head.carrier_digest,
+                disk_digest: ContentDigest::from_bytes([0xd1; 32]),
+                conversion_path: None,
+            },
+            PublishPurpose::Note,
+            None,
+        )
+        .unwrap();
+        let handoffs = HandoffTracker::load(&env.store, &ctx, &worker.binding)
+            .await
+            .unwrap();
+        worker.handoffs.index = disk::index_handoffs(&handoffs);
+        worker.apply_handoffs(&handoffs, None).await.unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("case-u.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::UnresolvedPublication),
+            "withdraw_handoff must respect blocks_input before clearing UnresolvedPublication"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
 }
