@@ -1,101 +1,105 @@
 use super::*;
 
 #[test]
-fn historical_parent_buckets_follow_the_latest_visible_edge() {
-    let mut history = HistoricalParents {
-        overflow: true,
-        ..Default::default()
-    };
-    let (a, b) = ([1; 32], [2; 32]);
-    history
-        .pending
-        .extend([(3, None), (4, None), (6, None)].map(|(cut, value)| ((a, cut), value)));
-    history.record(a, (5, 5), None);
-    history.record(a, (3, 3), Some(b));
-    history.record(a, (1, 1), None);
-    history.advance().unwrap();
-    assert_eq!(
-        history.pending.keys().copied().collect::<Vec<_>>(),
-        [(b, 3), (b, 4)]
-    );
-    history.record(b, (2, 2), Some(a));
-    history.advance().unwrap();
-    assert_eq!(
-        history.pending.keys().copied().collect::<Vec<_>>(),
-        [(a, 3), (a, 4)]
-    );
-    assert!(history.advance().is_err());
-}
-
-#[test]
-fn historical_parent_buckets_count_depth_at_the_document_cut() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE edges(space TEXT, id TEXT, cut INTEGER, metadata BLOB, PRIMARY KEY(space,id,cut))").unwrap();
-    let mut history = HistoricalParents::default();
+fn historical_parent_windows_cover_moves_between_unchanged_leaf_revisions() {
     let id = |n: usize| FolderId::from_bytes((n as u128 + 1).to_be_bytes());
-    let mut add = |n, parent: Option<usize>, cut| {
-        let folder = FolderRevisionMetadata {
-            confirmation: None,
-            folder_id: id(n),
-            parent_folder_id: parent.map(id),
-            is_root: n == 0,
-            slug: "root".into(),
-            slug_fold: "root".into(),
-            display_name: "/".into(),
-            is_project: false,
-            project_slug: None,
-            project_archived: false,
-            root_project_display_name: None,
-            description: None,
-            cover_note_id: None,
-            write_locked: false,
-            lifecycle: Lifecycle::Active,
-        };
-        let payload = RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(folder))
-            .encode()
-            .unwrap();
-        db.execute(
-            "INSERT INTO edges VALUES ('s',?1,?2,?3)",
-            params![id(n).as_str(), cut, payload],
-        )
-        .unwrap();
-        let parent = parent.map(id);
-        history.observe(
-            "s",
-            id(n).as_str(),
-            (cut, cut),
-            parent.as_ref().map(FolderId::as_str),
-        );
-    };
-    add(0, None, 0);
-    for n in 1..=MAX_FOLDER_DEPTH {
-        add(n, Some(n - 1), n as i64);
-    }
-    let leaf = MAX_FOLDER_DEPTH + 1;
-    add(leaf, Some(MAX_FOLDER_DEPTH), 257);
-    // The leaf never moves. Its parent moves twice, making the leaf
-    // temporarily too deep for a document published at cut 259.
-    add(MAX_FOLDER_DEPTH, Some(MAX_FOLDER_DEPTH - 2), 257);
-    add(MAX_FOLDER_DEPTH, Some(MAX_FOLDER_DEPTH - 1), 258);
-    add(MAX_FOLDER_DEPTH, Some(0), 260);
-    let mut stmt = db.prepare("SELECT metadata FROM edges WHERE space=?1 AND id=?2 AND cut<=?3 ORDER BY cut DESC LIMIT 1").unwrap();
-    for (node, cut, valid) in [
-        (MAX_FOLDER_DEPTH, 256, true),
-        (leaf, 257, true),
-        (leaf, 259, false),
-        (leaf, 260, true),
+    let cancel = Cancellation::default();
+    let (parent, leaf) = (MAX_FOLDER_DEPTH, MAX_FOLDER_DEPTH + 1);
+    for (destination, service, leave, valid) in [
+        (parent - 2, false, false, true),
+        (parent - 1, false, false, false),
+        (parent - 1, false, true, true),
+        (1, true, false, false),
+        (0, true, false, true),
     ] {
-        let target = id(node);
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE edges(space TEXT, id TEXT, cut INTEGER, metadata BLOB, PRIMARY KEY(space,id,cut))").unwrap();
+        let mut edges = Vec::new();
+        let mut add = |n, parent: Option<usize>, cut| {
+            let name = if service && n == 1 {
+                ".abilities"
+            } else {
+                "root"
+            };
+            let folder = FolderRevisionMetadata {
+                confirmation: None,
+                folder_id: id(n),
+                parent_folder_id: parent.map(id),
+                is_root: n == 0,
+                slug: name.into(),
+                slug_fold: name.into(),
+                display_name: "/".into(),
+                is_project: n == leaf,
+                project_slug: (n == leaf).then(|| "leaf".into()),
+                project_archived: false,
+                root_project_display_name: None,
+                description: None,
+                cover_note_id: None,
+                write_locked: false,
+                lifecycle: Lifecycle::Active,
+            };
+            let payload =
+                RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(folder.clone()))
+                    .encode()
+                    .unwrap();
+            db.execute(
+                "INSERT INTO edges VALUES ('s',?1,?2,?3)",
+                params![id(n).as_str(), cut, payload],
+            )
+            .unwrap();
+            edges.push((cut, folder));
+        };
+        add(0, None, 0);
+        for n in 1..parent {
+            add(n, Some(n - 1), n as i64);
+        }
+        add(parent, Some(0), 256);
+        add(leaf, Some(parent), 257);
+        if leave {
+            add(leaf, Some(0), 258);
+        }
+        add(parent, Some(destination), 259);
+        add(parent, Some(0), 260);
+        let mut stmt = db
+            .prepare(
+                "SELECT metadata,(SELECT min(cut) FROM edges WHERE space=?1 AND id=?2 AND cut>?3)
+            FROM edges WHERE space=?1 AND id=?2 AND cut<=?3 ORDER BY cut DESC LIMIT 1",
+            )
+            .unwrap();
         assert_eq!(
-            check_parent_chain(&mut stmt, "s", id(0).as_str(), target.as_str(), cut, false).is_ok(),
+            check_parent_chain(&mut stmt, "s", id(leaf).as_str(), 257, true, &cancel).is_ok(),
             valid
         );
-        history.require("s", target.as_str(), cut);
-        for _ in 0..=MAX_FOLDER_DEPTH {
-            history.advance().unwrap();
+        for overflow in [false, true] {
+            let mut history = HistoricalParents {
+                overflow,
+                ..Default::default()
+            };
+            for (cut, folder) in &edges {
+                history.observe("s", (*cut, *cut), folder);
+            }
+            history.require("s", id(leaf).as_str(), 257, true);
+            history.require("s", id(parent).as_str(), 258, false);
+            history.require("s", id(parent).as_str(), 260, false);
+            let mut outcome = Ok(());
+            while history.pending() != 0 && outcome.is_ok() {
+                if history.prepare_scan() {
+                    for (cut, folder) in edges.iter().rev() {
+                        history.record(
+                            node_key("s", folder.folder_id.as_str()),
+                            (*cut, *cut),
+                            Edge::new(folder, |p| node_key("s", p.as_str())),
+                        );
+                    }
+                }
+                outcome = history.advance();
+            }
+            assert_eq!(
+                outcome.is_ok(),
+                valid,
+                "replay {overflow}, destination {destination}"
+            );
         }
-        assert_eq!(history.pending() == 0, valid);
-        history.pending.clear();
     }
 }
 

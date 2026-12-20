@@ -1342,22 +1342,15 @@ impl Relations {
                 if partition.history.folders.pending() != 0 {
                     return Err(invalid(ValidationReason::InvalidArchive));
                 }
-                // Include the historical root, even for a note at maximum depth.
-                for _ in 0..=MAX_FOLDER_DEPTH {
-                    if partition.history.ancestry.pending() == 0 {
-                        break;
-                    }
+                while partition.history.ancestry.pending() != 0 {
                     check_cancelled(cancellation)?;
-                    if partition.history.ancestry.needs_scan() {
+                    if partition.history.ancestry.prepare_scan() {
                         partition.replay = ReplayMode::FolderHistory;
                         scan(&mut partition)?;
                     }
                     partition.history.ancestry.advance()?;
                 }
                 partition.replay = ReplayMode::None;
-                if partition.history.ancestry.pending() != 0 {
-                    return Err(invalid(ValidationReason::InvalidArchive));
-                }
                 for blob in partition.references.values() {
                     if blob.count != 0 {
                         return Err(invalid(ValidationReason::InvalidArchive));

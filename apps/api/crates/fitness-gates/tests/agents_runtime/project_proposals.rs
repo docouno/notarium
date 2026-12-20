@@ -778,7 +778,7 @@ async fn stale_assignments(
     // These notes will be visible in Loose without any change to their
     // revisions. The next write makes the original revision historical in Team.
     let mut ids = Vec::new();
-    for key in (220..228).chain(232..235) {
+    for key in (220..228).chain(232..235).chain(243..245) {
         let created = call(
             fixture,
             owner,
@@ -819,6 +819,18 @@ async fn stale_assignments(
         assert_eq!(item["ok"], true);
         assert!(item["versionToken"].is_string());
         receipts.push((key, tool, args, first));
+    }
+
+    for (key, grant, note) in [
+        (245, owner.clone(), &ids[11]),
+        (246, restricted(), &ids[12]),
+    ] {
+        let args = json!({"ref":note,"toFolder":"Team/Loose/Shelf"});
+        let first = call(fixture, &grant, key, "move_note", args.clone())
+            .await
+            .unwrap()
+            .structured_content;
+        receipts.push((key, "move_note", args, first));
     }
 
     // Change the boundary after the move has passed interactive checks
@@ -1009,6 +1021,37 @@ async fn retry_in_new_project(
             seq
         );
     }
+    // A body-only edit hides the recorded Team revision from this grant.
+    // Preview and confirmation can both verify the label against the live note.
+    let (link, _) = pending_note_action_in(
+        fixture,
+        (ctx, Some(&tree.loose)),
+        &local.resource.id,
+        &local.model,
+        247,
+        "link",
+        json!({"from":ids[11],"to":ids[10],"relation":"related"}),
+    )
+    .await;
+    call(
+        fixture,
+        &owner,
+        250,
+        "edit_note",
+        json!({"ref":ids[10],"operation":"append","content":"Same title."}),
+    )
+    .await
+    .unwrap();
+    fixture
+        .registry
+        .preview_proposed_diff(owner.clone(), link.clone())
+        .await
+        .unwrap();
+    fixture
+        .registry
+        .apply_proposed_diff(owner.clone(), link)
+        .await
+        .unwrap();
     for (key, tool, args) in [
         (
             236,

@@ -696,8 +696,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
     // when the head has since moved to a different project.
     let mut parent_at = db
         .prepare(
-            "SELECT metadata_msgpack FROM revisions
-         WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq<=?3
+            "SELECT metadata_msgpack, (SELECT min(visibility_seq) FROM revisions
+           WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq>?3)
+         FROM revisions WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq<=?3
          ORDER BY visibility_seq DESC, space_seq DESC LIMIT 1",
         )
         .map_err(sql_error)?;
@@ -737,13 +738,14 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
             .map_err(|_| invalid_history())?;
         let value = metadata(text(0)?, text(1)?, raw)?;
         if let Some(parent) = head_link(&value) {
+            let folder = text(0)? == "folder";
             projects::check_parent_chain(
                 &mut parent_at,
                 text(8)?,
-                text(11)?,
-                parent,
+                if folder { text(1)? } else { parent },
                 row.get(19).map_err(sql_error)?,
-                text(0)? == "folder",
+                folder,
+                cancellation,
             )?;
         }
         match value {
@@ -1817,21 +1819,21 @@ impl Partition<'_> {
                     );
                 }
                 let parent = head_link(&value);
-                if kind == "folder" {
-                    self.history.ancestry.observe(
-                        space,
-                        owner,
-                        (visibility_seq, space_seq),
-                        parent,
-                    );
+                if let RevisionMetadataPayload::Folder(folder) = &value {
+                    self.history
+                        .ancestry
+                        .observe(space, (visibility_seq, space_seq), folder);
                 }
                 if let Some(parent) = parent
                     && self.includes(&seq)
                 {
-                    // A document can become too deep even if its direct
-                    // parent has no new revision at this visibility cut.
-                    let start = if kind == "folder" { owner } else { parent };
-                    self.history.ancestry.require(space, start, visibility_seq);
+                    let folder = kind == "folder";
+                    self.history.ancestry.require(
+                        space,
+                        if folder { owner } else { parent },
+                        visibility_seq,
+                        folder,
+                    );
                 }
                 if creation && matches!(&value, RevisionMetadataPayload::Folder(f) if f.is_project)
                 {

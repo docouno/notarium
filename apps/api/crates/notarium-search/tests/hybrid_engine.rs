@@ -1588,12 +1588,12 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .create_folder(CreateFolderSpec {
             scope: space.scope.clone(),
             active_epoch: lease,
-            folder_id: other_project.clone(),
+            folder_id: destination.clone(),
             parent: None,
-            slug: "other-project".to_owned(),
-            display_name: "Other Project".to_owned(),
-            is_project: true,
-            project_slug: Some("other-project".to_owned()),
+            slug: "destination".into(),
+            display_name: "Destination".into(),
+            is_project: false,
+            project_slug: None,
             actor: owner.clone(),
             timestamp: None,
         })
@@ -1603,12 +1603,12 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .create_folder(CreateFolderSpec {
             scope: space.scope.clone(),
             active_epoch: lease,
-            folder_id: destination.clone(),
-            parent: None,
-            slug: "destination".into(),
-            display_name: "Destination".into(),
-            is_project: false,
-            project_slug: None,
+            folder_id: other_project.clone(),
+            parent: Some(destination.clone()),
+            slug: "other-project".to_owned(),
+            display_name: "Other Project".to_owned(),
+            is_project: true,
+            project_slug: Some("other-project".to_owned()),
             actor: owner.clone(),
             timestamp: None,
         })
@@ -1770,7 +1770,7 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
     }
     let mut view = View::new(space.scope.clone(), folder.clone());
     view.project(project.clone(), folder.clone());
-    view.project(other_project.clone(), folder.clone());
+    view.project(other_project.clone(), destination.clone());
     view.mark_project(&folder);
     view.folder(destination.clone(), folder.clone());
     view.index(moved_note.clone(), destination.clone());
@@ -1780,10 +1780,10 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         snapshot: RwLock::new(view),
         live: RwLock::new(BTreeSet::from([moved_note.clone()])),
     });
-    let engine = SearchEngine::start(
-        SearchConfig::new(root.clone(), VectorMode::Disabled),
-        SearchDependencies::new(store.clone(), projection.clone()),
-    );
+    let carriers = Arc::new(ControlledCarriers::new(store.clone()));
+    let mut deps = SearchDependencies::new(store.clone(), projection.clone());
+    deps.carriers = carriers.clone();
+    let engine = SearchEngine::start(SearchConfig::new(root.clone(), VectorMode::Disabled), deps);
     engine.start_space(space.scope.clone()).unwrap();
     acknowledged(&store, &root, &space.scope, last).await;
     let root_pin = owner_ctx
@@ -1818,7 +1818,12 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
             "otherprojectterm",
             BTreeSet::from([other_project_chat.clone()]),
         ),
-        (root_pin, Some(folder), "otherprojectterm", BTreeSet::new()),
+        (
+            root_pin,
+            Some(folder.clone()),
+            "otherprojectterm",
+            BTreeSet::new(),
+        ),
     ] {
         let mut request = query(text);
         request.include_chats = true;
@@ -1981,7 +1986,7 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .unwrap();
     {
         let mut view = projection.snapshot.write().unwrap();
-        view.folder(destination, project);
+        view.folder(destination.clone(), project);
         view.advance(moved.receipt.seq());
     }
     let after = acknowledged(&store, &root, &space.scope, moved.receipt.seq()).await;
@@ -2013,6 +2018,35 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         shared
     );
     let lifecycle_ctx = context(&space.scope, &owner);
+    let mut subtree = query("otherprojectterm");
+    subtree.include_chats = true;
+    subtree.folder = Some(destination);
+    carriers.hold_hydrated_chat.store(true, Ordering::SeqCst);
+    let (result, ()) = tokio::join!(engine.search(lifecycle_ctx.clone(), subtree), async {
+        tokio::time::timeout(Duration::from_secs(3), carriers.chat_held.notified())
+            .await
+            .unwrap();
+        let change = store
+            .move_folder(
+                lifecycle_ctx.clone(),
+                mutation(
+                    &lifecycle_ctx,
+                    MoveFolder {
+                        folder: other_project.clone(),
+                        new_parent: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        {
+            let mut view = projection.snapshot.write().unwrap();
+            view.project(other_project.clone(), folder.clone());
+            view.advance(change.receipt.seq());
+        }
+        carriers.release_chat.notify_one();
+    });
+    assert!(result.unwrap().chat_hits.is_empty());
     set_space_state(
         &store,
         &lifecycle_ctx,
@@ -2883,6 +2917,26 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
         first.hits[0].card.document.provenance().reference().note_id,
         note_a
     );
+    // A broad reader using only a folder filter also needs the reserve
+    // of weak matches when the first hit leaves that folder after ranking.
+    let mut direct_fallback = scoped.clone();
+    direct_fallback.text = "exactauthshared absentterm anotherabsent".into();
+    carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
+    let (broad, ()) = tokio::join!(engine.search(owner_ctx.clone(), direct_fallback), async {
+        tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
+            .await
+            .unwrap();
+        assert!(projection.live.write().unwrap().remove(&note_a));
+        carriers.release_notes.notify_one();
+    });
+    assert!(projection.live.write().unwrap().insert(note_a.clone()));
+    let broad = broad.unwrap();
+    assert_eq!(broad.hits.len(), 1);
+    assert_eq!(
+        broad.hits[0].card.document.provenance().reference().note_id,
+        note_b
+    );
+
     // Withdraw the first weak match after fallback admission, immediately
     // before the projection port filters the candidates for hydration.
     struct WithdrawFirst<'a>(&'a Projection, &'a NoteId);

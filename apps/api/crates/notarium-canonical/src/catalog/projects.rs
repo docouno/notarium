@@ -29,7 +29,7 @@ pub(super) async fn lookup(
                 store,
                 AccountContext::new(ctx.auth().clone(), ctx.budget.clone()),
                 ctx.scope().space_id.clone(),
-                Selection::Slug(project_slug_key(slug)?),
+                Selection::Slug(project_slug_key(slug)?, ctx.scope().clone()),
                 deadline,
             )
             .await?,
@@ -207,7 +207,7 @@ fn reachable_projects<'a>(rows: &'a [ProjectEdge], root: &str) -> Vec<&'a str> {
 }
 
 pub(super) enum Selection {
-    Slug(String),
+    Slug(String, HistoryScope),
     Active {
         limit: usize,
         primary: HistoryScope,
@@ -219,7 +219,7 @@ pub(super) enum Selection {
 
 pub(super) struct ProjectSet {
     space: Space,
-    pub(super) scope: HistoryScope,
+    scope: HistoryScope,
     through: SpaceSeq,
     ids: Vec<FolderId>,
 }
@@ -281,6 +281,9 @@ pub(super) async fn collect(
                         }
                     }
                     let space = load_space_record(tx, &space_id).await?;
+                    if let Selection::Slug(_, expected) = &selection {
+                        space.scope.check(expected)?;
+                    }
                     if let Selection::Active { primary, history, boundary, .. } = &selection {
                         if primary.space_id == space_id {
                             space.scope.check(primary)?;
@@ -325,7 +328,7 @@ pub(super) async fn collect(
                             db!(read tx, sqlx::query_scalar(sql), fetch_all,
                                 space_id.as_str(), &after, PROJECT_BATCH as i64)?
                         }
-                        Selection::Slug(key) => {
+                        Selection::Slug(key, _) => {
                             if after.is_empty() {
                                 // A hidden current holder must never redirect to a former holder.
                                 let current: Option<String> = db!(
@@ -375,7 +378,7 @@ pub(super) async fn collect(
                     }
                     let done = keys.len() < PROJECT_BATCH
                         || match &selection {
-                            Selection::Slug(_) => found.ids.len() > 1,
+                            Selection::Slug(..) => found.ids.len() > 1,
                             Selection::Active { limit, .. } => found.ids.len() > *limit,
                             Selection::Keys(ids) => ids.len() == 0,
                         };

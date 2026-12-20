@@ -496,13 +496,21 @@ impl CanonicalStore {
         &self,
         ctx: &SpaceContext,
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
+        folder: Option<&FolderId>,
     ) -> Result<Vec<(ChatThreadId, ThreadEntrySeq)>, PortError> {
         if candidates.len() > 200 {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
         }
         let deadline = CommandDeadline::start(&ctx.budget, "filter_search_chat");
         let planned = self
-            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), candidates.len(), false)
+            .plan_chat_hits(
+                ctx,
+                &deadline,
+                candidates.to_vec(),
+                candidates.len(),
+                false,
+                folder.cloned(),
+            )
             .await?;
         planned
             .rows
@@ -517,6 +525,7 @@ impl CanonicalStore {
         authority: &ServiceAuthority,
         ctx: &SpaceContext,
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
+        folder: Option<&FolderId>,
     ) -> Result<SearchDeliveryAdmission, PortError> {
         authority.require(ServicePurpose::Search)?;
         if candidates.len() > 201 {
@@ -538,7 +547,14 @@ impl CanonicalStore {
         }
         let deadline = CommandDeadline::start(&ctx.budget, "admit_search_delivery");
         let planned = self
-            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), candidates.len(), false)
+            .plan_chat_hits(
+                ctx,
+                &deadline,
+                candidates.to_vec(),
+                candidates.len(),
+                false,
+                folder.cloned(),
+            )
             .await?;
         let entries = planned
             .rows
@@ -653,7 +669,7 @@ impl CanonicalStore {
         let deadline = CommandDeadline::start(&ctx.budget, "hydrate_search_chat");
         let max = usize::from(limit.get());
         let mut planned = self
-            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), max, true)
+            .plan_chat_hits(ctx, &deadline, candidates.to_vec(), max, true, None)
             .await?;
         let mut hydrated_bytes = 0usize;
         let mut kept_rows = Vec::with_capacity(planned.rows.len());
@@ -749,6 +765,7 @@ impl CanonicalStore {
         candidates: Vec<(ChatThreadId, ThreadEntrySeq)>,
         limit: usize,
         load_blobs: bool,
+        folder: Option<FolderId>,
     ) -> Result<PlannedChatHits, PortError> {
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
@@ -764,8 +781,11 @@ impl CanonicalStore {
                         deduped.push(pair);
                     }
                 }
-                let (heads, entries_by_thread) =
+                let (mut heads, entries_by_thread) =
                     load_chat_candidates_batch_tx(tx, &space.id, &deduped).await?;
+                if let Some(folder) = folder {
+                    filter_chat_projects(tx, &space, &auth, &folder, &mut heads).await?;
+                }
                 let mut prefiltered = Vec::with_capacity(deduped.len());
                 let mut jump_set = BTreeSet::new();
                 let mut verified_count = 0usize;
@@ -1155,6 +1175,55 @@ async fn load_chat_candidates_batch_tx(
     let pairs: Vec<_> = entry_pairs.into_iter().collect();
     let entries_by_thread = load_entries_batch_tx(tx, space_id, &pairs).await?;
     Ok((heads, entries_by_thread))
+}
+
+// Folder ordinals describe the ranked snapshot. Apply the same predicate
+// to the current project paths, in the transaction that admits the keys.
+async fn filter_chat_projects(
+    tx: &mut BackendConn<'_>,
+    space: &Space,
+    auth: &notarium_core::auth::EngineAuthContext,
+    folder: &FolderId,
+    heads: &mut BTreeMap<ChatThreadId, ThreadAccessRow>,
+) -> Result<(), PortError> {
+    let mut ancestry = crate::domain::common::FolderAncestryCache::default();
+    let mut projects: Vec<_> = heads
+        .values()
+        .filter_map(|row| row.project_folder.clone())
+        .collect();
+    projects.push(folder.clone());
+    ancestry.preload_batch_tx(tx, &space.id, &projects).await?;
+    let entry = match ancestry.load_ancestry_tx(tx, &space.id, folder, true).await {
+        Ok(facts) => facts,
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+            heads.clear();
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    if auth.can_view_folder(space, entry.project.as_ref()).is_err() {
+        heads.clear();
+        return Ok(());
+    }
+    let mut admitted = BTreeSet::new();
+    for project in projects {
+        match ancestry
+            .load_ancestry_tx(tx, &space.id, &project, true)
+            .await
+        {
+            Ok(facts) if facts.ancestors.contains(folder) => {
+                admitted.insert(project);
+            }
+            Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    heads.retain(|_, head| {
+        head.project_folder
+            .as_ref()
+            .is_some_and(|id| admitted.contains(id))
+    });
+    Ok(())
 }
 
 fn prefilter_chat_candidate(

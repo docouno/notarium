@@ -1611,7 +1611,7 @@ pub(super) async fn verify_schedule_shadowing_tx(
 
     // Unqualified note-ID links prefer a skill in the role's own Space over an
     // Instance-Space fallback with the same `NoteId`.
-    let mut shadow_by_space: BTreeMap<SpaceId, Vec<NoteId>> = BTreeMap::new();
+    let mut shadow_by_space = BTreeMap::<SpaceId, BTreeMap<NoteId, BTreeSet<&AbilityScope>>>::new();
     for role in abilities.iter().filter(|a| a.kind == AbilityKind::Role) {
         let Some(role_note) = role.reference.note_ref() else {
             continue;
@@ -1639,16 +1639,16 @@ pub(super) async fn verify_schedule_shadowing_tx(
             if refs.iter().any(|r| r.identity == preferred_id) {
                 continue;
             }
-            if muted.contains(&preferred_id) {
-                return Ok(true);
-            }
             shadow_by_space
                 .entry(role_note.space_id.clone())
                 .or_default()
-                .push(note_id.clone());
+                .entry(note_id.clone())
+                .or_default()
+                .insert(&role.reference.scope);
         }
     }
-    for (space_id, note_ids) in shadow_by_space {
+    for (space_id, candidates) in shadow_by_space {
+        let note_ids: Vec<_> = candidates.keys().cloned().collect();
         let Some(role_space_rec) = spaces.get(&space_id) else {
             continue;
         };
@@ -1684,8 +1684,11 @@ pub(super) async fn verify_schedule_shadowing_tx(
                 true,
             )
             .await?
-            .is_some()
-            {
+            .is_some_and(|summary| {
+                candidates[note_id]
+                    .iter()
+                    .any(|scope| scope.can_attach(&summary.reference.scope))
+            }) {
                 return Ok(true);
             }
         }

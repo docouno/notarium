@@ -12,28 +12,6 @@ pub use queue::OTHER_HUMAN_ON_BRANCH_SQL;
 #[cfg(feature = "test-support")]
 pub use read::SQLITE_READ_CHAT_WIN_SQL;
 
-#[cfg(feature = "test-support")]
-pub mod preparation_test {
-    use std::{cell::Cell, future::Future, sync::Arc};
-    use tokio::sync::Barrier;
-
-    tokio::task_local! {
-        static PAUSE: Cell<Option<Arc<Barrier>>>;
-    }
-
-    /// Pause after a receipt miss and optional blob staging, before writer admission.
-    pub async fn pause_once<T>(barrier: Arc<Barrier>, command: impl Future<Output = T>) -> T {
-        PAUSE.scope(Cell::new(Some(barrier)), command).await
-    }
-
-    pub(super) async fn pause() {
-        if let Ok(Some(barrier)) = PAUSE.try_with(Cell::take) {
-            barrier.wait().await;
-            barrier.wait().await;
-        }
-    }
-}
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -2087,7 +2065,7 @@ async fn append_chat_impl(
         None
     };
     #[cfg(feature = "test-support")]
-    preparation_test::pause().await;
+    crate::test_pause::pause().await;
 
     let discard = large_text.as_ref().and_then(StagedBlobTicket::discard);
     let scope = space_rec.scope.clone();

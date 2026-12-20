@@ -47,6 +47,12 @@ pub(super) struct NoteAdmission<'a> {
 }
 
 impl NoteAdmission<'_> {
+    /// Placement is checked by the live fence even when a separate
+    /// canonical metadata lookup is unnecessary.
+    pub(super) fn scoped(&self) -> bool {
+        self.preflight || self.placement.folder.is_some() || self.placement.exclude_space_service
+    }
+
     /// Only the admitted weak matches needed to complete the floor contribute
     /// lexical votes and graph seeds. Strict and independent vector votes keep
     /// their original rank.
@@ -186,6 +192,8 @@ impl NoteAdmission<'_> {
                     if !allowed {
                         continue;
                     }
+                } else if remember {
+                    self.checked.insert(note(&candidate).clone(), true);
                 }
                 selected.push(candidate);
                 if selected.len() == limit {
@@ -244,7 +252,7 @@ impl NoteAdmission<'_> {
                     prefetched.insert(id.clone(), PrefetchedCandidate::Denied);
                     continue;
                 }
-                if self.checked.get(id) == Some(&true) {
+                if !self.preflight || self.checked.get(id) == Some(&true) {
                     prefetched.insert(id.clone(), PrefetchedCandidate::CachedAdmitted);
                     continue;
                 }
@@ -680,7 +688,12 @@ impl SearchEngine {
             }
             check_ctx.budget = clock.remaining()?;
             let admission = canonical
-                .admit_search_delivery(&self.services.authority, &check_ctx, &keys)
+                .admit_search_delivery(
+                    &self.services.authority,
+                    &check_ctx,
+                    &keys,
+                    placement.folder,
+                )
                 .await?;
             // A port may read each note separately. An unchanged canonical head
             // proves all flags and chat admissions refer to the same live state.
@@ -800,7 +813,7 @@ impl SearchEngine {
             }
             // An isolated page can go directly through the final live fence.
             // Otherwise admit keys without reading content or marking branch taint.
-            if next.is_none() && selected.is_empty() {
+            if next.is_none() && selected.is_empty() && request.folder.is_none() {
                 selected = keys;
                 scores = page_scores;
                 break;
@@ -810,7 +823,7 @@ impl SearchEngine {
                 .services
                 .deps
                 .carriers
-                .visible_chat_hit_keys(&context, &keys)
+                .visible_chat_hit_keys(&context, &keys, request.folder.as_ref())
                 .await?;
             for key in keys.into_iter().take(limit + 1 - selected.len()) {
                 let score = page_scores

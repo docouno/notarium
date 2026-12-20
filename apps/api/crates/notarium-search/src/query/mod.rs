@@ -255,7 +255,6 @@ impl SearchEngine {
         // The live projection fence checks folder and service membership
         // without an additional metadata query for a Space-wide reader.
         let preflight = pinned_project || recipient.is_some();
-        let scoped = preflight || placement.folder.is_some() || placement.exclude_space_service;
         let mut admission = hydrate::NoteAdmission {
             placement,
             context: &ctx,
@@ -267,12 +266,13 @@ impl SearchEngine {
             checked: Default::default(),
             lost_admission: false,
         };
-        // A recipient may reject an entire ranked prefix. Start at the ordinary
+        let scoped = admission.scoped();
+        // Placement or a recipient may reject an entire ranked prefix. Start at the ordinary
         // candidate limit (plus one overflow witness when widening is possible)
         // and only widen to `RECIPIENT_LIMIT` if recipient filtering actually
         // rejected hits and left fewer than `top_k + 1` admitted candidates.
         const RECIPIENT_LIMIT: usize = search_candidate_limit(PageLimit::MAX as usize);
-        let max_probe_k = if admission.preflight {
+        let max_probe_k = if scoped {
             let probe_limit = RECIPIENT_LIMIT + 1;
             filter.nodes.as_ref().map_or(probe_limit, |nodes| {
                 // The base mask bounds distinct indexed notes. Receipts may
@@ -299,9 +299,8 @@ impl SearchEngine {
             .await?,
         );
 
-        let can_widen = admission.preflight
-            && ordinary_limit < RECIPIENT_LIMIT
-            && max_probe_k > ordinary_limit + 1;
+        let can_widen =
+            scoped && ordinary_limit < RECIPIENT_LIMIT && max_probe_k > ordinary_limit + 1;
         let initial_cap = if can_widen {
             ordinary_limit
         } else {
@@ -312,11 +311,7 @@ impl SearchEngine {
         } else {
             max_probe_k
         };
-        let initial_fallback = if admission.preflight {
-            initial_k
-        } else {
-            floor
-        };
+        let initial_fallback = if scoped { initial_k } else { floor };
         let lexical = lexical_candidates(
             clock,
             snapshot.clone(),
@@ -350,7 +345,7 @@ impl SearchEngine {
         });
         let (mut notes, mut vectors) = tokio::try_join!(lexical, vectors)?;
         let graph_depth = recall.map_or(0, |recall| recall.graph_depth);
-        let mut graph_budget = ranking::GraphBudget::new(admission.preflight, graph_depth);
+        let mut graph_budget = ranking::GraphBudget::new(scoped, graph_depth);
         // Keep the original ranking inputs until live delivery succeeds. A
         // move can invalidate both the fallback floor and the widening decision.
         let mut retry = scoped.then(|| (notes.clone(), vectors.hits.clone()));
@@ -361,12 +356,11 @@ impl SearchEngine {
             notes.strict_len = notes.strict_len.min(initial_cap);
             let pass1_vector_overflow = initial_k > initial_cap
                 && ranking::trim_vector_window(&mut vectors.hits, initial_cap);
-            let floor_filled =
-                if admission.preflight && (notes.hits.len() > notes.strict_len || weak_overflow) {
-                    admission.fill_fallback(self, &mut notes, floor).await?
-                } else {
-                    false
-                };
+            let floor_filled = if scoped && (notes.hits.len() > notes.strict_len || weak_overflow) {
+                admission.fill_fallback(self, &mut notes, floor).await?
+            } else {
+                false
+            };
             let pass1_overflow =
                 strict_overflow || pass1_vector_overflow || (weak_overflow && !floor_filled);
             let hydrate_limit = if recall.is_some() {
@@ -574,6 +568,7 @@ impl SearchEngine {
             } else {
                 (Vec::new(), false, None)
             };
+            let planned_chats = chat_hits.len();
             let delivery_ctx = ctx.with_staged_taint();
             let (hits, packing_truncated, delivery_lost) = self
                 .finish_hits(
@@ -588,7 +583,10 @@ impl SearchEngine {
                     aligned.cut.canonical_seq,
                 )
                 .await?;
-            if scoped && (lost || delivery_lost) && hits.len() < top_k {
+            if scoped
+                && ((lost || delivery_lost) && hits.len() < top_k
+                    || placement.folder.is_some() && chat_hits.len() < planned_chats)
+            {
                 // Never re-embed the query or reset the deadline or graph limits.
                 (notes, vectors.hits) = retry
                     .take()

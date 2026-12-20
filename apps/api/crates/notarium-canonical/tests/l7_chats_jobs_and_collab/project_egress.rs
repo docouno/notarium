@@ -581,6 +581,11 @@ async fn root_and_space(store: &CanonicalStore, ctx: &SpaceContext, root: &Folde
             .await,
         ValidationReason::HistoryIncarnationMismatch,
     );
+    let stale_ctx = SpaceContext::new(ctx.auth().clone(), stale.clone(), make_budget()).unwrap();
+    assert_validation_err(
+        &store.project_by_slug(stale_ctx, "home".into()).await,
+        ValidationReason::HistoryIncarnationMismatch,
+    );
     let (mut stale_origin, _) = project_listing(store, ctx).await;
     let ProviderOrigin::SpaceProjects { history, .. } = &mut stale_origin else {
         unreachable!()

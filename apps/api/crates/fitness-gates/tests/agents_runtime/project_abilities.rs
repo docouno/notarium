@@ -116,6 +116,7 @@ async fn check(pg: bool) {
         &root_skill,
     ))
     .await;
+    Box::pin(check_same_id(&fixture, &ctx, &tree, &docs_handle)).await;
     Box::pin(check_move(
         &fixture,
         &ctx,
@@ -126,6 +127,112 @@ async fn check(pg: bool) {
     ))
     .await;
     fixture.close().await;
+}
+
+async fn check_same_id(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    handle: &str,
+) {
+    use notarium_core::ports::ScheduleAbilitySelection;
+    let instance = create(fixture,70,json!({
+        "kind":"skill","scope":{"kind":"instance"},"name":"instance-check","instructions":"Instance guide"
+    })).await;
+    let note = NoteId::parse(instance["noteId"].as_str().unwrap()).unwrap();
+    let role = NoteId::from_bytes([71; 16]);
+    for (id, folder, slug, body) in [
+        (
+            note.clone(),
+            &tree.team,
+            "team-check",
+            "---\nkind: skill\nname: team-check\n---\nTeam guide\n".to_string(),
+        ),
+        (
+            role.clone(),
+            &tree.docs,
+            "docs-check",
+            format!("---\nkind: role\nname: docs-check\nskills:\n  - {note}\n---\nDocs author\n"),
+        ),
+    ] {
+        let mut request = mutation(
+            ctx,
+            CreateNoteAt {
+                note: id,
+                destination: NoteDestination::EnsureSuffix {
+                    base: Some(folder.folder_id.clone()),
+                    suffix: ".abilities".into(),
+                },
+                slug: slug.into(),
+                class: DocClass::Skill,
+                carrier: body,
+                folder_page: false,
+            },
+        );
+        request.preconditions.ability_scope = Some(AbilityScope::Project(folder.clone()));
+        fixture
+            .canonical
+            .create_note_at(ctx.clone(), request)
+            .await
+            .unwrap();
+    }
+    let narrow = AccountContext::new(
+        ctx.auth().restrict_to_project(&tree.docs).unwrap(),
+        budget(),
+    );
+    for (key, account) in [(72, &fixture.human), (73, &narrow)] {
+        let result = call(
+            fixture,
+            account,
+            key,
+            "use_role",
+            json!({"project":handle,"role":"docs-check"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.structured_content["skills"][0]["instructions"],
+            "Instance guide"
+        );
+    }
+    let team = AbilityIdentity::Note {
+        note: NoteRef {
+            space_id: tree.team.space_id.clone(),
+            note_id: note,
+        },
+    };
+    for muted in [false, true] {
+        if muted {
+            call(
+                fixture,
+                &fixture.human,
+                74,
+                "edit_ability",
+                json!({"ref":team.mute_key(),"muted":true}),
+            )
+            .await
+            .unwrap();
+        }
+        let approval = fixture
+            .control
+            .schedule_ability_candidate(
+                fixture.human.clone(),
+                ScheduleAbilitySelection {
+                    space: tree.docs.space_id.clone(),
+                    project: Some(tree.docs.clone()),
+                    role: AbilityIdentity::Note {
+                        note: NoteRef {
+                            space_id: tree.docs.space_id.clone(),
+                            note_id: role.clone(),
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(approval.approved_skills.len(), 1);
+        assert_eq!(approval.approved_skills[0].identity, identity(&instance));
+    }
 }
 
 fn skill_args(scope: &Value, label: &str) -> Value {

@@ -188,26 +188,106 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
     Ok(())
 }
 
-// Count the folder itself when checking a folder revision. Notes and
-// threads may occupy the deepest folder. The Space root has depth zero.
+// A folder's path can change between two of its own revisions. One
+// rootward walk proves the whole interval up to the first changed edge.
+// Resume at that edge's visibility cut. The next revision of the starting
+// folder has its own walk, so intervals never cross that boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Edge<N> {
+    parent: Option<N>,
+    project: bool,
+    name: FolderName,
+}
+
+impl<N> Edge<N> {
+    fn new(folder: &FolderRevisionMetadata, id: impl FnOnce(&FolderId) -> N) -> Self {
+        Self {
+            parent: folder.parent_folder_id.as_ref().map(id),
+            project: folder.is_project,
+            name: FolderName::classify(&folder.slug_fold),
+        }
+    }
+}
+
+struct HistoricalWalk<N> {
+    start: N,
+    node: N,
+    cut: i64,
+    depth: usize,
+    end: Option<i64>,
+    resume: Option<i64>,
+    project_below: bool,
+    child: FolderName,
+}
+
+impl<N: Clone> HistoricalWalk<N> {
+    fn new(start: N, cut: i64) -> Self {
+        Self {
+            node: start.clone(),
+            start,
+            cut,
+            depth: 0,
+            end: None,
+            resume: None,
+            project_below: false,
+            child: FolderName::Ordinary,
+        }
+    }
+
+    fn step(&mut self, edge: Edge<N>, next: Option<i64>) -> Result<bool, PortError> {
+        if self.depth == 0 {
+            self.end = next;
+        } else if let Some(at) = next
+            && self.end.is_none_or(|end| at < end)
+            && self.resume.is_none_or(|resume| at < resume)
+        {
+            self.resume = Some(at);
+        }
+        if self.project_below && edge.name != FolderName::Ordinary {
+            return Err(invalid_history());
+        }
+        if let Some(parent) = edge.parent {
+            self.depth += 1;
+            if self.depth > MAX_FOLDER_DEPTH {
+                return Err(invalid_history());
+            }
+            self.node = parent;
+            self.project_below |= edge.project;
+            self.child = edge.name;
+        } else {
+            if self.child == FolderName::ProjectAbilities && !edge.project {
+                return Err(invalid_history());
+            }
+            let Some(at) = self.resume else {
+                return Ok(false);
+            };
+            *self = Self::new(self.start.clone(), at);
+        }
+        Ok(true)
+    }
+}
+
 pub(super) fn check_parent_chain(
     parent_at: &mut rusqlite::Statement<'_>,
     space: &str,
-    root: &str,
-    parent: &str,
+    start: &str,
     cut: i64,
     is_folder: bool,
+    cancellation: &Cancellation,
 ) -> Result<(), PortError> {
-    let mut id = FolderId::parse(parent).map_err(|_| invalid_history())?;
-    for _ in usize::from(is_folder)..=MAX_FOLDER_DEPTH {
+    let mut walk = HistoricalWalk::new(FolderId::parse(start).map_err(|_| invalid_history())?, cut);
+    loop {
+        check_cancelled(cancellation)?;
         let mut rows = parent_at
-            .query(params![space, id.as_str(), cut])
+            .query(params![space, walk.node.as_str(), walk.cut])
             .map_err(sql_error)?;
         let row = rows
             .next()
             .map_err(sql_error)?
             .ok_or_else(invalid_history)?;
-        if id.as_str() == root {
+        // For documents only immediate visibility is needed. The folder's
+        // own intervals already prove all paths above it, including this cut.
+        if !is_folder {
             return Ok(());
         }
         let raw = row
@@ -215,22 +295,35 @@ pub(super) fn check_parent_chain(
             .map_err(sql_error)?
             .as_blob()
             .map_err(|_| invalid_history())?;
-        let RevisionMetadataPayload::Folder(parent) = metadata("folder", id.as_str(), raw)? else {
+        let RevisionMetadataPayload::Folder(folder) = metadata("folder", walk.node.as_str(), raw)?
+        else {
             return Err(invalid_history());
         };
-        id = parent.parent_folder_id.ok_or_else(invalid_history)?;
+        if !walk.step(
+            Edge::new(&folder, Clone::clone),
+            row.get(1).map_err(sql_error)?,
+        )? {
+            return Ok(());
+        }
     }
-    Err(invalid_history())
 }
 
 type Position = (i64, i64);
-type ParentAt = (Position, Option<Key>);
+type ParentAt = (Position, Edge<Key>);
+
+#[derive(Default, Clone, Copy)]
+struct Window {
+    at: Option<ParentAt>,
+    next: Option<i64>,
+}
 
 #[derive(Default)]
 pub(in crate::db_integrity) struct HistoricalParents {
-    // At most one walk per partitioned sequence. Paths merge at equal cuts.
-    pending: BTreeMap<(Key, i64), Option<ParentAt>>,
-    known: BTreeMap<(Key, Position), Option<Key>>,
+    // At most one walk per partitioned sequence, even for long histories.
+    walks: Vec<HistoricalWalk<Key>>,
+    documents: BTreeSet<(Key, i64)>,
+    known: BTreeMap<(Key, Position), Edge<Key>>,
+    buckets: BTreeMap<(Key, i64), Window>,
     overflow: bool,
 }
 
@@ -238,14 +331,15 @@ impl HistoricalParents {
     pub(super) fn observe(
         &mut self,
         space: &str,
-        owner: &str,
         order: Position,
-        parent: Option<&str>,
+        folder: &FolderRevisionMetadata,
     ) {
-        let parent = parent.map(|id| node_key(space, id));
         if !self.overflow {
             if self.known.len() < MAX_KEYS_PER_PARTITION {
-                self.known.insert((node_key(space, owner), order), parent);
+                self.known.insert(
+                    (node_key(space, folder.folder_id.as_str()), order),
+                    Edge::new(folder, |id| node_key(space, id.as_str())),
+                );
             } else {
                 self.overflow = true;
                 self.known.clear();
@@ -253,53 +347,102 @@ impl HistoricalParents {
         }
     }
 
-    pub(super) fn require(&mut self, space: &str, folder: &str, cut: i64) {
-        self.pending.insert((node_key(space, folder), cut), None);
+    pub(super) fn require(&mut self, space: &str, folder: &str, cut: i64, is_folder: bool) {
+        let node = node_key(space, folder);
+        if is_folder {
+            self.walks.push(HistoricalWalk::new(node, cut));
+        } else {
+            self.documents.insert((node, cut));
+        }
     }
 
     pub(in crate::db_integrity) fn pending(&self) -> usize {
-        self.pending.len()
+        self.walks.len() + self.documents.len()
     }
 
-    pub(in crate::db_integrity) fn needs_scan(&self) -> bool {
+    pub(in crate::db_integrity) fn prepare_scan(&mut self) -> bool {
+        if self.overflow {
+            self.buckets.clear();
+            for key in self
+                .walks
+                .iter()
+                .map(|w| (w.node, w.cut))
+                .chain(self.documents.iter().copied())
+            {
+                self.buckets.entry(key).or_default();
+            }
+        }
         self.overflow
     }
 
-    fn record(&mut self, node: Key, order: Position, parent: Option<Key>) {
-        // Bucket an unordered revision at the first requested cut it can
-        // affect. A prefix maximum below also covers all later cuts.
-        if let Some((_, best)) = self
-            .pending
+    fn record(&mut self, node: Key, order: Position, edge: Edge<Key>) {
+        // For unordered input keep one candidate on either side of each
+        // requested cut. Prefix maxima and suffix minima fill the gaps.
+        if let Some((_, window)) = self
+            .buckets
             .range_mut((node, order.0)..=(node, i64::MAX))
             .next()
-            && best.is_none_or(|(pos, _)| pos < order)
+            && window.at.is_none_or(|(pos, _)| pos < order)
         {
-            *best = Some((order, parent));
+            window.at = Some((order, edge));
+        }
+        if let Some((_, window)) = self
+            .buckets
+            .range_mut((node, i64::MIN)..(node, order.0))
+            .next_back()
+            && window.next.is_none_or(|next| order.0 < next)
+        {
+            window.next = Some(order.0);
         }
     }
 
     pub(in crate::db_integrity) fn advance(&mut self) -> Result<(), PortError> {
         let mut previous = None;
         let mut best = None;
-        for ((node, cut), candidate) in std::mem::take(&mut self.pending) {
-            let parent = if self.overflow {
-                if previous.replace(node) != Some(node) {
-                    best = None;
-                }
-                best = best.max(candidate);
-                best.ok_or_else(invalid_history)?.1
-            } else {
-                *self
-                    .known
-                    .range((node, (i64::MIN, i64::MIN))..=(node, (cut, i64::MAX)))
-                    .next_back()
-                    .ok_or_else(invalid_history)?
-                    .1
-            };
-            if let Some(parent) = parent {
-                self.pending.insert((parent, cut), None);
+        for (&(node, _), window) in &mut self.buckets {
+            if previous.replace(node) != Some(node) || window.at.is_some() {
+                best = window.at;
+            }
+            window.at = best;
+        }
+        let mut previous = None;
+        let mut next = None;
+        for (&(node, _), window) in self.buckets.iter_mut().rev() {
+            if previous.replace(node) != Some(node) || window.next.is_some() {
+                next = window.next;
+            }
+            window.next = next;
+        }
+        let lookup = |node: Key, cut: i64| -> Result<_, PortError> {
+            if self.overflow {
+                let w = self.buckets.get(&(node, cut)).ok_or_else(invalid_history)?;
+                return Ok((w.at.ok_or_else(invalid_history)?.1, w.next));
+            }
+            let edge = *self
+                .known
+                .range((node, (i64::MIN, i64::MIN))..=(node, (cut, i64::MAX)))
+                .next_back()
+                .ok_or_else(invalid_history)?
+                .1;
+            let next = cut.checked_add(1).and_then(|after| {
+                self.known
+                    .range((node, (after, i64::MIN))..=(node, (i64::MAX, i64::MAX)))
+                    .next()
+                    .map(|((_, pos), _)| pos.0)
+            });
+            Ok((edge, next))
+        };
+        for (node, cut) in std::mem::take(&mut self.documents) {
+            lookup(node, cut)?;
+        }
+        let mut pending = Vec::new();
+        for mut walk in std::mem::take(&mut self.walks) {
+            let (edge, next) = lookup(walk.node, walk.cut)?;
+            if walk.step(edge, next)? {
+                pending.push(walk);
             }
         }
+        self.walks = pending;
         Ok(())
     }
 }
@@ -327,12 +470,11 @@ impl Partition<'_> {
         else {
             return Err(invalid_history());
         };
-        let parent = folder
-            .parent_folder_id
-            .map(|id| node_key(space, id.as_str()));
-        self.history
-            .ancestry
-            .record(node_key(space, owner), order, parent);
+        self.history.ancestry.record(
+            node_key(space, owner),
+            order,
+            Edge::new(&folder, |id| node_key(space, id.as_str())),
+        );
         Ok(())
     }
 }

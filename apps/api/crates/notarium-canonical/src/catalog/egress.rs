@@ -638,17 +638,58 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
             }
 
+            // Check every repeated Space before fetching the first page.
+            // A conflicting origin cannot depend on the ordering of sources.
+            let mut histories = BTreeMap::from([(&request.primary.space_id, &request.primary)]);
+            for origin in &request.origins {
+                if let ProviderOrigin::SpaceProjects { history, .. }
+                | ProviderOrigin::Space { history, .. }
+                | ProviderOrigin::Folder { history, .. } = origin
+                    && let Some(previous) = histories.insert(&history.space_id, history)
+                {
+                    previous.check(history)?;
+                }
+            }
+
             // Only folder IDs cross the short reads. The pinned snapshot
             // checks their history, authorization and exact disclosure digest.
             let mut ctx = ctx;
             let scan_deadline =
                 crate::domain::common::CommandDeadline::start(&ctx.budget, "project_origins");
             let boundary = BoundaryTaint::new();
+            // The first collector already validates its own Space and the
+            // primary one. Validate additional histories before pagination.
+            if let Some(first) = request.origins.iter().find_map(|origin| match origin {
+                ProviderOrigin::SpaceProjects { history, .. } => Some(&history.space_id),
+                _ => None,
+            }) && histories
+                .keys()
+                .any(|id| *id != first && *id != &request.primary.space_id)
+            {
+                let primary = request.primary.clone();
+                let expected: Vec<_> = histories.into_values().cloned().collect();
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(cancelled()),
+                    checked = self.with_read_tx_budget(Some(&ctx.budget), move |tx| Box::pin(async move {
+                        let space = load_space_record(tx, &primary.space_id).await?;
+                        space.scope.check(&primary)?;
+                        if space.space.lifecycle != SpaceLifecycle::Active {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        for history in expected {
+                            if history.space_id != primary.space_id {
+                                load_space_record(tx, &history.space_id).await?.scope.check(&history)?;
+                            }
+                        }
+                        Ok(())
+                    })) => checked?,
+                }
+            }
             let mut projects_by_space = BTreeMap::<SpaceId, projects::ProjectSet>::new();
             for origin in &request.origins {
                 if let ProviderOrigin::SpaceProjects { history, .. } = origin {
-                    if let Some(found) = projects_by_space.get(&history.space_id) {
-                        found.scope.check(history)?;
+                    if projects_by_space.contains_key(&history.space_id) {
                         continue;
                     }
                     let found = tokio::select! {

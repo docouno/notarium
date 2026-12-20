@@ -123,6 +123,7 @@ pub trait StructuralReadPort: Send + Sync {
         })
     }
     /// Return current visibility and placement in request order at one live head.
+    /// A hidden filter folder matches no notes, even in an authorized child project.
     fn filter_live_visible<'a>(
         &'a self,
         ctx: &'a SpaceContext,

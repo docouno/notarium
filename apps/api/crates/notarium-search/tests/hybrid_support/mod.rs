@@ -726,8 +726,12 @@ impl SearchCarrierReadPort for ControlledCarriers {
         &'a self,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
+        folder: Option<&'a notarium_core::ids::FolderId>,
     ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>> {
-        Box::pin(self.canonical.visible_chat_hit_keys(ctx, candidates))
+        Box::pin(
+            self.canonical
+                .visible_chat_hit_keys(ctx, candidates, folder),
+        )
     }
 
     fn prepare_search_chat_hits<'a>(

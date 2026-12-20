@@ -108,6 +108,8 @@ errors (`HistoryIncarnationMismatch`, `NotReady`, `GenerationMismatch`).
 `PendingTaint::commits_on_error` defines the rule. Content-bearing `check_read`
 and `check_folder_read` return a linear `#[must_use]` `PendingTaint` that
 callers stage in `TaintScope` and commit on delivery or discard on rejection.
+A multi-transaction seed stages the Space boundary across all batches,
+including batches that produce no visible rows.
 A scheduled credential binds its own Keeper log. Nested Keeper runs can retain
 or drop approved ability read exceptions within their parent's authority.
 

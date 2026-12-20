@@ -46,7 +46,9 @@ before shutting down canonical storage.
   without a project only appear in searches without a folder or project pin.
   Personal chat hits enter the ranking only for an authorized personal
   audience. Final delivery verifies note visibility and chat branch access at
-  a consistent canonical head. If that head advances during the query, search
+  a consistent canonical head. For a folder query, the chat's current
+  project must still belong to that visible subtree, including for the extra
+  hit used to detect truncation. If the head advances during the query, search
   rechecks the exact note revisions in a metadata batch and drops hits whose
   cards or excerpts no longer cover the required placements. If the selected
   revision becomes historical during a blob read, the reader adds its

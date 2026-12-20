@@ -1765,6 +1765,41 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
             expected
         );
     }
+    let docs = folder(store, &ab_owner, Some(doc_proj.clone()), "inner-docs", true)
+        .await
+        .unwrap();
+    let nested = create_note(
+        store,
+        &ab_owner,
+        Some(docs.clone()),
+        "inside-docs",
+        "# Inside\n".into(),
+    )
+    .await;
+    sync(store, runtime, &ab_scope).await;
+    let exact = ab_owner
+        .clone()
+        .restrict_to_project(&notarium_core::model::FolderRef {
+            space_id: ab_scope.space_id.clone(),
+            folder_id: docs.clone(),
+        })
+        .unwrap();
+    for (filter, expected) in [(&doc_proj, false), (&docs, true)] {
+        assert_eq!(
+            engine
+                .filter_live_visible(
+                    &exact,
+                    std::slice::from_ref(&nested.note),
+                    notarium_core::ports::NotePlacementFilter {
+                        folder: Some(filter),
+                        exclude_space_service: false
+                    }
+                )
+                .await
+                .unwrap(),
+            [expected]
+        );
+    }
     let ab_provider_scope = InAppProviderScope {
         provider: ProviderResourceId::from_bytes(random_bytes()),
         model: ModelProfileId::from_bytes(random_bytes()),

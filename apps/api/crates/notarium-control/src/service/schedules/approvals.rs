@@ -419,28 +419,23 @@ impl ControlService {
                                             note_id: note_id.clone(),
                                         },
                                     };
-                                    if mutes.contains(&identity) {
-                                        return Err(DomainError::ResourceNotFound.into());
-                                    }
                                     match self
                                         .catalog
                                         .ability_summary(human_ctx.clone(), identity)
                                         .await
                                     {
                                         Ok(summary) => {
-                                            // For a project-scoped schedule, a skill inside an
-                                            // unrelated sibling project is outside the Keeper's
-                                            // `project_root` confinement and must not shadow
-                                            // Instance fallback (parity with `can_view_skill_for_shadowing`).
-                                            if space_id.is_none()
-                                                && scope.project.is_some()
-                                                && matches!(
-                                                    summary.reference.scope,
-                                                    AbilityScope::Project(ref other)
-                                                        if scope.project != Some(other)
-                                                )
+                                            // A same-ID note outside the role's scope cannot
+                                            // shadow an Instance skill, even if it is muted.
+                                            if !role
+                                                .reference
+                                                .scope
+                                                .can_attach(&summary.reference.scope)
                                             {
                                                 continue;
+                                            }
+                                            if mutes.contains(&summary.reference.identity) {
+                                                return Err(DomainError::ResourceNotFound.into());
                                             }
                                             found = Some(summary);
                                             break;
@@ -737,38 +732,12 @@ impl ControlService {
         summaries: &[AbilitySummary],
         prechecked_mutes: Option<&BTreeSet<AbilityIdentity>>,
     ) -> Result<ApprovalDbCheck, PortError> {
-        let mut identities: Vec<AbilityIdentity> = summaries
+        // Canonical checks unqualified links under the same lease. Every
+        // eligible preferred note either won or already invalidated the pin.
+        let identities: Vec<AbilityIdentity> = summaries
             .iter()
             .map(|summary| summary.reference.identity.clone())
             .collect();
-        for summary in summaries
-            .iter()
-            .filter(|summary| summary.kind == AbilityKind::Role)
-        {
-            if summary.reference.scope == AbilityScope::Instance {
-                continue;
-            }
-            let Some(role_note) = summary.reference.note_ref() else {
-                continue;
-            };
-            for link in &summary.skill_links {
-                if let AbilitySkillLink::Note {
-                    space_id: None,
-                    note_id,
-                } = link
-                {
-                    let preferred = AbilityIdentity::Note {
-                        note: NoteRef {
-                            space_id: role_note.space_id.clone(),
-                            note_id: note_id.clone(),
-                        },
-                    };
-                    if !identities.contains(&preferred) {
-                        identities.push(preferred);
-                    }
-                }
-            }
-        }
         if any_ability_muted_db(tx, ctx.auth().principal(), &identities).await? {
             return Ok(ApprovalDbCheck::Muted);
         }

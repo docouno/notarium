@@ -141,7 +141,7 @@ pub(super) async fn expand(
 ) -> Result<bool, PortError> {
     let clock = admission.clock;
     let generation = snapshot.cut().generation;
-    let filtered = admission.preflight;
+    let filtered = admission.scoped();
     let seed_window = if filtered {
         candidates.len()
     } else {
@@ -524,7 +524,7 @@ async fn resolve_graph_notes<'a>(
     if missing.is_empty() {
         return Ok(truncated);
     }
-    if admission.preflight {
+    if admission.scoped() {
         let count = missing.len();
         for id in admission
             .select(engine, missing.into_iter(), |id| id, count, true)

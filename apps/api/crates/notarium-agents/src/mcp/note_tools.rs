@@ -61,7 +61,18 @@ pub(in crate::mcp) struct NoteRoute {
 struct DirectNoteRoute {
     route: NoteRoute,
     // Rooted in the first admitted revision. No user text in the journal.
-    digest: Option<ContentDigest>,
+    proof: DirectProof,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+enum DirectProof {
+    None,
+    Edit(ContentDigest),
+    Move {
+        slug_digest: ContentDigest,
+        base: Option<FolderId>,
+        stripped_segments: u16,
+    },
 }
 
 pub(super) async fn has_journaled_direct_note_for_space(
@@ -371,9 +382,9 @@ pub(super) async fn route_for_edit(
         Some(FreshRouteData::Edit(data)) => Some(data),
         _ => None,
     };
-    let digest = route
-        .digest
-        .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+    let DirectProof::Edit(digest) = route.proof else {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    };
     Ok((route.route, digest, trashed_replay, fresh_edit))
 }
 
@@ -410,13 +421,11 @@ async fn route_inner(
     let (saved, replayed): (DirectNoteRoute, bool) = call
         .journal_plan("note_route", || async move {
             let (route, scope, current) = observe_note_with_class(call, note, expected).await?;
-            let mut digest = None;
-            match precheck {
-                RoutePrecheck::None => {}
+            let proof = match precheck {
+                RoutePrecheck::None => DirectProof::None,
                 RoutePrecheck::Move { destination } => {
-                    digest = Some(notarium_syntax::content_digest(&note_slug(
-                        current.provenance.as_ref(),
-                    )?));
+                    let slug_digest =
+                        notarium_syntax::content_digest(&note_slug(current.provenance.as_ref())?);
                     let class = current.metadata.class();
                     let base = scope
                         .auth()
@@ -436,10 +445,23 @@ async fn route_inner(
                         destination.to_owned()
                     };
                     let (anchor, tail) = corpus::authorize_nearest_folder_write(
-                        call, &scope, &scope, base, &suffix, class,
+                        call,
+                        &scope,
+                        &scope,
+                        base.clone(),
+                        &suffix,
+                        class,
                     )
                     .await?;
                     note_destination_project(&scope, &anchor, &tail, class)?;
+                    let stripped_segments = segment_count(destination)?
+                        .checked_sub(segment_count(&suffix)?)
+                        .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?;
+                    DirectProof::Move {
+                        slug_digest,
+                        base,
+                        stripped_segments,
+                    }
                 }
                 RoutePrecheck::Rename { title } => {
                     let metadata = current
@@ -457,6 +479,7 @@ async fn route_inner(
                         return Err(invalid(ValidationReason::InvalidPathComponent));
                     }
                     *fresh_slot = Some(FreshRouteData::Rename(Box::new((scope, current))));
+                    DirectProof::None
                 }
                 RoutePrecheck::Edit { input } => {
                     let read_scope = call.refresh_space(&scope)?;
@@ -492,7 +515,7 @@ async fn route_inner(
                         )?;
                         (plan, None)
                     };
-                    digest = Some(notarium_syntax::patch::plan_digest(&plan));
+                    let digest = notarium_syntax::patch::plan_digest(&plan);
                     *fresh_slot = Some(FreshRouteData::Edit(Box::new(FreshEditPrecheck {
                         scope: read_scope,
                         observed,
@@ -500,9 +523,10 @@ async fn route_inner(
                         plan,
                         schema_revision,
                     })));
+                    DirectProof::Edit(digest)
                 }
-            }
-            Ok(DirectNoteRoute { route, digest })
+            };
+            Ok(DirectNoteRoute { route, proof })
         })
         .await?;
     let route = &saved.route;
@@ -990,12 +1014,6 @@ pub(super) async fn admit_destination_anchor_for_replay(
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct MovePrefixPlan {
-    stripped_segments: u16,
-}
-
 async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.move-note.v1";
     let folder = clean_path(&input.to_folder)?;
@@ -1008,54 +1026,48 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         },
     )
     .await?;
-    let DirectNoteRoute { route, digest } = route;
-    let slug_digest = digest.ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+    let DirectNoteRoute {
+        route,
+        proof:
+            DirectProof::Move {
+                slug_digest,
+                base,
+                stripped_segments,
+            },
+    } = route
+    else {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    };
     let (scope, before) = route_metadata_snapshot(call, &route).await?;
     let class = before.metadata.class();
     let identity = call.command_identity(&route.scope, "move_note", 0);
-    let base = scope
+    let suffix = strip_leading_segments(&folder, stripped_segments)?;
+    let current_base = scope
         .auth()
         .spaces()
         .get(&route.scope.space_id)
-        .and_then(|grant| grant.project_root.clone());
-    let mut prefix_replayed = false;
-    let suffix = if let Some(root_id) = &base {
-        let (plan, replayed): (MovePrefixPlan, bool) = call
-            .journal_plan_with_key("move_prefix", &identity.key, identity.hash, || async {
-                let root = folder_base(call, &scope, root_id).await?;
-                if corpus::strip_folder_prefix(&folder, &root.path).is_none() {
-                    return Err(if matches!(call.target, EgressTarget::ExternalMcp) {
-                        DomainError::SpaceReadOnly.into()
-                    } else {
-                        DomainError::ResourceNotFound.into()
-                    });
-                }
-                Ok(MovePrefixPlan {
-                    stripped_segments: segment_count(&root.path)?,
-                })
-            })
-            .await?;
-        prefix_replayed = replayed;
-        strip_leading_segments(&folder, plan.stripped_segments)?
-    } else {
-        folder
-    };
-    admit_destination_anchor_for_replay(
-        call,
-        &scope,
-        &base,
-        &suffix,
-        class,
-        prefix_replayed || trashed_replay,
-    )
-    .await?;
+        .and_then(|grant| grant.project_root.as_ref());
+    let changed_base = current_base != base.as_ref();
+    // A changed grant may replay an admitted write to the current note. It
+    // must never execute a fresh move relative to a different project.
+    if !changed_base {
+        admit_destination_anchor_for_replay(
+            call,
+            &scope,
+            &base,
+            &suffix,
+            class,
+            base.is_some() || trashed_replay,
+        )
+        .await?;
+    }
     let destination = if suffix.is_empty() {
         notarium_core::ports::NoteDestination::Existing(base)
     } else {
         notarium_core::ports::NoteDestination::EnsureSuffix { base, suffix }
     };
     let writer = call.corpus_writer(scope.clone()).await?;
-    if before.metadata.revision() != &route.revision
+    if (changed_base || before.metadata.revision() != &route.revision)
         && let Some(committed) = call
             .registry
             .engine
@@ -1077,6 +1089,9 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         return receipt_result(call, scope, &route.note, committed, "moved")
             .await
             .map_err(|error| post_commit_error(LABEL, error));
+    }
+    if changed_base {
+        return Err(DomainError::ResourceNotFound.into());
     }
     let slug = note_slug(before.provenance.as_ref())?;
     let committed = call

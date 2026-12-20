@@ -5438,7 +5438,7 @@ async fn batched_chat_search_hydration_handles_multi_thread_deep_chains_and_bran
         ];
 
         let visible = store
-            .visible_chat_hit_keys(&ctx, &candidates)
+            .visible_chat_hit_keys(&ctx, &candidates, None)
             .await
             .unwrap();
         assert_eq!(
@@ -10148,10 +10148,19 @@ async fn paged_archive_export_keeps_chat_appends_out_of_the_cut() {
         let compact = store.capture_archive_export(&ctx(), &claim).await.unwrap();
         check_schema(&compact.entries);
         assert!(compact.entries.iter().any(|entry| entry.path == "deep.md"));
-        assert!(compact.entries.iter().any(|entry| {
-            matches!(&entry.data, ExportData::Chat(chat)
-                if chat.header.taint_mask() == chat_taint_mask)
-        }));
+        // The automatic cut can fall back to pages when the compact
+        // transaction exhausts its 50 ms budget, even for this small Space.
+        let header = compact
+            .entries
+            .iter()
+            .find_map(|entry| match &entry.data {
+                ExportData::Chat(chat) => Some(&chat.header),
+                ExportData::PagedChat(header, _) => Some(header),
+                ExportData::Blob(_) => None,
+            })
+            .expect("missing exported chat");
+        assert_eq!(header.thread, thread);
+        assert_eq!(header.taint_mask(), chat_taint_mask);
         compact.release().await.unwrap();
 
         // Bulk-load the valid depth boundary to exercise both snapshot readers

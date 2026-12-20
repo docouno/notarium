@@ -629,17 +629,16 @@ async fn authorize(
         if let Some(alias) = alias {
             let current = match hydrated_alias {
                 Some(found) => found,
-                None => {
-                    metadata_snapshot(
-                        call,
-                        scope,
-                        note,
-                        Some(alias.revision.clone()),
-                        ReceiptSet::default(),
-                        allow_trashed_replay,
-                    )
-                    .await?
-                }
+                None => resolve_link_label(
+                    call,
+                    scope,
+                    note,
+                    alias.revision.clone(),
+                    notarium_syntax::content_digest(&alias.title),
+                    allow_trashed_replay,
+                )
+                .await?
+                .ok_or(DomainError::ResourceNotFound)?,
             };
             let title = current
                 .provenance

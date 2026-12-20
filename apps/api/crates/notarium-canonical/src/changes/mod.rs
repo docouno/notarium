@@ -1395,47 +1395,49 @@ impl CanonicalStore {
             threads: Vec::new(),
             more: false,
         };
-        let boundary = loop {
+        let boundary = crate::runtime::taint::BoundaryTaint::new();
+        loop {
             budget.remaining = deadline.remaining(&budget)?;
-            let (result, pending, state) = self
+            let read = self
                 .with_read_tx_budget(Some(&budget), |tx| {
                     let scope_in = scope.clone();
                     let auth_in = space_auth.clone();
+                    let staged = boundary.clone();
                     Box::pin(async move {
                         let space_rec = load_space_record(tx, &scope_in.space_id).await?;
                         space_rec.scope.check(&scope_in)?;
-                        if auth_in.is_some() && space_rec.space.lifecycle != SpaceLifecycle::Active
-                        {
-                            return Err(DomainError::ResourceNotFound.into());
+                        if let Some(auth) = &auth_in {
+                            if space_rec.space.lifecycle != SpaceLifecycle::Active {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            staged.stage(auth.check_space_boundary(&space_rec.space)?);
                         }
-                        let boundary = match &auth_in {
-                            Some(auth) => auth.check_space_boundary(&space_rec.space)?,
-                            None => notarium_core::auth::PendingTaint::CLEAN,
-                        };
-                        let result = scan
+                        let done = scan
                             .advance(tx, &space_rec, auth_in.as_ref(), usize::from(limit.get()))
-                            .await;
-                        Ok((result, boundary, scan))
+                            .await?;
+                        Ok((done, scan))
                     })
                 })
-                .await?;
-            scan = state;
-            match result {
-                Ok(true) => break pending,
-                Ok(false) => pending.discard(),
-                Err(err) => {
-                    if let Some(auth) = &space_auth {
-                        if let Err(deadline_err) = deadline.remaining(&budget) {
-                            pending.discard();
-                            return Err(deadline_err);
-                        }
-                        return pending.finish_boundary(auth, Err(err));
+                .await;
+            match read {
+                Ok((done, state)) => {
+                    scan = state;
+                    if done {
+                        break;
                     }
-                    pending.discard();
-                    return Err(err);
+                    #[cfg(feature = "test-support")]
+                    crate::test_pause::pause().await;
+                }
+                Err(err) => {
+                    return match &space_auth {
+                        Some(auth) => {
+                            boundary.finish_err_with_deadline(auth, deadline, &budget, err)
+                        }
+                        None => Err(err),
+                    };
                 }
             }
-        };
+        }
         let pinned_cutoff = ChangeCursor {
             scope,
             after: scan.cutoff.expect("validated seed cutoff"),
@@ -1461,7 +1463,6 @@ impl CanonicalStore {
         let note_items = scan.notes;
         let thread_items = scan.threads;
 
-        let post_auth = space_auth.clone();
         let post_res: Result<(ChangeSeed, notarium_core::auth::PendingTaint), PortError> = async {
             // Hydrate verified CAS carriers outside the SQL read transaction!
             let mut hydrated_notes = Vec::with_capacity(note_items.len());
@@ -1648,21 +1649,14 @@ impl CanonicalStore {
         .await;
         match post_res {
             Ok((seed, extra_taint)) => {
-                let mut seed_taint = boundary;
+                let mut seed_taint = boundary.to_pending();
                 seed_taint.merge(extra_taint);
                 Ok((seed, seed_taint))
             }
-            Err(err) => {
-                if let Some(auth) = &post_auth {
-                    if let Err(deadline_err) = deadline.remaining(&budget) {
-                        boundary.discard();
-                        return Err(deadline_err);
-                    }
-                    return boundary.finish_boundary(auth, Err(err));
-                }
-                boundary.discard();
-                Err(err)
-            }
+            Err(err) => match &space_auth {
+                Some(auth) => boundary.finish_err_with_deadline(auth, deadline, &budget, err),
+                None => Err(err),
+            },
         }
     }
 }

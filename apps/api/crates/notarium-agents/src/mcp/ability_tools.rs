@@ -2354,6 +2354,9 @@ where
                     }
                     match catalog.ability_summary(account(), id).await {
                         Ok(summary) => {
+                            if !role.reference.scope.can_attach(&summary.reference.scope) {
+                                continue;
+                            }
                             found = (!mutes.is_muted(&summary.reference)).then_some(summary);
                             break;
                         }

@@ -165,6 +165,7 @@ pub trait SearchCarrierReadPort: Send + Sync {
         &'a self,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
+        folder: Option<&'a notarium_core::ids::FolderId>,
     ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>>;
 
     /// Prepare authorized candidate text without marking the caller's branch taint.
@@ -260,8 +261,11 @@ impl SearchCarrierReadPort for CanonicalStore {
         &'a self,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
+        folder: Option<&'a notarium_core::ids::FolderId>,
     ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>> {
-        Box::pin(CanonicalStore::visible_chat_hit_keys(self, ctx, candidates))
+        Box::pin(CanonicalStore::visible_chat_hit_keys(
+            self, ctx, candidates, folder,
+        ))
     }
 
     #[allow(clippy::type_complexity)]

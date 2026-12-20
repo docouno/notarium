@@ -1283,9 +1283,17 @@ impl LiveReadPermit {
         };
         if active_ancestors_only && trashed
             || placement.exclude_space_service && service
-            || placement
-                .folder
-                .is_some_and(|id| !facts.ancestor_folders.contains(id))
+            || placement.folder.is_some_and(|id| {
+                !facts.ancestor_folders.contains(id)
+                    || (!ctx.auth().can_access_space_wide(&state.record.space.id)
+                        && self
+                            .active_folder_facts(id, active_ancestors_only)
+                            .is_none_or(|filter| {
+                                ctx.auth()
+                                    .can_view_folder(&state.record.space, filter.project.as_ref())
+                                    .is_err()
+                            }))
+            })
         {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }

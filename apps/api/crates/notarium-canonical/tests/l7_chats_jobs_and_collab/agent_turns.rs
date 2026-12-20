@@ -1448,7 +1448,7 @@ async fn race_prepared_append(
     agent: &SpaceContext,
     request: &mut Mutation<AppendChat>,
 ) -> notarium_core::ports::ChatEntry {
-    use notarium_canonical::chats::preparation_test::pause_once;
+    use notarium_canonical::test_pause::pause_once;
     use tokio::sync::Barrier;
 
     let head = |leaf| {
@@ -2760,21 +2760,6 @@ async fn boundary_taint_and_taint_mask_invariants(store: &CanonicalStore) {
         ThreadEntrySeq::ZERO,
     )
     .await;
-    store
-        .change_lifecycle(
-            make_budget(),
-            AccountCommandIdentity {
-                owner: owner.clone(),
-                actor: owner.clone(),
-                key: CommandKey::from_bytes([0xe7; 16]),
-                hash: ContentDigest::from_bytes([0xe7; 32]),
-                expected: notarium_core::ids::ControlRevision::ZERO,
-            },
-            shared_closing_scope.clone(),
-            SpaceLifecycle::Archived,
-        )
-        .await
-        .unwrap();
     let unrelated_run = sample_run_id(0xe6);
     let cross_grants = BTreeMap::from([
         (
@@ -2796,6 +2781,119 @@ async fn boundary_taint_and_taint_mask_invariants(store: &CanonicalStore) {
             },
         ),
     ]);
+    Box::pin(async {
+        use notarium_canonical::test_pause::pause_once;
+        use notarium_core::classes::ProviderOrigin;
+        let auth = || {
+            EngineAuthContext::for_human(VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([0xe9; 16]),
+                cross_grants.clone(),
+                true,
+            ))
+            .for_agent_run(
+                sample_run_id(0xe9),
+                primary_scope.space_id.clone(),
+                ChatAudience::Personal,
+                cross_grants.clone(),
+            )
+            .unwrap()
+        };
+        let projects = |history| ProviderOrigin::SpaceProjects {
+            history,
+            digest: ContentDigest::from_bytes([1; 32]),
+        };
+        let current = projects(shared_closing_scope.clone());
+        let mut stale = shared_closing_scope.clone();
+        stale.incarnation = sample_incarnation(0xe9);
+        let old = projects(stale);
+        for origins in [vec![current.clone(), old.clone()], vec![old, current]] {
+            let agent = auth();
+            let lease = store
+                .acquire_egress(
+                    AccountContext::new(agent.clone(), make_budget()),
+                    ProviderEgressRequest {
+                        origins,
+                        primary: primary_scope.clone(),
+                        project: None,
+                        extra_spaces: BTreeSet::new(),
+                        project_folders: BTreeSet::new(),
+                        approved_abilities: None,
+                    },
+                    Cancellation::default(),
+                )
+                .await;
+            assert_validation_err(
+                &lease.map(|_| ()),
+                ValidationReason::HistoryIncarnationMismatch,
+            );
+            assert!(!agent.taint().is_tainted());
+        }
+        // One note guarantees a second transaction for the thread phase.
+        store
+            .create_note(
+                owner_ctx(&shared_closing_scope, owner.clone()),
+                next_mutation(
+                    &shared_closing_scope,
+                    &owner,
+                    CreateNote {
+                        note: sample_note_id(0xe9),
+                        parent: None,
+                        slug: "seed-boundary".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Seed boundary".into(),
+                        folder_page: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        let agent = auth();
+        let ctx =
+            SpaceContext::new(agent.clone(), shared_closing_scope.clone(), make_budget()).unwrap();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let page = pause_once(
+            barrier.clone(),
+            store.read_changes(
+                ctx,
+                ChangeRead::Seed {
+                    scope: shared_closing_scope.clone(),
+                    cutoff: None,
+                    limit: PageLimit::new(8).unwrap(),
+                },
+            ),
+        );
+        let close = async {
+            barrier.wait().await;
+            store
+                .change_lifecycle(
+                    make_budget(),
+                    AccountCommandIdentity {
+                        owner: owner.clone(),
+                        actor: owner.clone(),
+                        key: CommandKey::from_bytes([0xe7; 16]),
+                        hash: ContentDigest::from_bytes([0xe7; 32]),
+                        expected: notarium_core::ids::ControlRevision::ZERO,
+                    },
+                    shared_closing_scope.clone(),
+                    SpaceLifecycle::Archived,
+                )
+                .await
+                .unwrap();
+            barrier.wait().await;
+        };
+        let (read, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(page, close)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            read,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+        assert_eq!(agent.taint().bits(), TAINT_EXTERNAL_SPACE);
+    })
+    .await;
     let unrelated_agent_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
         owner.clone(),
         GrantId::from_bytes([0xe6; 16]),
