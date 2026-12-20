@@ -1678,28 +1678,28 @@ async fn scoped_note_identity(
     project_allowed: impl Fn(&FolderId) -> bool,
 ) -> Result<Option<AbilityIdentity>, PortError> {
     for space_id in std::iter::once(primary).chain(instance.filter(|id| *id != primary)) {
+        let identity = AbilityIdentity::Note {
+            note: NoteRef {
+                space_id: space_id.clone(),
+                note_id: note_id.clone(),
+            },
+        };
         match registry
             .catalog
-            .note(
-                account.clone(),
-                NoteRef {
-                    space_id: space_id.clone(),
-                    note_id: note_id.clone(),
-                },
-            )
+            .ability_summary(account.clone(), identity.clone())
             .await
         {
-            Ok(note)
-                if note.facts.class == DocClass::Skill
-                    && note
-                        .facts
-                        .project
-                        .as_ref()
-                        .is_none_or(|id| space_id == primary && project_allowed(id)) =>
+            Ok(summary)
+                if match &summary.reference.scope {
+                    AbilityScope::Project(folder) => {
+                        &folder.space_id == primary && project_allowed(&folder.folder_id)
+                    }
+                    AbilityScope::Space(space) => space == primary,
+                    AbilityScope::Instance => true,
+                    AbilityScope::System => false,
+                } =>
             {
-                return Ok(Some(AbilityIdentity::Note {
-                    note: note.reference,
-                }));
+                return Ok(Some(identity));
             }
             Ok(_) => {}
             Err(err) if corpus::hidden(&err) => {}
@@ -3497,7 +3497,7 @@ pub async fn bind_chat_role(
     } else if let Ok(note_id) = NoteId::parse_v1(trimmed) {
         scoped_note_identity(
             registry,
-            owner_account.clone(),
+            AccountContext::new(primary.auth().clone(), primary.budget.clone()),
             note_id,
             &primary.scope().space_id,
             primary.auth().instance_space(),

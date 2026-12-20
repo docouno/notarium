@@ -3002,7 +3002,20 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
         .unwrap()
         .unwrap()
         .revision;
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        super::projection_context(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let engine = runtime.engine();
     for (parent, visible) in [(ordinary, false), (sibling, true)] {
+        sync(&store, &runtime, &scope).await;
+        let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
         let mut change = mutation(
             &author,
             notarium_core::ports::MoveFolder {
@@ -3024,6 +3037,23 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
                 request(Some(created.value.revision.clone())),
             )
             .await;
+        let snapshot = engine
+            .acquire_snapshot(keeper.clone(), causal())
+            .await
+            .unwrap();
+        assert!(snapshot.lookup(&skill).unwrap().is_none());
+        assert!(matches!(
+            engine
+                .note_links(
+                    keeper.clone(),
+                    &skill,
+                    NoteLinkDirection::Outgoing,
+                    None,
+                    PageLimit::new(1).unwrap()
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
         if visible {
             meta.unwrap();
             body.unwrap();
@@ -3106,17 +3136,7 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
             .parent,
         Some(shared.clone())
     );
-    let runtime = ProjectorRuntime::start_sqlite(
-        store.clone(),
-        super::projection_context(),
-        root,
-        ProjectionGeneration::new(1).unwrap(),
-        ProjectionConfig::default(),
-    )
-    .await
-    .unwrap();
     sync(&store, &runtime, &scope).await;
-    let engine = runtime.engine();
     let snapshot = || engine.acquire_snapshot(keeper.clone(), causal());
     let initial = snapshot().await.unwrap();
     assert!(initial.lookup(&skill).unwrap().is_some());
@@ -3180,7 +3200,7 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
         1
     );
     assert!(
-        query(&engine, home_keeper, skills)
+        query(&engine, home_keeper.clone(), skills)
             .await
             .unwrap()
             .rows
@@ -3208,9 +3228,11 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     assert_eq!(current.cut().canonical_seq, current.cut().projected_seq);
     assert!(current.lookup(&skill).unwrap().is_none());
 
+    let returned_revision;
     {
         let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
         let returned = relocate(shared, moved.value.revision).await.unwrap();
+        returned_revision = returned.value.revision;
         assert!(engine.is_live_visible(&keeper, &skill).await.unwrap());
         let lagging = snapshot().await.unwrap();
         assert_eq!(lagging.cut().canonical_seq, returned.receipt.seq());
@@ -3231,6 +3253,73 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     }
     sync(&store, &runtime, &scope).await;
     assert!(snapshot().await.unwrap().lookup(&skill).unwrap().is_some());
+
+    // A folder board excludes individually visible Space skills, including
+    // when deciding whether to deliver a resync notice to this subscriber.
+    let (board, view) = create_view(
+        &store,
+        &author,
+        &home.reference.folder_id,
+        "home-board",
+        "board",
+        "{scope: folder, folder: '/', classes: [skill]}",
+        "group_by: status\n",
+    )
+    .await;
+    sync(&store, &runtime, &scope).await;
+    let after = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let mut stream = engine
+        .event_bus()
+        .subscribe(
+            home_keeper,
+            ChangeCursor {
+                scope: scope.clone(),
+                after,
+            },
+        )
+        .await
+        .unwrap();
+    let moved = store
+        .move_board_card(
+            author.clone(),
+            mutation(
+                &author,
+                MoveBoardCard {
+                    view: board,
+                    note: skill.clone(),
+                    group: group("doing"),
+                    before: None,
+                    after: None,
+                    fields: BTreeMap::from([(
+                        "status".into(),
+                        Some(YamlValue::String("doing".into())),
+                    )]),
+                    expected_note: returned_revision,
+                    expected_view: view.revision,
+                    expected_rank: RankExpectation::Absent,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    sync(&store, &runtime, &scope).await;
+    create_note(&store, &author, None, "sentinel", "# Sentinel".into()).await;
+    sync(&store, &runtime, &scope).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = stream.next().await.unwrap().unwrap();
+            if event.seq > moved.receipt.seq() {
+                break;
+            }
+            assert!(!matches!(
+                event.kind,
+                SpaceEventKind::Board(_) | SpaceEventKind::ResyncRequired
+            ));
+        }
+    })
+    .await
+    .unwrap();
+    drop(stream);
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();
 }

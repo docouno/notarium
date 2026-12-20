@@ -753,8 +753,9 @@ and `.project-abilities/` holds root project abilities. Every non-root project
 uses its own `.abilities/` directory. Control exposes `instance_space` lookup
 and stores per-user suppression in `ability_mutes`. Resolution checks the
 selected project, then the permitted Space, Instance and System scopes.
-It skips ancestor projects. For a role link with a bare note ID, an ability
-in an unrelated project cannot shadow an Instance skill with the same ID,
+It skips ancestor projects and Skill notes outside an ability directory.
+Chat role selection uses the run's grants. For a role link with a bare note ID,
+an ability in an unrelated project cannot shadow an Instance skill with the same ID,
 even if the user muted that project ability. An eligible local ID still
 takes precedence and muting it blocks activation through that link. For bare-name resolution
 (`use_role`, `use_skill`), equal-precedence ambiguity fails rather than choosing

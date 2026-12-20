@@ -152,8 +152,9 @@ only records changed slot IDs.
 Counts intersect the active, readable membership bitmap with each document
 class. The caller can supply the folder cut from `project_bootstrap_snapshot`,
 which reads the project, folder, direct children and cover in one canonical
-transaction. A folder change between the two cuts returns `CursorStale`.
-Unrelated note writes leave this check valid.
+transaction. A folder change or an edit to the selected project's cover
+between the two cuts returns `CursorStale`. Unrelated note writes leave
+this check valid.
 
 The project vocabulary uses the same membership without encrypted notes and
 returns up to 50 distinct values per list in lexical order. Exact tag postings

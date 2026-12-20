@@ -172,7 +172,7 @@ fn historical_parent_windows_batch_long_unordered_histories() {
 #[test]
 fn historical_parent_windows_share_long_histories_across_depths() {
     let cancel = Cancellation::default();
-    let mut proofs = Proofs::new();
+    let mut proofs = Proofs::default();
     let mut reads = 0;
     let project = MAX_FOLDER_DEPTH / 2;
     let last = MAX_KEYS_PER_PARTITION as i64;
@@ -208,6 +208,91 @@ fn historical_parent_windows_share_long_histories_across_depths() {
         reads <= MAX_KEYS_PER_PARTITION + MAX_FOLDER_DEPTH * 2,
         "{reads} lookups"
     );
+}
+
+#[test]
+fn historical_parent_windows_keep_prefixes_and_shorter_suffixes() {
+    let cancel = Cancellation::default();
+    let mut proofs = Proofs::default();
+    let mut reads = 0;
+    // The parent moves from depth 255 to depth 1, then changes its
+    // archive flag repeatedly. Only a suffix allows grandchildren.
+    let mut check = |node, at| {
+        verify_path(
+            &node,
+            at,
+            Placement::Folder,
+            &mut proofs,
+            &cancel,
+            |&id, cut| {
+                reads += 1;
+                let (parent, end) = match id {
+                    0 => (None, i64::MAX),
+                    255 if cut >= 1000 => (Some(0), if cut < 5000 { cut } else { i64::MAX }),
+                    255 => (Some(254), 999),
+                    256..=383 => (Some(255), i64::MAX),
+                    384..=511 => (Some(id - 128), i64::MAX),
+                    _ => (Some(id - 1), i64::MAX),
+                };
+                Ok((
+                    Edge {
+                        parent,
+                        project: id == 255,
+                        name: FolderName::Ordinary,
+                    },
+                    end,
+                ))
+            },
+        )
+    };
+    for n in 256..384 {
+        check(n, n).unwrap();
+    }
+    for n in 384..512 {
+        check(n, n + 1000).unwrap();
+    }
+    assert!(check(384, 999).is_err());
+    assert!(reads < 10000, "{reads} lookups");
+
+    let mut proofs = Proofs::default();
+    let mut reads = 0;
+    // Read each child's two revisions consecutively. A later revision
+    // must not replace the overlapping proof for the previous one.
+    for n in 1..=1024 {
+        for at in [n, 2048 + n] {
+            verify_path(
+                &n,
+                at,
+                Placement::Folder,
+                &mut proofs,
+                &cancel,
+                |&id, cut| {
+                    reads += 1;
+                    let end = if id == 0 {
+                        match cut {
+                            ..=2047 => cut.max(1024),
+                            2048..=4095 => cut.max(3072),
+                            _ => i64::MAX,
+                        }
+                    } else if cut < 2048 + id {
+                        2047 + id
+                    } else {
+                        i64::MAX
+                    };
+                    Ok((
+                        Edge {
+                            parent: (id != 0).then_some(0),
+                            project: id == 0,
+                            name: FolderName::Ordinary,
+                        },
+                        end,
+                    ))
+                },
+            )
+            .unwrap();
+        }
+    }
+    assert!(reads < 6000, "{reads} lookups");
 }
 
 #[test]

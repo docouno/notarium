@@ -183,9 +183,12 @@ impl BoardSourceFacts {
         self.source_folder.as_ref().map(|(id, _)| id)
     }
 
-    fn contains(&self, facts: &ResourceFacts) -> bool {
+    fn contains(&self, ctx: &SpaceContext, facts: &ResourceFacts) -> bool {
         self.source_classes.contains(&facts.class)
-            && (self.scope != SourceScope::Project || facts.project.is_some())
+            && (facts.project.is_some()
+                || (self.scope != SourceScope::Project
+                    && (self.folder().is_none()
+                        || ctx.auth().can_access_space_wide(&facts.space.id))))
             && self.folder().is_none_or(|folder| {
                 facts.ancestor_folders.first() == Some(folder)
                     || (self.recursive && facts.ancestor_folders.contains(folder))
@@ -233,7 +236,7 @@ impl BoardNoticeData {
             }
             if let LiveNoteStatus::ActiveVisible(current) =
                 permit.classify(ctx, &card.note, true)?
-                && current_source.contains(&current)
+                && current_source.contains(ctx, &current)
                 && ctx.auth().can_view_resource(&current).is_ok()
             {
                 return Ok(true);

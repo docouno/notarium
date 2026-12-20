@@ -241,14 +241,58 @@ impl<N> Edge<N> {
 // A proof covers a contiguous interval for one set of restrictions inherited
 // from below. Height is an upper bound measured from this ancestor, so the
 // proof is reusable for descendants at different depths.
-#[derive(Clone, Copy)]
-struct Proof {
-    start: i64,
-    end: i64,
-    height: usize,
+type Constraints<N> = (N, bool, bool);
+
+struct Proofs<N> {
+    by_height: BTreeMap<(Constraints<N>, usize), BTreeMap<i64, i64>>,
+    intervals: usize,
 }
 
-type Proofs<N> = BTreeMap<(N, bool, bool), Proof>;
+impl<N> Default for Proofs<N> {
+    fn default() -> Self {
+        Self {
+            by_height: BTreeMap::new(),
+            intervals: 0,
+        }
+    }
+}
+
+impl<N: Ord + Clone> Proofs<N> {
+    // A long interval can have a taller path than one of its suffixes.
+    // Keep tighter proofs usable for deeper descendants after a move.
+    fn covered(&self, key: &Constraints<N>, at: i64, height: usize) -> Option<(usize, i64)> {
+        self.by_height
+            .range((key.clone(), 0)..=(key.clone(), height))
+            .filter_map(|((_, h), ranges)| {
+                let (_, end) = ranges.range(..=at).next_back()?;
+                (*end >= at).then_some((*h, *end))
+            })
+            .max_by_key(|(h, end)| (*end, std::cmp::Reverse(*h)))
+    }
+
+    fn remember(&mut self, key: Constraints<N>, height: usize, mut start: i64, mut end: i64) {
+        if self.intervals >= MAX_KEYS_PER_PARTITION {
+            *self = Self::default();
+        }
+        let ranges = self.by_height.entry((key, height)).or_default();
+        // Files are grouped by folder on SQLite and ordered by cut in
+        // the spool index. Neither order may discard an earlier prefix.
+        while let Some((&left, &right)) = ranges.range(..=end.saturating_add(1)).next_back() {
+            if right.saturating_add(1) < start {
+                break;
+            }
+            if left <= start && right >= end {
+                return;
+            }
+            ranges.remove(&left);
+            self.intervals -= 1;
+            start = start.min(left);
+            end = end.max(right);
+        }
+        ranges.insert(start, end);
+        self.intervals += 1;
+    }
+}
 
 struct HistoricalWalk<N> {
     key: (N, bool, bool),
@@ -278,7 +322,7 @@ impl<N> HistoricalWalk<N> {
 
 // Verify the full lifetime of the starting edge. Split at ancestor changes,
 // retaining the proven suffix when a stable ancestor outlives that edge.
-fn verify_path<N: Ord>(
+fn verify_path<N: Ord + Clone>(
     node: &N,
     cut: i64,
     placement: Placement,
@@ -303,13 +347,11 @@ fn verify_path<N: Ord>(
         }
         let current = stack.last_mut().expect("nonempty path");
         let mut verified_to;
-        if let Some(proof) = cache.get(&current.key)
-            && proof.start <= current.cut
-            && current.cut <= proof.end
-            && depth + proof.height <= MAX_FOLDER_DEPTH
+        if let Some((height, end)) =
+            cache.covered(&current.key, current.cut, MAX_FOLDER_DEPTH - depth)
         {
-            current.height = current.height.max(proof.height);
-            verified_to = proof.end;
+            current.height = current.height.max(height);
+            verified_to = end;
         } else {
             let (edge, end) = lookup(&current.key.0, current.cut)?;
             if current.key.1 && edge.name != FolderName::Ordinary
@@ -333,23 +375,7 @@ fn verify_path<N: Ord>(
                 break;
             }
             let done = stack.pop().expect("verified ancestor");
-            if cache.len() >= MAX_KEYS_PER_PARTITION {
-                cache.clear();
-            }
-            // A hit on a smaller interval must not narrow a previous proof.
-            if !cache
-                .get(&done.key)
-                .is_some_and(|p| p.start <= done.start && p.end >= verified_to)
-            {
-                cache.insert(
-                    done.key,
-                    Proof {
-                        start: done.start,
-                        end: verified_to,
-                        height: done.height,
-                    },
-                );
-            }
+            cache.remember(done.key, done.height, done.start, verified_to);
             let Some(child) = stack.last_mut() else {
                 return Ok(());
             };
@@ -375,7 +401,7 @@ pub(super) fn check_parent_chain(
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
     if space != coverage.space {
-        coverage.last.clear();
+        coverage.last = Proofs::default();
         space.clone_into(&mut coverage.space);
     }
     let start = FolderId::parse(start).map_err(|_| invalid_history())?;
@@ -500,7 +526,7 @@ impl HistoricalParents {
              FROM edges WHERE node=?1 AND cut<=?2 ORDER BY cut DESC,seq DESC LIMIT 1",
             )
             .map_err(sql_error)?;
-        let mut cache = Proofs::new();
+        let mut cache = Proofs::default();
         self.requests.sort_unstable();
         for (cut, node, placement) in self.requests.drain(..) {
             verify_path(

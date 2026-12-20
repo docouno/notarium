@@ -513,7 +513,7 @@ pub(super) async fn interrupted_install(
             "DELETE FROM revisions WHERE rowid=(
                SELECT r.rowid FROM revisions r JOIN chat_threads t
                  ON t.space_id=r.space_id AND t.thread_id=r.entity_key
-               WHERE r.entity_type='thread' AND r.rev_id<>t.head_rev_id LIMIT 1)",
+               WHERE r.entity_type='thread' AND r.space_seq>t.created_seq AND r.rev_id<>t.head_rev_id LIMIT 1)",
             [],
         )
         .unwrap();

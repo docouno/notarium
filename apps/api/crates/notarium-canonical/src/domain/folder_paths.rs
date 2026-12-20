@@ -361,11 +361,12 @@ impl CanonicalStore {
         boundary.finish_boundary(ctx.auth(), result)
     }
 
-    /// Reject changes to folder structure between a bootstrap and its optional
-    /// projected counts. Ordinary edits in other projects need not restart it.
+    /// Reject changes to folder structure or the cover metadata between
+    /// a bootstrap and its optional projected counts. Ordinary edits in other projects need not restart it.
     pub async fn check_project_folder_cut(
         &self,
         ctx: SpaceContext,
+        folder: FolderId,
         from: SpaceSeq,
         through: SpaceSeq,
     ) -> Result<(), PortError> {
@@ -383,12 +384,17 @@ impl CanonicalStore {
                     }
                     let sql =
                         "SELECT 1 FROM change_log WHERE space_id=$1 AND history_incarnation=$2
-                           AND space_seq>$3 AND space_seq<=$4 AND entity_type='folder' LIMIT 1";
+                           AND space_seq>$3 AND space_seq<=$4
+                           AND (entity_type='folder' OR
+                              (entity_type='note' AND entity_id=(
+                                 SELECT cover_note_id FROM folder_heads WHERE space_id=$1 AND folder_id=$5)))
+                           LIMIT 1";
                     let changed: Option<i32> = on_backend!(tx, |conn| sqlx::query_scalar(sql)
                         .bind(scope.space_id.as_str())
                         .bind(scope.incarnation.as_bytes().as_slice())
                         .bind(from.get() as i64)
                         .bind(through.get() as i64)
+                        .bind(folder.as_str())
                         .fetch_optional(&mut **conn)
                         .await)
                     .map_err(|error| crate::runtime::pg_read_error("project_folder_cut", error))?;

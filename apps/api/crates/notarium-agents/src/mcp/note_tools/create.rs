@@ -790,8 +790,7 @@ async fn execute(
     // A project may have been marked below the original destination since
     // commit. Only a read-only receipt lookup may use the caller's live scope.
     let mut replay_scope = scope.clone();
-    let receipt = if !checked_before
-        && (placement.replayed || suffix_replayed)
+    let receipt = if (placement.replayed || suffix_replayed)
         && matches!(call.target, EgressTarget::ExternalMcp)
     {
         replay_scope = call.refresh_space(&placement.read_scope)?;
@@ -1030,16 +1029,41 @@ async fn resolve_batch_links(
             &patch::apply(&draft.prepared.carrier, &plan)?,
             updated_block,
         )?;
+        let preconditions = Preconditions {
+            revision: Some(draft.committed.value.revision.clone()),
+            ..Preconditions::default()
+        };
+        // The link upgrade has a separate receipt. Its acknowledgement can
+        // also be lost before the source directory becomes a project.
+        if draft.committed.replayed && matches!(call.target, EgressTarget::ExternalMcp) {
+            let current = call.refresh_space(&placement.read_scope)?;
+            if let Some(committed) = call
+                .registry
+                .engine
+                .replay_note_write(
+                    call.corpus_writer(current).await?,
+                    Mutation {
+                        identity: identity.clone(),
+                        preconditions: preconditions.clone(),
+                        input: notarium_core::ports::NoteWriteProof::Edit {
+                            note: draft.prepared.note.clone(),
+                            rename_to: None,
+                            plan_digest: patch::plan_digest(&plan),
+                        },
+                    },
+                )
+                .await?
+            {
+                return Ok(committed);
+            }
+        }
         call.registry
             .engine
             .edit_note(
                 call.corpus_writer(scope).await?,
                 Mutation {
                     identity,
-                    preconditions: Preconditions {
-                        revision: Some(draft.committed.value.revision.clone()),
-                        ..Preconditions::default()
-                    },
+                    preconditions,
                     input: EditNote {
                         note: draft.prepared.note.clone(),
                         plan,

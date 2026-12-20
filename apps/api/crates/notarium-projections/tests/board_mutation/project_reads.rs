@@ -402,6 +402,58 @@ async fn project_listings(store: &CanonicalStore, runtime: &ProjectorRuntime) {
         );
     }
     sync(store, runtime, &scope).await;
+    let page = store
+        .create_note(
+            owner.clone(),
+            mutation(
+                &owner,
+                CreateNote {
+                    note: NoteId::from_bytes(random_bytes()),
+                    parent: None,
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: COVER.into(),
+                    folder_page: true,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    sync(store, runtime, &scope).await;
+    let snapshot = reader
+        .project_bootstrap_snapshot(owner.clone(), project.clone(), PageLimit::new(10).unwrap())
+        .await
+        .unwrap();
+    assert!(snapshot.cover.is_some());
+    let body = notarium_syntax::frontmatter::analyze(COVER, DocClass::UserDoc)
+        .unwrap()
+        .carrier
+        .body;
+    let mut edit = mutation(
+        &owner,
+        EditNote {
+            note: page.note,
+            plan: notarium_syntax::patch::plan(
+                COVER,
+                body,
+                vec![(CarrierEditOrigin::Body, body, "# A new title".into())],
+            )
+            .unwrap(),
+        },
+    );
+    edit.preconditions.revision = Some(page.revision);
+    store.edit_note(owner.clone(), edit).await.unwrap();
+    create_note(store, &owner, None, "after-cover", "# After cover".into()).await;
+    sync(store, runtime, &scope).await;
+    // The cover ID did not change, but its previous title must not be
+    // mixed with a newer count. No folder event is needed for either edit.
+    assert!(matches!(
+        reader.project_note_counts(owner.clone(),project.clone(),causal(),Some(snapshot.cut_seq)).await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason==ValidationReason::CursorStale
+    ));
+    let before_move = store.read_space(&scope.space_id).await.unwrap().last_seq;
     let api_head = store
         .resolve_folder_path(owner.clone(), Some(api.clone()), String::new())
         .await
@@ -418,7 +470,7 @@ async fn project_listings(store: &CanonicalStore, runtime: &ProjectorRuntime) {
     store.move_folder(owner.clone(), movement).await.unwrap();
     sync(store, runtime, &scope).await;
     assert!(matches!(
-        reader.project_note_counts(owner.clone(), project, causal(), Some(bootstrap.cut_seq)).await,
+        reader.project_note_counts(owner.clone(), project, causal(), Some(before_move)).await,
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::CursorStale
     ));

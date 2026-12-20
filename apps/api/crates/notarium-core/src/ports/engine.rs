@@ -53,7 +53,7 @@ pub trait NoteReadPort: Send + Sync {
     ) -> PortFuture<'_, ProjectBootstrapSnapshot>;
     /// Count visible notes in the selected project's subtree, excluding covers
     /// and Space services. A project grant admits only its exact assignment.
-    /// When a bootstrap cut is supplied, reject structural drift with CursorStale.
+    /// When a bootstrap cut is supplied, reject structure or cover changes with CursorStale.
     fn project_note_counts(
         &self,
         ctx: SpaceContext,

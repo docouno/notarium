@@ -582,7 +582,7 @@ async fn replay_keeps_forward_link_receipt(
     let args = json!({
         "project":project,
         "notes":[
-            {"title":"Retry source", "body":"Links to the target.",
+            {"title":"Retry source", "path":"loose", "body":"Links to the target.",
                 "links":[{"relation":"related", "toTitle":"Retry target"}]},
             {"title":"Retry target", "fileName":"retry-target-a", "body":"First target."},
             {"title":"Retry target", "fileName":"retry-target-b", "body":"Second target."},
@@ -602,9 +602,16 @@ async fn replay_keeps_forward_link_receipt(
         ),
         "create_notes must surface Unknown/RetrySameCommand instead of swallowing lost link ack into linkError: {first_err:?}"
     );
+    let store = &fixture.canonical;
+    let loose = store
+        .resolve_folder_path(space.clone(), Some(project_folder.clone()), "loose".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .reference;
     let source = fixture
         .canonical
-        .resolve_note_alias(space.clone(), Some(project_folder.clone()), "Retry source")
+        .resolve_note_alias(space.clone(), Some(loose.folder_id.clone()), "Retry source")
         .await
         .unwrap()
         .expect("committed source note must resolve canonically")
@@ -645,6 +652,18 @@ async fn replay_keeps_forward_link_receipt(
     )
     .await
     .unwrap();
+    let mark = MarkProject {
+        folder: loose.folder_id.clone(),
+        project_slug: "retry-links".into(),
+        display_name: None,
+    };
+    store
+        .mark_project(
+            space.clone(),
+            super::project_tree::change(store, space, &loose, mark).await,
+        )
+        .await
+        .unwrap();
     let replay = call(fixture, account, 171, "create_notes", args.clone())
         .await
         .unwrap()

@@ -1734,6 +1734,7 @@ struct SeedPlacement {
 // A concurrent edit can invalidate placement proofs while we read CAS.
 // Recheck only affected notes in bounded snapshots. A busy Space must
 // still make progress when other notes keep changing between snapshots.
+#[derive(Debug, PartialEq, Eq)]
 enum SeedRefresh {
     Pending,
     Ready { skipped_changed: bool },

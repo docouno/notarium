@@ -841,6 +841,10 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
          ORDER BY visibility_seq DESC,space_seq DESC LIMIT 2",
         )
         .map_err(sql_error)?;
+    let mut first_thread=db.prepare(
+        "SELECT space_seq FROM revisions WHERE space_id=?1 AND entity_type='thread' AND entity_key=?2
+         ORDER BY visibility_seq,space_seq LIMIT 1"
+    ).map_err(sql_error)?;
     let mut roots = db.prepare(
         "SELECT count(*)=1 FROM revisions WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq=0 AND space_seq=0",
     ).map_err(sql_error)?;
@@ -879,6 +883,12 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
             )?;
         }
         if kind == "thread" {
+            let first: i64 = first_thread
+                .query_row(params![space, owner], |r| r.get(0))
+                .map_err(sql_error)?;
+            if first != row.get::<_, i64>(11).map_err(sql_error)? {
+                return Err(invalid_history());
+            }
             timestamp(
                 row.get(19).map_err(sql_error)?,
                 row.get(20).map_err(sql_error)?,
@@ -1881,6 +1891,9 @@ impl Partition<'_> {
                     // The latest revision is checked against the head. All
                     // earlier entries inherit that same immutable audience.
                     thread.observe_revision(t)?;
+                    if thread.created == 0 || space_seq < thread.created {
+                        thread.created = space_seq;
+                    }
                 }
                 let state = self.history.entities.entry(id).or_default();
                 // Fixed slots derive their note ID from the binding. All
@@ -2003,7 +2016,9 @@ impl Partition<'_> {
                 thread.live_mask =
                     r.int(const { col("chat_threads", "ext_space_tainted_mask") })?;
                 check_taint(thread.live_mask, thread.required_mask, false)?;
-                thread.created = r.int(const { col("chat_threads", "created_seq") })?;
+                if thread.created != r.int(const { col("chat_threads", "created_seq") })? {
+                    return Err(invalid_history());
+                }
                 thread.updated = r.int(const { col("chat_threads", "updated_seq") })?;
                 thread.missing_tip = r.int(const { col("chat_threads", "head_leaf_seq") })?;
                 thread.next = r.int(const { col("chat_threads", "next_entry_seq") })?;

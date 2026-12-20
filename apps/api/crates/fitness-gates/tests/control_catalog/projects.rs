@@ -443,12 +443,22 @@ async fn private_paths(
         .unwrap();
     let through = store.read_space(&space.space.id).await.unwrap().last_seq;
     store
-        .check_project_folder_cut(ctx.clone(), snapshot.cut_seq, through)
+        .check_project_folder_cut(
+            ctx.clone(),
+            docs.folder_id.clone(),
+            snapshot.cut_seq,
+            through,
+        )
         .await
         .unwrap();
     stale(
         store
-            .check_project_folder_cut(ctx.clone(), through, snapshot.cut_seq)
+            .check_project_folder_cut(
+                ctx.clone(),
+                docs.folder_id.clone(),
+                through,
+                snapshot.cut_seq,
+            )
             .await,
     );
     let (_, _, changed) = store
@@ -457,7 +467,12 @@ async fn private_paths(
         .unwrap();
     stale(
         store
-            .check_project_folder_cut(ctx.clone(), snapshot.cut_seq, changed)
+            .check_project_folder_cut(
+                ctx.clone(),
+                docs.folder_id.clone(),
+                snapshot.cut_seq,
+                changed,
+            )
             .await,
     );
 }

@@ -232,7 +232,7 @@ async fn check_same_id(
     let team = AbilityIdentity::Note {
         note: NoteRef {
             space_id: tree.team.space_id.clone(),
-            note_id: note,
+            note_id: note.clone(),
         },
     };
     for muted in [false, true] {
@@ -267,6 +267,62 @@ async fn check_same_id(
         assert_eq!(approval.approved_skills.len(), 1);
         assert_eq!(approval.approved_skills[0].identity, identity(&instance));
     }
+    let store = &fixture.canonical;
+    let dir = store
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(tree.team.folder_id.clone()),
+            ".abilities".into(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .reference;
+    let base = Some(tree.docs.folder_id.clone());
+    store
+        .ensure_folder_path(
+            ctx.clone(),
+            mutation(
+                ctx,
+                EnsureFolderPath {
+                    base: base.clone(),
+                    path: "Sub".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let sub = store
+        .resolve_folder_path(ctx.clone(), base, "Sub".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .reference;
+    let relocate = async |parent| {
+        let request = MoveFolder {
+            folder: dir.folder_id.clone(),
+            new_parent: Some(parent),
+        };
+        store
+            .move_folder(
+                ctx.clone(),
+                super::project_tree::change(store, ctx, &dir, request).await,
+            )
+            .await
+            .unwrap();
+    };
+    relocate(sub.folder_id).await;
+    let result = call(
+        fixture,
+        &fixture.human,
+        81,
+        "use_skill",
+        json!({"project":handle,"skill":note}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.structured_content["instructions"], "Instance guide");
+    relocate(tree.team.folder_id.clone()).await;
 }
 
 fn skill_args(scope: &Value, label: &str) -> Value {

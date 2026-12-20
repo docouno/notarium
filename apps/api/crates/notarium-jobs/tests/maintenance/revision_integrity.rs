@@ -197,6 +197,8 @@ enum HistoryCase {
     FolderCutoff,
     ThreadCutoff,
     ThreadCreationCut,
+    ThreadCreated,
+    MissingThreadCreation,
     MissingRank,
     WrongPlacementActor,
     RankAfterRemoval,
@@ -487,6 +489,14 @@ impl HistoryCase {
                 "UPDATE folder_heads SET updated_seq=created_seq
                  WHERE slug='.abilities' AND created_seq=rev_seq AND created_seq<updated_seq", [],
             ).unwrap(), 1),
+            MissingThreadCreation => assert_eq!(db.execute(
+                "DELETE FROM revisions WHERE entity_type='thread' AND space_seq=(
+                    SELECT min(space_seq) FROM revisions WHERE entity_type='thread')",[]
+            ).unwrap(),1),
+            ThreadCreated => assert_eq!(db.execute(
+                "UPDATE chat_threads SET created_seq=created_seq+1 WHERE head_rev_id=(
+                    SELECT head_rev_id FROM chat_threads WHERE updated_seq>created_seq LIMIT 1)",[]
+            ).unwrap(),1),
             ThreadCreationCut => assert_eq!(db.execute(
                 "UPDATE revisions SET visibility_seq=visibility_seq+1 WHERE entity_type='thread'
                  AND space_seq=(SELECT min(space_seq) FROM revisions WHERE entity_type='thread')", []
@@ -909,6 +919,32 @@ impl HistoryCase {
                     );
                     assert_ne!(folder[created], folder[updated]);
                     folder[updated] = folder[created].clone();
+                });
+            }
+            MissingThreadCreation => {
+                return change_table(spool, "revisions", |rows| {
+                    let kind = column_index("revisions", "entity_type");
+                    let seq = column_index("revisions", "space_seq");
+                    let i = rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| matches!(&r[kind],Text(t) if t=="thread"))
+                        .min_by_key(|(_, r)| match r[seq] {
+                            Int(n) => n,
+                            _ => panic!(),
+                        })
+                        .unwrap()
+                        .0;
+                    rows.remove(i);
+                });
+            }
+            ThreadCreated => {
+                return change_table(spool, "chat_threads", |rows| {
+                    let col = column_index("chat_threads", "created_seq");
+                    let Int(created) = &mut rows[0][col] else {
+                        panic!()
+                    };
+                    *created += 1;
                 });
             }
             ThreadCreationCut => {
@@ -1494,6 +1530,8 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
         HistoryCase::FolderCutoff,
         HistoryCase::ThreadCutoff,
         HistoryCase::ThreadCreationCut,
+        HistoryCase::ThreadCreated,
+        HistoryCase::MissingThreadCreation,
         HistoryCase::MissingRank,
         HistoryCase::WrongPlacementActor,
         HistoryCase::RankAfterRemoval,

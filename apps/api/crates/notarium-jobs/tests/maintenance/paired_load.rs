@@ -505,6 +505,22 @@ pub(super) async fn sample_chat(
         space_id: scope.space_id.clone(),
         note_id,
     };
+    // Retain a superseded revision distinct from the creation and append
+    // events so recovery can exercise its independent revision count check.
+    canonical
+        .fork_chat(
+            auth(scope, owner),
+            command(
+                scope,
+                owner,
+                notarium_core::ports::ForkChat {
+                    thread: target.thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                },
+            ),
+        )
+        .await
+        .unwrap();
     append_chat(canonical, owner, &mut target, vec![reference]).await;
     ChatRead {
         thread: target.thread,

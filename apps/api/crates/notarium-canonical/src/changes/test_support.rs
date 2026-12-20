@@ -1557,7 +1557,17 @@ async fn check_hidden_seed_run(
         })
         .await
         .unwrap();
-    for (start, end, ready) in [(2, 10, false), (11, 11, true)] {
+    use super::SeedRefresh;
+    for (start, end, expected) in [
+        (2, 10, SeedRefresh::Pending),
+        (
+            11,
+            11,
+            SeedRefresh::Ready {
+                skipped_changed: false,
+            },
+        ),
+    ] {
         notes(start, end, "edited").await.unwrap();
         let space_id = ctx.scope().space_id.clone();
         placements = store
@@ -1566,7 +1576,7 @@ async fn check_hidden_seed_run(
                     let space = load_space_record(tx, &space_id).await?;
                     assert_eq!(
                         super::refresh_seed_placements(tx, &space, &mut placements, None).await?,
-                        ready
+                        expected
                     );
                     Ok(placements)
                 })

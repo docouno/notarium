@@ -93,7 +93,10 @@ stable ID when exactly one other committed item matches the title (a
 self-reference to the note being created remains authored by title). Otherwise,
 the link remains authored by title. The tool journals each item's link decision
 before the edit, so retries recover the same receipt even when another item
-later succeeds. Operational or rate-limit failures during link upgrades
+later succeeds. After a project boundary changes, external callers can
+retrieve the separate creation and link receipts with current write access
+to the recorded targets. New writes remain bound to the selected project.
+Operational or rate-limit failures during link upgrades
 propagate with `CommitEffect::Unknown` and `RetryAdvice::RetrySameCommand` so
 callers retry with the same key; a `linkError` on a successful item reports a
 deterministic domain failure of the link upgrade. This includes a replacement

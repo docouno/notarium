@@ -508,7 +508,17 @@ impl SearchEngine {
                         .await?
                 }
             };
-            let note_overflow = selected.get(hydrate_limit).map(|item| item.note.clone());
+            let note_overflow = selected
+                .get(hydrate_limit)
+                .map(|item| hydrate::OverflowNote {
+                    note: item.note.clone(),
+                    cut: aligned.base_cut.projected_seq,
+                    overlay: aligned
+                        .overlay
+                        .get(&item.note)
+                        .and_then(Option::as_ref)
+                        .map(|row| row.document.revision().clone()),
+                });
             let (hits, notes_truncated, lost) = self
                 .hydrate_notes(hydrate::Hydration {
                     admission,

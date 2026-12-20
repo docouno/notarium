@@ -39,6 +39,12 @@ pub(super) struct DeliveryLoss {
     pub chats: bool,
 }
 
+pub(super) struct OverflowNote {
+    pub note: NoteId,
+    pub cut: SpaceSeq,
+    pub overlay: Option<notarium_core::ids::RevisionId>,
+}
+
 pub(super) struct NoteAdmission<'a> {
     pub placement: notarium_core::ports::NotePlacementFilter<'a>,
     pub context: &'a SpaceContext,
@@ -615,7 +621,7 @@ impl SearchEngine {
         hits: Vec<SearchHit>,
         top_k: usize,
         delivery: QueryDelivery<'_>,
-        note_overflow: Option<NoteId>,
+        note_overflow: Option<OverflowNote>,
         chats: &mut Vec<ChatSearchHit>,
         chat_overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
         placement: notarium_core::ports::NotePlacementFilter<'_>,
@@ -631,7 +637,7 @@ impl SearchEngine {
         let ids: Vec<_> = hits
             .iter()
             .map(|hit| hit.card.document.provenance().reference().note_id.clone())
-            .chain(note_overflow)
+            .chain(note_overflow.as_ref().map(|extra| extra.note.clone()))
             .collect();
         let mut keys: Vec<_> = chats
             .iter()
@@ -660,6 +666,39 @@ impl SearchEngine {
                 return Err(internal("projection_live_batch"));
             }
             if visibility_head != initial_head {
+                // The extra match has no hydrated card. Recheck the revision
+                // selected at the same indexed cut or exact receipt.
+                if let Some(extra) = &note_overflow
+                    && flags[hits.len()]
+                {
+                    check_ctx.budget = clock.remaining()?;
+                    let staged = check_ctx.with_staged_taint();
+                    flags[hits.len()] = if let Some(revision) = &extra.overlay {
+                        let query = GetNote {
+                            note: extra.note.clone(),
+                            revision: Some(revision.clone()),
+                            causal: CausalBasis::Await(Default::default()),
+                        };
+                        let mut rows = canonical
+                            .get_note_metadata_batch(staged, vec![query])
+                            .await?;
+                        if rows.len() != 1 {
+                            return Err(internal("canonical_metadata_batch"));
+                        }
+                        rows.pop().flatten().is_some_and(|meta| {
+                            ClassEgressFence::search_preflight(meta, ctx.auth()).is_ok()
+                        })
+                    } else {
+                        canonical
+                            .read_search_candidate_metadata(
+                                &staged,
+                                extra.cut,
+                                vec![extra.note.clone()],
+                            )
+                            .await?
+                            .contains_key(&extra.note)
+                    };
+                }
                 // A former head can become historical after its carrier was
                 // read. Recheck exact metadata without tainting rejected hits.
                 let mut fresh = Vec::with_capacity(hits.len());

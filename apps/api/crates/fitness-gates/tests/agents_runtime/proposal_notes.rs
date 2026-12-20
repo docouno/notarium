@@ -481,7 +481,7 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
         )
         .await
         .unwrap();
-    let replayed_direct = call(fixture, owner, 71, "create_notes", batch_args)
+    let replayed_direct = call(fixture, owner, 71, "create_notes", batch_args.clone())
         .await
         .expect("replaying create_notes with the same key must recover the committed note");
     let direct_results = &replayed_direct.structured_content["results"];
@@ -494,7 +494,7 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
         .get_note(
             personal.clone(),
             GetNote {
-                note: direct_note_id,
+                note: direct_note_id.clone(),
                 revision: None,
                 causal: CausalBasis::Await(Default::default()),
             },
@@ -508,6 +508,24 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
             .unwrap()
             .contains("Persisted before ack dropped.")
     );
+
+    // The current note can move back while its original receipt still
+    // names a folder outside the command's original project.
+    let mut moved = super::project_tree::mutation(
+        personal,
+        MoveNote {
+            note: direct_note_id,
+            parent: Some(project_folder.clone()),
+            slug: "back-in-project".into(),
+        },
+    );
+    moved.preconditions.revision =
+        Some(RevisionId::parse(direct_item["versionToken"].as_str().unwrap()).unwrap());
+    store.move_note(personal.clone(), moved).await.unwrap();
+    let again = call(fixture, owner, 71, "create_notes", batch_args)
+        .await
+        .unwrap();
+    assert_eq!(again.structured_content["results"], *direct_results);
 
     // Confirmed batch ProposedDiff for create_notes must likewise surface
     // CommitEffect::Unknown + RetrySameCommand on lost commit ack and replay cleanly.

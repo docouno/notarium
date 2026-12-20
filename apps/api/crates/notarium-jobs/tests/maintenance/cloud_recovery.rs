@@ -373,7 +373,7 @@ pub(super) async fn exercise(
         "CREATE TEMP TABLE saved_revision AS
            SELECT r.* FROM v1_canonical.revisions r JOIN v1_canonical.chat_threads t
              ON t.space_id=r.space_id AND t.thread_id=r.entity_key
-           WHERE r.entity_type='thread' AND r.rev_id<>t.head_rev_id LIMIT 1",
+           WHERE r.entity_type='thread' AND r.space_seq>t.created_seq AND r.rev_id<>t.head_rev_id LIMIT 1",
     )
     .execute(&mut db)
     .await

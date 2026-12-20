@@ -1180,7 +1180,12 @@ impl ProjectionEngine {
                         && from != seq
                         && let Err(error) = self
                             .canonical
-                            .check_project_folder_cut(staged.clone(), from, seq)
+                            .check_project_folder_cut(
+                                staged.clone(),
+                                project.folder_id.clone(),
+                                from,
+                                seq,
+                            )
                             .await
                     {
                         // Only the caller can retry the complete bootstrap pair.
@@ -1733,6 +1738,12 @@ struct CardPlan {
     write_locked: bool,
 }
 
+fn is_space_ability_parent(parent: Option<&FolderId>, slug: &str, root: &FolderId) -> bool {
+    parent == Some(root)
+        && notarium_syntax::unicode::lookup_key(slug)
+            == notarium_syntax::ability::ABILITIES_FOLDER_SLUG
+}
+
 impl CardPlan {
     fn new(
         mut row: CardRow,
@@ -1782,9 +1793,11 @@ impl CardPlan {
         }
         Ok(Self {
             space_ability: row.doc_class == DocClass::Skill
-                && ancestors.len() == 2
-                && notarium_syntax::unicode::lookup_key(&parent_folder.slug)
-                    == notarium_syntax::ability::ABILITIES_FOLDER_SLUG,
+                && is_space_ability_parent(
+                    parent_folder.parent_folder_id.as_ref(),
+                    &parent_folder.slug,
+                    ancestors.last().ok_or_else(stale)?,
+                ),
             row,
             ancestors,
             project,
@@ -2163,11 +2176,15 @@ async fn verify_keeper_pins(
             let folders = cut.store.card_folders(ctx.scope(), seq, &ids).await?;
             for (dense, id) in parents {
                 let folder = folders.get(&id).ok_or_else(stale)?;
-                if folder
-                    .project_folder_id
-                    .as_ref()
-                    .is_some_and(|id| id != project)
-                {
+                let admitted = match &folder.project_folder_id {
+                    Some(owner) => owner == project,
+                    None => is_space_ability_parent(
+                        folder.parent_folder_id.as_ref(),
+                        &folder.slug,
+                        &cut.root_folder_id,
+                    ),
+                };
+                if !admitted {
                     bitmap.remove(dense);
                 }
             }
