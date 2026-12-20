@@ -15188,6 +15188,12 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         ) -> PortFuture<'_, BootstrapContext> {
             self.inner.bootstrap_context(ctx, episode, space, page)
         }
+        fn ability_mute_filter(
+            &self,
+            ctx: AccountContext,
+        ) -> PortFuture<'_, notarium_core::ports::AbilityMuteFilter> {
+            self.inner.ability_mute_filter(ctx)
+        }
         fn list_ability_mutes(
             &self,
             ctx: AccountContext,
@@ -17171,6 +17177,9 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 page: ControlPageRequest,
             ) -> PortFuture<'_, BootstrapContext> {
                 self.inner.bootstrap_context(ctx, episode, space, page)
+            }
+            fn ability_mute_filter(&self, ctx: AccountContext) -> PortFuture<'_, notarium_core::ports::AbilityMuteFilter> {
+                self.inner.ability_mute_filter(ctx)
             }
             fn list_ability_mutes(
                 &self,

@@ -188,6 +188,169 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
     Ok(())
 }
 
+// A cycle first appears at the cut that makes its last edge visible.
+// Follow parents at that same cut, even through later superseded folders.
+pub(super) fn check_parent_chain(
+    parent_at: &mut rusqlite::Statement<'_>,
+    space: &str,
+    root: &str,
+    folder: &FolderRevisionMetadata,
+    cut: i64,
+) -> Result<(), PortError> {
+    let mut next = folder.parent_folder_id.clone();
+    for _ in 0..MAX_FOLDER_DEPTH {
+        let Some(id) = next.filter(|id| id.as_str() != root) else {
+            return Ok(());
+        };
+        if id == folder.folder_id {
+            return Err(invalid_history());
+        }
+        let mut rows = parent_at
+            .query(params![space, id.as_str(), cut])
+            .map_err(sql_error)?;
+        let row = rows
+            .next()
+            .map_err(sql_error)?
+            .ok_or_else(invalid_history)?;
+        let raw = row
+            .get_ref(0)
+            .map_err(sql_error)?
+            .as_blob()
+            .map_err(|_| invalid_history())?;
+        let RevisionMetadataPayload::Folder(parent) = metadata("folder", id.as_str(), raw)? else {
+            return Err(invalid_history());
+        };
+        next = parent.parent_folder_id;
+    }
+    Err(invalid_history())
+}
+
+type Position = (i64, i64);
+type ParentAt = (Position, Option<Key>);
+
+#[derive(Default)]
+pub(in crate::db_integrity) struct HistoricalParents {
+    // At most one walk per partitioned sequence. Paths merge at equal cuts.
+    pending: BTreeMap<(Key, i64), Option<ParentAt>>,
+    known: BTreeMap<(Key, Position), Option<Key>>,
+    overflow: bool,
+}
+
+impl HistoricalParents {
+    pub(super) fn observe(
+        &mut self,
+        space: &str,
+        owner: &str,
+        order: Position,
+        parent: Option<Key>,
+        included: bool,
+    ) {
+        if included && let Some(parent) = parent {
+            self.pending.insert((parent, order.0), None);
+        }
+        if !self.overflow {
+            if self.known.len() < MAX_KEYS_PER_PARTITION {
+                self.known.insert((node_key(space, owner), order), parent);
+            } else {
+                self.overflow = true;
+                self.known.clear();
+            }
+        }
+    }
+
+    pub(in crate::db_integrity) fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(in crate::db_integrity) fn needs_scan(&self) -> bool {
+        self.overflow
+    }
+
+    fn record(&mut self, node: Key, order: Position, parent: Option<Key>) {
+        // Bucket an unordered revision at the first requested cut it can
+        // affect. A prefix maximum below also covers all later cuts.
+        if let Some((_, best)) = self
+            .pending
+            .range_mut((node, order.0)..=(node, i64::MAX))
+            .next()
+            && best.is_none_or(|(pos, _)| pos < order)
+        {
+            *best = Some((order, parent));
+        }
+    }
+
+    pub(in crate::db_integrity) fn advance(&mut self) -> Result<(), PortError> {
+        let mut previous = None;
+        let mut best = None;
+        for ((node, cut), candidate) in std::mem::take(&mut self.pending) {
+            let parent = if self.overflow {
+                if previous.replace(node) != Some(node) {
+                    best = None;
+                }
+                best = best.max(candidate);
+                best.ok_or_else(invalid_history)?.1
+            } else {
+                *self
+                    .known
+                    .range((node, (0, 0))..=(node, (cut, i64::MAX)))
+                    .next_back()
+                    .ok_or_else(invalid_history)?
+                    .1
+            };
+            if let Some(parent) = parent {
+                self.pending.insert((parent, cut), None);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FolderTree {
+    pub(super) fn non_root_parent(
+        &self,
+        space: &str,
+        folder: &FolderRevisionMetadata,
+    ) -> Result<Option<Key>, PortError> {
+        let root = self.space(space)?.root;
+        Ok(folder
+            .parent_folder_id
+            .as_ref()
+            .map(|p| node_key(space, p.as_str()))
+            .filter(|id| *id != root))
+    }
+}
+
+impl Partition<'_> {
+    pub(in crate::db_integrity) fn replay_ancestry(
+        &mut self,
+        row: &[PostgresSpoolValue],
+    ) -> Result<(), PortError> {
+        let r = SpoolRow(row);
+        if r.text(const { col("revisions", "entity_type") })? != "folder" {
+            return Ok(());
+        }
+        let space = r.text(const { col("revisions", "space_id") })?;
+        let owner = r.text(const { col("revisions", "entity_key") })?;
+        let order = (
+            r.int(const { col("revisions", "visibility_seq") })?,
+            r.int(const { col("revisions", "space_seq") })?,
+        );
+        let RevisionMetadataPayload::Folder(folder) = metadata(
+            "folder",
+            owner,
+            r.bytes(const { col("revisions", "metadata_msgpack") })?,
+        )?
+        else {
+            return Err(invalid_history());
+        };
+        let parent = self.history.folders.non_root_parent(space, &folder)?;
+        self.history
+            .ancestry
+            .record(node_key(space, owner), order, parent);
+        Ok(())
+    }
+}
+
 // Spaces precede folders and folders precede notes in the spool. Within
 // folder_heads, children can precede their parents.
 #[derive(Clone, Copy)]

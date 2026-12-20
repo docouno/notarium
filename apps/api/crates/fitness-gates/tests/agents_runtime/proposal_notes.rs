@@ -226,7 +226,6 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
         "create_note",
         json!({
             "project":project, "path":path, "title":"Additive draft", "body":"Additive content.",
-            "versionToken":"v3:legacy-read-token",
         }),
     )
     .await;

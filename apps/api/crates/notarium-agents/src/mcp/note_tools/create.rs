@@ -41,9 +41,6 @@ struct CreateInput {
     draft: NoteDraft,
     #[serde(default)]
     folder_page: bool,
-    // Accepted for legacy callers. A create always requires an unused destination.
-    #[serde(rename = "versionToken")]
-    _version_token: Option<String>,
 }
 
 #[derive(Deserialize)]

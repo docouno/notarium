@@ -14,7 +14,7 @@ use notarium_core::{
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceId},
     model::{HistoryScope, Lifecycle},
     ports::{
-        Committed, GetNote, Link, LinkBatch, LinkTarget, Mutation, NoteMetadataSnapshot,
+        Committed, GetNote, Link, LinkBatch, LinkTarget, LinkTitle, Mutation, NoteMetadataSnapshot,
         Preconditions, SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
@@ -116,7 +116,7 @@ impl LinkPlan {
                 alias_revision: alias.as_ref().map(|alias| alias.revision.clone()),
                 alias_title_digest: alias
                     .as_ref()
-                    .map(|alias| title_digest("notarium.link.alias-title.v1", &alias.title)),
+                    .map(|alias| notarium_syntax::content_digest(&alias.title)),
             },
             Target::Authored { name } => JournaledTarget::Authored {
                 name_digest: title_digest("notarium.link.authored-title.v1", name),
@@ -131,7 +131,11 @@ impl LinkPlan {
         }
     }
 
-    pub(in super::super) fn mutation(&self, identity: CommandIdentity) -> Mutation<Link> {
+    pub(in super::super) fn mutation(
+        &self,
+        identity: CommandIdentity,
+        proof: Option<ContentDigest>,
+    ) -> Mutation<Link> {
         let (target, title) = self.target.link_parts();
         Mutation {
             identity,
@@ -143,7 +147,9 @@ impl LinkPlan {
                 source: self.source.clone(),
                 target,
                 relation: self.relation.clone(),
-                target_title: title,
+                target_title: proof
+                    .map(LinkTitle::Receipt)
+                    .or_else(|| title.map(LinkTitle::Text)),
             },
         }
     }
@@ -605,7 +611,8 @@ async fn hydrate_journaled(
     scope: &SpaceContext,
     journaled: JournaledLinkPlan,
     edge: &LinkArgs,
-) -> Result<LinkPlan, PortError> {
+) -> Result<(LinkPlan, Option<ContentDigest>), PortError> {
+    let mut proof = None;
     let relation = edge.relation.trim();
     if relation.is_empty() {
         return Err(invalid(ValidationReason::SourceMismatch));
@@ -639,7 +646,7 @@ async fn hydrate_journaled(
             }
             let alias = match (alias_revision, alias_title_digest) {
                 (Some(revision), Some(expected_digest)) => {
-                    let current = metadata_snapshot(
+                    match metadata_snapshot(
                         call,
                         scope,
                         &note,
@@ -647,19 +654,30 @@ async fn hydrate_journaled(
                         ReceiptSet::default(),
                         true,
                     )
-                    .await?;
-                    let title = current
-                        .provenance
-                        .as_ref()
-                        .map(|metadata| metadata.title.trim())
-                        .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
-                    if title_digest("notarium.link.alias-title.v1", title) != expected_digest {
-                        return Err(invalid(ValidationReason::SourceMismatch));
+                    .await
+                    {
+                        Ok(current) => {
+                            let title = current
+                                .provenance
+                                .as_ref()
+                                .map(|metadata| metadata.title.trim())
+                                .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+                            if notarium_syntax::content_digest(title) != expected_digest {
+                                return Err(invalid(ValidationReason::SourceMismatch));
+                            }
+                            Some(TargetAlias {
+                                title: title.to_owned(),
+                                revision,
+                            })
+                        }
+                        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                            // The live target is still admitted by authorize. Only
+                            // canonical can match the original label to a receipt.
+                            proof = Some(expected_digest);
+                            None
+                        }
+                        Err(error) => return Err(error),
                     }
-                    Some(TargetAlias {
-                        title: title.to_owned(),
-                        revision,
-                    })
                 }
                 (None, None) => None,
                 _ => return Err(invalid(ValidationReason::SourceMismatch)),
@@ -671,14 +689,17 @@ async fn hydrate_journaled(
             }
         }
     };
-    Ok(LinkPlan {
-        scope: journaled.scope,
-        source: journaled.source,
-        source_project: journaled.source_project,
-        expected_revision: journaled.expected_revision,
-        relation: relation.to_owned(),
-        target,
-    })
+    Ok((
+        LinkPlan {
+            scope: journaled.scope,
+            source: journaled.source,
+            source_project: journaled.source_project,
+            expected_revision: journaled.expected_revision,
+            relation: relation.to_owned(),
+            target,
+        },
+        proof,
+    ))
 }
 
 async fn render(
@@ -952,7 +973,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             })
             .await?;
         let scope = call.space(journaled.scope.clone())?;
-        let plan = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
+        let (plan, proof) = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
         authorize(call, &scope, &plan, replayed).await?;
         let identity = call.command_identity(&plan.scope, "link", 0);
         let committed = call
@@ -960,7 +981,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             .engine
             .link(
                 call.corpus_writer(scope.clone()).await?,
-                plan.mutation(identity),
+                plan.mutation(identity, proof),
             )
             .await?;
         Ok((scope, plan, committed))
@@ -979,6 +1000,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
 
 struct Prepared {
     ordinal: u16,
+    proof: Option<ContentDigest>,
     plan: LinkPlan,
 }
 
@@ -1006,16 +1028,20 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 })
                 .await?;
             let scope = call.space(journaled.scope.clone())?;
-            let plan = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
+            let (plan, proof) = hydrate_journaled(call, &scope, journaled, &input.edge).await?;
             authorize(call, &scope, &plan, replayed).await?;
-            Ok::<_, PortError>(plan)
+            Ok::<_, PortError>((plan, proof))
         }
         .await;
         match planned {
-            Ok(plan) => batches
+            Ok((plan, proof)) => batches
                 .entry(plan.scope.space_id.clone())
                 .or_default()
-                .push(Prepared { ordinal, plan }),
+                .push(Prepared {
+                    ordinal,
+                    plan,
+                    proof,
+                }),
             Err(PortError::Domain(error))
                 if !call.egress_overflowed()
                     && !matches!(
@@ -1048,7 +1074,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 scope.scope().check(&prepared.plan.scope)?;
                 let identity =
                     call.command_identity(&prepared.plan.scope, "link", prepared.ordinal);
-                mutations.push(prepared.plan.mutation(identity));
+                mutations.push(prepared.plan.mutation(identity, prepared.proof));
             }
             let writer = call.corpus_writer(scope.clone()).await?;
             let response = call

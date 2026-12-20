@@ -75,16 +75,17 @@ pub(in crate::mcp::note_tools) async fn describe(
     steps: &ConfirmedStep<'_>,
 ) -> Result<Value, PortError> {
     let placement = project_placement(reviewer, plan.project.clone(), false).await?;
+    let mut endpoints = Vec::new();
     let mut notes = Vec::with_capacity(plan.steps.len());
     for (index, step) in plan.steps.iter().enumerate() {
         let detail = match step {
             CreateStep::Ready(draft) => {
                 for (target, project) in &draft.link_targets {
-                    let current =
-                        corpus::note_in_space(reviewer, &placement.read_scope, target).await?;
-                    if &current.facts.project != project {
-                        return Err(notarium_core::DomainError::ResourceNotFound.into());
-                    }
+                    endpoints.push(super::super::PreviewEndpoint {
+                        note: target,
+                        project,
+                        source_revision: None,
+                    });
                 }
                 let (step, _) = steps(&plan.project.scope, "create_note", index as u16)?;
                 let bound = draft.destination.bind(step, None)?;
@@ -108,6 +109,7 @@ pub(in crate::mcp::note_tools) async fn describe(
         };
         notes.push(detail);
     }
+    super::super::verify_preview_endpoints(reviewer, &placement.read_scope, &endpoints).await?;
     Ok(
         json!({ "spaceId":plan.project.scope.space_id, "projectFolder":plan.project.reference.folder_id, "notes":notes }),
     )

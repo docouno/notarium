@@ -1386,7 +1386,7 @@ async fn list_with_project(
     let mutes = call
         .registry
         .control
-        .list_ability_mutes(call.account())
+        .ability_mute_filter(call.account())
         .await?;
     let (candidates, _resolved_project, mut space_cache) = collect_candidates_in_scope(
         call,
@@ -1401,7 +1401,7 @@ async fn list_with_project(
     let eligible: Vec<(AbilitySummary, bool)> = candidates
         .into_iter()
         .filter_map(|item| {
-            let muted = mutes.contains(&item.reference.identity);
+            let muted = mutes.is_muted(&item.reference);
             if let Some(kind) = filter_kind
                 && item.kind != kind
             {
@@ -1783,7 +1783,7 @@ async fn resolve_ability(
     let mutes = call
         .registry
         .control
-        .list_ability_mutes(call.account())
+        .ability_mute_filter(call.account())
         .await?;
     let mut target_scope = resolve_ability_target_scope(
         call,
@@ -1857,11 +1857,11 @@ async fn resolve_ability(
         {
             return Err(invalid(ValidationReason::ClassEgressForbidden));
         }
-        let muted = mutes.contains(&identity);
+        let summary = call.ability_summary(identity).await?;
+        let muted = mutes.is_muted(&summary.reference);
         if muted && !allow_muted {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let summary = call.ability_summary(identity).await?;
         if let Some(kind) = expected_kind
             && summary.kind != kind
         {
@@ -1912,7 +1912,7 @@ async fn resolve_ability(
             item.name == wanted
                 && expected_kind.is_none_or(|kind| item.kind == kind)
                 && (allow_muted || (item.healthy && item.lifecycle == Lifecycle::Active))
-                && (allow_muted || !mutes.contains(&item.reference.identity))
+                && (allow_muted || !mutes.is_muted(&item.reference))
                 && (allow_muted
                     || match &item.reference.scope {
                         AbilityScope::Project(owner_project) => {
@@ -1934,7 +1934,7 @@ async fn resolve_ability(
         return Err(invalid(ValidationReason::InvalidState));
     }
     let best = best.pop().ok_or(DomainError::ResourceNotFound)?;
-    let muted = mutes.contains(&best.reference.identity);
+    let muted = mutes.is_muted(&best.reference);
     Ok(ResolvedAbility {
         summary: best,
         muted,
@@ -2258,7 +2258,7 @@ pub(super) async fn resolve_attached_skills_with<A, F, Fut>(
     allow_system: bool,
     space_ctx: F,
     role: &AbilitySummary,
-    mutes: &BTreeSet<AbilityIdentity>,
+    mutes: &notarium_core::ports::AbilityMuteFilter,
 ) -> Result<Vec<AbilitySummary>, PortError>
 where
     A: Fn() -> AccountContext,
@@ -2287,7 +2287,7 @@ async fn resolve_attached_skills_inner<A, F, Fut>(
     allow_system: bool,
     mut space_ctx: F,
     role: &AbilitySummary,
-    mutes: &BTreeSet<AbilityIdentity>,
+    mutes: &notarium_core::ports::AbilityMuteFilter,
     in_app_call: Option<&ToolCallContext<'_>>,
     mut err_witnesses: Option<&mut AbilityErrorWitnesses>,
 ) -> Result<Vec<AbilitySummary>, PortError>
@@ -2311,11 +2311,8 @@ where
                     continue;
                 }
                 let id = AbilityIdentity::System { name: name.clone() };
-                if mutes.contains(&id) {
-                    continue;
-                }
                 match catalog.ability_summary(account(), id).await {
-                    Ok(summary) => Some(summary),
+                    Ok(summary) => (!mutes.is_muted(&summary.reference)).then_some(summary),
                     Err(err) if corpus::hidden(&err) => None,
                     Err(err) => return Err(err),
                 }
@@ -2355,12 +2352,9 @@ where
                         )
                         .await?;
                     }
-                    if mutes.contains(&id) {
-                        break;
-                    }
                     match catalog.ability_summary(account(), id).await {
                         Ok(summary) => {
-                            found = Some(summary);
+                            found = (!mutes.is_muted(&summary.reference)).then_some(summary);
                             break;
                         }
                         Err(err) if corpus::hidden(&err) => continue,
@@ -2457,7 +2451,7 @@ where
                 };
                 let unmuted_refs: Vec<&AbilitySummary> = pool
                     .iter()
-                    .filter(|cand| !mutes.contains(&cand.reference.identity))
+                    .filter(|cand| !mutes.is_muted(&cand.reference))
                     .collect();
                 let winners =
                     notarium_core::ports::select_best_slug_matches(role, slug, &unmuted_refs);
@@ -2484,7 +2478,7 @@ where
         };
         if validate_summary(&skill, AbilityKind::Skill).is_err()
             || !role.reference.scope.can_attach(&skill.reference.scope)
-            || mutes.contains(&skill.reference.identity)
+            || mutes.is_muted(&skill.reference)
         {
             continue;
         }
@@ -2501,7 +2495,7 @@ where
 async fn resolve_attached_skills(
     call: &ToolCallContext<'_>,
     role: &AbilitySummary,
-    mutes: &BTreeSet<AbilityIdentity>,
+    mutes: &notarium_core::ports::AbilityMuteFilter,
     err_witnesses: &mut AbilityErrorWitnesses,
 ) -> Result<Vec<AbilitySummary>, PortError> {
     resolve_attached_skills_inner(
@@ -2772,7 +2766,7 @@ async fn use_ability(
         let mutes = call
             .registry
             .control
-            .list_ability_mutes(call.account())
+            .ability_mute_filter(call.account())
             .await?;
         let attached = resolve_attached_skills(call, &summary, &mutes, &mut err_witnesses).await?;
         let (loaded_skills, omitted_skills) = pack_attached_skills(
@@ -3243,9 +3237,9 @@ async fn replay_pinned_role_payload(
             let mutes = call
                 .registry
                 .control
-                .list_ability_mutes(call.account())
+                .ability_mute_filter(call.account())
                 .await?;
-            if mutes.contains(&saved.role.identity) {
+            if mutes.is_muted(&saved.role) {
                 return if allow_degrade_none {
                     Ok(None)
                 } else {
@@ -3395,7 +3389,7 @@ pub(super) async fn validate_session_role(
         let mutes = call
             .registry
             .control
-            .list_ability_mutes(call.account())
+            .ability_mute_filter(call.account())
             .await?;
         let _ = resolve_attached_skills(call, &summary, &mutes, &mut err_witnesses).await?;
         Ok(summary.reference)
@@ -3484,7 +3478,7 @@ pub async fn bind_chat_role(
 ) -> Result<(), PortError> {
     let mutes = registry
         .control
-        .list_ability_mutes(owner_account.clone())
+        .ability_mute_filter(owner_account.clone())
         .await?;
     let trimmed = selector.trim();
     let explicit_identity = if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
@@ -3522,13 +3516,14 @@ pub async fn bind_chat_role(
         None
     };
     let ability = if let Some(identity) = explicit_identity {
-        if mutes.contains(&identity) {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        registry
+        let summary = registry
             .catalog
             .ability_summary(owner_account.clone(), identity)
-            .await?
+            .await?;
+        if mutes.is_muted(&summary.reference) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        summary
     } else {
         let wanted = normalize_ability_name(trimmed)?;
         let mut candidates = list_system_abilities(&owner_account);
@@ -3575,7 +3570,7 @@ pub async fn bind_chat_role(
                     && item.name == wanted
                     && item.healthy
                     && item.lifecycle == Lifecycle::Active
-                    && !mutes.contains(&item.reference.identity)
+                    && !mutes.is_muted(&item.reference)
             })
             .collect();
         unique_best_precedence(matching)?.ok_or(DomainError::ResourceNotFound)?

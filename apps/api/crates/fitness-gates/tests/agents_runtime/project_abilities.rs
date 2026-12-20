@@ -578,6 +578,23 @@ async fn check_move(
         .await
         .unwrap()
         .unwrap();
+    let destination_only = AccountContext::new(
+        ctx.auth().restrict_to_project(&tree.duplicate).unwrap(),
+        budget(),
+    );
+    let filter = fixture
+        .control_plane
+        .ability_mute_filter(destination_only.clone())
+        .await
+        .unwrap();
+    assert!(
+        !fixture
+            .control
+            .list_ability_mutes(destination_only.clone())
+            .await
+            .unwrap()
+            .contains(&identity(role))
+    );
     let (entered, resume) = fixture.projections.pause_note_delete();
     let change_owner = async {
         tokio::time::timeout(std::time::Duration::from_secs(10), entered)
@@ -641,10 +658,11 @@ async fn check_move(
 
     // A destination-only author loses historical access to the pre-move
     // source after the edit, but must still be able to recover the receipt.
-    let destination_only = AccountContext::new(
-        ctx.auth().restrict_to_project(&tree.duplicate).unwrap(),
-        budget(),
-    );
+    let admitted = store
+        .ability_summary(destination_only.clone(), identity(role))
+        .await
+        .unwrap();
+    assert!(filter.is_muted(&admitted.reference));
     let in_destination = json!({"ref":skill["ref"], "instructions":"Changed in destination"});
     let edit_here = || {
         call(

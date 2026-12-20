@@ -367,11 +367,18 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         "validation_failed"
     );
 
-    let legacy_create = call(fixture, account, 161, "create_note", json!({
-        "project":project,"path":"archive","title":"Archived note","body":"Existing destination",
-        "versionToken":"v3:legacy-read-token",
-    })).await.unwrap();
-    let archived = &legacy_create.structured_content["noteId"];
+    let created = call(
+        fixture,
+        account,
+        161,
+        "create_note",
+        json!({
+            "project":project,"path":"archive","title":"Archived note","body":"Existing destination"
+        }),
+    )
+    .await
+    .unwrap();
+    let archived = &created.structured_content["noteId"];
     let conflict = call(
         fixture,
         account,
@@ -379,7 +386,6 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         "create_note",
         json!({
             "project":project,"path":"archive","title":"Archived note","body":"Would overwrite",
-            "versionToken":legacy_create.structured_content["versionToken"],
         }),
     )
     .await
@@ -391,7 +397,7 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
         .unwrap();
     assert_eq!(
         original.structured_content["versionToken"],
-        legacy_create.structured_content["versionToken"]
+        created.structured_content["versionToken"]
     );
     assert!(
         original.structured_content["content"]

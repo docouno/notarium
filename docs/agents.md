@@ -81,8 +81,8 @@ contains invalid label markup, the link uses the ID alone. Retries preserve
 the original decision.
 
 `create_note` creates missing intermediate folders atomically with the note in
-one canonical command (`create_note_at`), requires an unused destination and
-accepts the legacy optional `versionToken`. `create_notes` commits each item
+one canonical command (`create_note_at`). The destination must be unused.
+Creation rejects `versionToken`. `create_notes` commits each item
 independently and returns outcomes in input order. Creation checks every
 generated link in the complete Markdown document. If a reference definition
 hides a generated wikilink, validation fails before that note commits.
@@ -197,7 +197,9 @@ notes under `.abilities/*.md` (`DocClass::Skill`) in a non-root project folder,
 a Space root (Personal or Shared), or the singleton instance-wide Space
 (`SpaceKind::Instance`). A project on the root has its own
 `.project-abilities/*.md` directory. Space abilities stay in `.abilities/`.
-Per-user suppression lives in `ability_mutes`.
+Per-user suppression lives in `ability_mutes`. The public mute list includes
+only visible identities. Runtime selection checks the account's mute filter on
+each admitted ability, including skills that moved into scope during the read.
 Each ability directory enforces a 512-ability active cap
 atomically on write, `edit_ability` separates canonical content edits from
 per-user `muted` toggles and applies combined rename-plus-edit updates in one
@@ -332,6 +334,13 @@ the intended target from metadata. Preparing a batch does not require
 parsing up to 100 source documents for link placement. If a ready step no
 longer matches its source revision or project assignments, the whole preview
 fails. Only items rejected while preparing the plan appear as rejected items.
+Previews check all stable endpoints together per Space, including links inside
+creation proposals. Larger previews require the same Space sequence across
+metadata pages.
+After a folder transfer, retries of note edits, moves, renames and links
+can recover a completed receipt under current authorization even if the
+caller cannot read an earlier revision. A patch, file name or link title
+digest can identify an existing command but cannot supply new content.
 At confirmation, Canonical checks that the inserted link would be visible in
 the Markdown.
 For example, an unclosed code fence can cause `validation_failed` and leave

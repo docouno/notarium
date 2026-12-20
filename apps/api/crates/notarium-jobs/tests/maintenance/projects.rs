@@ -190,6 +190,26 @@ pub(super) async fn exercise(
         .await
         .unwrap()
         .unwrap();
+    let child = FolderId::from_bytes(codec::ordered_id_16().unwrap());
+    store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: ctx.scope().clone(),
+            active_epoch: store
+                .read_space(&ctx.scope().space_id)
+                .await
+                .unwrap()
+                .active_epoch,
+            folder_id: child.clone(),
+            parent: Some(nested.reference.folder_id.clone()),
+            slug: "Child".into(),
+            display_name: "Child".into(),
+            is_project: false,
+            project_slug: None,
+            actor: ctx.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
     let mut mark = mutation(
         ctx,
         MarkProject {
@@ -208,6 +228,7 @@ pub(super) async fn exercise(
             display_name: Some("🗂".repeat(1024)),
         },
     );
+    let nested_mark = nested.revision.clone();
     rename.preconditions.revision = Some(nested.revision);
     let nested = store
         .rename_project(ctx.clone(), rename)
@@ -239,7 +260,7 @@ pub(super) async fn exercise(
             &project.archived.revision,
         ],
         [&first.revision, &project.memory.revision],
-        &ordinary,
+        (&ordinary, &nested_mark, &child),
     )
     .await;
     reject_purged_binding(&path, scratch, target).await;
@@ -313,7 +334,7 @@ async fn reject_root_revisions(
     target: &RestoreTarget,
     [marked, renamed, archived]: [&RevisionId; 3],
     [previous_memory, current_memory]: [&RevisionId; 2],
-    ordinary: &RevisionId,
+    (ordinary, nested_mark, child): (&RevisionId, &RevisionId, &FolderId),
 ) {
     let col = |c| column_index("revisions", c);
     let initial_root = |row: &[PostgresSpoolValue]| {
@@ -322,13 +343,14 @@ async fn reject_root_revisions(
     };
     // A later project revision cannot legitimize an initially marked root.
     // Also check a malformed historical display name and a one-sided status change.
-    for (rev, missing_parent) in [
+    for (rev, invalid_parent) in [
         (None, false),
         (Some(marked), false),
         (Some(archived), false),
         (Some(previous_memory), false),
         (Some(ordinary), false),
-        (Some(ordinary), true),
+        (Some(ordinary), true),    // parent does not exist yet
+        (Some(nested_mark), true), // parent exists but closes a historical cycle
         (Some(renamed), false),
     ] {
         let corrupt = |bytes: &[u8]| {
@@ -341,9 +363,9 @@ async fn reject_root_revisions(
             let RevisionMetadataPayload::Folder(f) = &mut envelope.payload else {
                 unreachable!()
             };
-            if missing_parent {
+            if invalid_parent {
                 assert!(!f.is_root);
-                f.parent_folder_id = Some(FolderId::from_bytes(codec::ordered_id_16().unwrap()));
+                f.parent_folder_id = Some(child.clone());
                 return envelope.encode().unwrap();
             }
             if rev == Some(ordinary) {

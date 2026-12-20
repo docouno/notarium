@@ -2883,6 +2883,44 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
         first.hits[0].card.document.provenance().reference().note_id,
         note_a
     );
+    // Withdraw the first weak match after fallback admission, immediately
+    // before the projection port filters the candidates for hydration.
+    struct WithdrawFirst<'a>(&'a Projection, &'a NoteId);
+    impl SearchRecipient for WithdrawFirst<'_> {
+        fn admit<'a>(
+            &'a self,
+            card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async move {
+                if &card.reference().note_id == self.1 {
+                    self.0.live.write().unwrap().remove(self.1);
+                }
+                Ok(true)
+            })
+        }
+    }
+    let mut fallback = scoped.clone();
+    fallback.text = "exactauthshared rankshift absentterm".into();
+    let remaining = engine
+        .search_for(
+            project_viewer.clone(),
+            fallback,
+            Some(&WithdrawFirst(&projection, &note_a)),
+        )
+        .await
+        .unwrap();
+    assert!(projection.live.write().unwrap().insert(note_a.clone()));
+    assert_eq!(remaining.hits.len(), 1);
+    assert_eq!(
+        remaining.hits[0]
+            .card
+            .document
+            .provenance()
+            .reference()
+            .note_id,
+        note_b
+    );
+
     // Lose the first two hits in one command. Cover the same race both
     // before fetching their carriers and after the first body has arrived.
     scoped.text = "rankshift".into();
@@ -2903,15 +2941,16 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
         note_b
     );
     carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
-    let (late, (raced, (edited, edited_revs))) = tokio::join!(
-        engine.search_for(owner_ctx.clone(), scoped.clone(), Some(&recipient)),
+    let (direct, (late, (raced, (edited, edited_revs)))) = tokio::join!(
+        engine.search(project_viewer.clone(), scoped.clone()),
         async {
             tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
                 .await
                 .unwrap();
-            carriers.hold_before_hydration.store(true, Ordering::SeqCst);
+            carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
+            let late_query = scoped.clone();
             tokio::join!(
-                engine.search_for(owner_ctx.clone(), scoped, Some(&recipient)),
+                engine.search_for(owner_ctx.clone(), late_query, Some(&recipient)),
                 async {
                     tokio::time::timeout(
                         Duration::from_secs(3),
@@ -2919,31 +2958,48 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
                     )
                     .await
                     .unwrap();
-                    let (edited, edited_revs) = store
-                        .commit_synthetic_note_batch_for_test(
-                            &scope,
-                            lease,
-                            &owner,
-                            vec![
-                                note(
-                                    &note_a,
-                                    &root_folder,
-                                    "Moved edit A",
-                                    "exactauthshared exactauthshared exactauthshared",
-                                ),
-                                note(&note_b, &project, "Edited B", "exactauthshared rankshift"),
-                                note(&note_c, &root_folder, "Moved C", "rankshift"),
-                            ],
-                        )
-                        .await
-                        .unwrap();
-                    carriers.release_notes.notify_waiters();
-                    (edited, edited_revs)
+                    carriers.hold_before_hydration.store(true, Ordering::SeqCst);
+                    tokio::join!(
+                        engine.search_for(owner_ctx.clone(), scoped, Some(&recipient)),
+                        async {
+                            tokio::time::timeout(
+                                Duration::from_secs(3),
+                                carriers.note_read_held.notified(),
+                            )
+                            .await
+                            .unwrap();
+                            let (edited, edited_revs) = store
+                                .commit_synthetic_note_batch_for_test(
+                                    &scope,
+                                    lease,
+                                    &owner,
+                                    vec![
+                                        note(
+                                            &note_a,
+                                            &root_folder,
+                                            "Moved edit A",
+                                            "exactauthshared exactauthshared exactauthshared",
+                                        ),
+                                        note(
+                                            &note_b,
+                                            &project,
+                                            "Edited B",
+                                            "exactauthshared rankshift",
+                                        ),
+                                        note(&note_c, &root_folder, "Moved C", "rankshift"),
+                                    ],
+                                )
+                                .await
+                                .unwrap();
+                            carriers.release_notes.notify_waiters();
+                            (edited, edited_revs)
+                        }
+                    )
                 }
             )
         }
     );
-    for raced in [raced, late] {
+    for raced in [raced, late, direct] {
         let raced = raced.unwrap();
         assert_eq!(raced.hits.len(), 1);
         assert_eq!(
@@ -3049,19 +3105,91 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     // A note-only receipt following a folder move must wait for the new
     // structural cut even when the request omits the move receipt.
     pages.hold(returned.last_seq);
-    store
-        .move_folder(
-            owner_ctx.clone(),
-            mutation(
-                &owner_ctx,
-                MoveFolder {
-                    folder: moving_folder.clone(),
-                    new_parent: None,
-                },
-            ),
+    // The receipt precedes the move. Both candidates are in its overlay.
+    // Moving the first after preflight must leave the runner-up selectable.
+    let (overlay, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            lease,
+            &owner,
+            vec![
+                note(
+                    &note_a,
+                    &moving_folder,
+                    "Overlay A",
+                    "shiftedoverlay shiftedoverlay shiftedoverlay",
+                ),
+                note(&note_b, &project, "Overlay B", "shiftedoverlay"),
+            ],
         )
         .await
         .unwrap();
+    let mut exact = query("shiftedoverlay");
+    exact.folder = Some(project.clone());
+    exact.top_k = PageLimit::new(1).unwrap();
+    exact.causal = CausalBasis::Exact(
+        ReceiptSet::new([MutationReceiptToken::new(scope.clone(), overlay.last_seq).unwrap()])
+            .unwrap(),
+    );
+    struct PausedAdmission {
+        first: NoteId,
+        project: FolderId,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    impl SearchRecipient for PausedAdmission {
+        fn admit<'a>(
+            &'a self,
+            card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async move {
+                let allowed = card
+                    .current_project()
+                    .is_some_and(|p| p.folder_id == self.project);
+                if card.reference().note_id == self.first && allowed {
+                    self.entered.notify_one();
+                    tokio::time::timeout(Duration::from_secs(3), self.resume.notified())
+                        .await
+                        .unwrap();
+                }
+                Ok(allowed)
+            })
+        }
+    }
+    let paused = PausedAdmission {
+        first: note_a.clone(),
+        project: project.clone(),
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    };
+    let (moved, ()) = tokio::join!(
+        engine.search_for(owner_ctx.clone(), exact, Some(&paused)),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), paused.entered.notified())
+                .await
+                .unwrap();
+            store
+                .move_folder(
+                    owner_ctx.clone(),
+                    mutation(
+                        &owner_ctx,
+                        MoveFolder {
+                            folder: moving_folder.clone(),
+                            new_parent: None,
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            paused.resume.notify_one();
+        }
+    );
+    let moved = moved.unwrap();
+    assert_eq!(moved.hits.len(), 1);
+    assert_eq!(
+        moved.hits[0].card.document.provenance().reference().note_id,
+        note_b
+    );
     let (after_move, after_move_revs) = store
         .commit_synthetic_note_batch_for_test(
             &scope,

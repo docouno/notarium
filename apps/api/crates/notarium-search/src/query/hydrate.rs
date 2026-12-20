@@ -38,8 +38,11 @@ pub(super) struct NoteAdmission<'a> {
     pub cut: &'a SnapshotCut,
     pub overlay: &'a Overlay,
     pub recipient: Option<&'a dyn SearchRecipient>,
+    /// Canonical admission is also needed for a direct, project-pinned reader.
+    pub preflight: bool,
     /// Recipient decisions made for lexical fallback and graph expansion in this query.
     pub checked: HashMap<NoteId, bool>,
+    pub lost_admission: bool,
 }
 
 impl NoteAdmission<'_> {
@@ -95,7 +98,7 @@ impl NoteAdmission<'_> {
         let mut unmasked =
             ranked.filter(|item| !self.overlay.get(note(item)).is_some_and(Option::is_none));
         let mut selected = Vec::with_capacity(limit);
-        let batch_size = if self.recipient.is_some() {
+        let batch_size = if self.preflight {
             limit.clamp(32, 200)
         } else {
             limit.clamp(32, 256)
@@ -118,13 +121,19 @@ impl NoteAdmission<'_> {
             if flags.len() != ids.len() {
                 return Err(internal("projection_live_batch"));
             }
+            // Fallback may have dropped the next weak match on the strength
+            // of an admission that a later placement check now rejects.
+            self.lost_admission |= ids
+                .iter()
+                .zip(&flags)
+                .any(|(id, visible)| !visible && self.checked.get(id) == Some(&true));
             let visible: Vec<_> = batch
                 .into_iter()
                 .zip(flags)
                 .filter_map(|(candidate, visible)| visible.then_some(candidate))
                 .collect();
             let mut metadata = BTreeMap::new();
-            if self.recipient.is_some() {
+            if self.preflight {
                 let projected: Vec<_> = visible
                     .iter()
                     .map(&note)
@@ -146,7 +155,7 @@ impl NoteAdmission<'_> {
                 }
             }
             for candidate in visible {
-                if let Some(recipient) = self.recipient {
+                if self.preflight {
                     let id = note(&candidate);
                     let allowed = if let Some(allowed) = self.checked.get(id) {
                         *allowed
@@ -160,7 +169,10 @@ impl NoteAdmission<'_> {
                             _ => metadata.remove(id),
                         };
                         let allowed = match card {
-                            Some(card) => recipient.admit(card.provenance()).await?,
+                            Some(card) => match self.recipient {
+                                Some(recipient) => recipient.admit(card.provenance()).await?,
+                                None => true,
+                            },
                             None => false,
                         };
                         if remember {
@@ -223,7 +235,7 @@ impl NoteAdmission<'_> {
             let mut visible = Vec::new();
             for (id, is_live) in chunk.iter().zip(flags) {
                 if !is_live {
-                    self.checked.insert(id.clone(), false);
+                    self.lost_admission |= self.checked.insert(id.clone(), false) == Some(true);
                     prefetched.insert(id.clone(), PrefetchedCandidate::Denied);
                     continue;
                 }
@@ -326,11 +338,12 @@ impl SearchEngine {
             clock,
             cut,
             overlay,
+            lost_admission,
             ..
         } = admission;
         let structural = &self.services.deps.structural;
         if selected.is_empty() {
-            return Ok((Vec::new(), truncated, false));
+            return Ok((Vec::new(), truncated, lost_admission));
         }
 
         let projected: Vec<_> = selected
@@ -378,7 +391,7 @@ impl SearchEngine {
                 },
             );
         }
-        let mut lost = selected.len() != cards.len();
+        let mut lost = lost_admission || selected.len() != cards.len();
         let mut ordered = Vec::with_capacity(selected.len());
         for candidate in selected {
             let Some(card) = cards.remove(&candidate.note) else {

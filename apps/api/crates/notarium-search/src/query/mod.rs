@@ -203,7 +203,7 @@ impl SearchEngine {
         let initial_snapshot = self.projection(&ctx, structural_causal, clock).await?;
         let pinned = self.pin_space(ctx.scope().clone())?;
         let handle = &pinned.handle;
-        let aligned = self
+        let mut aligned = self
             .align(
                 &ctx,
                 &request.causal,
@@ -240,21 +240,29 @@ impl SearchEngine {
         let top_k = usize::from(request.top_k.get());
         let ordinary_limit = search_candidate_limit(top_k);
         let floor = top_k.min(MAX_FALLBACK_FLOOR);
+        let pinned_project = ctx
+            .auth()
+            .spaces()
+            .get(&ctx.scope().space_id)
+            .is_some_and(|grant| grant.project_root.is_some());
+        let recipient = delivery.recipient.filter(|r| r.filters_notes());
         let mut admission = hydrate::NoteAdmission {
             context: &ctx,
             clock,
             cut: &aligned.base_cut,
             overlay: &aligned.overlay,
-            recipient: delivery.recipient.filter(|r| r.filters_notes()),
+            recipient,
+            preflight: pinned_project || recipient.is_some(),
             checked: Default::default(),
+            lost_admission: false,
         };
-        let scoped = request.folder.is_some() && admission.recipient.is_some();
+        let scoped = request.folder.is_some() || pinned_project;
         // A recipient may reject an entire ranked prefix. Start at the ordinary
         // candidate limit (plus one overflow witness when widening is possible)
         // and only widen to `RECIPIENT_LIMIT` if recipient filtering actually
         // rejected hits and left fewer than `top_k + 1` admitted candidates.
         const RECIPIENT_LIMIT: usize = search_candidate_limit(PageLimit::MAX as usize);
-        let max_probe_k = if admission.recipient.is_some() {
+        let max_probe_k = if admission.preflight {
             let probe_limit = RECIPIENT_LIMIT + 1;
             filter.nodes.as_ref().map_or(probe_limit, |nodes| {
                 // The base mask bounds distinct indexed notes. Receipts may
@@ -281,7 +289,7 @@ impl SearchEngine {
             .await?,
         );
 
-        let can_widen = admission.recipient.is_some()
+        let can_widen = admission.preflight
             && ordinary_limit < RECIPIENT_LIMIT
             && max_probe_k > ordinary_limit + 1;
         let initial_cap = if can_widen {
@@ -294,7 +302,7 @@ impl SearchEngine {
         } else {
             max_probe_k
         };
-        let initial_fallback = if admission.recipient.is_some() {
+        let initial_fallback = if admission.preflight {
             initial_k
         } else {
             floor
@@ -332,8 +340,7 @@ impl SearchEngine {
         });
         let (mut notes, mut vectors) = tokio::try_join!(lexical, vectors)?;
         let graph_depth = recall.map_or(0, |recall| recall.graph_depth);
-        let mut graph_budget =
-            ranking::GraphBudget::new(admission.recipient.is_some(), graph_depth);
+        let mut graph_budget = ranking::GraphBudget::new(admission.preflight, graph_depth);
         // Keep the original ranking inputs until live delivery succeeds. A
         // move can invalidate both the fallback floor and the widening decision.
         let mut retry = scoped.then(|| (notes.clone(), vectors.hits.clone()));
@@ -344,13 +351,12 @@ impl SearchEngine {
             notes.strict_len = notes.strict_len.min(initial_cap);
             let pass1_vector_overflow = initial_k > initial_cap
                 && ranking::trim_vector_window(&mut vectors.hits, initial_cap);
-            let floor_filled = if admission.recipient.is_some()
-                && (notes.hits.len() > notes.strict_len || weak_overflow)
-            {
-                admission.fill_fallback(self, &mut notes, floor).await?
-            } else {
-                false
-            };
+            let floor_filled =
+                if admission.preflight && (notes.hits.len() > notes.strict_len || weak_overflow) {
+                    admission.fill_fallback(self, &mut notes, floor).await?
+                } else {
+                    false
+                };
             let pass1_overflow =
                 strict_overflow || pass1_vector_overflow || (weak_overflow && !floor_filled);
             let hydrate_limit = if recall.is_some() {
@@ -577,13 +583,30 @@ impl SearchEngine {
                 (notes, vectors.hits) = retry
                     .take()
                     .ok_or_else(|| invalid(ValidationReason::CursorStale))?;
+                // Refresh the placement of the same receipt revisions. Keep
+                // the mask over older indexed versions, including erased rows.
+                if !aligned.overlay.is_empty() {
+                    let targets = aligned
+                        .overlay
+                        .iter()
+                        .filter_map(|(id, row)| {
+                            Some((id.clone(), row.as_ref()?.document.revision().clone()))
+                        })
+                        .collect();
+                    let fresh = self
+                        .load_overlay(&ctx, clock, aligned.base_cut.projected_seq, targets)
+                        .await?;
+                    aligned.overlay.extend(fresh);
+                }
                 admission = hydrate::NoteAdmission {
                     context: &ctx,
                     clock,
                     cut: &aligned.base_cut,
                     overlay: &aligned.overlay,
-                    recipient: delivery.recipient.filter(|r| r.filters_notes()),
+                    recipient,
+                    preflight: true,
                     checked: Default::default(),
+                    lost_admission: false,
                 };
                 continue;
             }

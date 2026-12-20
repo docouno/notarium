@@ -726,6 +726,25 @@ async fn stale_assignments(
     );
     let committed = metadata(&first).await.unwrap().metadata;
 
+    // These notes will be visible in Loose without any change to their
+    // revisions. The next write makes the original revision historical in Team.
+    let mut ids = Vec::new();
+    for key in 220..228 {
+        let created = call(
+            fixture,
+            owner,
+            key,
+            "create_note",
+            json!({
+                "project": format!("{slug}/team"), "path":"Loose",
+                "title":format!("Receipt {key}"),"body":"Initial"
+            }),
+        )
+        .await
+        .unwrap();
+        ids.push(created.structured_content["noteId"].clone());
+    }
+
     // Change the boundary after the move has passed interactive checks
     // and reached the writer port. Only the ancestor gets a new revision.
     let mark = MarkProject {
@@ -820,6 +839,7 @@ async fn stale_assignments(
         metadata(&third).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
+    Box::pin(retry_in_new_project(fixture, ctx, tree, local, &ids)).await;
     for path in [
         "Other/New",
         "Team/Loose/Shelf/New",
@@ -834,6 +854,107 @@ async fn stale_assignments(
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+async fn retry_in_new_project(
+    fixture: &RuntimeFixture,
+    ctx: &SpaceContext,
+    tree: &ProjectTree,
+    local: &LoopbackProvider,
+    ids: &[Value],
+) {
+    let owner = AccountContext::new(
+        ctx.auth().restrict_to_project(&tree.loose).unwrap(),
+        budget(),
+    );
+    for (key, tool, args) in [
+        (
+            228,
+            "edit_note",
+            json!({"ref":ids[0],"operation":"append","content":"More."}),
+        ),
+        (229, "rename_note", json!({"ref":ids[1],"title":"New name"})),
+        (
+            230,
+            "move_note",
+            json!({"ref":ids[2],"toFolder":"Loose/Shelf"}),
+        ),
+        (
+            231,
+            "link_many",
+            json!({"links":[
+                {"from":ids[3],"to":ids[4],"relation":"related"},
+                {"from":ids[4],"to":ids[5],"relation":"related"}
+            ]}),
+        ),
+    ] {
+        let run = || call(fixture, &owner, key, tool, args.clone());
+        let first = run()
+            .await
+            .unwrap_or_else(|e| panic!("{tool}: {e:?}"))
+            .structured_content;
+        if tool == "link_many" {
+            assert_eq!(first["results"][0]["ok"], true, "{first}");
+            assert_eq!(first["results"][1]["ok"], true, "{first}");
+        }
+        let seq = fixture
+            .canonical
+            .read_space(&ctx.scope().space_id)
+            .await
+            .unwrap()
+            .last_seq;
+        let second = run()
+            .await
+            .unwrap_or_else(|e| panic!("retry {tool}: {e:?}"))
+            .structured_content;
+        assert_eq!(first, second, "{tool}");
+        assert_eq!(
+            fixture
+                .canonical
+                .read_space(&ctx.scope().space_id)
+                .await
+                .unwrap()
+                .last_seq,
+            seq
+        );
+    }
+    for (key, tool, args) in [
+        (
+            236,
+            "edit_note",
+            json!({"ref":ids[6],"operation":"append","content":"Confirmed."}),
+        ),
+        (
+            240,
+            "link_many",
+            json!({"links":[
+                {"from":ids[7],"to":ids[5],"relation":"related"},
+                {"from":ids[5],"to":ids[4],"relation":"related"}
+            ]}),
+        ),
+    ] {
+        let (confirm, _) = pending_note_action_in(
+            fixture,
+            (ctx, Some(&tree.loose)),
+            &local.resource.id,
+            &local.model,
+            key,
+            tool,
+            args,
+        )
+        .await;
+        let run = || {
+            fixture
+                .registry
+                .apply_proposed_diff(owner.clone(), confirm.clone())
+        };
+        let first = run().await.unwrap().result;
+        if tool == "link_many" {
+            assert_eq!(first["results"][0]["ok"], true, "{first}");
+            assert_eq!(first["results"][1]["ok"], true, "{first}");
+        }
+        assert_eq!(run().await.unwrap().result, first, "{tool}");
     }
 }
 

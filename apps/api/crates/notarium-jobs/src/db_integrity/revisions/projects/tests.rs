@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn historical_parent_buckets_follow_the_latest_visible_edge() {
+    let mut history = HistoricalParents {
+        overflow: true,
+        ..Default::default()
+    };
+    let (a, b) = ([1; 32], [2; 32]);
+    history
+        .pending
+        .extend([(3, None), (4, None), (6, None)].map(|(cut, value)| ((a, cut), value)));
+    history.record(a, (5, 5), None);
+    history.record(a, (3, 3), Some(b));
+    history.record(a, (1, 1), None);
+    history.advance().unwrap();
+    assert_eq!(
+        history.pending.keys().copied().collect::<Vec<_>>(),
+        [(b, 3), (b, 4)]
+    );
+    history.record(b, (2, 2), Some(a));
+    history.advance().unwrap();
+    assert_eq!(
+        history.pending.keys().copied().collect::<Vec<_>>(),
+        [(a, 3), (a, 4)]
+    );
+    assert!(history.advance().is_err());
+}
+
+#[test]
 fn folder_tree_accepts_root_and_nested_projects_but_rejects_cycles_and_excess_depth() {
     let db = trusted(true).unwrap();
     db.pragma_update(None, "foreign_keys", false).unwrap();

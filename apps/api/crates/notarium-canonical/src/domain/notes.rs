@@ -604,43 +604,85 @@ fn rename_identity(
         .for_note(ctx.auth(), note)
 }
 
-pub(super) async fn replay_ability_edit_impl(
+/// Check the exact command and its current authority without opening an
+/// earlier project to recover the old carrier or file name.
+pub(super) async fn replay_note_write_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
-    request: Mutation<notarium_core::ports::AbilityEditReceipt>,
-) -> Result<Option<RevisionId>, PortError> {
-    super::common::validate_mutation_identity(&ctx, &request.identity)?;
-    super::common::reject_schema_precondition(&request.preconditions)?;
-    if request.preconditions.ability_scope.is_none() || request.preconditions.revision.is_none() {
+    request: Mutation<notarium_core::ports::NoteWriteProof>,
+) -> Result<Option<Committed<NoteRevision>>, PortError> {
+    use notarium_core::ports::NoteWriteProof;
+    let pre = &request.preconditions;
+    if pre.revision.is_none() {
         return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
     }
-    let input = request.input;
-    let identity = match &input.rename_to {
-        Some(slug) => rename_identity(
-            &ctx,
-            &request.identity,
-            &request.preconditions,
-            &input.note,
-            slug,
-            None,
-            Some(input.plan_digest),
-        ),
-        None => edit_identity(
-            &ctx,
-            &request.identity,
-            &request.preconditions,
-            &input.note,
-            input.plan_digest,
-        ),
-    };
-    let receipt = try_replay_completed_receipt::<StoredCommittedNoteRevV1>(
-        store,
-        ctx.scope(),
-        &identity,
-        Some(&ctx.budget),
-    )
-    .await?;
-    Ok(receipt.map(|stored| stored.into_committed(true).value.revision))
+    let deadline = CommandDeadline::start(&ctx.budget, "replay_note_write");
+    match request.input {
+        NoteWriteProof::Edit {
+            note,
+            rename_to,
+            plan_digest,
+        } => {
+            super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
+            let identity = if let Some(slug) = rename_to {
+                super::common::reject_schema_precondition(pre)?;
+                if pre.ability_scope.is_none() {
+                    return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
+                }
+                rename_identity(
+                    &ctx,
+                    &request.identity,
+                    pre,
+                    &note,
+                    &slug,
+                    None,
+                    Some(plan_digest),
+                )
+            } else {
+                edit_identity(&ctx, &request.identity, pre, &note, plan_digest)
+            };
+            let receipt =
+                replay_command::<StoredCommittedNoteRevV1>(store, &ctx, deadline, &identity)
+                    .await?;
+            Ok(receipt.map(|stored| stored.into_committed(true)))
+        }
+        NoteWriteProof::Move {
+            note,
+            destination,
+            slug_digest,
+        } => {
+            super::common::validate_mutation_identity(&ctx, &request.identity)?;
+            super::common::reject_schema_precondition(pre)?;
+            let space = deadline
+                .prepare(&ctx.budget, || {
+                    store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
+                })
+                .await?;
+            space.scope.check(ctx.scope())?;
+            let resolved =
+                super::folder_paths::parse_note_destination(&destination, &space.root_folder_id)?;
+            let identity = move_note_to_identity(
+                &ctx,
+                &request.identity,
+                &note,
+                slug_digest,
+                &resolved,
+                &space.root_folder_id,
+                pre,
+            );
+            let receipt =
+                replay_command::<StoredCommittedNotePlacementV1>(store, &ctx, deadline, &identity)
+                    .await?;
+            Ok(receipt.map(|stored| {
+                let committed = stored.into_committed(true);
+                Committed {
+                    value: committed.value.note_revision(),
+                    receipt: committed.receipt,
+                    replayed: true,
+                }
+            }))
+        }
+    }
 }
 
 fn check_schema_revision_precondition(
@@ -2906,7 +2948,8 @@ fn move_note_identity(
 fn move_note_to_identity(
     ctx: &SpaceContext,
     identity: &CommandIdentity,
-    input: &MoveNoteTo,
+    note: &NoteId,
+    slug_digest: ContentDigest,
     resolved: &super::folder_paths::ResolvedNoteDestination,
     root: &notarium_core::ids::FolderId,
     preconditions: &Preconditions,
@@ -2925,20 +2968,21 @@ fn move_note_to_identity(
         }
     }
     let base = base_opt.as_ref().map_or("<root>", |id| id.as_str());
-    for part in [input.note.as_str(), base, &input.slug] {
+    for part in [note.as_str(), base] {
         hash.update(part.as_bytes());
         hash.update(&[0]);
     }
+    hash.update(slug_digest.as_bytes());
     let unbound =
         derive_command_identity_spec(ctx, identity, "move_note", hash.finalize().as_bytes())
             .with_preconditions(preconditions)
             .with_confirmed_chat_step(ctx, "move_note");
     match resolved {
         super::folder_paths::ResolvedNoteDestination::Existing(_) => {
-            unbound.for_move(ctx.auth(), &input.note, base_opt.as_ref())
+            unbound.for_move(ctx.auth(), note, base_opt.as_ref())
         }
         super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. } => {
-            unbound.for_move_at(ctx.auth(), &input.note)
+            unbound.for_move_at(ctx.auth(), note)
         }
     }
 }
@@ -3088,7 +3132,8 @@ pub(crate) async fn move_note_to_impl(
     let idemp = move_note_to_identity(
         &ctx,
         &request.identity,
-        &request.input,
+        &request.input.note,
+        notarium_syntax::content_digest(&request.input.slug),
         &resolved,
         &space_rec.root_folder_id,
         &request.preconditions,
@@ -5144,28 +5189,35 @@ fn build_failing_item_intent(
     }
 }
 
-fn validate_and_format_link_line(link: &Link) -> Result<String, PortError> {
-    Ok(notarium_syntax::extract::format_link_line(
-        &link.relation,
-        &link.target,
-        link.target_title.as_deref(),
-    )?)
-}
-
-fn link_identity(
+fn prepare_link(
     ctx: &SpaceContext,
     item: &Mutation<Link>,
-    line: &str,
-) -> crate::writer::CommandIdentitySpec {
+) -> Result<(crate::writer::CommandIdentitySpec, Option<String>), PortError> {
+    use notarium_core::ports::LinkTitle;
+    use notarium_syntax::extract::{format_link_line, validate_link_label};
+    let link = &item.input;
+    let bare = format_link_line(&link.relation, &link.target, None)?;
+    let (digest, line) = match &link.target_title {
+        Some(LinkTitle::Text(title)) => {
+            let label = validate_link_label(title)?;
+            let line = format_link_line(&link.relation, &link.target, Some(label))?;
+            (Some(notarium_syntax::content_digest(label)), Some(line))
+        }
+        Some(LinkTitle::Receipt(digest)) => (Some(*digest), None),
+        None => (None, Some(bare.clone())),
+    };
     let kind = match item.input.target {
         LinkTarget::Note(_) => "note",
         LinkTarget::Folder(_) => "folder",
         LinkTarget::AuthoredName(_) => "authored",
     };
     let mut hash = blake3::Hasher::new();
-    for part in [item.input.source.as_str(), kind, line] {
+    for part in [item.input.source.as_str(), kind, &bare] {
         hash.update(part.as_bytes());
         hash.update(&[0]);
+    }
+    if let Some(title) = digest {
+        hash.update(title.as_bytes());
     }
     let mut preconditions = item.preconditions.clone();
     if ctx.confirmed_chat_step().is_some() {
@@ -5174,10 +5226,12 @@ fn link_identity(
         // may no longer be allowed to see on replay. Keep it on the write.
         preconditions.revision = None;
     }
-    derive_command_identity_spec(ctx, &item.identity, "link", hash.finalize().as_bytes())
-        .with_preconditions(&preconditions)
-        .with_confirmed_chat_step(ctx, "link")
-        .for_link(ctx.auth(), &item.input.source, &item.input.target)
+    let spec =
+        derive_command_identity_spec(ctx, &item.identity, "link", hash.finalize().as_bytes())
+            .with_preconditions(&preconditions)
+            .with_confirmed_chat_step(ctx, "link")
+            .for_link(ctx.auth(), &item.input.source, &item.input.target);
+    Ok((spec, line))
 }
 
 pub(crate) async fn link_impl(
@@ -5188,9 +5242,7 @@ pub(crate) async fn link_impl(
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "link");
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
     super::common::reject_schema_precondition(&request.preconditions)?;
-    let link_line = validate_and_format_link_line(&request.input)?;
-
-    let idemp = link_identity(&ctx, &request, &link_line);
+    let (idemp, link_line) = prepare_link(&ctx, &request)?;
     if let Some(replayed) = deadline
         .prepare(&ctx.budget, || {
             try_replay_completed_receipt::<StoredCommittedLinkV1>(
@@ -5205,6 +5257,7 @@ pub(crate) async fn link_impl(
         return Ok(replayed.into_committed(true));
     }
 
+    let link_line = link_line.ok_or(DomainError::ResourceNotFound)?;
     let intent = deadline
         .prepare(&ctx.budget, || {
             prepare_link_intent(store, &ctx, request, &link_line, idemp, deadline)
@@ -5605,9 +5658,8 @@ async fn prepare_link_batch_item_unstaged(
 ) -> Result<PreparedLinkBatchStep, PortError> {
     super::common::validate_confirmable_mutation_identity(ctx, &item.identity)?;
     super::common::reject_schema_precondition(&item.preconditions)?;
-    let line = validate_and_format_link_line(&item.input)?;
-    let spec = link_identity(ctx, &item, &line);
-    if receipts.contains_key(item.identity.key.as_str()) {
+    let (spec, line) = prepare_link(ctx, &item)?;
+    let Some(line) = line.filter(|_| !receipts.contains_key(item.identity.key.as_str())) else {
         let mut replay = build_failing_item_intent(
             &space.scope,
             space.active_epoch,
@@ -5615,7 +5667,7 @@ async fn prepare_link_batch_item_unstaged(
         );
         replay.idempotency = Some(spec);
         return Ok(PreparedLinkBatchStep::Immediate(Box::new(replay)));
-    }
+    };
     Ok(
         match prepare_link_unstaged(
             store,

@@ -643,6 +643,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
             let mut ctx = ctx;
             let scan_deadline =
                 crate::domain::common::CommandDeadline::start(&ctx.budget, "project_origins");
+            let boundary = BoundaryTaint::new();
             let mut projects_by_space = BTreeMap::new();
             for origin in &request.origins {
                 if let ProviderOrigin::SpaceProjects { history, .. } = origin
@@ -653,8 +654,11 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                         _ = cancellation.cancelled() => return Err(cancelled()),
                         result = projects::collect(
                             self, ctx.clone(), history.space_id.clone(),
-                            projects::Selection::Active(MAX_SPACE_PROJECTS_DISCLOSURE), scan_deadline
-                        ) => result?,
+                            projects::Selection::Active(MAX_SPACE_PROJECTS_DISCLOSURE, boundary.clone()), scan_deadline
+                        ) => match result {
+                            Ok(found) => found,
+                            Err(error) => return boundary.finish_err(ctx.auth(), error),
+                        },
                     };
                     projects_by_space.insert(history.space_id.clone(), found);
                 }
@@ -669,7 +673,6 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 )
                 .await?;
             let deadline = guard.snapshot_deadline;
-            let boundary = BoundaryTaint::new();
             let snapshot_result = {
                 let mut connection = guard.connection();
                 tokio::select! {
@@ -2249,14 +2252,19 @@ pub(super) async fn metadata(
             return Err(DomainError::ResourceNotFound.into());
         }
         let deadline = crate::domain::common::CommandDeadline::start(&budget, "space_projects");
+        let boundary = BoundaryTaint::new();
         let found = projects::collect(
             store,
             ctx.clone(),
             scope.space_id.clone(),
-            projects::Selection::Active(MAX_SPACE_PROJECTS_DISCLOSURE),
+            projects::Selection::Active(MAX_SPACE_PROJECTS_DISCLOSURE, boundary.clone()),
             deadline,
         )
-        .await?;
+        .await;
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => return boundary.finish_err(ctx.auth(), error),
+        };
         budget.remaining = deadline.remaining(&budget)?;
         Some(found)
     } else {

@@ -3947,7 +3947,10 @@ impl StoredCommittedLinkV1 {
             source: link.source.clone(),
             target: StoredLinkTargetV1::from(&link.target),
             relation: link.relation.clone(),
-            target_title: link.target_title.clone(),
+            target_title: match &link.target_title {
+                Some(notarium_core::ports::LinkTitle::Text(text)) => Some(text.clone()),
+                _ => None,
+            },
             receipt,
         }
     }
@@ -3958,7 +3961,11 @@ impl StoredCommittedLinkV1 {
                 source: self.source,
                 target: self.target.into(),
                 relation: self.relation,
-                target_title: self.target_title,
+                target_title: if replayed {
+                    None
+                } else {
+                    self.target_title.map(notarium_core::ports::LinkTitle::Text)
+                },
             },
             receipt: self.receipt,
             replayed,

@@ -1127,12 +1127,12 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
     let committed = if replayed {
         call.registry
             .engine
-            .replay_ability_edit(
+            .replay_note_write(
                 write_ctx.clone(),
                 Mutation {
                     identity: identity.clone(),
                     preconditions: preconditions.clone(),
-                    input: notarium_core::ports::AbilityEditReceipt {
+                    input: notarium_core::ports::NoteWriteProof::Edit {
                         note: note.note_id.clone(),
                         rename_to: validated_name.clone().filter(|_| saved.rename_file),
                         plan_digest: saved.plan_digest,
@@ -1140,6 +1140,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 },
             )
             .await?
+            .map(|result| result.value.revision)
     } else {
         None
     };

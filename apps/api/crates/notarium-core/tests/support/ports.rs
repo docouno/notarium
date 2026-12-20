@@ -59,11 +59,11 @@ impl NoteWritePort for RejectingPorts {
             ctx: SpaceContext,
             request: Mutation<CreateNoteAt>,
         ) -> PortFuture<'_, Committed<NotePlacement>>;
-    fn replay_ability_edit(
+    fn replay_note_write(
         &self,
         ctx: SpaceContext,
-        request: Mutation<AbilityEditReceipt>,
-    ) -> PortFuture<'_, Option<RevisionId>>;
+        request: Mutation<NoteWriteProof>,
+    ) -> PortFuture<'_, Option<Committed<NoteRevision>>>;
     fn edit_note(
             &self,
             ctx: SpaceContext,
@@ -297,6 +297,7 @@ impl ControlPort for RejectingPorts {
             space: Option<SpaceId>,
             page: ControlPageRequest,
         ) -> PortFuture<'_, BootstrapContext>;
+    fn ability_mute_filter(&self, ctx: AccountContext) -> PortFuture<'_, AbilityMuteFilter>;
     fn list_ability_mutes(
             &self,
             ctx: AccountContext,

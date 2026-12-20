@@ -62,9 +62,9 @@ pub async fn interactive(
     };
     let mutes = registry
         .control
-        .list_ability_mutes(reader.account())
+        .ability_mute_filter(reader.account())
         .await?;
-    if mutes.contains(&reference.identity) {
+    if mutes.is_muted(&reference) {
         return Err(DomainError::ResourceNotFound.into());
     }
     let role = registry
@@ -103,9 +103,9 @@ pub(super) async fn preflight_role(
     let reader = Reader::new(registry, &preflight_primary, selection)?;
     let mutes = registry
         .control
-        .list_ability_mutes(reader.account())
+        .ability_mute_filter(reader.account())
         .await?;
-    if mutes.contains(&role.reference.identity) {
+    if mutes.is_muted(&role.reference) {
         return Err(DomainError::ResourceNotFound.into());
     }
     let skills = reader.resolve_role_skills(role, &mutes).await?;
@@ -145,10 +145,9 @@ pub async fn keeper(
     validate_ref_list(skills)?;
     let mutes = registry
         .control
-        .list_ability_mutes(reader.account())
+        .ability_mute_filter(reader.account())
         .await?;
-    if mutes.contains(&role.identity) || skills.iter().any(|skill| mutes.contains(&skill.identity))
-    {
+    if mutes.is_muted(role) || skills.iter().any(|skill| mutes.is_muted(skill)) {
         return Err(DomainError::ResourceNotFound.into());
     }
     let (role_summary, skill_summaries) = reader.approved_batch(role, skills).await?;
@@ -366,7 +365,7 @@ impl<'a> Reader<'a> {
     async fn resolve_role_skills(
         &self,
         role: &AbilitySummary,
-        mutes: &BTreeSet<AbilityIdentity>,
+        mutes: &notarium_core::ports::AbilityMuteFilter,
     ) -> Result<Vec<AbilitySummary>, PortError> {
         super::ability_tools::resolve_attached_skills_with(
             self.registry.catalog.as_ref(),

@@ -247,10 +247,17 @@ pub struct CreateNoteAt {
     pub folder_page: bool,
 }
 #[derive(Clone, Debug)]
-pub struct AbilityEditReceipt {
-    pub note: NoteId,
-    pub rename_to: Option<String>,
-    pub plan_digest: ContentDigest,
+pub enum NoteWriteProof {
+    Edit {
+        note: NoteId,
+        rename_to: Option<String>,
+        plan_digest: ContentDigest,
+    },
+    Move {
+        note: NoteId,
+        destination: NoteDestination,
+        slug_digest: ContentDigest,
+    },
 }
 #[derive(Clone, Debug)]
 pub struct EditNote {
@@ -438,7 +445,14 @@ pub struct Link {
     pub source: NoteId,
     pub target: LinkTarget,
     pub relation: String,
-    pub target_title: Option<String>,
+    pub target_title: Option<LinkTitle>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LinkTitle {
+    Text(String),
+    /// Recover an existing receipt only. Never usable to author a link.
+    Receipt(ContentDigest),
 }
 #[derive(Clone, Debug)]
 pub struct LinkBatch {

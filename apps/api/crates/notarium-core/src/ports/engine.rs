@@ -121,11 +121,11 @@ pub trait NoteWritePort: Send + Sync {
         ctx: SpaceContext,
         request: Mutation<CreateNoteAt>,
     ) -> PortFuture<'_, Committed<NotePlacement>>;
-    fn replay_ability_edit(
+    fn replay_note_write(
         &self,
         ctx: SpaceContext,
-        request: Mutation<AbilityEditReceipt>,
-    ) -> PortFuture<'_, Option<RevisionId>>;
+        request: Mutation<NoteWriteProof>,
+    ) -> PortFuture<'_, Option<Committed<NoteRevision>>>;
     fn edit_note(
         &self,
         ctx: SpaceContext,

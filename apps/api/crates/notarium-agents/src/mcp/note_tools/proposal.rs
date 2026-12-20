@@ -2009,6 +2009,29 @@ pub(in crate::mcp) async fn apply_proposal(
             let (scope, identity) = step(&route.scope, "edit_note", 0)?;
             let scope = scope.with_confirmed_note_projects(route.project.clone(), None)?;
             let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
+            if let Some(committed) = super::edit::replay_edit(
+                owner,
+                fenced.clone(),
+                &route,
+                identity.clone(),
+                notarium_syntax::patch::plan_digest(&plan),
+                edited_view
+                    .as_ref()
+                    .map(|_| "confirmed-edit-note-view-schema"),
+            )
+            .await?
+            {
+                super::verify_proposal_note_replay_write(
+                    owner,
+                    &fenced,
+                    &route.note,
+                    false,
+                    CausalBasis::Await(Default::default()),
+                )
+                .await?;
+                owner.mark_committed();
+                return receipt_result(owner, scope, &route.note, committed, "edited").await;
+            }
             let before = snapshot(
                 owner,
                 &fenced,

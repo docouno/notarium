@@ -23969,7 +23969,9 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                     source: p1_note.clone(),
                     target: LinkTarget::Note(mem_note_id.clone()),
                     relation: "mentions".into(),
-                    target_title: Some("Leaked Memory Title".into()),
+                    target_title: Some(notarium_core::ports::LinkTitle::Text(
+                        "Leaked Memory Title".into(),
+                    )),
                 },
             },
         )
@@ -24000,7 +24002,9 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                     source: p1_note.clone(),
                     target: LinkTarget::Note(p2_note.clone()),
                     relation: "mentions".into(),
-                    target_title: Some("Leaked Project Two Title".into()),
+                    target_title: Some(notarium_core::ports::LinkTitle::Text(
+                        "Leaked Project Two Title".into(),
+                    )),
                 },
             },
         )

@@ -281,11 +281,7 @@ impl ToolName {
             ],
             CreateNote => {
                 let mut fields = note_input(true);
-                fields.extend([
-                    req("project", key()),
-                    opt("folderPage", Input::True),
-                    opt("versionToken", cursor()),
-                ]);
+                fields.extend([req("project", key()), opt("folderPage", Input::True)]);
                 fields
             }
             CreateNotes => vec![
@@ -1111,7 +1107,14 @@ mod tests {
     }
 
     #[test]
-    fn names_and_structures_keep_legacy_identity_and_reject_other_fields() {
+    fn tools_validate_selectors_and_reject_unknown_fields() {
+        assert!(
+            ToolName::CreateNote
+                .validate(&mut json!({
+                    "project":"a/b","body":"New", "versionToken":"ignored"
+                }))
+                .is_err()
+        );
         let mut args = json!({"ref":"ABCDEF012345", "title":"New", "session":"ses_A0b1C2d3E4_-"});
         ToolName::RenameNote.validate(&mut args).unwrap();
         args["fileName"] = json!("new");

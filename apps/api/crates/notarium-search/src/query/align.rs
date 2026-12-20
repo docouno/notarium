@@ -153,6 +153,16 @@ impl SearchEngine {
             .into_iter()
             .map(|version| (version.note_id, version.revision))
             .collect::<Vec<_>>();
+        Ok(Some(self.load_overlay(ctx, clock, base, targets).await?))
+    }
+
+    pub(super) async fn load_overlay(
+        &self,
+        ctx: &SpaceContext,
+        clock: &Clock,
+        base: SpaceSeq,
+        targets: Vec<(NoteId, notarium_core::ids::RevisionId)>,
+    ) -> Result<Overlay, PortError> {
         // Keep the mask for a receipt whose revision left the searchable set.
         let mut overlay: Overlay = targets
             .iter()
@@ -186,7 +196,7 @@ impl SearchEngine {
             }
             remaining = rest;
         }
-        Ok(Some(overlay))
+        Ok(overlay)
     }
 
     pub(super) async fn projection(

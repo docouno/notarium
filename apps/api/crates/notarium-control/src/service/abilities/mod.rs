@@ -216,13 +216,19 @@ fn matches_mute_target(
 }
 
 impl ControlService {
-    pub async fn list_ability_mutes(
+    async fn read_ability_mutes(
         &self,
-        ctx: AccountContext,
-    ) -> Result<BTreeSet<AbilityIdentity>, PortError> {
-        let budget = OperationBudget::new(ctx.budget.clone());
+        ctx: &AccountContext,
+        budget: &OperationBudget,
+    ) -> Result<
+        (
+            notarium_core::auth::EngineAuthContext,
+            BTreeSet<AbilityIdentity>,
+        ),
+        PortError,
+    > {
         let (mut rtx, auth) = self
-            .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+            .open_revalidated_read(budget, &ctx.budget.request, ctx.auth())
             .await?;
         let result = budget
             .run(
@@ -246,6 +252,26 @@ impl ControlService {
             }
             AbilityIdentity::System { name } => auth.can_view_system_ability(name),
         });
+        Ok((auth, mutes))
+    }
+
+    pub(super) async fn ability_mute_filter(
+        &self,
+        ctx: AccountContext,
+    ) -> Result<AbilityMuteFilter, PortError> {
+        // A directory move may make a skill visible after this read. Only
+        // the catalog decides which references can enter the result.
+        let budget = OperationBudget::new(ctx.budget.clone());
+        let (_, mutes) = self.read_ability_mutes(&ctx, &budget).await?;
+        Ok(AbilityMuteFilter::new(mutes))
+    }
+
+    pub async fn list_ability_mutes(
+        &self,
+        ctx: AccountContext,
+    ) -> Result<BTreeSet<AbilityIdentity>, PortError> {
+        let budget = OperationBudget::new(ctx.budget.clone());
+        let (auth, mut mutes) = self.read_ability_mutes(&ctx, &budget).await?;
         let pinned_notes: Vec<NoteRef> = mutes
             .iter()
             .filter_map(|id| match id {

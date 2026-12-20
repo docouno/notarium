@@ -164,14 +164,13 @@ macro_rules! live_projects {
             $keys,
             ")
               AND lifecycle_state='active' AND is_project=1
-              AND ($3=0 OR project_archived=0)
         ), paths(id,parent) AS (
             SELECT folder_id,parent_folder_id FROM candidates
             UNION
             SELECT w.parent, (
                 SELECT p.parent_folder_id FROM folder_heads p
                 WHERE p.space_id=$1 AND p.folder_id=w.parent AND p.lifecycle_state='active'
-                  AND (p.parent_folder_id IS NULL OR p.parent_folder_id<>$4 OR p.slug_fold<>$5)
+                  AND (p.parent_folder_id IS NULL OR p.parent_folder_id<>$3 OR p.slug_fold<>$4)
             ) FROM paths w WHERE w.parent IS NOT NULL
         )
         SELECT id,parent,id IN (SELECT folder_id FROM candidates) FROM paths"
@@ -209,7 +208,7 @@ fn reachable_projects<'a>(rows: &'a [ProjectEdge], root: &str) -> Vec<&'a str> {
 
 pub(super) enum Selection {
     Slug(String),
-    Active(usize),
+    Active(usize, crate::runtime::taint::BoundaryTaint),
     Keys(std::vec::IntoIter<FolderId>),
 }
 
@@ -242,10 +241,10 @@ impl ProjectSet {
 }
 
 const ACTIVE_IDS_SQLITE: &str = "SELECT folder_id FROM folder_heads
-    WHERE space_id=$1 AND folder_id>$2 AND lifecycle_state='active' AND is_project=1
+    WHERE space_id=$1 AND folder_id>$2 AND lifecycle_state='active' AND is_project=1 AND project_archived=0
     ORDER BY folder_id LIMIT $3";
 const ACTIVE_IDS_PG: &str = "SELECT folder_id FROM folder_heads
-    WHERE space_id=$1 AND folder_id COLLATE \"C\">$2 AND lifecycle_state='active' AND is_project=1
+    WHERE space_id=$1 AND folder_id COLLATE \"C\">$2 AND lifecycle_state='active' AND is_project=1 AND project_archived=0
     ORDER BY folder_id COLLATE \"C\" LIMIT $3";
 
 pub(super) async fn collect(
@@ -266,6 +265,11 @@ pub(super) async fn collect(
             .with_read_tx_budget(Some(&budget), move |tx| {
                 Box::pin(async move {
                     let space = load_space_record(tx, &space_id).await?;
+                    if let Selection::Active(_, boundary) = &selection
+                        && opened.is_none() && space.space.lifecycle == SpaceLifecycle::Active
+                    {
+                        boundary.stage(auth.check_space_boundary(&space.space)?);
+                    }
                     let mut found = if let Some(mut found) = opened {
                         found.check(tx, &space).await?;
                         found.through = space.last_seq;
@@ -288,8 +292,8 @@ pub(super) async fn collect(
                         Selection::Keys(ids) => {
                             ids.take(PROJECT_BATCH).map(|id| id.to_string()).collect()
                         }
-                        Selection::Active(_) => {
-                            // The final authorization and taint belong to the disclosure snapshot.
+                        Selection::Active(..) => {
+                            // The disclosure snapshot rechecks authorization before delivery.
                             if auth.can_view_folder(&space.space, None).is_err() {
                                 return Ok((found, selection, after, true));
                             }
@@ -337,7 +341,7 @@ pub(super) async fn collect(
                         .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
                     let rows: Vec<ProjectEdge> = db!(
                         read tx, sqlx::query_as(sql), fetch_all,
-                        space_id.as_str(), &encoded, i32::from(matches!(selection, Selection::Active(_))),
+                        space_id.as_str(), &encoded,
                         space.root_folder_id.as_str(), ABILITIES_FOLDER_SLUG
                     )?;
                     for raw in reachable_projects(&rows, space.root_folder_id.as_str()) {
@@ -352,7 +356,7 @@ pub(super) async fn collect(
                     let done = keys.len() < PROJECT_BATCH
                         || match &selection {
                             Selection::Slug(_) => found.ids.len() > 1,
-                            Selection::Active(limit) => found.ids.len() > *limit,
+                            Selection::Active(limit, _) => found.ids.len() > *limit,
                             Selection::Keys(ids) => ids.len() == 0,
                         };
                     Ok((found, selection, last.clone(), done))
@@ -569,22 +573,37 @@ pub(super) async fn list(
     }
 }
 
-const LIST_PROJECTS_SQLITE: &str = "SELECT folder_id, created_seq
-    FROM folder_heads
-    WHERE space_id=$1 AND folder_id>$2 AND lifecycle_state='active' AND is_project=1
-    AND ($3=-1 OR project_archived=$3)
-    AND (parent_folder_id IS NULL OR EXISTS (
-        SELECT 1 FROM folder_heads p WHERE p.space_id=$1 AND p.folder_id=folder_heads.parent_folder_id
-        AND p.lifecycle_state='active'))
-    ORDER BY folder_id LIMIT $4";
-const LIST_PROJECTS_PG: &str = "SELECT folder_id, created_seq
-    FROM folder_heads
-    WHERE space_id=$1 AND folder_id COLLATE \"C\" > $2 AND lifecycle_state='active' AND is_project=1
-    AND ($3=-1 OR project_archived=$3)
-    AND (parent_folder_id IS NULL OR EXISTS (
-        SELECT 1 FROM folder_heads p WHERE p.space_id=$1 AND p.folder_id=folder_heads.parent_folder_id
-        AND p.lifecycle_state='active'))
-    ORDER BY folder_id COLLATE \"C\" LIMIT $4";
+// Bound the key range before checking parents. A full page ends with a
+// continuation row even when every key is hidden. Order it after the last
+// eligible key so stopping early never skips an eligible project.
+macro_rules! list_project_keys {
+    ($id:literal) => {
+        concat!(
+            "WITH page AS MATERIALIZED (
+                SELECT ",
+            $id,
+            " AS id,created_seq,parent_folder_id FROM folder_heads
+                WHERE space_id=$1 AND ",
+            $id,
+            ">$2
+                  AND lifecycle_state='active' AND is_project=1
+                  AND ($3=-1 OR project_archived=$3)
+                ORDER BY ",
+            $id,
+            " LIMIT $4
+            )
+            SELECT id,created_seq,TRUE FROM page
+            WHERE parent_folder_id IS NULL OR EXISTS (
+                SELECT 1 FROM folder_heads p WHERE p.space_id=$1
+                  AND p.folder_id=page.parent_folder_id AND p.lifecycle_state='active')
+            UNION ALL
+            SELECT MAX(id),0,FALSE FROM page HAVING COUNT(*)=$4
+            ORDER BY 1,3 DESC"
+        )
+    };
+}
+const LIST_PROJECTS_SQLITE: &str = list_project_keys!("folder_id");
+const LIST_PROJECTS_PG: &str = list_project_keys!("folder_id COLLATE \"C\"");
 
 #[derive(sqlx::FromRow)]
 pub(super) struct ProjectHeader {
@@ -635,6 +654,7 @@ pub(super) async fn active_headers(
 
 struct ProjectScan {
     key: String,
+    sparse: bool,
     items: Vec<ProjectInfo>,
     limit: usize,
     remaining: usize,
@@ -645,6 +665,7 @@ impl ProjectScan {
     fn new(limit: usize) -> Self {
         Self {
             key: String::new(),
+            sparse: false,
             items: Vec::new(),
             limit,
             remaining: MAX_BATCH_METADATA_BYTES,
@@ -703,15 +724,17 @@ impl ProjectScan {
         const MAX_CHAINS: usize = 16;
         let batch = if self.key.is_empty() {
             (self.limit + 1).min(MAX_CHAINS)
+        } else if self.sparse {
+            512
         } else {
             MAX_CHAINS
         };
-        let rows: Vec<(String, i64)> = if let Some(pin) = pin {
+        let rows: Vec<(String, i64, bool)> = if let Some(pin) = pin {
             // A project token has only one candidate. Seek it by primary key
             // instead of scanning the Space's projects to find the same ID.
             db!(
                 read tx,
-                sqlx::query_as("SELECT folder_id, created_seq FROM folder_heads
+                sqlx::query_as("SELECT folder_id, created_seq, TRUE FROM folder_heads
                     WHERE space_id=$1 AND folder_id=$2 AND is_project=1
                       AND lifecycle_state='active' AND ($3=-1 OR project_archived=$3)"),
                 fetch_all,
@@ -727,21 +750,28 @@ impl ProjectScan {
             };
             db!(read tx, sqlx::query_as(sql), fetch_all, id.as_str(), &self.key, archive, batch as i64)?
         };
-        let Some((last, _)) = rows.last() else {
-            self.position = None;
-            return Ok(false);
-        };
-        self.key.clone_from(last);
+        let mut candidates = Vec::new();
+        let mut more_keys = false;
+        for (raw, seq, eligible) in &rows {
+            self.key.clone_from(raw);
+            if !eligible {
+                more_keys = true;
+                break;
+            }
+            candidates.push((FolderId::parse(raw)?, *seq));
+            if candidates.len() == MAX_CHAINS {
+                more_keys = rows.len() > MAX_CHAINS;
+                break;
+            }
+        }
+        self.sparse = more_keys && candidates.len() < MAX_CHAINS;
         let mut cache = FolderAncestryCache::default();
-        let candidates: Vec<_> = rows
-            .iter()
-            .map(|(raw, _)| FolderId::parse(raw))
-            .collect::<Result<_, _>>()?;
-        cache.preload_batch_tx(tx, id, &candidates).await?;
+        let ids: Vec<_> = candidates.iter().map(|(id, _)| id.clone()).collect();
+        cache.preload_batch_tx(tx, id, &ids).await?;
         let mut visible = Vec::new();
         let mut ancestries = Vec::new();
         let mut more = false;
-        for (folder, (_, seq)) in candidates.into_iter().zip(&rows) {
+        for (folder, seq) in candidates {
             let Some(ancestor) = live_project_ancestry_tx(tx, &mut cache, id, &folder).await?
             else {
                 continue;
@@ -753,7 +783,7 @@ impl ProjectScan {
             self.position = Some(if folder == space.root_folder_id {
                 ProjectPosition::Root
             } else {
-                ProjectPosition::Created(*seq)
+                ProjectPosition::Created(seq)
             });
             visible.push(folder);
             ancestries.push(ancestor);
@@ -773,7 +803,7 @@ impl ProjectScan {
         if more {
             return Ok(false);
         }
-        if pin.is_some() || rows.len() < batch {
+        if !more_keys {
             self.position = None;
             return Ok(false);
         }
@@ -845,7 +875,6 @@ fn shared_project_prefix_is_visited_once_per_catalog_batch() {
                     params![
                         "s",
                         serde_json::to_string(&keys).unwrap(),
-                        1,
                         "root",
                         ABILITIES_FOLDER_SLUG
                     ],
@@ -866,6 +895,50 @@ fn shared_project_prefix_is_visited_once_per_catalog_batch() {
         ids
     };
     assert_eq!(scan().len(), 1025);
+    // The internal seek must advance even when all immediate parents
+    // are trashed. Count only the keys examined inside this snapshot.
+    db.execute(
+        "UPDATE folder_heads SET lifecycle_state='trashed' WHERE folder_id LIKE 'child%'",
+        [],
+    )
+    .unwrap();
+    let mut list = db.prepare(LIST_PROJECTS_SQLITE).unwrap();
+    let mut after = String::new();
+    let mut pages = 0;
+    let mut visible = Vec::new();
+    loop {
+        let page = list
+            .query_map(params!["s", &after, 0, 16], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(2)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        pages += 1;
+        let (id, eligible) = &page[0];
+        assert!(*id > after);
+        if *eligible {
+            visible.push(id.clone());
+            break;
+        }
+        after.clone_from(id);
+    }
+    assert_eq!(pages, 65);
+    assert_eq!(visible, ["visible"]);
+    db.execute(
+        "UPDATE folder_heads SET lifecycle_state='active' WHERE folder_id LIKE 'child%'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE folder_heads SET project_archived=1 WHERE folder_id LIKE 'project%'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(scan(), ["visible"]);
+    db.execute("UPDATE folder_heads SET project_archived=0", [])
+        .unwrap();
     db.execute(
         "UPDATE folder_heads SET lifecycle_state='trashed' WHERE folder_id='p1'",
         [],

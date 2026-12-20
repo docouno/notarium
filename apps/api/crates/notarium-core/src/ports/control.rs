@@ -2,6 +2,20 @@ use super::{PortFuture, PortStream, context::*, provider::*, types::*};
 use crate::{auth::*, classes::*, ids::*, model::*, receipt::*, value::Timestamp};
 use std::collections::BTreeSet;
 
+/// Internal admission filter for the principal's catalog. Check references
+/// obtained through live catalog admission. Do not enumerate hidden identities.
+pub struct AbilityMuteFilter(BTreeSet<AbilityIdentity>);
+
+impl AbilityMuteFilter {
+    pub fn new(identities: BTreeSet<AbilityIdentity>) -> Self {
+        Self(identities)
+    }
+
+    pub fn is_muted(&self, ability: &AbilityRef) -> bool {
+        self.0.contains(&ability.identity)
+    }
+}
+
 /// Opaque continuation bound by the producer to scope, filters and revisions.
 #[derive(Clone, Debug)]
 pub struct ControlPageRequest {
@@ -584,6 +598,7 @@ pub trait ControlPort: Send + Sync {
         space: Option<SpaceId>,
         page: ControlPageRequest,
     ) -> PortFuture<'_, BootstrapContext>;
+    fn ability_mute_filter(&self, ctx: AccountContext) -> PortFuture<'_, AbilityMuteFilter>;
     fn list_ability_mutes(&self, ctx: AccountContext) -> PortFuture<'_, BTreeSet<AbilityIdentity>>;
     fn set_ability_mute(
         &self,

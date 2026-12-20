@@ -612,13 +612,62 @@ async fn with_journaled_view_schema<T>(
     Ok((outcome, fresh_revision))
 }
 
+pub(super) async fn replay_edit(
+    call: &ToolCallContext<'_>,
+    writer: SpaceContext,
+    route: &NoteRoute,
+    identity: notarium_core::receipt::CommandIdentity,
+    plan_digest: notarium_core::ids::ContentDigest,
+    schema_label: Option<&str>,
+) -> Result<Option<notarium_core::ports::Committed<notarium_core::ports::NoteRevision>>, PortError>
+{
+    let mut pre = preconditions(route);
+    if let Some(label) = schema_label {
+        let Some(saved) = call.lookup_journal::<JournaledViewSchema>(label).await? else {
+            return Ok(None);
+        };
+        pre.schema_revision = Some(saved.revision);
+    }
+    call.registry
+        .engine
+        .replay_note_write(
+            writer,
+            Mutation {
+                identity,
+                preconditions: pre,
+                input: notarium_core::ports::NoteWriteProof::Edit {
+                    note: route.note.clone(),
+                    rename_to: None,
+                    plan_digest,
+                },
+            },
+        )
+        .await
+}
+
 pub(super) async fn edit_note(
     call: &mut ToolCallContext<'_>,
     arguments: Value,
 ) -> Result<Value, PortError> {
     let input: EditInput = decode(arguments)?;
     input.validate()?;
-    let (route, trashed_replay, fresh_edit) = route_for_edit(call, &input).await?;
+    let (route, digest, trashed_replay, fresh_edit) = route_for_edit(call, &input).await?;
+    if fresh_edit.is_none() {
+        let scope = call.space(route.scope.clone())?;
+        if let Some(committed) = replay_edit(
+            call,
+            call.corpus_writer(scope.clone()).await?,
+            &route,
+            call.command_identity(&route.scope, "edit_note", 0),
+            digest,
+            input.edits_view().then_some("edit-note-view-schema"),
+        )
+        .await?
+        {
+            call.mark_committed();
+            return receipt_result(call, scope, &route.note, committed, "edited").await;
+        }
+    }
     let (scope, plan, expected_schema_revision) = if !trashed_replay && let Some(fresh) = fresh_edit
     {
         let scope = call.refresh_space(&fresh.scope)?;

@@ -83,44 +83,32 @@ async fn authorize_confirmed_link(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     plan: &LinkPlan,
-) -> Result<DocClass, PortError> {
-    let source_class = match corpus::note_in_space_preflight(call, scope, &plan.source).await {
+) -> Result<Option<ContentDigest>, PortError> {
+    match corpus::note_in_space_preflight(call, scope, &plan.source).await {
         Ok(source) => {
             corpus::admit_note_write(call, scope, &source).await?;
             super::super::super::note_tools::authorize_proposal_note_class(source.facts.class)?;
             super::super::super::note_tools::authorize_note_write(scope, &source.facts)?;
-            source.facts.class
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) => {
             let class = authorize_trashed_replay_source(call, scope, &plan.source).await?;
             super::super::super::note_tools::authorize_proposal_note_class(class)?;
-            class
         }
         Err(error) => return Err(error),
     };
     if let Target::Stable { note, alias, .. } = &plan.target {
-        let expected_rev = alias.as_ref().map(|alias| alias.revision.clone());
-        let found = call
-            .registry
-            .engine
-            .get_note_metadata(
-                scope.clone(),
-                GetNote {
-                    note: note.clone(),
-                    revision: expected_rev.clone(),
-                    causal: CausalBasis::Exact(ReceiptSet::default()),
-                },
-            )
-            .await?;
-        if found.metadata.reference().space_id != scope.scope().space_id
-            || found.metadata.reference().note_id != *note
-            || expected_rev
-                .as_ref()
-                .is_some_and(|rev| found.metadata.revision() != rev)
-            || super::super::super::note_tools::is_note_metadata_hidden(&found.metadata, true)
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
+        let expected = alias.as_ref().map(|alias| alias.revision.clone());
+        let found =
+            match metadata_snapshot(call, scope, note, expected, ReceiptSet::default(), true).await
+            {
+                Err(PortError::Domain(DomainError::ResourceNotFound)) if alias.is_some() => {
+                    metadata_snapshot(call, scope, note, None, ReceiptSet::default(), true).await?;
+                    return Ok(alias
+                        .as_ref()
+                        .map(|alias| notarium_syntax::content_digest(&alias.title)));
+                }
+                result => result?,
+            };
         if let Some(alias) = alias {
             let title = found
                 .provenance
@@ -131,7 +119,7 @@ async fn authorize_confirmed_link(
             }
         }
     }
-    Ok(source_class)
+    Ok(None)
 }
 
 pub(in crate::mcp) async fn plan_links(
@@ -510,7 +498,9 @@ pub(in crate::mcp) async fn describe_links(
     call: &ToolCallContext<'_>,
     plans: &[ProposalLink],
 ) -> Result<Value, PortError> {
+    use crate::mcp::note_tools::{PreviewEndpoint, verify_preview_endpoints};
     human(call)?;
+    let mut groups = BTreeMap::<&HistoryScope, Vec<PreviewEndpoint<'_>>>::new();
     let mut output = Vec::with_capacity(plans.len());
     for (index, item) in plans.iter().enumerate() {
         let plan = match item {
@@ -526,44 +516,22 @@ pub(in crate::mcp) async fn describe_links(
         super::super::super::note_tools::authorize_proposal_note_class(
             authorize(call, &scope, plan, false).await?,
         )?;
-        // A folder move can change both endpoints without revising either
-        // note. Observe their current projects together before previewing.
-        let mut endpoints = vec![(&plan.source, &plan.source_project)];
+        let endpoints = groups.entry(&plan.scope).or_default();
+        endpoints.push(PreviewEndpoint {
+            note: &plan.source,
+            project: &plan.source_project,
+            source_revision: Some(
+                plan.expected_revision
+                    .as_ref()
+                    .ok_or(DomainError::ResourceNotFound)?,
+            ),
+        });
         if let Target::Stable { note, project, .. } = &plan.target {
-            endpoints.push((note, project));
-        }
-        let requests = endpoints
-            .iter()
-            .map(|(note, _)| GetNote {
-                note: (*note).clone(),
-                revision: None,
-                causal: CausalBasis::Exact(ReceiptSet::default()),
-            })
-            .collect();
-        let snapshots = call
-            .registry
-            .engine
-            .get_note_metadata_batch(call.refresh_space(&scope)?, requests)
-            .await?;
-        if snapshots.len() != endpoints.len() {
-            return Err(invalid(ValidationReason::SourceMismatch));
-        }
-        for ((id, project), metadata) in endpoints.into_iter().zip(snapshots) {
-            let metadata = metadata.ok_or(DomainError::ResourceNotFound)?;
-            if metadata.reference().space_id != plan.scope.space_id
-                || metadata.reference().note_id != *id
-                || metadata.current_project().as_ref().map(|p| &p.folder_id) != project.as_ref()
-                || super::super::super::note_tools::is_note_metadata_hidden(&metadata, false)
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            if id == &plan.source && plan.expected_revision.as_ref() != Some(metadata.revision()) {
-                return Err(DomainError::RevisionConflict {
-                    current: metadata.revision().clone(),
-                    lineage: None,
-                }
-                .into());
-            }
+            endpoints.push(PreviewEndpoint {
+                note,
+                project,
+                source_revision: None,
+            });
         }
         let target = match &plan.target {
             Target::Stable {
@@ -589,6 +557,9 @@ pub(in crate::mcp) async fn describe_links(
             "target": target,
             "relation": plan.relation,
         }));
+    }
+    for (history, endpoints) in groups {
+        verify_preview_endpoints(call, &call.space(history.clone())?, &endpoints).await?;
     }
     Ok(json!({"links": output}))
 }
@@ -636,8 +607,8 @@ pub(in crate::mcp) async fn apply_links(
                     },
                 )?;
             let pinned = call.fence_confirmed_effect(pinned).await?;
-            let _ = authorize_confirmed_link(call, &pinned, plan).await?;
-            let mut mutation = plan.mutation(identity);
+            let proof = authorize_confirmed_link(call, &pinned, plan).await?;
+            let mut mutation = plan.mutation(identity, proof);
             mutation.preconditions.revision = Some(
                 applied
                     .get(&source)

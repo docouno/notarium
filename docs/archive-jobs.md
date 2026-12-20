@@ -307,7 +307,9 @@ retries the recorded deletion with backoff.
   must match its change event and become visible at the end of that command.
   A recorded parent folder must have a revision visible by the child's
   own visibility cutoff, even after a later move. This also applies to a
-  thread's project folder.
+  thread's project folder. Every folder revision must have an acyclic path
+  to its Space root at that cut. PostgreSQL verification bounds the history
+  cache and rescans the revisions table for outstanding ancestor lookups.
   Folder events require the corresponding revision. A rollback with no
   document changes can use a root edit event to publish the run revision.
   The root starts as an ordinary folder at sequence zero. Personal and shared

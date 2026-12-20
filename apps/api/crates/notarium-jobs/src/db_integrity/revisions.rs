@@ -700,6 +700,13 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
             WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq<=?3)",
         )
         .map_err(sql_error)?;
+    let mut parent_at = db
+        .prepare(
+            "SELECT metadata_msgpack FROM revisions
+         WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq<=?3
+         ORDER BY visibility_seq DESC, space_seq DESC LIMIT 1",
+        )
+        .map_err(sql_error)?;
     // Stream idx_revisions_entity_vis_seq. Keep one folder's history at a time.
     let mut previous_folder = None;
     let mut history = ProjectHistory::default();
@@ -794,6 +801,13 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     order.0,
                     order.1,
                     row.get(21).map_err(sql_error)?,
+                )?;
+                projects::check_parent_chain(
+                    &mut parent_at,
+                    text(8)?,
+                    text(11)?,
+                    &folder,
+                    order.0,
                 )?;
                 let id = key(&[text(8)?, text(1)?]);
                 if previous_folder.replace(id) != Some(id) {
@@ -1098,6 +1112,7 @@ pub(super) struct Histories {
     cuts: BTreeMap<Key, SpaceCut>,
     collab: BTreeMap<Key, CollabBounds>,
     pub(super) folders: FolderTree,
+    pub(super) ancestry: projects::HistoricalParents,
 }
 
 // In spool order an installation first needs its original note revision,
@@ -1198,6 +1213,7 @@ impl Histories {
             + self.cuts.len()
             + self.collab.len()
             + self.folders.partition_keys()
+            + self.ancestry.pending()
     }
 }
 
@@ -1841,6 +1857,16 @@ impl Partition<'_> {
                                 .min(visibility_seq),
                         );
                     }
+                }
+                if let RevisionMetadataPayload::Folder(f) = &value {
+                    let parent = self.history.folders.non_root_parent(space, f)?;
+                    self.history.ancestry.observe(
+                        space,
+                        owner,
+                        (visibility_seq, space_seq),
+                        parent,
+                        self.includes(&seq),
+                    );
                 }
                 if creation && matches!(&value, RevisionMetadataPayload::Folder(f) if f.is_project)
                 {

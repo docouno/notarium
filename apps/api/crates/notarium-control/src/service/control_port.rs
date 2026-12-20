@@ -147,6 +147,9 @@ impl ControlPort for ControlPlane {
     ) -> PortFuture<'_, BootstrapContext> {
         Box::pin(self.control.bootstrap_context(ctx, episode, space, page))
     }
+    fn ability_mute_filter(&self, ctx: AccountContext) -> PortFuture<'_, AbilityMuteFilter> {
+        Box::pin(self.control.ability_mute_filter(ctx))
+    }
     fn list_ability_mutes(
         &self,
         ctx: AccountContext,

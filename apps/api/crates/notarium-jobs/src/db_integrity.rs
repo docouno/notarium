@@ -1342,6 +1342,21 @@ impl Relations {
                 if partition.history.folders.pending() != 0 {
                     return Err(invalid(ValidationReason::InvalidArchive));
                 }
+                for _ in 1..MAX_FOLDER_DEPTH {
+                    if partition.history.ancestry.pending() == 0 {
+                        break;
+                    }
+                    check_cancelled(cancellation)?;
+                    if partition.history.ancestry.needs_scan() {
+                        partition.replay = ReplayMode::FolderHistory;
+                        scan(&mut partition)?;
+                    }
+                    partition.history.ancestry.advance()?;
+                }
+                partition.replay = ReplayMode::None;
+                if partition.history.ancestry.pending() != 0 {
+                    return Err(invalid(ValidationReason::InvalidArchive));
+                }
                 for blob in partition.references.values() {
                     if blob.count != 0 {
                         return Err(invalid(ValidationReason::InvalidArchive));
@@ -1365,6 +1380,7 @@ enum ReplayMode {
     None,
     ChatBranches,
     FolderTree,
+    FolderHistory,
 }
 
 pub(crate) struct Partition<'a> {
@@ -1422,6 +1438,7 @@ impl Partition<'_> {
         match self.replay {
             ReplayMode::ChatBranches => Some("chat_entries"),
             ReplayMode::FolderTree => Some("folder_heads"),
+            ReplayMode::FolderHistory => Some("revisions"),
             ReplayMode::None => None,
         }
     }
@@ -1430,7 +1447,7 @@ impl Partition<'_> {
         match self.replay {
             ReplayMode::ChatBranches => self.branches.pending() == 0,
             ReplayMode::FolderTree => self.history.folders.frontier_empty(),
-            ReplayMode::None => false,
+            ReplayMode::None | ReplayMode::FolderHistory => false,
         }
     }
 
@@ -1472,6 +1489,12 @@ impl Partition<'_> {
             ReplayMode::ChatBranches => {
                 if table.name == "chat_entries" && self.branches.pending() != 0 {
                     self.chat_branch(row)?;
+                }
+                return Ok(());
+            }
+            ReplayMode::FolderHistory => {
+                if table.name == "revisions" {
+                    self.replay_ancestry(row)?;
                 }
                 return Ok(());
             }

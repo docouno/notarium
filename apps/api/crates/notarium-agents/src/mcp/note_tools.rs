@@ -3,7 +3,7 @@ use notarium_core::{
     auth::ResourceFacts,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{FolderId, NoteId, RevisionId},
+    ids::{ContentDigest, FolderId, NoteId, RevisionId},
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
     ports::{
         Committed, DeleteDisposition, DeleteNote, FolderSnapshot, GetNote, Mutation,
@@ -57,15 +57,22 @@ pub(in crate::mcp) struct NoteRoute {
     pub(super) project: Option<FolderId>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+struct DirectNoteRoute {
+    route: NoteRoute,
+    // Rooted in the first admitted revision. No user text in the journal.
+    digest: Option<ContentDigest>,
+}
+
 pub(super) async fn has_journaled_direct_note_for_space(
     call: &ToolCallContext<'_>,
     space: &notarium_core::ids::SpaceId,
     note: &NoteId,
 ) -> Result<bool, PortError> {
     Ok(call
-        .lookup_journal::<NoteRoute>("note_route")
+        .lookup_journal::<DirectNoteRoute>("note_route")
         .await?
-        .is_some_and(|route| route.scope.space_id == *space && route.note == *note))
+        .is_some_and(|saved| saved.route.scope.space_id == *space && saved.route.note == *note))
 }
 
 pub(super) async fn handle(
@@ -168,6 +175,77 @@ pub(in crate::mcp) fn authorize_note_write(
         return Err(DomainError::AbilityWriteForbidden.into());
     }
     scope.auth().authorize_direct_write(facts, facts)?;
+    Ok(())
+}
+
+pub(in crate::mcp) struct PreviewEndpoint<'a> {
+    pub note: &'a NoteId,
+    pub project: &'a Option<FolderId>,
+    pub source_revision: Option<&'a RevisionId>,
+}
+
+/// All ready steps in a Space must describe a placement that existed
+/// together. Larger proposals fence successive batches with the Space cut.
+pub(in crate::mcp) async fn verify_preview_endpoints(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    endpoints: &[PreviewEndpoint<'_>],
+) -> Result<(), PortError> {
+    const PAGE: usize = 512;
+    let history = scope.scope();
+    let before = if endpoints.len() > PAGE {
+        let start = session::readable_space(call, &history.space_id).await?;
+        start.history.check(history)?;
+        Some(start.last_seq)
+    } else {
+        None
+    };
+    for chunk in endpoints.chunks(PAGE) {
+        let requests = chunk
+            .iter()
+            .map(|endpoint| GetNote {
+                note: endpoint.note.clone(),
+                revision: None,
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            })
+            .collect();
+        let snapshots = call
+            .registry
+            .engine
+            .get_note_metadata_batch(call.refresh_space(scope)?, requests)
+            .await?;
+        if snapshots.len() != chunk.len() {
+            return Err(invalid(ValidationReason::SourceMismatch));
+        }
+        for (endpoint, metadata) in chunk.iter().zip(snapshots) {
+            let metadata = metadata.ok_or(DomainError::ResourceNotFound)?;
+            if metadata.reference().space_id != history.space_id
+                || metadata.reference().note_id != *endpoint.note
+                || metadata.current_project().as_ref().map(|p| &p.folder_id)
+                    != endpoint.project.as_ref()
+                || is_note_metadata_hidden(&metadata, false)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if endpoint
+                .source_revision
+                .is_some_and(|expected| expected != metadata.revision())
+            {
+                return Err(DomainError::RevisionConflict {
+                    current: metadata.revision().clone(),
+                    lineage: None,
+                }
+                .into());
+            }
+        }
+    }
+    if let Some(start) = before {
+        let end = session::readable_space(call, &history.space_id).await?;
+        end.history.check(history)?;
+        if end.last_seq != start {
+            return Err(invalid(ValidationReason::CursorStale));
+        }
+    }
     Ok(())
 }
 
@@ -287,7 +365,15 @@ enum FreshRouteData {
 pub(super) async fn route_for_edit(
     call: &ToolCallContext<'_>,
     input: &edit::EditInput,
-) -> Result<(NoteRoute, bool, Option<Box<FreshEditPrecheck>>), PortError> {
+) -> Result<
+    (
+        NoteRoute,
+        ContentDigest,
+        bool,
+        Option<Box<FreshEditPrecheck>>,
+    ),
+    PortError,
+> {
     let (route, trashed_replay, fresh) = route_inner(
         call,
         &input.note,
@@ -299,7 +385,10 @@ pub(super) async fn route_for_edit(
         Some(FreshRouteData::Edit(data)) => Some(data),
         _ => None,
     };
-    Ok((route, trashed_replay, fresh_edit))
+    let digest = route
+        .digest
+        .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+    Ok((route.route, digest, trashed_replay, fresh_edit))
 }
 
 async fn route_for_rename(
@@ -312,7 +401,7 @@ async fn route_for_rename(
         Some(FreshRouteData::Rename(pair)) => Some(*pair),
         _ => None,
     };
-    Ok((route, fresh_meta))
+    Ok((route.route, fresh_meta))
 }
 
 async fn route_for_delete(
@@ -321,7 +410,7 @@ async fn route_for_delete(
 ) -> Result<NoteRoute, PortError> {
     route_inner(call, note, None, RoutePrecheck::None)
         .await
-        .map(|(route, _, _)| route)
+        .map(|(route, _, _)| route.route)
 }
 
 async fn route_inner(
@@ -329,15 +418,19 @@ async fn route_inner(
     note: &NoteId,
     expected: Option<&RevisionId>,
     precheck: RoutePrecheck<'_>,
-) -> Result<(NoteRoute, bool, Option<FreshRouteData>), PortError> {
+) -> Result<(DirectNoteRoute, bool, Option<FreshRouteData>), PortError> {
     let mut fresh_data: Option<FreshRouteData> = None;
     let fresh_slot = &mut fresh_data;
-    let (route, replayed): (NoteRoute, bool) = call
+    let (saved, replayed): (DirectNoteRoute, bool) = call
         .journal_plan("note_route", || async move {
             let (route, scope, current) = observe_note_with_class(call, note, expected).await?;
+            let mut digest = None;
             match precheck {
                 RoutePrecheck::None => {}
                 RoutePrecheck::Move { destination } => {
+                    digest = Some(notarium_syntax::content_digest(&note_slug(
+                        current.provenance.as_ref(),
+                    )?));
                     let class = current.metadata.class();
                     let base = scope
                         .auth()
@@ -413,6 +506,7 @@ async fn route_inner(
                         )?;
                         (plan, None)
                     };
+                    digest = Some(notarium_syntax::patch::plan_digest(&plan));
                     *fresh_slot = Some(FreshRouteData::Edit(Box::new(FreshEditPrecheck {
                         scope: read_scope,
                         observed,
@@ -422,9 +516,10 @@ async fn route_inner(
                     })));
                 }
             }
-            Ok(route)
+            Ok(DirectNoteRoute { route, digest })
         })
         .await?;
+    let route = &saved.route;
     if replayed {
         fresh_data = None;
     }
@@ -487,7 +582,7 @@ async fn route_inner(
             Err(error) => return Err(error),
         }
     }
-    Ok((route, trashed_replay, fresh_data))
+    Ok((saved, trashed_replay, fresh_data))
 }
 
 async fn snapshot(
@@ -571,7 +666,7 @@ async fn route_metadata_snapshot(
         call,
         &scope,
         &route.note,
-        Some(route.revision.clone()),
+        None,
         CausalBasis::Await(Default::default()),
     )
     .await?;
@@ -927,8 +1022,9 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         },
     )
     .await?;
+    let DirectNoteRoute { route, digest } = route;
+    let slug_digest = digest.ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
     let (scope, before) = route_metadata_snapshot(call, &route).await?;
-    let slug = note_slug(before.provenance.as_ref())?;
     let class = before.metadata.class();
     let identity = call.command_identity(&route.scope, "move_note", 0);
     let base = scope
@@ -973,6 +1069,30 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         notarium_core::ports::NoteDestination::EnsureSuffix { base, suffix }
     };
     let writer = call.corpus_writer(scope.clone()).await?;
+    if before.metadata.revision() != &route.revision
+        && let Some(committed) = call
+            .registry
+            .engine
+            .replay_note_write(
+                writer.clone(),
+                Mutation {
+                    identity: identity.clone(),
+                    preconditions: preconditions(&route),
+                    input: notarium_core::ports::NoteWriteProof::Move {
+                        note: route.note.clone(),
+                        destination: destination.clone(),
+                        slug_digest,
+                    },
+                },
+            )
+            .await?
+    {
+        call.mark_committed();
+        return receipt_result(call, scope, &route.note, committed, "moved")
+            .await
+            .map_err(|error| post_commit_error(LABEL, error));
+    }
+    let slug = note_slug(before.provenance.as_ref())?;
     let committed = call
         .registry
         .engine
