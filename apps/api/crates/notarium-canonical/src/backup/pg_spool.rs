@@ -1644,6 +1644,8 @@ mod tests {
             PG_SPOOL_PAGE_BUDGET_BYTES + PG_SLICE_MAX_BYTES + 8 * STREAM_IO_BUF_BYTES
         );
         assert!(working_bytes <= 8 * 1024 * 1024);
+        assert!(is_large_spool_column("path_key"));
+        assert_eq!(pg_spool_inline_limit("path_key"), PG_SPOOL_INLINE_BYTES);
         for table in CANONICAL_TABLES {
             let mut max_row = 0usize;
             for col in table.columns {

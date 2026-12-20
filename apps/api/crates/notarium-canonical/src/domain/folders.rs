@@ -357,7 +357,7 @@ fn rename_project(row: &mut FolderHeadRow, request: RenameProject) -> Result<(),
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     let key = project_slug_key(&request.name)?;
-    if row.project_slug_fold.as_ref() != Some(&key) {
+    if row.project_slug.as_deref() != Some(request.name.as_str()) {
         if !row.is_root && row.project_slug_fold.as_ref() == Some(&row.slug_fold) {
             row.slug_fold = normalize_slug_key(&request.name)?;
             row.slug = request.name.clone();

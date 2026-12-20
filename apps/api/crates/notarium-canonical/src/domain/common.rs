@@ -4030,6 +4030,9 @@ pub(crate) enum StoredExternalObsOutcomeV1 {
         // Omitted for direct carrier observations and sanitized receipts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verified_plan: Option<ContentDigest>,
+        /// Generation and root identity of the binding that accepted the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_binding: Option<(ContentDigest, ContentDigest)>,
     },
     NoChange {
         revision: RevisionId,

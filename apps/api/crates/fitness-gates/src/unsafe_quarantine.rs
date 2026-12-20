@@ -1,6 +1,6 @@
 //! Static unsafe-code quarantine verifier shared across crates that contain
 //! small audited unsafe leaves (`notarium-projections`, `notarium-search`,
-//! and `notarium-jobs`).
+//! `notarium-jobs`, and `notarium-vault`).
 
 use std::{
     collections::BTreeSet,

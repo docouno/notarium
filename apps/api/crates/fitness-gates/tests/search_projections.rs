@@ -719,53 +719,10 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
         [&outside]
     );
 
-    let keeper = SpaceContext::new(
-        owner
-            .auth()
-            .for_keeper(
-                AgentRunId::from_bytes(random_bytes_16()),
-                space.scope.space_id.clone(),
-                Some(project.clone()),
-                [NoteRef {
-                    space_id: space.scope.space_id.clone(),
-                    note_id: skill.clone(),
-                }]
-                .into(),
-            )
-            .unwrap(),
-        space.scope.clone(),
-        owner.budget.clone(),
-    )
-    .unwrap();
-    let mut external = query(&space.scope, after_writes, "pinnedhandbook");
-    external.classes = [DocClass::Skill].into();
-    assert_eq!(
-        ids(&search
-            .search(keeper.clone(), external.clone())
-            .await
-            .unwrap()),
-        [&skill]
-    );
-    external.folder = Some(project.clone());
-    assert!(
-        search
-            .search(keeper.clone(), external)
-            .await
-            .unwrap()
-            .hits
-            .is_empty()
-    );
-    let keeper_hits = search
-        .search(keeper, query(&space.scope, after_writes, "concordance"))
-        .await
-        .unwrap();
-    assert_eq!(ids(&keeper_hits).first().copied(), Some(&inside));
-    assert!(!ids(&keeper_hits).contains(&&outside));
-
-    // A project-confined Skill-consenting InAppProvider (non-Keeper) stays strictly
-    // inside its consented project root: both Space-level `.abilities/` Skills and
-    // non-`.abilities` Skills outside the project stay hidden, while project-local
-    // Skills and UserDocs remain searchable.
+    // Create both Space-level `.abilities/` and project-local `.abilities/` Skills
+    // ahead of Keeper and InAppProvider checks. A project-confined Keeper may read
+    // an explicitly pinned Space `.abilities/` Skill, never an arbitrary non-`.abilities`
+    // Skill sitting outside its project.
     let abilities_dir = FolderId::from_bytes(random_bytes_16());
     store
         .create_folder(CreateFolderSpec {
@@ -821,6 +778,98 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
         .await
         .unwrap()
         .last_seq;
+
+    let keeper = SpaceContext::new(
+        owner
+            .auth()
+            .for_keeper(
+                AgentRunId::from_bytes(random_bytes_16()),
+                space.scope.space_id.clone(),
+                Some(project.clone()),
+                [
+                    NoteRef {
+                        space_id: space.scope.space_id.clone(),
+                        note_id: space_ability_skill.clone(),
+                    },
+                    NoteRef {
+                        space_id: space.scope.space_id.clone(),
+                        note_id: skill.clone(),
+                    },
+                ]
+                .into(),
+            )
+            .unwrap(),
+        space.scope.clone(),
+        owner.budget.clone(),
+    )
+    .unwrap();
+    let mut external = query(&space.scope, after_writes, "spaceabilitysearchtoken");
+    external.classes = [DocClass::Skill].into();
+    assert_eq!(
+        ids(&search
+            .search(keeper.clone(), external.clone())
+            .await
+            .unwrap()),
+        [&space_ability_skill]
+    );
+    external.folder = Some(project.clone());
+    assert!(
+        search
+            .search(keeper.clone(), external)
+            .await
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    let mut stray_pin = query(&space.scope, after_writes, "pinnedhandbook");
+    stray_pin.classes = [DocClass::Skill].into();
+    let stray_res = search
+        .search(keeper.clone(), stray_pin.clone())
+        .await
+        .unwrap();
+    assert!(
+        !ids(&stray_res).contains(&&skill),
+        "a non-.abilities Skill outside the Keeper's project must stay hidden even when pinned (got {:?})",
+        ids(&stray_res)
+    );
+    let stray_only_keeper = SpaceContext::new(
+        owner
+            .auth()
+            .for_keeper(
+                AgentRunId::from_bytes(random_bytes_16()),
+                space.scope.space_id.clone(),
+                Some(project.clone()),
+                [NoteRef {
+                    space_id: space.scope.space_id.clone(),
+                    note_id: skill.clone(),
+                }]
+                .into(),
+            )
+            .unwrap(),
+        space.scope.clone(),
+        owner.budget.clone(),
+    )
+    .unwrap();
+    assert!(
+        search
+            .search(stray_only_keeper, stray_pin)
+            .await
+            .unwrap()
+            .hits
+            .is_empty(),
+        "a Keeper pinning only a non-.abilities Skill outside its project must get zero hits"
+    );
+    let keeper_hits = search
+        .search(keeper, query(&space.scope, after_writes, "concordance"))
+        .await
+        .unwrap();
+    assert_eq!(ids(&keeper_hits).first().copied(), Some(&inside));
+    assert!(!ids(&keeper_hits).contains(&&outside));
+
+    // A project-confined Skill-consenting InAppProvider (non-Keeper) stays strictly
+    // inside its consented project root: both Space-level `.abilities/` Skills and
+    // non-`.abilities` Skills outside the project stay hidden, while project-local
+    // Skills and UserDocs remain searchable.
     let single_proj_provider_auth = owner
         .auth()
         .for_agent_run(

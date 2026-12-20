@@ -358,6 +358,7 @@ fn canonical_fixture_methods_are_only_enabled_for_tests() {
         "notarium-jobs",
         "notarium-projections",
         "notarium-search",
+        "notarium-vault",
     ] {
         let index = packages
             .iter()
@@ -448,6 +449,7 @@ fn fixture_api_gate_rejects_transitive_features_gate_defaults_and_renamed_deps()
         "notarium-jobs",
         "notarium-projections",
         "notarium-search",
+        "notarium-vault",
     ] {
         let index = packages
             .iter()

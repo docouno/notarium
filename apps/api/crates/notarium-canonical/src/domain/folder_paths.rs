@@ -1764,6 +1764,39 @@ async fn insert_child(
     confirmation: Option<ContentDigest>,
     create_project_abilities: bool,
 ) -> Result<BatchEventDraft, PortError> {
+    try_insert_child(
+        tx,
+        space,
+        auth,
+        parent,
+        id,
+        slug,
+        folded,
+        seq,
+        visibility,
+        now,
+        confirmation,
+        create_project_abilities,
+    )
+    .await?
+    .ok_or_else(|| internal_not_committed("insert_ensured_folder", "active sibling exists"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_insert_child(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    parent: &FolderId,
+    id: &FolderId,
+    slug: &str,
+    folded: &str,
+    seq: SpaceSeq,
+    visibility: SpaceSeq,
+    now: Timestamp,
+    confirmation: Option<ContentDigest>,
+    create_project_abilities: bool,
+) -> Result<Option<BatchEventDraft>, PortError> {
     check_new_child(space, auth, parent, folded, create_project_abilities)?;
     // The physical leaf becomes the new folder's display name.
     notarium_syntax::ability::validate_project_display_name(slug)?;
@@ -1774,7 +1807,9 @@ async fn insert_child(
         space_id, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
         is_project, lifecycle_state, rev_seq, head_rev_id, created_seq, updated_seq,
         updated_at_sec, updated_at_nsec
-    ) VALUES ($1, $2, $3, 0, $4, $5, $4, 0, 'active', $6, $7, $6, $8, $9, $10)";
+    ) VALUES ($1, $2, $3, 0, $4, $5, $4, 0, 'active', $6, $7, $6, $8, $9, $10)
+      ON CONFLICT (space_id, parent_folder_id, slug_fold)
+      WHERE lifecycle_state = 'active' AND is_root = 0 DO NOTHING";
     macro_rules! insert {
         ($conn:expr) => {
             sqlx::query(sql)
@@ -1791,15 +1826,15 @@ async fn insert_child(
                 .execute($conn)
                 .await
                 .map_err(|err| internal_not_committed("insert_ensured_folder", err.to_string()))?
+                .rows_affected()
         };
     }
-    match tx {
-        BackendConn::Sqlite(conn) => {
-            insert!(&mut **conn);
-        }
-        BackendConn::Postgres(conn) => {
-            insert!(&mut **conn);
-        }
+    let inserted = match tx {
+        BackendConn::Sqlite(conn) => insert!(&mut **conn),
+        BackendConn::Postgres(conn) => insert!(&mut **conn),
+    };
+    if inserted == 0 {
+        return Ok(None);
     }
     let metadata =
         RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(FolderRevisionMetadata {
@@ -1838,7 +1873,7 @@ async fn insert_child(
         now,
     )
     .await?;
-    Ok(BatchEventDraft {
+    Ok(Some(BatchEventDraft {
         space_seq: seq,
         entity_type: "folder".to_owned(),
         entity_id: id.as_str().to_owned(),
@@ -1846,7 +1881,7 @@ async fn insert_child(
         rev_id: revision,
         lifecycle: Lifecycle::Active,
         doc_class: None,
-    })
+    }))
 }
 
 #[tokio::test]

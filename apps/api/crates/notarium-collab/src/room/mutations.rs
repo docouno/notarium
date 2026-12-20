@@ -115,6 +115,7 @@ impl Room {
                 observation,
                 body,
                 header,
+                ..
             } => {
                 if request.context.confirmed_chat_step().is_some() {
                     return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
@@ -582,7 +583,11 @@ async fn commit(
             let seq = edit.receipt.seq().get();
             Ok((revision, seq, InterceptedOutcome::NoteRevision(edit)))
         }
-        InterceptedPayload::ExternalObservation { observation, .. } => {
+        InterceptedPayload::ExternalObservation {
+            observation,
+            vault_commit,
+            ..
+        } => {
             let lineage = settlement.expected_lineage;
             match store
                 .commit_intercepted_external_observation(
@@ -591,6 +596,7 @@ async fn commit(
                     preconditions,
                     observation,
                     settlement,
+                    vault_commit,
                 )
                 .await?
             {

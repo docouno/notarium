@@ -600,8 +600,8 @@ async fn purge_note_inner(
         }),
     };
 
-    match deadline
-        .submit_with_replay::<StoredCommittedNoteRevV1>(store, &ctx.budget, intent)
+    match store
+        .submit_purge_intent::<StoredCommittedNoteRevV1>(&ctx.budget, deadline.at, intent)
         .await
     {
         Ok((stored, replayed)) => {
@@ -1048,7 +1048,7 @@ pub(crate) async fn mint_and_purge_impl(
                     &scope,
                     item_ctx.active_epoch,
                     &old_head,
-                    Some(&input.new_note),
+                    Some((&input.new_note, &new_note_rev)),
                     &tombstone_rev,
                     purge_seq,
                     &purge_id,
@@ -1306,8 +1306,8 @@ pub(crate) async fn mint_and_purge_impl(
         }),
     };
 
-    match deadline
-        .submit_with_replay::<StoredCommittedMintAndPurgeV1>(store, &ctx.budget, intent)
+    match store
+        .submit_purge_intent::<StoredCommittedMintAndPurgeV1>(&ctx.budget, deadline.at, intent)
         .await
     {
         Ok((stored, replayed)) => {
@@ -1465,7 +1465,7 @@ async fn execute_sql_erasure_for_old_note_tx(
     scope: &HistoryScope,
     active_epoch: LeaseEpoch,
     old_head: &crate::domain::common::NoteHeadRow,
-    successor_note_id: Option<&NoteId>,
+    successor: Option<(&NoteId, &RevisionId)>,
     tombstone_rev_id: &RevisionId,
     purge_seq: SpaceSeq,
     purge_id: &str,
@@ -1476,7 +1476,10 @@ async fn execute_sql_erasure_for_old_note_tx(
     let pseq_i64 = purge_seq.get() as i64;
     let old_lc_str = crate::codec::lifecycle_to_db(old_head.lifecycle);
     let old_id_str = old_head.note_id.as_str();
-    let succ_str = successor_note_id.map(NoteId::as_str);
+    let succ_str = successor.map(|(note, _)| note.as_str());
+
+    crate::vault::handoff_purged_note_tx(tx, scope, &old_head.note_id, successor, purge_seq)
+        .await?;
 
     // A replay still needs to distinguish project memory from account memory
     // at the root. The fence never retains the slot owner or category.
@@ -1504,7 +1507,7 @@ async fn execute_sql_erasure_for_old_note_tx(
     .map(|_| ()))
     .map_err(|err| crate::codec::sql_not_committed("insert_purge_fence", err))?;
 
-    // 2. Clear overlays, rank revisions, note aliases, observations, collab sessions/logs, and note revisions!
+    // 2. Clear overlays, rank revisions, note aliases, collab sessions/logs, and note revisions!
     //    Use separate indexed DELETEs on PK (`view_rank_overlays`), `idx_view_rank_overlays_target`,
     //    `idx_revisions_projection_rank_key` (`\x1f..\x20` range), and `idx_revisions_projection_rank_target`.
     let rank_view_lo = format!("{old_id_str}\x1f");
@@ -1606,13 +1609,6 @@ async fn execute_sql_erasure_for_old_note_tx(
                     internal_not_committed("sqlite_purge_mark_schema_cleared", err.to_string())
                 })?;
             }
-
-            sqlx::query("DELETE FROM materialized_observations WHERE space_id = ? AND note_id = ?")
-                .bind(scope.space_id.as_str())
-                .bind(old_id_str)
-                .execute(&mut **conn)
-                .await
-                .map_err(|err| internal_not_committed("sqlite_purge_del_obs", err.to_string()))?;
 
             sqlx::query("DELETE FROM collab_update_log WHERE space_id = ? AND note_id = ?")
                 .bind(scope.space_id.as_str())
@@ -1728,15 +1724,6 @@ async fn execute_sql_erasure_for_old_note_tx(
                     internal_not_committed("pg_purge_mark_schema_cleared", err.to_string())
                 })?;
             }
-
-            sqlx::query(
-                "DELETE FROM materialized_observations WHERE space_id = $1 AND note_id = $2",
-            )
-            .bind(scope.space_id.as_str())
-            .bind(old_id_str)
-            .execute(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("pg_purge_del_obs", err.to_string()))?;
 
             sqlx::query("DELETE FROM collab_update_log WHERE space_id = $1 AND note_id = $2")
                 .bind(scope.space_id.as_str())

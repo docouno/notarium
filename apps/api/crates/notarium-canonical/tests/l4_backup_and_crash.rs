@@ -4192,6 +4192,16 @@ async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
         .unwrap();
     let ctx = owner_ctx(&scope, actor.clone());
 
+    let binding = case
+        .store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([61; 32]),
+            ContentDigest::from_bytes([62; 32]),
+            None,
+        )
+        .await
+        .unwrap();
     let schema_note = sample_note_id(0xE9);
     let mut schema_map = BTreeMap::new();
     schema_map.insert(
@@ -4229,7 +4239,7 @@ async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
                 &scope,
                 &actor,
                 notarium_core::ports::DeleteNote {
-                    note: schema_note,
+                    note: schema_note.clone(),
                     disposition: notarium_core::ports::DeleteDisposition::Purge,
                 },
             ),
@@ -4599,6 +4609,36 @@ async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
     assert_eq!(cat_retired, 2);
 
     let rotated_ctx = owner_ctx(&rotated_scope, actor);
+    // Disk observations describe the pre-restore files, even when both
+    // histories point at exactly the same Space and data directory.
+    assert_eq!(
+        case.store.vault_binding(&rotated_ctx).await.unwrap(),
+        Some(binding.clone())
+    );
+    assert!(
+        case.store
+            .vault_observation_for(&rotated_ctx, &binding, &schema_note)
+            .await
+            .is_err()
+    );
+    let rebound = case
+        .store
+        .bind_vault(
+            rotated_ctx.clone(),
+            binding.root_identity,
+            ContentDigest::from_bytes([63; 32]),
+            Some(binding.generation),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebound.scope, rotated_scope);
+    assert_eq!(
+        case.store
+            .vault_observation_for(&rotated_ctx, &rebound, &schema_note)
+            .await
+            .unwrap(),
+        None
+    );
     let snap = case
         .store
         .space_schema_snapshot(rotated_ctx, None)

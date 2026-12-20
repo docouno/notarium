@@ -541,11 +541,14 @@ async fn plan(
             // Only projects whose physical leaf still tracks their handle
             // rename a file-system component when their logical address changes.
             let source_leaf = source.path.rsplit('/').next().unwrap_or("");
-            if !source.is_root && old_key != *new_key && lookup_key(source_leaf) == old_key {
+            let slug_changed = project.project_slug != args.slug;
+            if !source.is_root && slug_changed && lookup_key(source_leaf) == old_key {
                 PortableFilename::parse(&args.slug)?;
-                check_rename_sibling(call, &scope, &source, &args.slug).await?;
+                if old_key != *new_key {
+                    check_rename_sibling(call, &scope, &source, &args.slug).await?;
+                }
             }
-            let operation = if old_key == *new_key && project.name == display_name {
+            let operation = if !slug_changed && project.name == display_name {
                 FolderOperation::Unchanged
             } else {
                 FolderOperation::RenameProject

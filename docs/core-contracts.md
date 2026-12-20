@@ -428,11 +428,14 @@ A change of access during the checkpoint preserves the accepted peer edits.
 and supply its lease, lineage and checkpoint or close details. The canonical
 writer checks the original grant and records its ID in the note-owned receipt
 detail. The same transaction records the agent provenance, typed result,
-canonical history and room revision. An external observation records
-its disk identity and path in that transaction. A lost response can be retried
-with the original key after subsequent edits. The owner's snapshot covers the
-outstanding room updates. A room with neither a snapshot nor pending updates
-can accept a carrier while closing without a final snapshot.
+canonical history and room revision. An ordinary external observation carries
+only its `disk_identity` and does not touch vault state; a vault-bound external
+observation (`VaultObservationCommit`) additionally validates the active vault
+binding and updates the note's `vault_observations` path and file stamp in that
+transaction. A lost response can be retried with the original key after
+subsequent edits. The owner's snapshot covers the outstanding room updates. A
+room with neither a snapshot nor pending updates can accept a carrier while
+closing without a final snapshot.
 
 A note edit uses one caller deadline for the base read, room dispatch, CAS
 staging and writer acknowledgement. If the room receives the edit and its answer
