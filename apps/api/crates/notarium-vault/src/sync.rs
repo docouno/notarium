@@ -437,6 +437,19 @@ impl<'a> Worker<'a> {
                     error => error.into(),
                 },
             )?;
+        #[cfg(unix)]
+        let reserved = {
+            let mut reserved = reserved;
+            reserved
+                .revalidate_disposals(vault)
+                .map_err(|error| match error {
+                    MaterialError::Io(error) | MaterialError::Journal(error) => {
+                        VaultError::Journal(error)
+                    }
+                    error => error.into(),
+                })?;
+            reserved
+        };
         let known = HashMap::new();
         let prior_displacements = journal
             .prior_displacements(roots.private_dir())
@@ -3501,6 +3514,87 @@ mod tests {
             .unwrap()
             .expect("observation must remain bound at sub/genuine.md");
         assert_eq!(obs.note, note);
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_open_revalidates_reserved_disposals_before_git_wait() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let env = TestEnv::open().await;
+        // Initialize binding cleanly first.
+        let worker = env.open_worker().await;
+        let binding = worker.binding.clone();
+        drop(worker);
+
+        let vault = env.roots.vault().unwrap();
+        let schema_path = Path::new(crate::materials::FIELDS_SCHEMA_PATH);
+        vault.create_dir_all(schema_path.parent().unwrap()).unwrap();
+        let slot =
+            VaultDir::operation_slot(schema_path, &random_digest().unwrap().to_hex()).unwrap();
+        let displaced = vault.stage(schema_path, &slot, b"schema-old").unwrap();
+        let recovery = env.roots.data_root().root().join("vault-recovery");
+        fs::DirBuilder::new().mode(0o700).create(&recovery).unwrap();
+        let private = recovery.join(slot.file_name().unwrap());
+        fs::rename(env.root.join(&slot), &private).unwrap();
+
+        let state_dir = env
+            .roots
+            .data_root()
+            .root()
+            .join(format!("vault-materials-{}", binding.scope.space_id))
+            .join(binding.generation.to_hex());
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&state_dir)
+            .unwrap();
+        let record_file = state_dir.join("schema.material");
+        let record = serde_json::json!({
+            "scope": binding.scope,
+            "generation": binding.generation,
+            "root_identity": binding.root_identity,
+            "target": "Schema",
+            "current": null,
+            "pending": {
+                "Cleanup": {
+                    "slot": slot,
+                    "displaced": displaced,
+                    "disposing": true
+                }
+            },
+            "conflict": null
+        });
+        fs::write(&record_file, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        // Hold .git/index.lock so sync_step would stay in WaitingForGit without calling recover().
+        let git_dir = env.root.join(".git");
+        fs::create_dir(&git_dir).unwrap();
+        let git_lock = git_dir.join("index.lock");
+        fs::write(&git_lock, b"").unwrap();
+
+        // Worker::open itself must durably revoke disposing=true before any reconcile runs.
+        let worker = env.open_worker().await;
+        drop(worker);
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record_file).unwrap()).unwrap();
+        assert_eq!(
+            persisted["pending"]["Cleanup"]["disposing"],
+            serde_json::json!(false),
+            "Worker::open must revoke stale reserved material disposing=true before WaitingForGit: {persisted:?}"
+        );
+
+        // Removing the parked capture before Git clears must now archive RetainedCapture.
+        fs::remove_file(&private).unwrap();
+        fs::remove_file(&git_lock).unwrap();
+        let mut worker = env.open_worker().await;
+        worker.reconcile_all(&mut Dirty::default()).await.unwrap();
+        assert!(
+            worker.reserved.conflicts().any(|issue| issue.path == slot),
+            "revoked reserved material disposal must surface RetainedCapture when parked file disappears"
+        );
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }

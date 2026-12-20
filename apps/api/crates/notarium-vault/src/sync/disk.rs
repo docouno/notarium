@@ -989,10 +989,12 @@ impl Worker<'_> {
                             missing.push(binding);
                         } else if self.journal.conflicts().get(&path.relative).is_some_and(
                             |issue| {
-                                issue.reason == ConflictReason::ClaimedPurgedIdentity
-                                    || (issue.reason == ConflictReason::ChangedWhilePublishing
-                                        && issue.preserved_path.is_none()
-                                        && self.journal.intents_at(&relative).next().is_none())
+                                matches!(
+                                    issue.reason,
+                                    ConflictReason::ClaimedPurgedIdentity
+                                        | ConflictReason::ChangedWhilePublishing
+                                ) && issue.preserved_path.is_none()
+                                    && self.journal.intents_at(&relative).next().is_none()
                             },
                         ) {
                             self.clear_conflict(&relative)?;
@@ -1687,10 +1689,12 @@ impl Worker<'_> {
                     return Ok(false);
                 }
                 Ok(crate::filesystem::StampMatch::Unreadable) => {
+                    self.inventory_incomplete = true;
                     self.conflict(relative, ConflictReason::UnsafePath, None)?;
                     return Ok(false);
                 }
                 Err(error) if path_error(&error) => {
+                    self.inventory_incomplete = true;
                     self.conflict(relative, ConflictReason::UnsafePath, None)?;
                     return Ok(false);
                 }
@@ -1707,6 +1711,7 @@ impl Worker<'_> {
                     return Ok(false);
                 }
                 Err(error) if path_error(&error) => {
+                    self.inventory_incomplete = true;
                     self.conflict(relative, ConflictReason::UnsafePath, None)?;
                     return Ok(false);
                 }
@@ -1751,6 +1756,7 @@ impl Worker<'_> {
                 return self.conflict(&relative, ConflictReason::NameCollision, None);
             }
             Err(VaultError::Filesystem(error)) if path_error(&error) => {
+                self.inventory_incomplete = true;
                 return self.conflict(&relative, ConflictReason::UnsafePath, None);
             }
             Err(error) => return Err(error),
@@ -1858,6 +1864,9 @@ impl Worker<'_> {
                 // Both sides chose this destination. Carry the last published
                 // witness across and admit any local edit through the normal
                 // path. Only a metadata-only update can advance its base.
+                if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
+                    return Ok(());
+                }
                 let mut attached = old.clone();
                 attached.path = path;
                 if current.carrier_digest == old.carrier_digest {

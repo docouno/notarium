@@ -894,6 +894,13 @@ impl VaultWrite {
         idemp.require_vault_binding(&self.binding)
     }
 
+    pub(crate) fn check_watch_fence(&self) -> Result<(), PortError> {
+        if self.watch_fence.as_ref().is_some_and(|fence| !fence()) {
+            return Err(observation_changed());
+        }
+        Ok(())
+    }
+
     pub(crate) fn wrap(
         self,
         ctx: SpaceContext,
@@ -904,10 +911,8 @@ impl VaultWrite {
         intent.execute = Box::new(move |tx, item| {
             Box::pin(async move {
                 self.check(tx, &ctx).await?;
+                self.check_watch_fence()?;
                 let fence = self.watch_fence.clone();
-                if fence.as_ref().is_some_and(|fence| !fence()) {
-                    return Err(observation_changed());
-                }
                 let result = original(tx, item).await?;
                 self.apply(tx, &result.response_bytes, create_digest)
                     .await?;

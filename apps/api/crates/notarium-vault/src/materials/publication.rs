@@ -330,16 +330,15 @@ impl ReservedMaterials {
             .chain(self.invalid_paths.values())
     }
 
-    pub fn recover(&mut self, vault: &VaultDir) -> Result<(), MaterialError> {
+    // A private entry observed on replay disproves a completed unlink.
+    // Revoke every stale marker up front before any later Git wait or
+    // per-target recovery work can lose that observation.
+    #[cfg(unix)]
+    pub(crate) fn revalidate_disposals(&mut self, vault: &VaultDir) -> Result<(), MaterialError> {
         self.check_root(vault)?;
-        self.locate_slots(vault, Path::new(""))?;
         let targets: Vec<_> = self.records.keys().cloned().collect();
         for target in targets {
-            #[cfg(unix)]
             let mut record = self.record(&target);
-            #[cfg(not(unix))]
-            let record = self.record(&target);
-            #[cfg(unix)]
             if let Some(Pending::Cleanup {
                 slot,
                 displaced,
@@ -352,8 +351,20 @@ impl ReservedMaterials {
                     displaced,
                     disposing: false,
                 });
-                self.save(record.clone())?;
+                self.save(record)?;
             }
+        }
+        Ok(())
+    }
+
+    pub fn recover(&mut self, vault: &VaultDir) -> Result<(), MaterialError> {
+        self.check_root(vault)?;
+        #[cfg(unix)]
+        self.revalidate_disposals(vault)?;
+        self.locate_slots(vault, Path::new(""))?;
+        let targets: Vec<_> = self.records.keys().cloned().collect();
+        for target in targets {
+            let record = self.record(&target);
             if record.pending.is_some()
                 && let Err(error) = self.recover_record(vault, record, None)
             {
@@ -4936,5 +4947,84 @@ mod tests {
                 "{kind:?} preserved_path must clear once removed from disk"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recover_revalidates_all_disposals_before_git_busy_aborts_earlier_target() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let root = vault.path_for_watcher();
+
+        // Target #1 (Schema, sorts before Ability): Pending::Cleanup so recover_record hits GitBusy.
+        let schema_path = Path::new(FIELDS_SCHEMA_PATH);
+        vault.create_dir_all(schema_path.parent().unwrap()).unwrap();
+        let slot_1 =
+            VaultDir::operation_slot(schema_path, &random_digest().unwrap().to_hex()).unwrap();
+        let displaced_1 = vault.stage(schema_path, &slot_1, b"schema-old").unwrap();
+
+        // Target #2 (Ability): Pending::Cleanup with disposing=true and a parked private capture.
+        let ability_path = Path::new(".abilities/late.md");
+        vault
+            .create_dir_all(ability_path.parent().unwrap())
+            .unwrap();
+        let slot_2 =
+            VaultDir::operation_slot(ability_path, &random_digest().unwrap().to_hex()).unwrap();
+        let displaced_2 = vault.stage(ability_path, &slot_2, b"ability-old").unwrap();
+        let recovery = roots.data_root().root().join("vault-recovery");
+        fs::DirBuilder::new().mode(0o700).create(&recovery).unwrap();
+        let private_2 = recovery.join(slot_2.file_name().unwrap());
+        fs::rename(root.join(&slot_2), &private_2).unwrap();
+
+        let ability_target = Target::Ability(NoteId::from_bytes([77; 16]), ability_path.to_owned());
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let mut rec_1 = state.record(&Target::Schema);
+        rec_1.pending = Some(Pending::Cleanup {
+            slot: slot_1,
+            displaced: displaced_1,
+            disposing: false,
+        });
+        state.save(rec_1).unwrap();
+        let mut rec_2 = state.record(&ability_target);
+        rec_2.pending = Some(Pending::Cleanup {
+            slot: slot_2.clone(),
+            displaced: displaced_2,
+            disposing: true,
+        });
+        state.save(rec_2).unwrap();
+        drop(state);
+
+        // Hold .git/index.lock so target #1 aborts recover() with GitBusy before
+        // the recover_record loop can reach target #2.
+        let git_dir = root.join(".git");
+        fs::create_dir(&git_dir).unwrap();
+        let git_lock = git_dir.join("index.lock");
+        fs::write(&git_lock, b"").unwrap();
+
+        let mut reopened = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let err = reopened.recover(vault).unwrap_err();
+        assert!(
+            matches!(&err, MaterialError::Io(io) if is_git_busy(io)),
+            "target #1 must abort recover with GitBusy: {err:?}"
+        );
+        drop(reopened);
+
+        // Even after target #1 aborted, target #2's disposing=true must ALREADY
+        // have been revoked durably up front. Removing private_2 before Git clears
+        // must therefore archive RetainedCapture instead of treating it as disposed.
+        fs::remove_file(&private_2).unwrap();
+        fs::remove_file(&git_lock).unwrap();
+
+        let mut final_state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        final_state.recover(vault).unwrap();
+        assert!(
+            final_state.conflicts().any(|issue| {
+                issue.path == slot_2 && issue.kind == ReservedConflictKind::RetainedCapture
+            }),
+            "upfront disposal revalidation must prevent silent drop after GitBusy abort: {:?}",
+            final_state.conflicts().collect::<Vec<_>>()
+        );
     }
 }

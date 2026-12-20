@@ -912,7 +912,9 @@ impl Worker<'_> {
         {
             self.journal.set_conflict(DiskConflict {
                 path: path.into_owned(),
-                reason: if matches!(&intent.action, Action::Withdraw { .. }) {
+                reason: if previous.reason == ConflictReason::ClaimedPurgedIdentity {
+                    ConflictReason::ClaimedPurgedIdentity
+                } else if matches!(&intent.action, Action::Withdraw { .. }) {
                     ConflictReason::ChangedWhilePublishing
                 } else {
                     ConflictReason::UnresolvedPublication
@@ -1898,7 +1900,10 @@ impl Worker<'_> {
                     .conflicts()
                     .get(path.to_string_lossy().as_ref())
                     .is_some_and(|issue| {
-                        issue.reason == ConflictReason::ClaimedPurgedIdentity
+                        (issue.reason == ConflictReason::ClaimedPurgedIdentity
+                            && issue.preserved_path.is_none()
+                            && !self.journal.blocks_input(path)
+                            && !self.has_unresolved_purge_work(handoff))
                             || (issue.reason == ConflictReason::UnsafePath
                                 && !self.journal.blocks_input(path))
                             || (issue.reason == ConflictReason::UnresolvedPublication
@@ -2571,19 +2576,47 @@ impl Worker<'_> {
                         && action.expected.is_none()
                         && action.staged.is_some()
                     {
-                        let stage_conflict =
-                            publication::has_stage_conflict(&self.journal, &intent)?;
                         let has_blocking = self
                             .journal
                             .conflicts()
                             .get(intent.target.to_string_lossy().as_ref())
                             .is_some_and(|issue| super::disk::is_blocking_conflict(issue.reason));
-                        if stage_conflict || has_blocking {
+                        if has_blocking {
                             match publication::stage_status(self.vault, &intent) {
                                 Ok(publication::StageStatus::Unapplied) => {
-                                    if stage_conflict {
-                                        // Only the verified stage can resolve its own partial-write conflict.
-                                        self.clear_conflict(&intent.target)?;
+                                    let slot_name = publication::slot(&intent)?
+                                        .file_name()
+                                        .map(std::ffi::OsStr::to_os_string);
+                                    let own_reason = self
+                                        .journal
+                                        .conflicts()
+                                        .get(intent.target.to_string_lossy().as_ref())
+                                        .filter(|issue| {
+                                            issue
+                                                .preserved_path
+                                                .as_ref()
+                                                .and_then(|saved| saved.file_name())
+                                                == slot_name.as_deref()
+                                        })
+                                        .map(|issue| issue.reason);
+                                    if let Some(reason) = own_reason {
+                                        let sole_intent = self
+                                            .journal
+                                            .intents_at(&intent.target)
+                                            .all(|other| other.id == intent.id);
+                                        if sole_intent
+                                            && matches!(
+                                                reason,
+                                                ConflictReason::ChangedWhilePublishing
+                                                    | ConflictReason::UnresolvedPublication
+                                            )
+                                        {
+                                            // Only the sole verified stage can clear its own
+                                            // blocking slot conflict.
+                                            self.clear_conflict(&intent.target)?;
+                                        } else {
+                                            self.revoke_retired_slot(&intent)?;
+                                        }
                                     }
                                 }
                                 Ok(publication::StageStatus::Active(None)) => {

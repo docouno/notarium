@@ -57,6 +57,12 @@ pub fn system_data_path() -> io::Result<PathBuf> {
     // the current user. The returned buffer is freed by CoTaskMemFree.
     let result = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &mut next) };
     if result < 0 || next.is_null() {
+        if !next.is_null() {
+            // SAFETY: SHGetKnownFolderPath requires freeing any returned buffer even on failure.
+            unsafe {
+                CoTaskMemFree(next.cast());
+            }
+        }
         return Err(io::Error::other(
             "could not resolve the LocalAppData known folder",
         ));
@@ -290,11 +296,10 @@ pub fn same_read_metadata(before: &Metadata, after: &Metadata) -> io::Result<boo
 
 pub fn still_names(parent: &Dir, name: &OsStr, file: &File) -> io::Result<bool> {
     let mut options = OpenOptions::new();
+    set_metadata_options(&mut options);
     options
-        .access_mode(0)
-        .read(true)
         .follow(FollowSymlinks::No)
-        .maybe_dir(true);
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
     let current = match parent.open_with(name, &options) {
         Ok(current) => current,
         Err(error)
@@ -441,11 +446,10 @@ pub fn matches_capture_identity(
     expected: &FileIdentity,
 ) -> io::Result<bool> {
     let mut options = OpenOptions::new();
+    set_metadata_options(&mut options);
     options
-        .access_mode(0)
-        .read(true)
         .follow(FollowSymlinks::No)
-        .maybe_dir(true);
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
     let Some(file) = present(dir.open_with(name, &options))? else {
         return Ok(false);
     };

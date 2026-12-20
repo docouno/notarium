@@ -6252,6 +6252,22 @@ async fn no_replace_staged_intent_updates_and_revokes_slot_address_across_recove
         "returning displaced copy must restore preserved_path on no-replace staged intent: {state:?}"
     );
     worker.shutdown().await.unwrap();
+
+    // 4. Restore the exact staged bytes in-place (preserving inode) while the
+    //    conflict is UnresolvedPublication and move the colliding target aside:
+    //    StageStatus::Unapplied must clear the sole intent's slot conflict and publish.
+    fs::write(&slot_path, staged_bytes.as_bytes()).unwrap();
+    fs::remove_file(&file).unwrap();
+    let worker = fixture.start().await;
+    let published = ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note.clone())
+    })
+    .await;
+    assert!(
+        published.conflicts.is_empty(),
+        "restoring intact stage on sole no-replace intent must clear conflict and publish: {published:?}"
+    );
+    worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
 
@@ -6391,6 +6407,297 @@ async fn finishing_sibling_intent_revokes_its_retired_slot_from_target_conflict(
         issue.preserved_path, None,
         "retiring intent_b1 must revoke its stale slot_b1 address from target conflict: {state:?}"
     );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unapplied_no_replace_stage_preserves_sibling_intent_blocking_conflict() {
+    use notarium_vault::filesystem::VaultDir;
+
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let note_1 = fixture.create("sibling-a", 219).await;
+    let note_2 = fixture.create("sibling-b", 220).await;
+    let target = Path::new("sibling-a.md");
+    let file = fixture.root.join(target);
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note_1.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let obs_1 = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note_1)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .remove_vault_observation(ctx.clone(), &binding, obs_1)
+        .await
+        .unwrap();
+    if let Some(obs_2) = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note_2)
+        .await
+        .unwrap()
+    {
+        fixture
+            .store
+            .remove_vault_observation(ctx.clone(), &binding, obs_2)
+            .await
+            .unwrap();
+    }
+    let _ = fs::remove_file(fixture.root.join("sibling-b.md"));
+    // Keep note_2 unpublished so seed does not cancel its ConflictCopy intent.
+    fs::create_dir(fixture.root.join("sibling-b.md")).unwrap();
+    let cur_1 = fixture
+        .store
+        .read_vault_note(&ctx, &note_1)
+        .await
+        .unwrap()
+        .unwrap();
+    let cur_2 = fixture
+        .store
+        .read_vault_note(&ctx, &note_2)
+        .await
+        .unwrap()
+        .unwrap();
+
+    fs::write(&file, "# Colliding sibling file\n").unwrap();
+    let vault = fixture.roots.vault().unwrap();
+
+    // op_2 < op_1 so recovery visits intent_2 (missing slot_2) before intent_1 (intact stage_1).
+    let op_2 = ContentDigest::from_bytes([0x67; 32]);
+    let op_1 = ContentDigest::from_bytes([0x68; 32]);
+    let slot_2 = VaultDir::operation_slot(target, &op_2.to_hex()).unwrap();
+    let slot_1 = VaultDir::operation_slot(target, &op_1.to_hex()).unwrap();
+    let bytes_1 = carrier::materialize(&cur_1.carrier, cur_1.class, &note_1).unwrap();
+    let bytes_2 = carrier::materialize(&cur_2.carrier, cur_2.class, &note_2).unwrap();
+    let staged_1 = vault.stage(target, &slot_1, bytes_1.as_bytes()).unwrap();
+    let staged_2 = vault.stage(target, &slot_2, bytes_2.as_bytes()).unwrap();
+    fs::remove_file(fixture.root.join(&slot_2)).unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let intent_2 = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_2,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": {
+                "note": note_2,
+                "revision": cur_2.note.revision,
+                "carrier_digest": cur_2.carrier_digest,
+                "disk_digest": staged_2.digest,
+            },
+            "purpose": "ConflictCopy",
+            "expected": null,
+            "staged": staged_2,
+            "retire": null,
+            "abandoned": false,
+        }}
+    });
+    let intent_1 = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_1,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": {
+                "note": note_1,
+                "revision": cur_1.note.revision,
+                "carrier_digest": cur_1.carrier_digest,
+                "disk_digest": staged_1.digest,
+            },
+            "purpose": "Note",
+            "expected": null,
+            "staged": staged_1,
+            "retire": null,
+            "abandoned": false,
+        }}
+    });
+    let conflict = serde_json::json!({
+        "path": "sibling-a.md",
+        "reason": "ChangedWhilePublishing",
+        "preserved_path": slot_1,
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_2.to_hex())),
+        serde_json::to_vec(&intent_2).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_1.to_hex())),
+        serde_json::to_vec(&intent_1).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        journal_dir.join(format!(
+            "{}.conflict",
+            blake3::hash(b"sibling-a.md").to_hex()
+        )),
+        serde_json::to_vec(&conflict).unwrap(),
+    )
+    .unwrap();
+
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    let issue = state
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "sibling-a.md")
+        .expect(
+            "StageStatus::Unapplied on intent_1 must not wipe sibling intent_2's blocking conflict",
+        );
+    assert_eq!(issue.reason, ConflictReason::ChangedWhilePublishing);
+    assert_eq!(
+        issue.preserved_path, None,
+        "Unapplied stage must revoke its own stale slot_1 address while keeping the sibling block: {state:?}"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claimed_purged_identity_preserves_slot_and_reason_with_active_intent() {
+    use notarium_vault::filesystem::VaultDir;
+
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let note = fixture.create("fenced", 221).await;
+    let target = Path::new("fenced.md");
+    let file = fixture.root.join(target);
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    let obs = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .remove_vault_observation(ctx.clone(), &binding, obs)
+        .await
+        .unwrap();
+
+    let vault = fixture.roots.vault().unwrap();
+    let op = ContentDigest::from_bytes([0x69; 32]);
+    let slot = VaultDir::operation_slot(target, &op.to_hex()).unwrap();
+    let slot_path = fixture.root.join(&slot);
+    let staged_bytes = carrier::materialize(&current.carrier, current.class, &note).unwrap();
+    let staged = vault.stage(target, &slot, staged_bytes.as_bytes()).unwrap();
+    fs::write(&slot_path, "# Displaced copy under quarantined conflict\n").unwrap();
+    fs::write(&file, "# Quarantined file\n").unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let intent = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": {
+                "note": note,
+                "revision": current.note.revision,
+                "carrier_digest": current.carrier_digest,
+                "disk_digest": staged.digest,
+            },
+            "purpose": "Note",
+            "expected": null,
+            "staged": staged,
+            "retire": null,
+            "abandoned": false,
+        }}
+    });
+    let conflict = serde_json::json!({
+        "path": "fenced.md",
+        "reason": "ClaimedPurgedIdentity",
+        "preserved_path": null,
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op.to_hex())),
+        serde_json::to_vec(&intent).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        journal_dir.join(format!("{}.conflict", blake3::hash(b"fenced.md").to_hex())),
+        serde_json::to_vec(&conflict).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Recovery attaches slot to ClaimedPurgedIdentity without losing reason.
+    //    Removing fenced.md while slot + intent exist must NOT clear the conflict or drop slot.
+    fs::remove_file(&file).unwrap();
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    let issue = state
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "fenced.md")
+        .expect(
+            "ClaimedPurgedIdentity with active intent/slot must not be cleared on missing target",
+        );
+    assert_eq!(issue.reason, ConflictReason::ClaimedPurgedIdentity);
+    assert_eq!(
+        issue.preserved_path.as_deref(),
+        Some(slot.as_path()),
+        "{state:?}"
+    );
+    worker.shutdown().await.unwrap();
+
+    // 2. Removing the slot revokes preserved_path to None while preserving ClaimedPurgedIdentity.
+    fs::write(&file, "# Quarantined file\n").unwrap();
+    fs::remove_file(&slot_path).unwrap();
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    let issue = state
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "fenced.md")
+        .expect("ClaimedPurgedIdentity must remain after slot vanishes");
+    assert_eq!(
+        issue.reason,
+        ConflictReason::ClaimedPurgedIdentity,
+        "revoke_missing_slot must preserve ClaimedPurgedIdentity: {state:?}"
+    );
+    assert_eq!(issue.preserved_path, None, "{state:?}");
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

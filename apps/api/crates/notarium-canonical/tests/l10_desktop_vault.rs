@@ -4275,3 +4275,159 @@ async fn move_vault_note_aborts_when_watch_fence_trips() {
 
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn move_vault_note_with_collab_interceptor_checks_vault_guard_and_watch_fence_before_revision_conflict()
+ {
+    let root = TempDataRoot::new("vault-move-collab-preflight");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    store
+        .register_collab_interceptor(Arc::new(CaptureVaultCommit::default()))
+        .unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Seed note A at a.md (rev1) and a purged note P with a pending handoff at quarantined.md.
+    let note_a = NoteId::from_bytes([92; 16]);
+    store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(
+                &ctx,
+                VaultImport {
+                    create: CreateNote {
+                        folder_page: false,
+                        note: note_a.clone(),
+                        parent: None,
+                        slug: "a".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# A v1\n".into(),
+                    },
+                    claimed_note: None,
+                    displaced_owners: Default::default(),
+                    path: path("a.md"),
+                    file: stamp("# A v1\n", 92),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let expected_a = store
+        .vault_observation_for(&ctx, &binding, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let note_p = NoteId::from_bytes([93; 16]);
+    store
+        .import_vault_note(
+            ctx.clone(),
+            &binding,
+            mutation(
+                &ctx,
+                VaultImport {
+                    create: CreateNote {
+                        folder_page: false,
+                        note: note_p.clone(),
+                        parent: None,
+                        slug: "quarantined".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Purged\n".into(),
+                    },
+                    claimed_note: None,
+                    displaced_owners: Default::default(),
+                    path: path("quarantined.md"),
+                    file: stamp("# Purged\n", 93),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .delete_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: note_p.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Advance note A to rev2 in canonical so expected_a.revision is now stale.
+    store
+        .move_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                MoveNote {
+                    note: note_a.clone(),
+                    parent: None,
+                    slug: "a-renamed".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 1. Quarantined destination must return ResourceNotFound before RevisionConflict.
+    let quarantined_err = store
+        .move_vault_note(
+            ctx.clone(),
+            &binding,
+            expected_a.clone(),
+            path("quarantined.md"),
+            mutation(
+                &ctx,
+                MoveNote {
+                    note: note_a.clone(),
+                    parent: None,
+                    slug: "quarantined".into(),
+                },
+            ),
+            || true,
+        )
+        .await;
+    assert!(
+        matches!(
+            quarantined_err,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "quarantined destination must fail with ResourceNotFound before RevisionConflict under collab interceptor: {quarantined_err:?}"
+    );
+
+    // 2. Tripped watch fence must return CursorStale before RevisionConflict.
+    let fenced_err = store
+        .move_vault_note(
+            ctx.clone(),
+            &binding,
+            expected_a,
+            path("clean.md"),
+            mutation(
+                &ctx,
+                MoveNote {
+                    note: note_a,
+                    parent: None,
+                    slug: "clean".into(),
+                },
+            ),
+            || false,
+        )
+        .await;
+    assert_validation_err(&fenced_err, ValidationReason::CursorStale);
+
+    runtime.shutdown().await.unwrap();
+}

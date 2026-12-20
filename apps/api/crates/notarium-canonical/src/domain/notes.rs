@@ -2895,12 +2895,13 @@ pub(crate) async fn move_note_with_vault(
         }
         let (space, _) = deadline
             .prepare(&ctx.budget, || {
-                read_active_note_for_mutation(
+                read_active_note_for_mutation_with_vault(
                     store,
                     &ctx,
                     &request.input.note,
                     &request.preconditions,
                     NoteMutationAccess::Move(request.input.parent.clone()),
+                    vault.as_deref(),
                 )
             })
             .await?;
@@ -9349,6 +9350,7 @@ async fn read_active_note_for_mutation_with_vault(
             Box::pin(async move {
                 if let Some(vault) = &vault {
                     vault.check(tx, &ctx_cl).await?;
+                    vault.check_watch_fence()?;
                 }
                 read_active_note_for_mutation_tx(
                     tx,

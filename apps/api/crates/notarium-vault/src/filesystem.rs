@@ -63,10 +63,14 @@ pub(crate) fn path_error(error: &io::Error) -> bool {
     if error.raw_os_error().is_some_and(|code| {
         use windows_sys::Win32::Foundation::{
             ERROR_DELETE_PENDING, ERROR_FILENAME_EXCED_RANGE, ERROR_SHARING_VIOLATION,
+            ERROR_STOPPED_ON_SYMLINK,
         };
         matches!(
             code as u32,
-            ERROR_DELETE_PENDING | ERROR_SHARING_VIOLATION | ERROR_FILENAME_EXCED_RANGE
+            ERROR_DELETE_PENDING
+                | ERROR_SHARING_VIOLATION
+                | ERROR_FILENAME_EXCED_RANGE
+                | ERROR_STOPPED_ON_SYMLINK
         )
     }) {
         return true;
@@ -593,7 +597,7 @@ impl VaultDir {
         let mut options = OpenOptions::new();
         options
             .read(true)
-            .maybe_dir(true)
+            .maybe_dir(kind == EntryKind::Directory)
             .nonblock(true)
             .follow(FollowSymlinks::No);
         platform::set_metadata_options(&mut options);
@@ -704,6 +708,16 @@ impl VaultDir {
     /// Lightweight no-read check that `path` still refers to the exact same
     /// regular single-link file identity, size, and modification time as `stamp`.
     pub(crate) fn matches_file_metadata(&self, path: &Path, stamp: &FileStamp) -> io::Result<bool> {
+        self.matches_file_metadata_with_hooks(path, stamp, || {}, || {})
+    }
+
+    pub(super) fn matches_file_metadata_with_hooks(
+        &self,
+        path: &Path,
+        stamp: &FileStamp,
+        before_open: impl FnOnce(),
+        after_open: impl FnOnce(),
+    ) -> io::Result<bool> {
         let (parent_path, name) = split_target(path)?;
         let Some(parent) = self.open_dir_exact(parent_path)? else {
             return Ok(false);
@@ -716,16 +730,14 @@ impl VaultDir {
         }
         #[cfg(not(target_os = "linux"))]
         check_file_before_open(&metadata)?;
+        before_open();
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .maybe_dir(true)
-            .nonblock(true)
-            .follow(FollowSymlinks::No);
+        options.read(true).nonblock(true).follow(FollowSymlinks::No);
         platform::set_metadata_options(&mut options);
         let Some(file) = present(parent.open_with(name, &options))? else {
             return Ok(false);
         };
+        after_open();
         let actual = checked_file_metadata(&file)?;
         platform::require_file_mount(&parent, &file)?;
         if !platform::file_name_matches(&file, name)?

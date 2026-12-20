@@ -1662,3 +1662,75 @@ fn matches_file_metadata_checks_exact_name_and_rejects_changes() {
     symlink(&outside, fixture.vault.join(exact)).unwrap();
     assert!(!vault.matches_file_metadata(exact, &stamp).unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn matches_file_metadata_raced_to_database_link_keeps_posix_lock() {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    use std::os::fd::AsRawFd;
+
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let database = roots.data_root().root().join("v1/canonical.sqlite");
+    let db_file = File::create(&database).unwrap();
+    fcntl_lock(&db_file, FlockOperation::NonBlockingLockExclusive).unwrap();
+    let fdinfo = format!("/proc/self/fdinfo/{}", db_file.as_raw_fd());
+    assert!(fs::read_to_string(&fdinfo).unwrap().contains("POSIX"));
+
+    let target = fixture.vault.join(NOTE);
+    fs::write(&target, b"single-link note").unwrap();
+    let vault = roots.vault().unwrap();
+    let stamp = vault.read(path(), 64).unwrap().unwrap().stamp;
+
+    // Swap the single-link regular file to a hard link of canonical.sqlite
+    // after symlink_metadata passes and right before open_with.
+    let result = vault.matches_file_metadata_with_hooks(
+        path(),
+        &stamp,
+        || {
+            fs::rename(&target, fixture.vault.join("original.md")).unwrap();
+            fs::hard_link(&database, &target).unwrap();
+        },
+        || {},
+    );
+    assert!(
+        result.is_err(),
+        "hard-linked database substitute must be rejected"
+    );
+    assert!(
+        fs::read_to_string(&fdinfo).unwrap().contains("POSIX"),
+        "O_PATH open in matches_file_metadata must not release SQLite POSIX locks on close"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn matches_file_metadata_rejects_file_renamed_after_open() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fs::create_dir(fixture.vault.join("Sub")).unwrap();
+    fixture.write("Sub/Note.md", b"unchanged");
+    let exact = Path::new("Sub/Note.md");
+    let stamp = vault.read(exact, 64).unwrap().unwrap().stamp;
+
+    // Rename the file after open_with while keeping the exact same inode, size, and mtime.
+    let matched = vault
+        .matches_file_metadata_with_hooks(
+            exact,
+            &stamp,
+            || {},
+            || {
+                fs::rename(
+                    fixture.vault.join("Sub/Note.md"),
+                    fixture.vault.join("Sub/Renamed.md"),
+                )
+                .unwrap();
+            },
+        )
+        .unwrap();
+    assert!(
+        !matched,
+        "file renamed away after open must fail file_name_matches / still_names"
+    );
+}
