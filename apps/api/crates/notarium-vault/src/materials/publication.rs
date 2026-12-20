@@ -335,7 +335,25 @@ impl ReservedMaterials {
         self.locate_slots(vault, Path::new(""))?;
         let targets: Vec<_> = self.records.keys().cloned().collect();
         for target in targets {
+            #[cfg(unix)]
+            let mut record = self.record(&target);
+            #[cfg(not(unix))]
             let record = self.record(&target);
+            #[cfg(unix)]
+            if let Some(Pending::Cleanup {
+                slot,
+                displaced,
+                disposing: true,
+            }) = record.pending.clone()
+                && !matches!(vault.recovered_capture(&slot), Ok(None))
+            {
+                record.pending = Some(Pending::Cleanup {
+                    slot,
+                    displaced,
+                    disposing: false,
+                });
+                self.save(record.clone())?;
+            }
             if record.pending.is_some()
                 && let Err(error) = self.recover_record(vault, record, None)
             {
@@ -980,10 +998,12 @@ impl ReservedMaterials {
                 // A crash before persisting the created identity leaves no
                 // authority to touch a partially staged or replaced entry.
                 if vault.entry_kind(&slot)?.is_some() {
+                    let location = shared_slot_present(vault, &slot)?
+                        .then(|| vault.path_for_watcher().join(&slot));
                     self.archive_slot(
                         slot,
                         ReservedConflictKind::IncompleteStage,
-                        SlotLocation::Shared(None),
+                        SlotLocation::Shared(location),
                     )?;
                 }
                 self.path_error_targets.remove(&record.target);
@@ -1019,7 +1039,7 @@ impl ReservedMaterials {
                 disposing,
             }) => {
                 let mut journal_error: Option<MaterialError> = None;
-                let retained = retire(vault, &slot, &displaced, disposing, || {
+                let outcome = retire(vault, &slot, &displaced, disposing, || {
                     if !disposing {
                         record.pending = Some(Pending::Cleanup {
                             slot: slot.clone(),
@@ -1036,7 +1056,17 @@ impl ReservedMaterials {
                 if let Some(err) = journal_error {
                     return Err(err);
                 }
-                for location in retained? {
+                let outcome = outcome?;
+                #[cfg(unix)]
+                if outcome.reset_disposing {
+                    record.pending = Some(Pending::Cleanup {
+                        slot: slot.clone(),
+                        displaced: displaced.clone(),
+                        disposing: false,
+                    });
+                    self.save(record.clone())?;
+                }
+                for location in outcome.retained {
                     self.archive_slot(
                         slot.clone(),
                         ReservedConflictKind::RetainedCapture,
@@ -1121,10 +1151,12 @@ impl ReservedMaterials {
             // namespace change, including one whose original flush failed.
             vault.sync_parent(&path)?;
             if expected.is_none() && slot_present {
+                let location =
+                    shared_slot_present(vault, slot)?.then(|| vault.path_for_watcher().join(slot));
                 self.archive_slot(
                     slot.to_path_buf(),
                     ReservedConflictKind::DisplacedChange,
-                    SlotLocation::Shared(None),
+                    SlotLocation::Shared(location),
                 )?;
             }
             record.pending = expected.map(|old| Pending::Cleanup {
@@ -1241,10 +1273,12 @@ impl ReservedMaterials {
         slot_present: bool,
     ) -> Result<(), MaterialError> {
         if slot_present {
+            let location =
+                shared_slot_present(vault, slot)?.then(|| vault.path_for_watcher().join(slot));
             self.archive_slot(
                 slot.to_path_buf(),
                 ReservedConflictKind::DisplacedChange,
-                SlotLocation::Shared(None),
+                SlotLocation::Shared(location),
             )?;
         }
         let expected = record.current.as_ref().map(|item| &item.stamp);
@@ -1376,9 +1410,6 @@ impl ReservedMaterials {
             if !slot_key.starts_with(&key) {
                 break;
             }
-            if issue.kind != ReservedConflictKind::RetainedCapture {
-                continue;
-            }
             let location = if *private {
                 vault.recovered_capture(slot)?
             } else {
@@ -1502,26 +1533,46 @@ fn shared_slot_present(vault: &VaultDir, slot: &Path) -> io::Result<bool> {
     }
 }
 
+struct RetireOutcome {
+    retained: Vec<SlotLocation>,
+    #[cfg(unix)]
+    reset_disposing: bool,
+}
+
 fn retire(
     vault: &VaultDir,
     slot: &Path,
     stamp: &FileStamp,
     disposing: bool,
     before_unlink: impl FnOnce() -> io::Result<()>,
-) -> io::Result<Vec<SlotLocation>> {
+) -> io::Result<RetireOutcome> {
     let mut retained = Vec::new();
+    #[cfg(unix)]
+    let mut reset_disposing = false;
     let shared = vault.path_for_watcher().join(slot);
     if !disposing && let Some(path) = vault.recovered_capture(slot)? {
         retained.push(SlotLocation::Private(Some(path)));
     } else {
-        match vault.clean_capture_durable(slot, stamp, disposing, before_unlink)? {
+        let cleanup = vault.clean_capture_durable(slot, stamp, disposing, before_unlink)?;
+        #[cfg(unix)]
+        if matches!(
+            cleanup,
+            CaptureCleanup::Retained { .. } | CaptureCleanup::Unlocated
+        ) {
+            reset_disposing = true;
+        }
+        match cleanup {
             CaptureCleanup::Removed => {}
             CaptureCleanup::Absent if disposing => {}
             CaptureCleanup::Absent => retained.push(SlotLocation::Shared(None)),
             CaptureCleanup::Unlocated => retained.push(SlotLocation::Private(None)),
             CaptureCleanup::Retained { path, .. } if path == shared => {
                 let present = shared_slot_present(vault, slot)?;
-                return Ok(vec![SlotLocation::Shared(present.then_some(path))]);
+                return Ok(RetireOutcome {
+                    retained: vec![SlotLocation::Shared(present.then_some(path))],
+                    #[cfg(unix)]
+                    reset_disposing,
+                });
             }
             CaptureCleanup::Retained { path, .. } => {
                 retained.push(SlotLocation::Private(Some(path)))
@@ -1531,7 +1582,11 @@ fn retire(
     if shared_slot_present(vault, slot)? {
         retained.push(SlotLocation::Shared(Some(shared)));
     }
-    Ok(retained)
+    Ok(RetireOutcome {
+        retained,
+        #[cfg(unix)]
+        reset_disposing,
+    })
 }
 
 #[cfg(test)]
@@ -2358,10 +2413,10 @@ mod tests {
         fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700)).unwrap();
         if !private.exists() {
             // A privileged process can still unlink under mode 0400.
-            assert!(retained.unwrap().is_empty());
+            assert!(retained.unwrap().retained.is_empty());
             return;
         }
-        for location in retained.unwrap() {
+        for location in retained.unwrap().retained {
             state
                 .archive_slot(
                     slot.clone(),
@@ -4733,6 +4788,152 @@ mod tests {
                     .any(|s| s.path == slot && s.kind == ReservedConflictKind::DisplacedChange),
                 "expected unreadable displaced slot to be archived: {:?}",
                 state.slots
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_disposing_revalidates_on_startup_and_resets_when_unlink_retained() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        // 1. Retained unlink on Unix must report reset_disposing so a crash before
+        //    archive_slot cannot leave disposing: true on disk.
+        {
+            let (_directory, roots, _binding) = fixture();
+            let vault = roots.vault().unwrap();
+            let path = Path::new(FIELDS_SCHEMA_PATH);
+            vault.create_dir_all(path.parent().unwrap()).unwrap();
+            let slot = VaultDir::operation_slot(path, &random_digest().unwrap().to_hex()).unwrap();
+            let shared = vault.path_for_watcher().join(&slot);
+            let displaced = vault.stage(path, &slot, b"held-open").unwrap();
+            let _writer = fs::OpenOptions::new().write(true).open(&shared).unwrap();
+            let outcome = retire(vault, &slot, &displaced, false, || Ok(())).unwrap();
+            assert!(
+                outcome.reset_disposing,
+                "retained unlink must reset disposing flag on Unix"
+            );
+            assert!(
+                !outcome.retained.is_empty(),
+                "held-open slot must be retained"
+            );
+        }
+
+        // 2. Startup recover() must revalidate disposing: true -> false when a
+        //    parked capture still exists in private recovery, archiving it as
+        //    RetainedCapture instead of treating it as disposed.
+        {
+            let (_directory, roots, binding) = fixture();
+            let vault = roots.vault().unwrap();
+            let path = Path::new(FIELDS_SCHEMA_PATH);
+            vault.create_dir_all(path.parent().unwrap()).unwrap();
+            let slot = VaultDir::operation_slot(path, &random_digest().unwrap().to_hex()).unwrap();
+            let displaced = vault.stage(path, &slot, b"parked-bytes").unwrap();
+            let recovery = roots.data_root().root().join("vault-recovery");
+            fs::DirBuilder::new().mode(0o700).create(&recovery).unwrap();
+            let private = recovery.join(slot.file_name().unwrap());
+            fs::rename(vault.path_for_watcher().join(&slot), &private).unwrap();
+
+            let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+            let mut record = state.record(&Target::Schema);
+            record.pending = Some(Pending::Cleanup {
+                slot: slot.clone(),
+                displaced,
+                disposing: true,
+            });
+            state.save(record).unwrap();
+            drop(state);
+
+            let mut reopened = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+            reopened.recover(vault).unwrap();
+            assert!(
+                private.exists(),
+                "revalidated parked capture must stay preserved rather than being unlinked under stale disposing=true"
+            );
+            let archived = reopened
+                .conflicts()
+                .find(|issue| {
+                    issue.path == slot && issue.kind == ReservedConflictKind::RetainedCapture
+                })
+                .expect("revalidated parked capture must be archived as RetainedCapture");
+            assert_eq!(archived.preserved_path.as_deref(), Some(private.as_path()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locate_slots_tracks_and_clears_displaced_and_incomplete_stage_paths() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let root = vault.path_for_watcher();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let target = Path::new(".abilities/audit.md");
+        vault.create_dir_all(target.parent().unwrap()).unwrap();
+
+        let displaced_slot = VaultDir::operation_slot(target, "aaaaaaaaaaaaaaaa").unwrap();
+        let incomplete_slot = VaultDir::operation_slot(target, "bbbbbbbbbbbbbbbb").unwrap();
+        let displaced_abs = root.join(&displaced_slot);
+        let incomplete_abs = root.join(&incomplete_slot);
+        fs::write(&displaced_abs, b"displaced").unwrap();
+        fs::write(&incomplete_abs, b"incomplete").unwrap();
+
+        state
+            .archive_slot(
+                displaced_slot.clone(),
+                ReservedConflictKind::DisplacedChange,
+                SlotLocation::Shared(Some(displaced_abs.clone())),
+            )
+            .unwrap();
+        state
+            .archive_slot(
+                incomplete_slot.clone(),
+                ReservedConflictKind::IncompleteStage,
+                SlotLocation::Shared(Some(incomplete_abs.clone())),
+            )
+            .unwrap();
+        drop(state);
+
+        // Reopen + recover locates both live non-RetainedCapture slots.
+        let mut reopened = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        reopened.recover(vault).unwrap();
+        for (slot, abs, kind) in [
+            (
+                &displaced_slot,
+                &displaced_abs,
+                ReservedConflictKind::DisplacedChange,
+            ),
+            (
+                &incomplete_slot,
+                &incomplete_abs,
+                ReservedConflictKind::IncompleteStage,
+            ),
+        ] {
+            let issue = reopened
+                .conflicts()
+                .find(|issue| issue.path == *slot && issue.kind == kind)
+                .unwrap();
+            assert_eq!(issue.preserved_path.as_deref(), Some(abs.as_path()));
+        }
+
+        // Removing both files and calling locate_slots clears preserved_path to None.
+        fs::remove_file(&displaced_abs).unwrap();
+        fs::remove_file(&incomplete_abs).unwrap();
+        reopened.conflicts_dirty = false;
+        reopened
+            .locate_slots(vault, Path::new(".abilities"))
+            .unwrap();
+        assert!(reopened.conflicts_dirty);
+        for (slot, kind) in [
+            (&displaced_slot, ReservedConflictKind::DisplacedChange),
+            (&incomplete_slot, ReservedConflictKind::IncompleteStage),
+        ] {
+            let issue = reopened
+                .conflicts()
+                .find(|issue| issue.path == *slot && issue.kind == kind)
+                .unwrap();
+            assert_eq!(
+                issue.preserved_path, None,
+                "{kind:?} preserved_path must clear once removed from disk"
             );
         }
     }

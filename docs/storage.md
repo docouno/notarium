@@ -328,8 +328,7 @@ former publication under observation.
 
 The materializer publishes new files exclusively and uses an atomic namespace
 operation for replacements. Each new name requires a fresh check for case and
-Unicode aliases in its parent directory. These checks are separate from the
-worker's inventory counter. The chosen Markdown vault and private data root
+Unicode aliases in its parent directory. The chosen Markdown vault and private data root
 remain separate. A displaced file with uncertain ownership or stability stays
 available for recovery without holding the live path open. On Linux and macOS,
 the adapter parks it in private recovery when the roots support an atomic

@@ -31,10 +31,10 @@ use crate::filesystem::ValidatedRoots;
 use process::ProcessInput;
 
 pub use perimeter::{
-    COLLAB_PROTOCOL, LaunchToken, PreflightRule, SidecarPerimeter, SidecarService,
-    TICKET_PROTOCOL_PREFIX, WS_COLLAB_PATH, WS_TICKET_PATH, WS_TICKET_TTL_SECS, WsTicketRequest,
-    WsTicketVerifier,
+    COLLAB_PROTOCOL, PreflightRule, TICKET_PROTOCOL_PREFIX, WS_COLLAB_PATH, WS_TICKET_PATH,
+    WS_TICKET_TTL_SECS, WsTicketRequest, WsTicketVerifier,
 };
+use perimeter::{LaunchToken, SidecarPerimeter};
 
 pub const TOKEN_STDIN_FLAG: &str = "--token-stdin";
 pub const ALLOWED_ORIGIN_FLAG: &str = "--allowed-origin";

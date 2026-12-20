@@ -642,7 +642,7 @@ impl CanonicalStore {
     /// Applies a deletion inferred from filesystem absence only while the
     /// watcher still confirms the observation cut. The synchronous fence
     /// runs in the writer and must perform only a bounded in-process check.
-    pub async fn trash_vault_note_with_fence(
+    pub async fn trash_vault_note(
         &self,
         ctx: SpaceContext,
         binding: &VaultBinding,

@@ -1884,7 +1884,7 @@ async fn watcher_fence_invalidated_at_commit_rolls_back_trash_receipt_and_stamp(
     // Admit the mutation through both item checks, then invalidate the watch
     // generation at the writer callback immediately before committing SQL.
     let result = store
-        .trash_vault_note_with_fence(
+        .trash_vault_note(
             ctx.clone(),
             &binding,
             stamp.clone(),
@@ -1914,7 +1914,7 @@ async fn watcher_fence_invalidated_at_commit_rolls_back_trash_receipt_and_stamp(
 
     // A new stable reconciliation can use the same command identity.
     store
-        .trash_vault_note_with_fence(ctx.clone(), &binding, stamp, action, || true)
+        .trash_vault_note(ctx.clone(), &binding, stamp, action, || true)
         .await
         .unwrap();
     assert!(
@@ -1935,7 +1935,7 @@ async fn watcher_fence_invalidated_at_commit_rolls_back_trash_receipt_and_stamp(
 }
 
 #[tokio::test]
-async fn trash_vault_note_with_fence_preserves_unknown_commit_and_isolates_coalesced_batch() {
+async fn trash_vault_note_preserves_unknown_commit_and_isolates_coalesced_batch() {
     let root = TempDataRoot::new("vault-watch-fence-unknown-and-batch");
     let mut config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
     config.writer.max_batch_items = 3;
@@ -1974,7 +1974,7 @@ async fn trash_vault_note_with_fence_preserves_unknown_commit_and_isolates_coale
         .drop_commit_response_once
         .store(true, Ordering::SeqCst);
     let unknown = store
-        .trash_vault_note_with_fence(
+        .trash_vault_note(
             ctx.clone(),
             &binding,
             first_obs,
@@ -2059,7 +2059,7 @@ async fn trash_vault_note_with_fence_preserves_unknown_commit_and_isolates_coale
         );
         async move {
             store
-                .trash_vault_note_with_fence(
+                .trash_vault_note(
                     ctx.clone(),
                     &binding,
                     obs,
@@ -2774,7 +2774,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
         ValidationReason::GenerationMismatch,
     );
 
-    // 3. trash_vault_note_with_fence TOCTOU: legitimate replay works under G3,
+    // 3. trash_vault_note TOCTOU: legitimate replay works under G3,
     //    but an inflight replay queued before rebind G3 -> G4 is rejected.
     let trash_seed = store
         .import_vault_note(
@@ -2817,7 +2817,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
         let guarded = with_guard(&ctx, Arc::clone(&live_guard));
         async move {
             store
-                .trash_vault_note_with_fence(guarded, &binding, obs, cmd, || true)
+                .trash_vault_note(guarded, &binding, obs, cmd, || true)
                 .await
         }
     });
@@ -2826,7 +2826,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
         .unwrap()
         .unwrap();
     let first_trash = store
-        .trash_vault_note_with_fence(
+        .trash_vault_note(
             ctx.clone(),
             &g3,
             trash_obs.clone(),
@@ -2836,7 +2836,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
         .await
         .unwrap();
     let replayed_trash = store
-        .trash_vault_note_with_fence(ctx.clone(), &g3, trash_obs, trash_cmd, || true)
+        .trash_vault_note(ctx.clone(), &g3, trash_obs, trash_cmd, || true)
         .await
         .unwrap();
     assert!(replayed_trash.replayed);
@@ -3109,7 +3109,7 @@ async fn rejected_batch_does_not_trigger_visibility_commit_or_refresh() {
         let note = first.value.note.clone();
         async move {
             store
-                .trash_vault_note_with_fence(
+                .trash_vault_note(
                     ctx.clone(),
                     &binding,
                     obs,

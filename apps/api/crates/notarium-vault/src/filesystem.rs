@@ -228,6 +228,15 @@ macro_rules! publication_types {
             /// `rename_no_replace` moved an entry into the slot, but post-move verification failed.
             CapturedConflict,
         }
+        /// A held root directory. The path identifies an event source, while every I/O
+        /// operation starts from the capability and rejects links on every component.
+        #[derive(Debug)]
+        $visibility struct VaultDir {
+            path: PathBuf,
+            dir: Dir,
+            identity: FileIdentity,
+            recovery: recovery::RecoveryRoot,
+        }
     };
 }
 
@@ -235,16 +244,6 @@ macro_rules! publication_types {
 publication_types!(pub);
 #[cfg(not(feature = "test-support"))]
 publication_types!(pub(crate));
-
-/// A held root directory. The path identifies an event source, while every I/O
-/// operation starts from the capability and rejects links on every component.
-#[derive(Debug)]
-pub struct VaultDir {
-    path: PathBuf,
-    dir: Dir,
-    identity: FileIdentity,
-    recovery: recovery::RecoveryRoot,
-}
 
 // Integration tests manufacture interrupted namespace operations.
 macro_rules! slot_methods {
@@ -702,26 +701,38 @@ impl VaultDir {
         Ok(self.check_stamp(path, stamp)? == StampMatch::Matched)
     }
 
-    /// Lightweight no-read check that `path` still refers to the same regular
-    /// file identity, size, and modification time as `stamp`.
+    /// Lightweight no-read check that `path` still refers to the exact same
+    /// regular single-link file identity, size, and modification time as `stamp`.
     pub(crate) fn matches_file_metadata(&self, path: &Path, stamp: &FileStamp) -> io::Result<bool> {
-        let Some((parent, name)) = present(self.parent(path))? else {
+        let (parent_path, name) = split_target(path)?;
+        let Some(parent) = self.open_dir_exact(parent_path)? else {
             return Ok(false);
         };
         let Some(metadata) = present(parent.symlink_metadata(name))? else {
             return Ok(false);
         };
-        if !metadata.is_file() {
+        if entry_kind(&metadata) != EntryKind::File {
             return Ok(false);
         }
+        #[cfg(not(target_os = "linux"))]
         check_file_before_open(&metadata)?;
         let mut options = OpenOptions::new();
-        options.read(true).nonblock(true).follow(FollowSymlinks::No);
+        options
+            .read(true)
+            .maybe_dir(true)
+            .nonblock(true)
+            .follow(FollowSymlinks::No);
+        platform::set_metadata_options(&mut options);
         let Some(file) = present(parent.open_with(name, &options))? else {
             return Ok(false);
         };
         let actual = checked_file_metadata(&file)?;
         platform::require_file_mount(&parent, &file)?;
+        if !platform::file_name_matches(&file, name)?
+            || !platform::still_names(&parent, name, &file)?
+        {
+            return Ok(false);
+        }
         let unix_epoch = cap_std::time::SystemTime::from_std(std::time::UNIX_EPOCH);
         let modified = actual.modified()?;
         let mtime_ns = match modified.duration_since(unix_epoch) {

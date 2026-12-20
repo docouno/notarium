@@ -76,7 +76,16 @@ impl ValidatedRoots {
         &self.private
     }
 
+    pub fn has_vault(&self) -> bool {
+        self.vault.is_some()
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn vault(&self) -> Option<&VaultDir> {
+        self.vault.as_ref()
+    }
+
+    pub(crate) fn vault_dir(&self) -> Option<&VaultDir> {
         self.vault.as_ref()
     }
 

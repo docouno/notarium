@@ -1267,6 +1267,44 @@ impl Worker<'_> {
         self.finish_intent(intent)
     }
 
+    fn revoke_retired_slot(&mut self, intent: &Intent) -> Result<(), VaultError> {
+        let path = intent.target.to_string_lossy();
+        if let Some(previous) = self.journal.conflicts().get(path.as_ref())
+            && let Some(saved) = &previous.preserved_path
+            && saved.file_name() == publication::slot(intent)?.file_name()
+        {
+            let reason = previous.reason;
+            self.journal.set_conflict(DiskConflict {
+                path: path.into_owned(),
+                reason,
+                preserved_path: None,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn restore_blocking_slot_path(
+        &mut self,
+        target: &Path,
+        preserved: PathBuf,
+    ) -> Result<(), VaultError> {
+        if let Some(existing) = self
+            .journal
+            .conflicts()
+            .get(target.to_string_lossy().as_ref())
+            && super::disk::is_blocking_conflict(existing.reason)
+            && existing.preserved_path.as_ref() != Some(&preserved)
+            && existing
+                .preserved_path
+                .as_ref()
+                .is_none_or(|saved| saved.file_name() == preserved.file_name())
+        {
+            let reason = existing.reason;
+            self.conflict(target, reason, Some(preserved))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_intent(&mut self, intent: &Intent) -> Result<(), VaultError> {
         // Preserve the last replay owner until the conflict unlink is durable.
         // A crash in the opposite order leaves a permanent publication barrier.
@@ -1276,6 +1314,8 @@ impl Worker<'_> {
             .all(|other| other.id == intent.id)
         {
             self.clear_conflict(&intent.target)?;
+        } else {
+            self.revoke_retired_slot(intent)?;
         }
         self.journal.finish_intent(intent)?;
         if !self.journal.blocks_input(&intent.target)
@@ -2490,16 +2530,8 @@ impl Worker<'_> {
                                 ConflictReason::UnresolvedPublication,
                                 preserved,
                             )?;
-                        } else if let Some(path) = preserved
-                            && let Some(existing) = self
-                                .journal
-                                .conflicts()
-                                .get(intent.target.to_string_lossy().as_ref())
-                            && super::disk::is_blocking_conflict(existing.reason)
-                            && existing.preserved_path.as_ref() != Some(&path)
-                        {
-                            let reason = existing.reason;
-                            self.conflict(&intent.target, reason, Some(path))?;
+                        } else if let Some(path) = preserved {
+                            self.restore_blocking_slot_path(&intent.target, path)?;
                         }
                         continue;
                     }
@@ -2538,16 +2570,31 @@ impl Worker<'_> {
                         && let Action::Publish(action) = &intent.action
                         && action.expected.is_none()
                         && action.staged.is_some()
-                        && publication::has_stage_conflict(&self.journal, &intent)?
                     {
-                        // Only the verified stage can resolve its own partial-write conflict.
-                        match publication::stage_status(self.vault, &intent) {
-                            Ok(publication::StageStatus::Unapplied) => {
-                                self.clear_conflict(&intent.target)?;
+                        let stage_conflict =
+                            publication::has_stage_conflict(&self.journal, &intent)?;
+                        let has_blocking = self
+                            .journal
+                            .conflicts()
+                            .get(intent.target.to_string_lossy().as_ref())
+                            .is_some_and(|issue| super::disk::is_blocking_conflict(issue.reason));
+                        if stage_conflict || has_blocking {
+                            match publication::stage_status(self.vault, &intent) {
+                                Ok(publication::StageStatus::Unapplied) => {
+                                    if stage_conflict {
+                                        // Only the verified stage can resolve its own partial-write conflict.
+                                        self.clear_conflict(&intent.target)?;
+                                    }
+                                }
+                                Ok(publication::StageStatus::Active(None)) => {
+                                    self.revoke_missing_slot(&intent)?;
+                                }
+                                Ok(publication::StageStatus::Active(Some(path))) => {
+                                    self.restore_blocking_slot_path(&intent.target, path)?;
+                                }
+                                Err(error) if path_error(&error) => {}
+                                Err(error) => return Err(error.into()),
                             }
-                            Ok(publication::StageStatus::Active(_)) => {}
-                            Err(error) if path_error(&error) => {}
-                            Err(error) => return Err(error.into()),
                         }
                     }
                 }

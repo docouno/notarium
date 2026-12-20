@@ -3142,9 +3142,8 @@ async fn returning_unchanged_inode_after_unmaterialized_import_and_trash_mints_n
         .expect("new note must be bound at sub/reuse.md");
     assert_eq!(second_obs.path.relative, "sub/reuse.md");
 
-    // Genuine replay check: when an active note's import receipt replays before
-    // ID materialization, the worker must reuse that active note without minting
-    // a duplicate.
+    // Recovery check: when an active unmaterialized note regains directory write
+    // access, restart must converge to its original ID without minting a duplicate.
     let genuine = sub.join("genuine.md");
     fs::write(&genuine, "# Genuine replay\n").unwrap();
     fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
@@ -3175,6 +3174,112 @@ async fn returning_unchanged_inode_after_unmaterialized_import_and_trash_mints_n
         disk_id(&genuine),
         Some(genuine_id),
         "active unmaterialized note must converge to its original ID without duplicating"
+    );
+
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_unchanged_inode_after_parent_folder_recreation_mints_new_note() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let sub = fixture.root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let file = sub.join("reuse.md");
+    fs::write(&file, "# Same inode new folder\n").unwrap();
+
+    // Commit SQL import N1 in folder F1 while materialization fails on mode 0500.
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |state| {
+        conflict_at(state, "sub/reuse.md", ConflictReason::UnsafePath)
+    })
+    .await;
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let first_obs = fixture
+        .store
+        .vault_observation_at(&ctx, &binding, "sub/reuse.md")
+        .await
+        .unwrap()
+        .expect("SQL import must commit before materialize failed");
+    let first_id = first_obs.note.clone();
+    let first_note = fixture
+        .store
+        .read_vault_note(&ctx, &first_id)
+        .await
+        .unwrap()
+        .expect("first note must exist");
+    let first_folder = first_note.parent.clone();
+    assert_eq!(disk_id(&file), None);
+    worker.shutdown().await.unwrap();
+
+    // Move unchanged inode out so N1 is trashed, then rename canonical folder F1
+    // aside so recreating sub/ mints a distinct FolderId F2 != F1.
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    let outside = fixture._temp.0.path().join("preserved-inode-new-folder.md");
+    fs::rename(&file, &outside).unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| true).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if fixture
+                .store
+                .vault_observation_for(&ctx, &binding, &first_id)
+                .await
+                .unwrap()
+                .is_none()
+                && fixture
+                    .store
+                    .vault_note_head(&ctx, &first_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("removing reuse.md must trash N1");
+
+    rename_folder(&fixture, first_folder.clone(), "archived-sub").await;
+    fs::remove_dir(&sub).unwrap();
+    fs::create_dir(&sub).unwrap();
+
+    // Return the exact unchanged inode under the new folder F2 != F1.
+    fs::rename(&outside, &file).unwrap();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |_| disk_id(&file).is_some()),
+    )
+    .await
+    .expect("returning unchanged inode under recreated folder must import cleanly");
+    assert!(
+        settled.conflicts.is_empty(),
+        "must not hit IdempotencyKeyReused / NameCollision when parent folder changes: {settled:?}"
+    );
+    let second_id = disk_id(&file).unwrap();
+    assert_ne!(second_id, first_id);
+    let second_note = fixture
+        .store
+        .read_vault_note(&ctx, &second_id)
+        .await
+        .unwrap()
+        .expect("second note must exist");
+    assert_ne!(
+        second_note.parent, first_folder,
+        "new import must live in recreated folder F2 != F1"
     );
 
     worker.shutdown().await.unwrap();

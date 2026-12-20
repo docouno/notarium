@@ -1266,6 +1266,13 @@ fn private_storage_checks_preserve_live_sqlite_record_locks() {
 
     let fixture = Fixture::new();
     let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fixture.write("sample.md", b"sample");
+    let sample = vault
+        .read(Path::new("sample.md"), 64)
+        .unwrap()
+        .unwrap()
+        .stamp;
     let v1 = roots.data_root().root().join("v1");
     for name in super::roots::STORAGE_FILES {
         let file = File::create(v1.join(name)).unwrap();
@@ -1280,10 +1287,14 @@ fn private_storage_checks_preserve_live_sqlite_record_locks() {
         assert!(locked(), "root opening released the lock on {name}");
         let alias = fixture.vault.join(NOTE);
         fs::hard_link(v1.join(name), &alias).unwrap();
-        let vault = roots.vault().unwrap();
         assert_eq!(
             vault.entry_kind_exact(path()).unwrap(),
             Some(EntryKind::File)
+        );
+        assert!(vault.matches_file_metadata(path(), &sample).is_err());
+        assert!(
+            locked(),
+            "matches_file_metadata on a vault alias released the lock on {name}"
         );
         assert!(vault.read(path(), 64).is_err());
         assert!(
@@ -1613,4 +1624,41 @@ fn private_and_storage_dirs_enforce_posix_acl_via_kernel_xattrs() {
     removexattr(&target, "system.posix_acl_default").unwrap();
     platform::verify_private_dir(&dir).unwrap();
     platform::verify_storage_dir(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn matches_file_metadata_checks_exact_name_and_rejects_changes() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    fs::create_dir(fixture.vault.join("Sub")).unwrap();
+    fixture.write("Sub/Note.md", b"initial");
+    let exact = Path::new("Sub/Note.md");
+    let stamp = vault.read(exact, 64).unwrap().unwrap().stamp;
+
+    assert!(vault.matches_file_metadata(exact, &stamp).unwrap());
+    assert!(
+        !vault
+            .matches_file_metadata(Path::new("Sub/note.md"), &stamp)
+            .unwrap()
+    );
+    assert!(
+        !vault
+            .matches_file_metadata(Path::new("sub/Note.md"), &stamp)
+            .unwrap()
+    );
+
+    // Size change must return false.
+    fixture.write("Sub/Note.md", b"initial-and-more");
+    assert!(!vault.matches_file_metadata(exact, &stamp).unwrap());
+
+    // Symlink at target must return false without following.
+    let outside = fixture.root.join("outside.md");
+    fs::write(&outside, b"initial").unwrap();
+    fs::remove_file(fixture.vault.join(exact)).unwrap();
+    symlink(&outside, fixture.vault.join(exact)).unwrap();
+    assert!(!vault.matches_file_metadata(exact, &stamp).unwrap());
 }

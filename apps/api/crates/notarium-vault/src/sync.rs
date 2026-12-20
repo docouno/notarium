@@ -128,6 +128,7 @@ pub enum SyncPhase {
     Failed,
 }
 
+#[cfg(feature = "test-support")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VaultWork {
     /// Inventory walks only. Exclusive publication checks current siblings
@@ -138,7 +139,6 @@ pub struct VaultWork {
     pub parsed_carriers: u64,
     pub pending_intents_examined: u64,
     pub folder_attempts: u64,
-    #[cfg(feature = "test-support")]
     pub write_batches: u64,
     /// Handoff rows loaded by the regular worker poll.
     pub polled_handoffs: u64,
@@ -149,6 +149,7 @@ pub struct VaultStatus {
     pub phase: SyncPhase,
     pub cursor: SpaceSeq,
     pub conflicts: Vec<DiskConflict>,
+    #[cfg(feature = "test-support")]
     pub work: VaultWork,
     pub failure: Option<String>,
 }
@@ -195,7 +196,7 @@ impl VaultSupervisor {
     ) -> Result<Self, VaultError> {
         config.owned_abilities.sort_unstable();
         config.owned_abilities.dedup();
-        if roots.vault().is_none() {
+        if !roots.has_vault() {
             return Err(VaultError::NoVault);
         }
         let stopping = Cancellation::default();
@@ -205,6 +206,7 @@ impl VaultSupervisor {
             phase: SyncPhase::Starting,
             cursor: SpaceSeq::ZERO,
             conflicts: Vec::new(),
+            #[cfg(feature = "test-support")]
             work: VaultWork::default(),
             failure: None,
         });
@@ -246,14 +248,17 @@ impl VaultSupervisor {
                 result
             }
         });
-        let _probe = opened.await.map_err(|_| VaultError::Join)??;
+        #[cfg(feature = "test-support")]
+        let watcher_probe = opened.await.map_err(|_| VaultError::Join)??;
+        #[cfg(not(feature = "test-support"))]
+        opened.await.map_err(|_| VaultError::Join)??;
         Ok(Self {
             stopping,
             controls,
             status,
             worker,
             #[cfg(feature = "test-support")]
-            watcher_probe: _probe,
+            watcher_probe,
         })
     }
 
@@ -363,6 +368,7 @@ struct Worker<'a> {
     resolved_folders: HashMap<(Option<FolderId>, String), FolderId>,
     confirmed_edits: HashMap<NoteId, (RevisionId, SpaceSeq)>,
     deferred_feed_since: Option<Instant>,
+    #[cfg(feature = "test-support")]
     work: VaultWork,
     inventory_incomplete: bool,
     _worker_lock: std::fs::File,
@@ -376,7 +382,7 @@ impl<'a> Worker<'a> {
         stopping: Cancellation,
         status: watch::Sender<VaultStatus>,
     ) -> Result<Self, VaultError> {
-        let vault = roots.vault().ok_or(VaultError::NoVault)?;
+        let vault = roots.vault_dir().ok_or(VaultError::NoVault)?;
         let worker_lock = roots.acquire_worker_lock()?;
         let watcher = VaultWatch::open(vault.path_for_watcher())?;
         roots.verify_current()?;
@@ -463,6 +469,7 @@ impl<'a> Worker<'a> {
             resolved_folders: HashMap::new(),
             confirmed_edits: HashMap::new(),
             deferred_feed_since: None,
+            #[cfg(feature = "test-support")]
             work: VaultWork::default(),
             inventory_incomplete: false,
         })
@@ -481,9 +488,13 @@ impl<'a> Worker<'a> {
 
     fn reported(&self, phase: SyncPhase) -> bool {
         let last = self.status.borrow();
+        #[cfg(feature = "test-support")]
+        let work_same = last.work == self.work;
+        #[cfg(not(feature = "test-support"))]
+        let work_same = true;
         !self.conflicts_dirty()
             && last.phase == phase
-            && last.work == self.work
+            && work_same
             && last.cursor == self.binding.cursor
     }
 
@@ -496,7 +507,10 @@ impl<'a> Worker<'a> {
         self.status.send_modify(|current| {
             current.phase = phase;
             current.cursor = self.binding.cursor;
-            current.work = self.work.clone();
+            #[cfg(feature = "test-support")]
+            {
+                current.work = self.work.clone();
+            }
             if let Some(conflicts) = conflicts {
                 current.conflicts = conflicts;
             }
@@ -780,8 +794,11 @@ impl<'a> Worker<'a> {
         {
             return true;
         }
-        let (slot_touched, examined) = self.journal.has_slot_under(&dirty.paths);
-        self.work.pending_intents_examined += examined;
+        let (slot_touched, _examined) = self.journal.has_slot_under(&dirty.paths);
+        #[cfg(feature = "test-support")]
+        {
+            self.work.pending_intents_examined += _examined;
+        }
         slot_touched
     }
 
@@ -857,8 +874,11 @@ impl<'a> Worker<'a> {
                 .is_some_and(|(target, _)| target.starts_with(&key))
         });
         if !touched && !self.handoffs.index.is_empty() && !dirty.paths.is_empty() {
-            let (intents, examined) = self.journal.intents_under(&dirty.paths);
-            self.work.pending_intents_examined += examined;
+            let (intents, _examined) = self.journal.intents_under(&dirty.paths);
+            #[cfg(feature = "test-support")]
+            {
+                self.work.pending_intents_examined += _examined;
+            }
             touched = intents.into_iter().any(|intent| {
                 matches!(
                     &intent.action,
@@ -882,7 +902,10 @@ impl<'a> Worker<'a> {
             };
         let mut handoffs = if refresh {
             let rows = HandoffTracker::load(&self.store, ctx, &self.binding).await?;
-            self.work.polled_handoffs += rows.len() as u64;
+            #[cfg(feature = "test-support")]
+            {
+                self.work.polled_handoffs += rows.len() as u64;
+            }
             rows
         } else {
             Vec::new()
@@ -3441,6 +3464,43 @@ mod tests {
             worker.journal.conflicts()["Note.md"].reason,
             ConflictReason::InvalidCarrier
         );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_import_genuine_replay_reuses_active_note_without_duplicate() {
+        let env = TestEnv::open().await;
+        let sub = env.root.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let file = sub.join("genuine.md");
+        fs::write(&file, "# Genuine replay\n").unwrap();
+
+        let mut worker = env.open_worker().await;
+        let note = worker
+            .run_genuine_import_replay(Path::new("sub/genuine.md"))
+            .await
+            .unwrap();
+        assert!(
+            worker.journal.conflicts().is_empty(),
+            "{:?}",
+            worker.journal.conflicts()
+        );
+        let on_disk = fs::read_to_string(&file).unwrap();
+        let inspected = crate::carrier::inspect(&on_disk).unwrap();
+        assert_eq!(
+            inspected.asserted_id,
+            Some(note.clone()),
+            "genuine replay in finish_import must materialize original active note ID"
+        );
+        let obs = env
+            .store
+            .vault_observation_at(&test_context(&env.scope), &worker.binding, "sub/genuine.md")
+            .await
+            .unwrap()
+            .expect("observation must remain bound at sub/genuine.md");
+        assert_eq!(obs.note, note);
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }

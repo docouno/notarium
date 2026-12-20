@@ -6102,3 +6102,295 @@ async fn missing_withdraw_slot_revokes_only_its_own_address_and_keeps_block() {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_replace_staged_intent_updates_and_revokes_slot_address_across_recovery() {
+    use notarium_vault::filesystem::VaultDir;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let note = fixture.create("fresh", 217).await;
+    let target = Path::new("fresh.md");
+    let file = fixture.root.join(target);
+
+    // Initialize binding then unbind fresh.md to seed a no-replace staged intent.
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    let obs = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .remove_vault_observation(ctx.clone(), &binding, obs)
+        .await
+        .unwrap();
+
+    // Replace target with an external colliding file and stage a no-replace intent
+    // whose slot holds displaced bytes.
+    fs::write(&file, "# External colliding fresh file\n").unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let op = ContentDigest::from_bytes([0x64; 32]);
+    let slot = VaultDir::operation_slot(target, &op.to_hex()).unwrap();
+    let slot_path = fixture.root.join(&slot);
+    let staged_bytes = carrier::materialize(&current.carrier, current.class, &note).unwrap();
+    let staged = vault.stage(target, &slot, staged_bytes.as_bytes()).unwrap();
+    fs::write(&slot_path, "# Modified stage bytes\n").unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let intent = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": {
+                "note": note,
+                "revision": current.note.revision,
+                "carrier_digest": current.carrier_digest,
+                "disk_digest": staged.digest,
+            },
+            "purpose": "Note",
+            "expected": null,
+            "staged": staged,
+            "retire": null,
+            "abandoned": false,
+        }}
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op.to_hex())),
+        serde_json::to_vec(&intent).unwrap(),
+    )
+    .unwrap();
+    let conflict_file =
+        journal_dir.join(format!("{}.conflict", blake3::hash(b"fresh.md").to_hex()));
+    let initial_conflict = serde_json::json!({
+        "path": "fresh.md",
+        "reason": "ChangedWhilePublishing",
+        "preserved_path": slot,
+    });
+    fs::write(
+        &conflict_file,
+        serde_json::to_vec(&initial_conflict).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Move slot into private recovery -> preserved_path must update to private path.
+    let recovery_dir = fixture.roots.data_root().root().join("vault-recovery");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&recovery_dir)
+        .unwrap();
+    let parked = recovery_dir.join(slot.file_name().unwrap());
+    fs::rename(&slot_path, &parked).unwrap();
+
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    let issue = state
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "fresh.md")
+        .expect("blocking conflict must remain");
+    assert_eq!(
+        issue.preserved_path.as_deref(),
+        Some(parked.as_path()),
+        "no-replace staged intent must update preserved_path to parked recovery: {state:?}"
+    );
+    worker.shutdown().await.unwrap();
+
+    // 2. Remove parked slot -> preserved_path must be revoked to None while keeping block.
+    let saved = fixture._temp.0.path().join("no-replace-saved.md");
+    fs::rename(&parked, &saved).unwrap();
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    let issue = state
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "fresh.md")
+        .expect("blocking conflict must remain after slot vanishes");
+    assert_eq!(
+        issue.preserved_path, None,
+        "missing no-replace slot must be revoked from preserved_path: {state:?}"
+    );
+    worker.shutdown().await.unwrap();
+
+    // 3. Return displaced copy to shared slot -> preserved_path must be restored.
+    fs::rename(&saved, &slot_path).unwrap();
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    let issue = state
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "fresh.md")
+        .expect("blocking conflict must remain");
+    assert_eq!(
+        issue.preserved_path.as_deref(),
+        Some(slot.as_path()),
+        "returning displaced copy must restore preserved_path on no-replace staged intent: {state:?}"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finishing_sibling_intent_revokes_its_retired_slot_from_target_conflict() {
+    use notarium_vault::filesystem::VaultDir;
+
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let note = fixture.create("shared", 218).await;
+    let target = Path::new("shared.md");
+    let file = fixture.root.join(target);
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let vault = fixture.roots.vault().unwrap();
+    let old_stamp = vault.read(target, 8192).unwrap().unwrap().stamp;
+    let current = fixture
+        .store
+        .read_vault_note(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Seed two sibling intents at shared.md:
+    // - intent_b1: unstamped partial stage whose slot_b1 is already gone, and whose
+    //   slot_b1 is currently recorded in shared.md's blocking conflict;
+    // - intent_b2: active staged replacement whose target changed and slot_b2 vanished,
+    //   so intent_b2 remains in the journal after intent_b1 retires via finish_intent.
+    let op_b1 = ContentDigest::from_bytes([0x65; 32]);
+    let op_b2 = ContentDigest::from_bytes([0x66; 32]);
+    let slot_b1 = VaultDir::operation_slot(target, &op_b1.to_hex()).unwrap();
+    let slot_b2 = VaultDir::operation_slot(target, &op_b2.to_hex()).unwrap();
+    let staged_bytes = carrier::materialize(&current.carrier, current.class, &note).unwrap();
+    let staged_b2 = vault
+        .stage(target, &slot_b2, staged_bytes.as_bytes())
+        .unwrap();
+    fs::remove_file(fixture.root.join(&slot_b2)).unwrap();
+    fs::write(&file, "# User edited shared target\n").unwrap();
+
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+
+    let intent_b1 = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_b1,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": {
+                "note": note,
+                "revision": current.note.revision,
+                "carrier_digest": current.carrier_digest,
+                "disk_digest": staged_b2.digest,
+            },
+            "purpose": "Note",
+            "expected": null,
+            "staged": null,
+            "retire": null,
+            "abandoned": false,
+        }}
+    });
+    let intent_b2 = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op_b2,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": {
+                "note": note,
+                "revision": current.note.revision,
+                "carrier_digest": current.carrier_digest,
+                "disk_digest": staged_b2.digest,
+            },
+            "purpose": "Note",
+            "expected": old_stamp,
+            "staged": staged_b2,
+            "retire": null,
+            "abandoned": false,
+        }}
+    });
+    let conflict = serde_json::json!({
+        "path": "shared.md",
+        "reason": "ChangedWhilePublishing",
+        "preserved_path": slot_b1,
+    });
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_b1.to_hex())),
+        serde_json::to_vec(&intent_b1).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        journal_dir.join(format!("{}.intent", op_b2.to_hex())),
+        serde_json::to_vec(&intent_b2).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        journal_dir.join(format!("{}.conflict", blake3::hash(b"shared.md").to_hex())),
+        serde_json::to_vec(&conflict).unwrap(),
+    )
+    .unwrap();
+
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        !journal_dir
+            .join(format!("{}.intent", op_b1.to_hex()))
+            .exists(),
+        "empty partial-stage sibling intent_b1 must retire"
+    );
+    assert!(
+        journal_dir
+            .join(format!("{}.intent", op_b2.to_hex()))
+            .exists(),
+        "active sibling intent_b2 must remain durable"
+    );
+    let issue = state
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "shared.md")
+        .expect("blocking conflict must remain for sibling intent_b2");
+    assert_eq!(
+        issue.preserved_path, None,
+        "retiring intent_b1 must revoke its stale slot_b1 address from target conflict: {state:?}"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

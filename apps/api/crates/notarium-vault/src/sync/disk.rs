@@ -376,7 +376,10 @@ impl Worker<'_> {
         loop {
             if let Some((directory, dir)) = next_dir.take() {
                 self.check_stop()?;
-                self.work.enumerated_directories += 1;
+                #[cfg(feature = "test-support")]
+                {
+                    self.work.enumerated_directories += 1;
+                }
                 let entries = match self.vault.list_dir(&dir) {
                     Ok(entries) => {
                         if clear_resolved_unsafe
@@ -635,8 +638,11 @@ impl Worker<'_> {
         }
         // A moved ciphertext can be waiting solely on its copy's name,
         // which is deliberately excluded from normal Markdown import.
-        let (touched_copies, visited) = self.journal.intents_under(paths);
-        self.work.pending_intents_examined += visited;
+        let (touched_copies, _visited) = self.journal.intents_under(paths);
+        #[cfg(feature = "test-support")]
+        {
+            self.work.pending_intents_examined += _visited;
+        }
         let copies: Vec<_> = touched_copies
             .into_iter()
             .filter_map(|intent| match &intent.action {
@@ -775,9 +781,12 @@ impl Worker<'_> {
         let mut conversions = Vec::new();
         let mut withdrawals = Vec::new();
         // Snapshot IDs by portable prefix before adding any retirement sources.
-        let (touched_intents, examined) = self.journal.intents_under(&dirty.paths);
+        let (touched_intents, _examined) = self.journal.intents_under(&dirty.paths);
         let touched = touched_intents.into_iter().cloned().collect::<Vec<_>>();
-        self.work.pending_intents_examined += examined;
+        #[cfg(feature = "test-support")]
+        {
+            self.work.pending_intents_examined += _examined;
+        }
         for intent in touched {
             retrying = true;
             let Action::Publish(action) = &intent.action else {
@@ -1415,7 +1424,10 @@ impl Worker<'_> {
     }
 
     fn inspect_disk(&mut self, observed: &ObservedFile) -> Result<NoteCarrier, VaultError> {
-        self.work.parsed_carriers += 1;
+        #[cfg(feature = "test-support")]
+        {
+            self.work.parsed_carriers += 1;
+        }
         let text = markdown(observed)?;
         Ok(carrier::inspect(text)?)
     }
@@ -1457,8 +1469,12 @@ impl Worker<'_> {
     }
 
     pub(super) fn read_disk(&mut self, relative: &Path) -> io::Result<Option<ObservedFile>> {
-        self.work.path_checks += 1;
+        #[cfg(feature = "test-support")]
+        {
+            self.work.path_checks += 1;
+        }
         let result = self.note_probe(relative, self.vault.read(relative, MAX_NOTE_BYTES))?;
+        #[cfg(feature = "test-support")]
         if result.is_some() {
             self.work.hashed_files += 1;
         }
@@ -1662,21 +1678,6 @@ impl Worker<'_> {
             self.conflict(relative, ConflictReason::CanonicalDiverged, None)?;
             return Ok(false);
         }
-        match self.vault.matches_file_metadata(relative, stamp) {
-            Ok(true) => {}
-            Ok(false) => {
-                // Destination changed, moved further, or was reused while
-                // awaiting room or folder checks. Preserve move claims.
-                self.retry_paths.insert(PathBuf::from(&old.path.relative));
-                self.retry_paths.insert(relative.to_owned());
-                return Ok(false);
-            }
-            Err(error) if path_error(&error) => {
-                self.conflict(relative, ConflictReason::UnsafePath, None)?;
-                return Ok(false);
-            }
-            Err(error) => return Err(error.into()),
-        }
         if self.watcher.is_polling() {
             match self.vault.check_stamp(relative, Some(stamp)) {
                 Ok(crate::filesystem::StampMatch::Matched) => {}
@@ -1687,6 +1688,22 @@ impl Worker<'_> {
                 }
                 Ok(crate::filesystem::StampMatch::Unreadable) => {
                     self.conflict(relative, ConflictReason::UnsafePath, None)?;
+                    return Ok(false);
+                }
+                Err(error) if path_error(&error) => {
+                    self.conflict(relative, ConflictReason::UnsafePath, None)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            match self.vault.matches_file_metadata(relative, stamp) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Destination changed, moved further, or was reused while
+                    // awaiting room or folder checks. Preserve move claims.
+                    self.retry_paths.insert(PathBuf::from(&old.path.relative));
+                    self.retry_paths.insert(relative.to_owned());
                     return Ok(false);
                 }
                 Err(error) if path_error(&error) => {
@@ -2013,15 +2030,14 @@ impl Worker<'_> {
         source: &str,
         prior_revision: Option<&RevisionId>,
     ) -> Result<Option<Mutation<VaultImport>>, VaultError> {
-        let identity = self.identity("create", &candidate.path, &candidate.stamp, prior_revision);
-        let note = NoteId::from_bytes(derived_id(identity.hash, "notarium v1 vault note"));
         // A readable header need not be safely patchable. Check both the
-        // canonical bytes and the size of the file with its new identity
-        // before creating any folders or granting the file a binding.
+        // canonical bytes and the materialized size using a fixed-length
+        // probe ID before creating any folders or granting the file a binding.
         let class = candidate.carrier.class;
+        let probe = NoteId::from_bytes([0; 16]);
         let Some(prepared) = carrier::for_import(source, class)
             .ok()
-            .filter(|prepared| carrier::can_materialize(prepared, class, &note))
+            .filter(|prepared| carrier::can_materialize(prepared, class, &probe))
         else {
             self.conflict(&candidate.relative, ConflictReason::InvalidCarrier, None)?;
             return Ok(None);
@@ -2029,6 +2045,19 @@ impl Worker<'_> {
         let Some((parent, slug)) = self.destination(&candidate.relative).await? else {
             return Ok(None);
         };
+        let identity = self.import_identity(
+            &candidate.path,
+            &candidate.stamp,
+            parent.as_ref(),
+            candidate.carrier.asserted_id.as_ref(),
+            &candidate.displaced_owners,
+            prior_revision,
+        );
+        let note = NoteId::from_bytes(derived_id(identity.hash, "notarium v1 vault note"));
+        if !carrier::can_materialize(&prepared, class, &note) {
+            self.conflict(&candidate.relative, ConflictReason::InvalidCarrier, None)?;
+            return Ok(None);
+        }
         Ok(Some(Mutation {
             identity,
             preconditions: Preconditions::default(),
@@ -2366,7 +2395,7 @@ impl Worker<'_> {
         }
         match self
             .store
-            .trash_vault_note_with_fence(
+            .trash_vault_note(
                 self.config.context.clone(),
                 &self.binding,
                 old.clone(),
@@ -2545,7 +2574,10 @@ impl Worker<'_> {
         if let Some(folder) = self.resolved_folders.get(&key) {
             return Ok(folder.clone());
         }
-        self.work.folder_attempts += 1;
+        #[cfg(feature = "test-support")]
+        {
+            self.work.folder_attempts += 1;
+        }
         let folder = self
             .store
             .resolve_vault_folder(self.config.context.clone(), &self.binding, parent, name)
@@ -2571,6 +2603,34 @@ impl Worker<'_> {
         }
     }
 
+    fn import_identity(
+        &self,
+        path: &VaultPath,
+        stamp: &FileStamp,
+        parent: Option<&FolderId>,
+        claimed: Option<&NoteId>,
+        displaced_owners: &BTreeSet<NoteId>,
+        base: Option<&RevisionId>,
+    ) -> CommandIdentity {
+        let identity = file_identity(&stamp.identity);
+        let mtime = stamp.mtime_ns.to_be_bytes();
+        let size = stamp.size.to_be_bytes();
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(9 + displaced_owners.len());
+        parts.extend_from_slice(&[
+            path.relative.as_bytes(),
+            path.key.as_bytes(),
+            identity.as_bytes(),
+            stamp.digest.as_bytes(),
+            &mtime,
+            &size,
+            parent.map_or("", FolderId::as_str).as_bytes(),
+            claimed.map_or("", NoteId::as_str).as_bytes(),
+            base.map_or("", RevisionId::as_str).as_bytes(),
+        ]);
+        parts.extend(displaced_owners.iter().map(|id| id.as_str().as_bytes()));
+        self.command("create", &parts)
+    }
+
     fn identity(
         &self,
         kind: &str,
@@ -2589,6 +2649,48 @@ impl Worker<'_> {
                 base.map_or("", RevisionId::as_str).as_bytes(),
             ],
         )
+    }
+
+    #[cfg(test)]
+    pub(super) async fn run_genuine_import_replay(
+        &mut self,
+        relative: &Path,
+    ) -> Result<NoteId, VaultError> {
+        let observed = self
+            .read_disk(relative)?
+            .expect("disk file must exist for genuine import replay test");
+        let carrier = self.inspect_disk(&observed)?;
+        let text = markdown(&observed)?;
+        let candidate = Candidate {
+            relative: relative.to_owned(),
+            path: vault_path(relative)?,
+            stamp: observed.stamp.clone(),
+            carrier,
+            displaced_owners: BTreeSet::new(),
+            binding: None,
+            source: None,
+            clear_quarantine: false,
+        };
+        let request = self
+            .build_import_request(&candidate, text, None)
+            .await?
+            .expect("import request must build");
+        let first = self
+            .store
+            .import_vault_note(self.config.context.clone(), &self.binding, request.clone())
+            .await?;
+        assert!(!first.replayed, "first import commit must not be a replay");
+        let replayed = self
+            .store
+            .import_vault_note(self.config.context.clone(), &self.binding, request)
+            .await?;
+        assert!(
+            replayed.replayed,
+            "second identical import commit must hit genuine replay"
+        );
+        let note = first.value.note.clone();
+        self.finish_import((candidate, Ok(replayed))).await?;
+        Ok(note)
     }
 }
 

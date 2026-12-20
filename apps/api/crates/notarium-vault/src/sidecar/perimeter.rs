@@ -39,10 +39,10 @@ pub const WS_TICKET_PATH: &str = "/api/v1/auth/ws-ticket";
 pub const WS_TICKET_TTL_SECS: u64 = 30;
 
 /// The bearer is held in decoded form and has no logging or serialization surface.
-pub struct LaunchToken(Zeroizing<[u8; 32]>);
+pub(super) struct LaunchToken(Zeroizing<[u8; 32]>);
 
 impl LaunchToken {
-    pub fn parse(encoded: &str) -> Result<Self, SidecarError> {
+    pub(super) fn parse(encoded: &str) -> Result<Self, SidecarError> {
         decode(encoded).map(Self).ok_or(SidecarError::LaunchFrame)
     }
 
@@ -123,7 +123,7 @@ pub trait WsTicketVerifier: Send + Sync {
 }
 
 #[derive(Clone)]
-pub struct SidecarPerimeter(Arc<Rules>);
+pub(super) struct SidecarPerimeter(Arc<Rules>);
 
 struct Rules {
     authority: HeaderValue,
@@ -134,7 +134,7 @@ struct Rules {
 }
 
 impl SidecarPerimeter {
-    pub fn new(
+    pub(super) fn new(
         port: u16,
         origin: SidecarOrigin,
         token: LaunchToken,
@@ -164,7 +164,7 @@ impl<S> Layer<S> for SidecarPerimeter {
 }
 
 #[derive(Clone)]
-pub struct SidecarService<S> {
+pub(super) struct SidecarService<S> {
     inner: S,
     rules: Arc<Rules>,
 }
