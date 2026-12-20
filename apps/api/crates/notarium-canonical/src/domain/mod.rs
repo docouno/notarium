@@ -23,7 +23,7 @@ pub mod board;
 pub(crate) mod change_visibility;
 pub mod common;
 pub(crate) mod folder_cover;
-mod folder_paths;
+pub(crate) mod folder_paths;
 pub mod folders;
 mod memory;
 pub mod notes;

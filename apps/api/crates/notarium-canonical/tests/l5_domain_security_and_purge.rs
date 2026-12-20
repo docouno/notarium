@@ -3201,20 +3201,22 @@ async fn run_purge_and_mint_suite(
         "all historical revisions of purged note must be deleted"
     );
 
-    let obs_rows = store
+    let purged_head = store
         .execute_diagnostic_read_sql_for_test(
             None,
             &format!(
-                "SELECT COUNT(*) FROM materialized_observations WHERE space_id = '{}' AND note_id = '{}'",
+                "SELECT COUNT(*) FROM note_heads \
+                 WHERE space_id = '{}' AND note_id = '{}' \
+                   AND lifecycle_state = 'purged' AND content_blake3 IS NULL AND byte_size = 0",
                 scope.space_id.as_str(),
                 note_purge.as_str()
             ),
         )
         .await
-        .expect("count materialized_observations");
+        .expect("check tombstoned note_head");
     assert_eq!(
-        obs_rows, 0,
-        "materialized_observations for purged note must be deleted"
+        purged_head, 1,
+        "note_heads for purged note must be scrubbed to a purged tombstone"
     );
 
     let unerased_cp = store

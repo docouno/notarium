@@ -173,6 +173,7 @@ fn is_large_spool_column(name: &str) -> bool {
                 | "quarantine_reason"
                 | "last_safe_error"
                 | "rel_path"
+                | "path_key"
         )
 }
 

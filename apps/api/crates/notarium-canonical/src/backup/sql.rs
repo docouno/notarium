@@ -733,7 +733,7 @@ pub(super) async fn apply_restore_cursor_tx(
 
     for table in CANONICAL_TABLES {
         match table.history_incarnation {
-            HistoryIncarnationPolicy::None => {}
+            HistoryIncarnationPolicy::None | HistoryIncarnationPolicy::PreserveOnRestore => {}
             HistoryIncarnationPolicy::MustBeEmptyOnRestore => {
                 // Verified hold-free by `prepare_restore_cursor_tx` prior to rotation.
             }

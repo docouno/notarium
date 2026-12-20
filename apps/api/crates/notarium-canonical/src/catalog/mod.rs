@@ -46,6 +46,7 @@ macro_rules! db {
     }}
 }
 mod abilities;
+pub(crate) use abilities::classify_ability_scope_tx;
 #[cfg(feature = "test-support")]
 pub use memory::MEMORY_UNDONE_SLOT_SQL;
 mod commands;

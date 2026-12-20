@@ -710,19 +710,21 @@ pub struct CanonicalRuntime {
     inner: Arc<CanonicalInner>,
 }
 
+enum ShutdownMode {
+    Drain,
+    Bounded(Duration),
+    TruncateSqliteWal,
+}
+
 // Until recovery succeeds, the opener owns shutdown on both error and cancellation.
 struct OpeningRuntime(Option<CanonicalRuntime>);
 
 impl OpeningRuntime {
-    fn stop(&mut self) -> Option<tokio::task::JoinHandle<Result<(), PortError>>> {
-        self.stop_bounded(None)
-    }
-
-    fn stop_bounded(
+    fn stop(
         &mut self,
-        bound: Option<Duration>,
+        mode: ShutdownMode,
     ) -> Option<tokio::task::JoinHandle<Result<(), PortError>>> {
-        self.0.take().map(|rt| rt.start_shutdown_bounded(bound))
+        self.0.take().map(|rt| rt.start_shutdown(mode))
     }
 }
 
@@ -730,7 +732,7 @@ impl Drop for OpeningRuntime {
     fn drop(&mut self) {
         // A dropped open cannot await cleanup. Keep DataRoot ownership until the
         // store executor drains the cancelled work and closes the connections.
-        drop(self.stop());
+        drop(self.stop(ShutdownMode::Drain));
     }
 }
 
@@ -874,6 +876,10 @@ impl CanonicalRuntime {
                     check_restore(blob_root)?;
                 }
                 check_restore(data_root)?;
+                // The pairing probe can open SQLite and its journal files before bootstrap.
+                crate::dialect::sqlite::check_canonical_files(data_root).map_err(|error| {
+                    internal_not_committed("sqlite_service_file", error.to_string())
+                })?;
                 let db_path = data_root.canonical();
                 let sqlite_unbootstrapped = match std::fs::metadata(&db_path) {
                     Ok(meta) if meta.len() == 0 => true,
@@ -1096,10 +1102,12 @@ impl CanonicalRuntime {
         )
         .await;
         if let Err(error) = recovered {
-            let bound = restore_ctx.map(|_| Duration::from_millis(500));
-            let cleanup = opening
-                .stop_bounded(bound)
-                .expect("opening runtime owns shutdown");
+            let mode = if restore_ctx.is_some() {
+                ShutdownMode::Bounded(Duration::from_millis(500))
+            } else {
+                ShutdownMode::Drain
+            };
+            let cleanup = opening.stop(mode).expect("opening runtime owns shutdown");
             if let result @ (Err(_) | Ok(Err(_))) = cleanup.await {
                 tracing::error!(
                     ?result,
@@ -1119,19 +1127,21 @@ impl CanonicalRuntime {
         &self.inner.config.installation_id
     }
 
-    fn start_shutdown_bounded(
-        self,
-        bound: Option<Duration>,
-    ) -> tokio::task::JoinHandle<Result<(), PortError>> {
+    fn start_shutdown(self, mode: ShutdownMode) -> tokio::task::JoinHandle<Result<(), PortError>> {
         self.inner.backup_shutdown.cancel();
         let executor = self.inner.backup_executor.clone();
-        executor.spawn(Box::pin(self.drain_shutdown_bounded(bound)))
+        executor.spawn(Box::pin(self.drain_shutdown(mode)))
     }
 
     pub async fn shutdown(self) -> Result<(), PortError> {
-        self.start_shutdown_bounded(None)
-            .await
-            .map_err(|error| internal_not_committed("canonical_shutdown_join", error.to_string()))?
+        self.await_shutdown(ShutdownMode::Drain).await
+    }
+
+    /// Close the local runtime and confirm that the SQLite WAL was truncated.
+    /// Call after the host has stopped intake and persisted its final checkpoints.
+    /// The runtime releases its connections and ownership even if truncation fails.
+    pub async fn shutdown_with_wal_truncate(self) -> Result<(), PortError> {
+        self.await_shutdown(ShutdownMode::TruncateSqliteWal).await
     }
 
     /// Tear down an unpublished PostgreSQL restore runtime with a wall-clock
@@ -1145,14 +1155,19 @@ impl CanonicalRuntime {
     /// so local `DataRootOwnerLock` exclusivity is always preserved before
     /// release.
     pub async fn shutdown_bounded(self, timeout: Duration) -> Result<(), PortError> {
-        self.start_shutdown_bounded(Some(timeout))
+        self.await_shutdown(ShutdownMode::Bounded(timeout)).await
+    }
+
+    async fn await_shutdown(self, mode: ShutdownMode) -> Result<(), PortError> {
+        self.start_shutdown(mode)
             .await
             .map_err(|error| internal_not_committed("canonical_shutdown_join", error.to_string()))?
     }
 
-    async fn drain_shutdown_bounded(self, bound: Option<Duration>) -> Result<(), PortError> {
-        let deadline = match (&self.inner.sql, bound) {
-            (SqlDriverState::Postgres { .. }, Some(limit)) => {
+    async fn drain_shutdown(self, mode: ShutdownMode) -> Result<(), PortError> {
+        let truncate_sqlite_wal = matches!(mode, ShutdownMode::TruncateSqliteWal);
+        let deadline = match (&self.inner.sql, mode) {
+            (SqlDriverState::Postgres { .. }, ShutdownMode::Bounded(limit)) => {
                 Some(deadline_after(tokio::time::Instant::now(), limit))
             }
             _ => None,
@@ -1235,6 +1250,7 @@ impl CanonicalRuntime {
             let _ = await_bounded(deadline, wal.shutdown()).await;
         }
         self.inner.shutting_down.store(true, Ordering::SeqCst);
+        let mut result = Ok(());
         match &self.inner.sql {
             SqlDriverState::Sqlite {
                 writer,
@@ -1249,8 +1265,24 @@ impl CanonicalRuntime {
                 fast_read_pool.close_all().await;
                 read_pool.close().await;
                 let mut guard = writer.lock().await;
-                if let Some(conn) = guard.take() {
-                    let _ = conn.close().await;
+                if let Some(mut conn) = guard.take() {
+                    if truncate_sqlite_wal {
+                        result = crate::wal::truncate_drained_wal(&mut conn).await;
+                    }
+                    let closed = conn.close().await;
+                    if truncate_sqlite_wal {
+                        result = result.and(closed.map_err(|error| {
+                            internal_not_committed(
+                                "canonical_shutdown_sqlite_close",
+                                error.to_string(),
+                            )
+                        }));
+                    }
+                } else if truncate_sqlite_wal {
+                    result = Err(internal_not_committed(
+                        "canonical_shutdown_sqlite_writer_missing",
+                        "SQLite writer unavailable for final WAL checkpoint",
+                    ));
                 }
             }
             SqlDriverState::Postgres {
@@ -1264,6 +1296,12 @@ impl CanonicalRuntime {
                     .take();
                 drop(cached_r);
                 let _ = await_bounded(deadline, pool.close()).await;
+                if truncate_sqlite_wal {
+                    result = Err(internal_not_committed(
+                        "canonical_shutdown_not_sqlite",
+                        "final WAL checkpoint requires SQLite",
+                    ));
+                }
             }
         }
         // Drain any in-flight local CAS blocking operations (including startup
@@ -1285,7 +1323,7 @@ impl CanonicalRuntime {
             let mut locks = self.inner.owner_locks.lock().await;
             locks.clear();
         }
-        Ok(())
+        result
     }
 }
 
@@ -4679,6 +4717,24 @@ mod seqlock_tests {
         assert_eq!(staging_count(), 0);
         drop(pressure);
         runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_pairing_probe_rejects_an_aliased_shm_before_reading_the_database() {
+        let dir = TestDir::new("aliased-shm");
+        let config = CanonicalConfig::local_default(
+            InstallationId::from_bytes([88; 16]),
+            notarium_core::epoch::DataRoot::new(&dir.0),
+        );
+        let (_, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
+        runtime.shutdown_with_wal_truncate().await.unwrap();
+
+        // Even a read-only SQLite query can initialize the shared-memory file.
+        let sentinel = dir.0.join("sentinel");
+        std::fs::write(&sentinel, b"unchanged").unwrap();
+        std::fs::hard_link(&sentinel, dir.0.join("v1/canonical.sqlite-shm")).unwrap();
+        assert!(CanonicalRuntime::open(config).await.is_err());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"unchanged");
     }
 
     #[tokio::test]
