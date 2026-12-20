@@ -115,8 +115,7 @@ and strips it before resolving the destination. A Space-wide provider uses
 a Space-relative path. The direct move journal keeps the starting folder ID
 and prefix length alongside the original slug digest. If the grant changes,
 the same command can retrieve its receipt after current authorization. It
-cannot start a new move under a different base. A fixed memory slot cannot
-be offered as a move proposal.
+cannot start a new move under a different base. A fixed memory slot cannot be moved directly or offered as a move proposal.
 
 `project` accepts a Space slug for a marked root, or
 `<space>/<project-slug>` for any project in that Space. The project slug is
@@ -127,8 +126,10 @@ binding in effect. An unbound session stays unbound when the root becomes a
 project. `get_my_projects` returns the short handle for the root and hides
 archived projects. Archive status leaves direct access, saved bindings,
 descendants and access checks unchanged. `rename_project` requires Space-wide
-write authority. On the root it changes the logical name and slug while the
-folder keeps its empty path.
+write authority and accepts `slug`, `displayName`, or both. On the root it
+changes the logical name and slug while the folder keeps its empty path.
+`rename_folder` permits spelling-only leaf updates on non-root projects under
+Space-wide write authority and rejects folded-key changes.
 
 `start_session` resumes an existing flat session by `session.id`, finds or
 creates a session by unique `(owner, session.name)` (requiring an unnarrowed

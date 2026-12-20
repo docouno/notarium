@@ -102,7 +102,7 @@ fn ability_path(folders: &[String], slug: &str) -> Result<PathBuf, DomainError> 
         return Err(invalid());
     }
     let canonical_dir = match (parents.is_empty(), FolderName::classify(&lookup_key(last))) {
-        (true, FolderName::Abilities) | (false, FolderName::Abilities) => ABILITIES_FOLDER_SLUG,
+        (_, FolderName::Abilities) => ABILITIES_FOLDER_SLUG,
         (true, FolderName::ProjectAbilities) => PROJECT_ABILITIES_FOLDER_SLUG,
         _ => return Err(invalid()),
     };
@@ -1791,7 +1791,7 @@ mod tests {
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder: project,
-                        name: ".hidden".into(),
+                        project_slug: Some(".hidden".into()),
                         display_name: None,
                     },
                 },
@@ -3296,7 +3296,7 @@ mod tests {
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder: project,
-                        name: long_project.clone(),
+                        project_slug: Some(long_project.clone()),
                         display_name: None,
                     },
                 },

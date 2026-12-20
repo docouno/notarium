@@ -156,6 +156,17 @@ impl OperationBudget {
         // while never exceeding a held canonical PostgreSQL `FOR SHARE` pin.
         if let Transaction::Postgres(tx) = tx {
             let base = self.remaining.saturating_sub(self.started.elapsed());
+            // Short interactive reads without a canonical pin already inherit
+            // the pool's 250ms statement_timeout and 500ms idle timeout from
+            // `after_connect`, saving a round-trip per read transaction.
+            if self.cap_deadline.is_none() && base <= Duration::from_millis(250) {
+                if base.is_zero() {
+                    return Err(PortError::DeadlineExceeded(budget_failure(
+                        CommitEffect::NotCommitted,
+                    )));
+                }
+                return Ok(());
+            }
             let capped = match self.cap_deadline {
                 Some(cap) => {
                     let pin_rem = cap

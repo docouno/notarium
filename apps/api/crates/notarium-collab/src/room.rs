@@ -584,6 +584,7 @@ pub(crate) struct Room {
     empty_since: Option<Instant>,
     peers: HashMap<u64, Peer>,
     presence: Presence,
+    last_validated_auth_gen: Option<u64>,
 }
 
 impl Room {
@@ -649,6 +650,7 @@ impl Room {
             empty_since: Some(Instant::now()),
             peers: HashMap::new(),
             presence: Presence::default(),
+            last_validated_auth_gen: None,
         };
         let lifecycle = handle.clone();
         let shutdown = hub.shutdown_token();
@@ -838,11 +840,13 @@ impl Room {
             // A queued frame can win select! over a storage notification.
             // Reconcile membership before processing the frame, including
             // presence-only messages that never enter WAL admission.
+            let mut validated_frame = false;
             if matches!(command, RoomCommand::Frame { .. })
                 && handle.has_pending_change()
                 && handle.take_needs_revalidate()
             {
                 self.revalidate().await?;
+                validated_frame = true;
             }
             match command {
                 RoomCommand::Join {
@@ -861,7 +865,8 @@ impl Room {
                 }
                 RoomCommand::Frame { id, frame } => {
                     let mut batch = Vec::new();
-                    self.handle_frame(id, &frame, &mut batch).await?;
+                    self.handle_frame(id, &frame, &mut batch, &mut validated_frame)
+                        .await?;
                     let coalesce = Instant::now() + self.config.wal_coalesce;
                     let has_multiple_editors = self
                         .peers
@@ -891,7 +896,9 @@ impl Room {
                             Some(RoomCommand::Frame { id, frame })
                                 if !handle.has_pending_change() =>
                             {
-                                self.handle_frame(id, &frame, &mut batch).await?;
+                                let mut coalesced_validated = false;
+                                self.handle_frame(id, &frame, &mut batch, &mut coalesced_validated)
+                                    .await?;
                                 frames += 1;
                             }
                             other => {
@@ -1077,8 +1084,38 @@ impl Room {
     }
 
     async fn revalidate(&mut self) -> Result<(), PortError> {
+        let before_gen = self.store.sqlite_auth_commit_generation();
         let facts = self.refresh_metadata(&self.budget()).await?;
-        self.reconcile_peers(&facts).await
+        self.reconcile_peers(&facts).await?;
+        let after_gen = self.store.sqlite_auth_commit_generation();
+        self.last_validated_auth_gen = (before_gen == after_gen).then_some(after_gen).flatten();
+        Ok(())
+    }
+
+    async fn revalidate_for_presence(
+        &mut self,
+        validated_frame: &mut bool,
+    ) -> Result<bool, PortError> {
+        if *validated_frame {
+            return Ok(true);
+        }
+        if let Some(current_gen) = self.store.sqlite_auth_commit_generation()
+            && self.last_validated_auth_gen == Some(current_gen)
+        {
+            *validated_frame = true;
+            return Ok(true);
+        }
+        match self.revalidate().await {
+            Ok(()) => {
+                *validated_frame = true;
+                Ok(true)
+            }
+            Err(error) if mutations::is_fatal_room_metadata_error(&error) => Err(error),
+            Err(_) => {
+                self.last_validated_auth_gen = None;
+                Ok(false)
+            }
+        }
     }
 
     async fn reconcile_peers(
@@ -1138,6 +1175,7 @@ impl Room {
         id: u64,
         frame: &[u8],
         batch: &mut Vec<PendingUpdate>,
+        validated_frame: &mut bool,
     ) -> Result<(), PortError> {
         let Some(peer) = self.peers.get(&id) else {
             return Ok(());
@@ -1224,11 +1262,16 @@ impl Room {
                             )
                             .await;
                     };
+                    if update.clients.is_empty() {
+                        continue;
+                    }
                     // A placement commit may precede the room notification.
                     // Settle earlier writes before reaping a revoked sender.
                     self.flush_batch(batch).await?;
                     bytes = 0;
-                    self.revalidate().await?;
+                    if !self.revalidate_for_presence(validated_frame).await? {
+                        continue;
+                    }
                     if !self.peers.contains_key(&id) {
                         break;
                     }

@@ -76,7 +76,7 @@ async fn mark_root(store: &CanonicalStore, space: &SpaceRecord, ctx: &SpaceConte
         .await
         .unwrap()
         .unwrap();
-    assert!(root.is_root && !root.is_project && root.project.is_none());
+    assert!(root.is_root && root.project_meta.is_none() && root.project.is_none());
     let mut request = mutation(
         ctx,
         110,
@@ -108,10 +108,17 @@ async fn mark_root(store: &CanonicalStore, space: &SpaceRecord, ctx: &SpaceConte
         .project_bootstrap_snapshot(ctx.clone(), info.folder.clone(), limit)
         .await
         .unwrap();
-    assert!(index.folder.is_project && index.folder.is_root);
+    assert!(index.folder.project_meta.is_some() && index.folder.is_root);
     assert_eq!(index.folder.name, "/");
     assert_eq!(index.folder.depth, 0);
-    assert_eq!(index.folder.project_slug.as_deref(), Some("home"));
+    assert_eq!(
+        index
+            .folder
+            .project_meta
+            .as_ref()
+            .map(|meta| meta.slug.as_str()),
+        Some("home")
+    );
     assert!(
         index
             .children
@@ -335,6 +342,18 @@ async fn private_paths(
         first.cut_seq
     );
 
+    let wide_first = store
+        .list_child_folders(
+            ctx.clone(),
+            ChildFoldersRequest::Open {
+                at_seq: None,
+                folder: Some(id(1)),
+                content: ChildFolderContent::All,
+                limit,
+            },
+        )
+        .await
+        .unwrap();
     let pinned_docs = pinned(ctx, &docs.folder_id);
     let cover_id = NoteId::from_bytes([110; 16]);
     store
@@ -355,12 +374,27 @@ async fn private_paths(
         )
         .await
         .unwrap();
+    // Updating a pre-existing hidden nested project (`Docs`) must not leak
+    // `CursorStale` to a reader pinned to `Team`, while a Space-wide reader
+    // who can see `Docs` must observe `CursorStale`.
+    let continued = store
+        .list_child_folders(
+            team,
+            ChildFoldersRequest::Continue {
+                cursor: first.next.clone().unwrap(),
+                limit,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(continued.items.len(), 1);
+    assert_eq!(continued.items[0].reference.folder_id, id(33));
     stale(
         store
             .list_child_folders(
-                team,
+                ctx.clone(),
                 ChildFoldersRequest::Continue {
-                    cursor: first.next.clone().unwrap(),
+                    cursor: wide_first.next.unwrap(),
                     limit,
                 },
             )
@@ -751,7 +785,7 @@ async fn rename(store: &CanonicalStore, ctx: &SpaceContext, key: u8, tag: u8, na
                 key,
                 RenameProject {
                     folder: id(tag),
-                    name: name.into(),
+                    project_slug: Some(name.into()),
                     display_name: None,
                 },
             ),
@@ -779,7 +813,7 @@ pub(super) async fn display_names(
             key,
             RenameProject {
                 folder: folder.clone(),
-                name: before.project_slug.clone(),
+                project_slug: None,
                 display_name: Some(name.clone()),
             },
         );
@@ -818,7 +852,7 @@ pub(super) async fn display_names(
                 key + 1,
                 RenameProject {
                     folder: folder.clone(),
-                    name: before.project_slug.clone(),
+                    project_slug: None,
                     display_name: Some(invalid),
                 },
             );
@@ -852,4 +886,33 @@ pub(super) async fn display_names(
             seq
         );
     }
+
+    // IMPL-166: following an inner project cursor after losing access to that Space must
+    // fail with CursorStale rather than silently resetting inner=None and jumping Spaces.
+    let first_page = control
+        .list_projects(
+            account(ctx),
+            ProjectVisibility::IncludeArchived,
+            ControlPageRequest::new(1, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    let cursor = first_page
+        .continuation
+        .expect("space with multiple projects must return an inner cursor");
+    let no_space_auth = ctx
+        .auth()
+        .restrict_to_spaces(&std::collections::BTreeSet::new());
+    let stale_err = control
+        .list_projects(
+            AccountContext::new(no_space_auth, ctx.budget.clone()),
+            ProjectVisibility::IncludeArchived,
+            ControlPageRequest::new(1, Some(cursor)).unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        stale_err,
+        PortError::Domain(DomainError::validation(ValidationReason::CursorStale))
+    );
 }

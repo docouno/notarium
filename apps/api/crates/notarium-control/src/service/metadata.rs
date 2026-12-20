@@ -480,6 +480,7 @@ impl ControlService {
             }
             let req_limit = u16::try_from(remaining).unwrap_or(page.limit());
             let space = &spaces[idx];
+            let current_inner = inner.take();
             let catalog = match budget
                 .run(
                     self.catalog_space(&current, space),
@@ -489,7 +490,9 @@ impl ControlService {
             {
                 Ok(catalog) => catalog,
                 Err(error) if hidden(&error) => {
-                    inner = None;
+                    if current_inner.is_some() {
+                        return Err(invalid(ValidationReason::CursorStale));
+                    }
                     checked_spaces += 1;
                     if checked_spaces >= MAX_SPACES_PER_CALL {
                         next = spaces.get(idx + 1).map(|next_space| ProjectCursor {
@@ -504,8 +507,7 @@ impl ControlService {
                 }
                 Err(error) => return Err(error),
             };
-            let current_inner = inner.take();
-            let result = budget
+            let result = match budget
                 .run(
                     self.catalog.projects(
                         SpaceContext::new(
@@ -518,7 +520,27 @@ impl ControlService {
                     ),
                     CommitEffect::NotCommitted,
                 )
-                .await?;
+                .await
+            {
+                Ok(result) => result,
+                Err(error) if hidden(&error) => {
+                    if current_inner.is_some() {
+                        return Err(invalid(ValidationReason::CursorStale));
+                    }
+                    checked_spaces += 1;
+                    if checked_spaces >= MAX_SPACES_PER_CALL {
+                        next = spaces.get(idx + 1).map(|next_space| ProjectCursor {
+                            version: 1,
+                            scope,
+                            space: next_space.clone(),
+                            inner: None,
+                        });
+                        break;
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if result.items.len() > usize::from(req_limit)
                 || result.continuation.as_ref().is_some_and(|next_tok| {
                     next_tok.is_empty()

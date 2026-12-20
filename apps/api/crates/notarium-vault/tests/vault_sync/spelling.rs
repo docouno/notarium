@@ -557,3 +557,184 @@ async fn canonical_rename_cycle(names: &[&str], scenario: Cycle) {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disk_case_rename_reconciles_coupled_and_decoupled_nested_projects() {
+    use notarium_canonical::CreateFolderSpec;
+    use notarium_core::{
+        ids::FolderId,
+        model::FolderRef,
+        ports::{ControlCatalogPort, RenameProject},
+    };
+
+    let fixture = Fixture::open().await;
+    let lease = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let team = FolderId::from_bytes([0x61; 16]);
+    let coupled = FolderId::from_bytes([0x62; 16]);
+    let decoupled = FolderId::from_bytes([0x63; 16]);
+    for (folder_id, parent, slug, is_project, project_slug) in [
+        (team.clone(), None, "team", false, None),
+        (
+            coupled.clone(),
+            Some(team.clone()),
+            "alpha",
+            true,
+            Some("alpha".to_owned()),
+        ),
+        (
+            decoupled.clone(),
+            Some(team.clone()),
+            "docs",
+            true,
+            Some("team-docs".to_owned()),
+        ),
+    ] {
+        fixture
+            .store
+            .create_folder(CreateFolderSpec {
+                scope: fixture.scope.clone(),
+                active_epoch: lease,
+                folder_id,
+                parent,
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project,
+                project_slug,
+                actor: principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    // Give the decoupled project a custom display name to verify spelling rename preserves it.
+    fixture
+        .store
+        .rename_project(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 120),
+                preconditions: Preconditions::default(),
+                input: RenameProject {
+                    folder: decoupled.clone(),
+                    project_slug: None,
+                    display_name: Some("Architecture Docs".into()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let note_a = NoteId::from_bytes([121; 16]);
+    let note_b = NoteId::from_bytes([122; 16]);
+    for (note, parent, slug, key) in [
+        (&note_a, &coupled, "guide", 121u8),
+        (&note_b, &decoupled, "spec", 122u8),
+    ] {
+        fixture
+            .store
+            .create_note(
+                context(&fixture.scope),
+                Mutation {
+                    identity: identity(&fixture.scope, key),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: note.clone(),
+                        parent: Some(parent.clone()),
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Start\n\nInitial words.\n".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let old_a = fixture.root.join("team/alpha/guide.md");
+    let old_b = fixture.root.join("team/docs/spec.md");
+    ready(&mut status, |_| {
+        disk_id(&old_a) == Some(note_a.clone()) && disk_id(&old_b) == Some(note_b.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let before_rename_seq = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    // Perform case-only directory renames offline on both coupled and decoupled project folders.
+    fs::rename(
+        fixture.root.join("team/alpha"),
+        fixture.root.join("team/Alpha"),
+    )
+    .unwrap();
+    fs::rename(
+        fixture.root.join("team/docs"),
+        fixture.root.join("team/Docs"),
+    )
+    .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let new_a = fixture.root.join("team/Alpha/guide.md");
+    let new_b = fixture.root.join("team/Docs/spec.md");
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.is_empty()
+                && state.cursor.get() >= before_rename_seq.get() + 2
+                && disk_id(&new_a) == Some(note_a.clone())
+                && disk_id(&new_b) == Some(note_b.clone())
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "project folder spelling rename did not settle: {:?}",
+            status.borrow()
+        )
+    });
+
+    let coupled_info = fixture
+        .store
+        .project(
+            context(&fixture.scope),
+            FolderRef {
+                space_id: fixture.scope.space_id.clone(),
+                folder_id: coupled,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(coupled_info.path, "team/Alpha");
+    assert_eq!(coupled_info.project_slug, "Alpha");
+    assert_eq!(coupled_info.name, "Alpha");
+
+    let decoupled_info = fixture
+        .store
+        .project(
+            context(&fixture.scope),
+            FolderRef {
+                space_id: fixture.scope.space_id.clone(),
+                folder_id: decoupled,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(decoupled_info.path, "team/Docs");
+    assert_eq!(decoupled_info.project_slug, "team-docs");
+    assert_eq!(decoupled_info.name, "Architecture Docs");
+
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

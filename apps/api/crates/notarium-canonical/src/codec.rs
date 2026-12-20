@@ -76,6 +76,13 @@ pub(crate) fn is_transient_sql_error(err: &sqlx::Error) -> bool {
 // Losing the connection before COMMIT is a dependency failure. Only the
 // owner of an idempotent operation may opt in to a retry.
 pub(crate) fn sql_not_committed(stage: &'static str, err: sqlx::Error) -> PortError {
+    if err
+        .as_database_error()
+        .and_then(|db| db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+        .is_some_and(|db| db.code() == "57014")
+    {
+        return deadline_not_committed(stage, "PostgreSQL statement was canceled");
+    }
     if !is_transient_sql_error(&err) {
         return internal_not_committed(stage, err.to_string());
     }

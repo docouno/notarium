@@ -14529,7 +14529,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 preconditions: Preconditions::default(),
                 input: notarium_core::ports::RenameProject {
                     folder: shared_proj_id.clone(),
-                    name: "shared-proj-2".into(),
+                    project_slug: Some("shared-proj-2".into()),
                     display_name: None,
                 },
             },

@@ -637,7 +637,6 @@ pub(super) async fn replay_edit(
                 preconditions: pre,
                 input: notarium_core::ports::NoteWriteProof::Edit {
                     note: route.note.clone(),
-                    rename_to: None,
                     plan_digest,
                 },
             },

@@ -14,7 +14,7 @@ use notarium_core::{
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceId},
     model::{HistoryScope, Lifecycle},
     ports::{
-        Committed, GetNote, Link, LinkBatch, LinkTarget, LinkTitle, Mutation, NoteMetadataSnapshot,
+        Committed, GetNote, Link, LinkBatch, LinkTarget, Mutation, NoteMetadataSnapshot,
         NoteRevision, Preconditions, SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
@@ -131,11 +131,7 @@ impl LinkPlan {
         }
     }
 
-    pub(in super::super) fn mutation(
-        &self,
-        identity: CommandIdentity,
-        proof: Option<ContentDigest>,
-    ) -> Mutation<Link> {
+    pub(in super::super) fn mutation(&self, identity: CommandIdentity) -> Mutation<Link> {
         let (target, title) = self.target.link_parts();
         Mutation {
             identity,
@@ -147,9 +143,29 @@ impl LinkPlan {
                 source: self.source.clone(),
                 target,
                 relation: self.relation.clone(),
-                target_title: proof
-                    .map(LinkTitle::Receipt)
-                    .or_else(|| title.map(LinkTitle::Text)),
+                target_title: title,
+            },
+        }
+    }
+
+    pub(in super::super) fn proof_mutation(
+        &self,
+        identity: CommandIdentity,
+        target_title_digest: ContentDigest,
+        revision: Option<RevisionId>,
+    ) -> Mutation<notarium_core::ports::NoteWriteProof> {
+        let (target, _) = self.target.link_parts();
+        Mutation {
+            identity,
+            preconditions: Preconditions {
+                revision,
+                ..Preconditions::default()
+            },
+            input: notarium_core::ports::NoteWriteProof::Link {
+                source: self.source.clone(),
+                target,
+                relation: self.relation.clone(),
+                target_title_digest: Some(target_title_digest),
             },
         }
     }
@@ -995,14 +1011,22 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
         let (plan, proof) =
             hydrate_journaled(call, &scope, journaled, &input.edge, replayed).await?;
         let identity = call.command_identity(&plan.scope, "link", 0);
-        let committed = call
-            .registry
-            .engine
-            .link(
-                call.corpus_writer(scope.clone()).await?,
-                plan.mutation(identity, proof),
-            )
-            .await?;
+        let writer = call.corpus_writer(scope.clone()).await?;
+        let committed = if let Some(digest) = proof {
+            call.registry
+                .engine
+                .replay_note_write(
+                    writer,
+                    plan.proof_mutation(identity, digest, plan.expected_revision.clone()),
+                )
+                .await?
+                .ok_or(DomainError::ResourceNotFound)?
+        } else {
+            call.registry
+                .engine
+                .link(writer, plan.mutation(identity))
+                .await?
+        };
         Ok((scope, plan, committed))
     }
     .await;
@@ -1088,20 +1112,74 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     for batch in batches.into_values() {
         let prepared_batch = async {
             let scope = call.space(batch[0].plan.scope.clone())?;
-            let mut mutations = Vec::with_capacity(batch.len());
-            for prepared in &batch {
+            let writer = call.corpus_writer(scope.clone()).await?;
+            let mut outcomes: Vec<Option<Result<Committed<NoteRevision>, DomainError>>> =
+                vec![None; batch.len()];
+            let mut live_positions = Vec::new();
+            let mut mutations = Vec::new();
+            for (pos, prepared) in batch.iter().enumerate() {
                 scope.scope().check(&prepared.plan.scope)?;
                 let identity =
                     call.command_identity(&prepared.plan.scope, "link", prepared.ordinal);
-                mutations.push(prepared.plan.mutation(identity, prepared.proof));
+                if let Some(digest) = prepared.proof {
+                    let replayed = match call
+                        .registry
+                        .engine
+                        .replay_note_write(
+                            writer.clone(),
+                            prepared.plan.proof_mutation(
+                                identity,
+                                digest,
+                                prepared.plan.expected_revision.clone(),
+                            ),
+                        )
+                        .await
+                    {
+                        Ok(Some(committed)) => Ok(committed),
+                        Ok(None) => Err(DomainError::ResourceNotFound),
+                        Err(PortError::Domain(error)) => Err(error),
+                        Err(error) => return Err(error),
+                    };
+                    outcomes[pos] = Some(replayed);
+                } else {
+                    live_positions.push(pos);
+                    mutations.push(prepared.plan.mutation(identity));
+                }
             }
-            let writer = call.corpus_writer(scope.clone()).await?;
-            let response = call
-                .registry
-                .engine
-                .link_many(writer, LinkBatch { items: mutations })
-                .await?;
-            Ok::<_, PortError>((scope, response))
+            let mut committed_high_watermark = notarium_core::ids::SpaceSeq::ZERO;
+            if !mutations.is_empty() {
+                let response = call
+                    .registry
+                    .engine
+                    .link_many(writer, LinkBatch { items: mutations })
+                    .await?;
+                committed_high_watermark =
+                    committed_high_watermark.max(response.committed_high_watermark);
+                if response.items.len() != live_positions.len() {
+                    return Ok((scope, response));
+                }
+                for (pos, item) in live_positions.into_iter().zip(response.items) {
+                    outcomes[pos] = Some(item);
+                }
+            }
+            let items = outcomes
+                .into_iter()
+                .map(|item| item.ok_or_else(|| invalid(ValidationReason::SourceMismatch)))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(max_seq) = items
+                .iter()
+                .filter_map(|item| item.as_ref().ok().map(|committed| committed.receipt.seq()))
+                .max()
+            {
+                committed_high_watermark = committed_high_watermark.max(max_seq);
+            }
+            Ok::<_, PortError>((
+                scope,
+                notarium_core::ports::BatchResult {
+                    items,
+                    committed_high_watermark,
+                },
+            ))
         }
         .await;
         let (scope, response) = match prepared_batch {

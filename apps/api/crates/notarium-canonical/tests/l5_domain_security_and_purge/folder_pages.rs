@@ -979,7 +979,7 @@ async fn check_atomic_note_placement_and_folder_revisions(
                 owner,
                 RenameProject {
                     folder: proj_id.clone(),
-                    name: "atomic-proj-v2".into(),
+                    project_slug: Some("atomic-proj-v2".into()),
                     display_name: Some("Atomic Proj V2".into()),
                 },
             ),

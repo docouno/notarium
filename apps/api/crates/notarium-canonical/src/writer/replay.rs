@@ -382,11 +382,13 @@ impl CommandIdentitySpec {
         let srec = load_space_record(tx, &scope.space_id).await?;
         srec.scope.check(scope)?;
         let mut taint_bits = 0u32;
-        if let Some(step) = self.confirmed_chat_step() {
+        if let Some(step) = self.confirmed_chat_step()
+            && let Some(targets) = step.create_link_targets()
+        {
             // A completed create keeps its original bytes. As with link
             // receipts, replay checks live readability (including trash)
             // without treating the old target assignment as a fresh write.
-            for note in step.create_link_targets().keys() {
+            for note in targets.keys() {
                 taint_bits |= take_pending_bits(
                     authorize_resource(tx, &srec, auth, &ReplayResource::Read(note.clone()), None)
                         .await?,

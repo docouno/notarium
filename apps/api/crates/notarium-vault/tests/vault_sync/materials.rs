@@ -785,7 +785,7 @@ async fn project_swap(manual_edit: bool) {
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder,
-                        name: name.into(),
+                        project_slug: Some(name.into()),
                         display_name: None,
                     },
                 },
@@ -929,7 +929,7 @@ async fn restoring_a_skill_in_place_unblocks_a_project_spelling_change() {
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder: project,
-                        name: "Project".into(),
+                        project_slug: Some("Project".into()),
                         display_name: None,
                     },
                 },
@@ -983,7 +983,7 @@ async fn project_case_rename_uses_the_current_skill_path_after_an_older_edit_is_
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder: project.clone(),
-                        name: name.into(),
+                        project_slug: Some(name.into()),
                         display_name: None,
                     },
                 },
@@ -1214,7 +1214,7 @@ async fn reversing_a_project_rename_retries_a_child_after_blocked_withdrawal() {
                     preconditions: Preconditions::default(),
                     input: RenameProject {
                         folder: project.clone(),
-                        name: name.into(),
+                        project_slug: Some(name.into()),
                         display_name: None,
                     },
                 },
@@ -1983,6 +1983,73 @@ async fn nested_project_abilities_follow_parent_moves_and_detect_subtree_replace
         updated_nested_body
     );
 
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_index_markdown_rejects_without_creating_empty_canonical_folders() {
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let base_seq = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let cover_dir = fixture.root.join("fresh-dir/nested");
+    fs::create_dir_all(&cover_dir).unwrap();
+    fs::write(cover_dir.join("Index.md"), "# Cover\n").unwrap();
+
+    let conflicted = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.iter().any(|issue| {
+                issue.path == "fresh-dir/nested/Index.md"
+                    && issue.reason == ConflictReason::UnsafePath
+            })
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "local index.md did not produce UnsafePath: {:?}",
+            status.borrow()
+        )
+    });
+    assert!(
+        conflicted
+            .conflicts
+            .iter()
+            .all(|issue| issue.reason == ConflictReason::UnsafePath),
+        "{conflicted:?}"
+    );
+    let after_seq = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    assert_eq!(
+        after_seq, base_seq,
+        "reserved index.md must not create empty canonical folders"
+    );
+    assert!(
+        fixture
+            .store
+            .resolve_folder_path(
+                human_context(&fixture.scope, true),
+                None,
+                "fresh-dir".into()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

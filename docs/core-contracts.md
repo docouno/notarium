@@ -71,12 +71,18 @@ Folder depth always counts edges from the physical Space root.
 Use `list_projects` across Spaces or `projects` within one Space. Keep the
 same `ProjectVisibility` when following a cursor. A page may need several
 short reads to skip projects under trashed ancestors. If the Space changes
-between reads, restart the listing on `CursorStale`. A `ProjectInfo` identifies
-the project by `FolderRef`, carries the current folder revision, and formats
-the public address with `handle(space_slug)`. Resolve an explicit root address
-with `root_project` and a logical slug with `project_by_slug`. Both accept
-archived projects. A folder's `is_project` describes the folder itself, while
-`FolderSnapshot.project` identifies the nearest project that contains it.
+between reads, restart the listing on `CursorStale`. A `ProjectInfo` identifies the project by `FolderRef`, carries the current
+folder revision, and formats the public address with `handle(space_slug)`.
+Resolve an explicit root address with `root_project` and a logical slug with
+`project_by_slug`. Both accept archived projects. A folder's
+`FolderSnapshot.project_meta` (`Option<FolderProjectMeta>`) carries its own
+project slug and archive flag, while `FolderSnapshot.project` identifies the
+nearest project that contains it. Confirmed chat steps record explicit
+`ConfirmedProject` assignments and are fingerprinted with the command identity.
+`NoteWritePort` receipt-only replay uses `replay_create_note_at` with
+`CreateNoteAtProof` and `replay_note_write` with explicit `NoteWriteProof`
+variants (`Edit`, `Rename`, `Move`, `Link`), returning `InvalidState` when
+replay preconditions do not match.
 See [project mutations](storage.md#projects-in-the-folder-tree) for revision,
 rename and archive rules.
 

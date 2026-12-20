@@ -14,9 +14,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const ABILITIES_FOLDER_SLUG: &str = ".abilities";
 pub const PROJECT_ABILITIES_FOLDER_SLUG: &str = ".project-abilities";
+pub const NOTARIUM_FOLDER_SLUG: &str = ".notarium";
+pub const FOLDER_COVER_SLUG: &str = "index";
 pub const MAX_ABILITY_NAME_BYTES: usize = 128;
 const MAX_ABILITY_NAME_PREFOLD_BYTES: usize = MAX_ABILITY_NAME_BYTES * 4;
 pub const MAX_ABILITY_DESCRIPTION_BYTES: usize = 512;
+
+/// Returns `true` when `raw` normalizes to the reserved folder-cover stem (`index`).
+pub fn is_folder_cover_slug(raw: &str) -> bool {
+    lookup_key(raw) == FOLDER_COVER_SLUG
+}
 
 /// A Space and its root project have distinct ability directories.
 pub const fn project_abilities_folder_slug(is_root: bool) -> &'static str {
@@ -43,7 +50,7 @@ impl FolderName {
         match slug_fold {
             ABILITIES_FOLDER_SLUG => Self::Abilities,
             PROJECT_ABILITIES_FOLDER_SLUG => Self::ProjectAbilities,
-            ".notarium" => Self::Notarium,
+            NOTARIUM_FOLDER_SLUG => Self::Notarium,
             _ => Self::Ordinary,
         }
     }

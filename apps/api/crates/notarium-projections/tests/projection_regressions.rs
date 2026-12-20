@@ -719,7 +719,7 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
         &owner,
         RenameProject {
             folder: live_dir.clone(),
-            name: "docs".into(),
+            project_slug: Some("docs".into()),
             display_name: None,
         },
     );
@@ -908,7 +908,7 @@ async fn folder_by_path_ignores_trashed_collision_and_list_notes_hydrates_cover_
                 &owner,
                 RenameProject {
                     folder: live_dir.clone(),
-                    name: "docs".into(),
+                    project_slug: Some("docs".into()),
                     display_name: None,
                 },
             ),

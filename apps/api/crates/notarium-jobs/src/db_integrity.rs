@@ -908,6 +908,135 @@ fn check_inline_size(inline: Option<&str>) -> Result<(), PortError> {
     Ok(())
 }
 
+fn check_vault_path_row(
+    relative: &str,
+    key: &str,
+    key_blake3: &[u8],
+    note_id: &str,
+    observed_revision: &str,
+) -> Result<(), PortError> {
+    let malformed = |_| invalid(ValidationReason::InvalidArchive);
+    notarium_core::ids::NoteId::parse(note_id).map_err(malformed)?;
+    RevisionId::parse(observed_revision).map_err(malformed)?;
+    notarium_canonical::vault::validate_vault_path(relative, key)
+        .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+    if blake3::hash(key.as_bytes()).as_bytes() != key_blake3 {
+        return Err(invalid(ValidationReason::InvalidDigest));
+    }
+    Ok(())
+}
+
+fn check_sqlite_vault_state(db: &Connection, cancellation: &Cancellation) -> Result<(), PortError> {
+    // Vault bindings keep their recorded history_incarnation across restore
+    // (`PreserveOnRestore`); validate types, identifiers, path digests, and
+    // live-observation status without binding them to the rotated incarnation.
+    let bad_types: bool = db
+        .query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM vault_bindings
+                WHERE typeof(actor_id)<>'text'
+                   OR typeof(acknowledged_seq)<>'integer'
+                   OR typeof(active)<>'integer'
+             ) OR EXISTS (
+                SELECT 1 FROM vault_observations o
+                JOIN note_heads n ON n.space_id=o.space_id AND n.note_id=o.note_id
+                WHERE n.lifecycle_state='purged'
+                   OR typeof(o.rel_path)<>'text'
+                   OR typeof(o.path_key)<>'text'
+                   OR typeof(o.observed_revision)<>'text'
+                   OR typeof(o.byte_size)<>'integer'
+                   OR typeof(o.mtime_seconds)<>'integer'
+                   OR typeof(o.mtime_nanos)<>'integer'
+             ) OR EXISTS (
+                SELECT 1 FROM vault_handoffs
+                WHERE typeof(rel_path)<>'text'
+                   OR typeof(path_key)<>'text'
+                   OR typeof(observed_revision)<>'text'
+                   OR typeof(byte_size)<>'integer'
+                   OR typeof(mtime_seconds)<>'integer'
+                   OR typeof(mtime_nanos)<>'integer'
+                   OR typeof(purge_seq)<>'integer'
+                   OR (successor_note_id IS NOT NULL
+                       AND (typeof(successor_note_id)<>'text' OR typeof(successor_revision)<>'text'))
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if bad_types {
+        return Err(invalid(ValidationReason::InvalidArchive));
+    }
+    let mut bindings = db
+        .prepare("SELECT actor_id FROM vault_bindings")
+        .map_err(sql_error)?;
+    let mut rows = bindings.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        let actor = row
+            .get_ref(0)
+            .map_err(sql_error)?
+            .as_str()
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        PrincipalId::parse(actor).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+    }
+    let mut observations = db
+        .prepare(
+            "SELECT note_id, rel_path, path_key, path_key_blake3, observed_revision
+             FROM vault_observations",
+        )
+        .map_err(sql_error)?;
+    let mut rows = observations.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        let text = |idx: usize| {
+            row.get_ref(idx)
+                .map_err(sql_error)?
+                .as_str()
+                .map_err(|_| invalid(ValidationReason::InvalidArchive))
+        };
+        let digest = row
+            .get_ref(3)
+            .map_err(sql_error)?
+            .as_blob()
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        check_vault_path_row(text(1)?, text(2)?, digest, text(0)?, text(4)?)?;
+    }
+    let mut handoffs = db
+        .prepare(
+            "SELECT note_id, rel_path, path_key, path_key_blake3, observed_revision,
+                    successor_note_id, successor_revision
+             FROM vault_handoffs",
+        )
+        .map_err(sql_error)?;
+    let mut rows = handoffs.query([]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        check_cancelled(cancellation)?;
+        let text = |idx: usize| {
+            row.get_ref(idx)
+                .map_err(sql_error)?
+                .as_str()
+                .map_err(|_| invalid(ValidationReason::InvalidArchive))
+        };
+        let digest = row
+            .get_ref(3)
+            .map_err(sql_error)?
+            .as_blob()
+            .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        check_vault_path_row(text(1)?, text(2)?, digest, text(0)?, text(4)?)?;
+        if let Some(succ_note) =
+            revisions::sqlite_optional_text(row.get_ref(5).map_err(sql_error)?)?
+        {
+            notarium_core::ids::NoteId::parse(succ_note)
+                .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        }
+        if let Some(succ_rev) = revisions::sqlite_optional_text(row.get_ref(6).map_err(sql_error)?)?
+        {
+            RevisionId::parse(succ_rev).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+        }
+    }
+    Ok(())
+}
+
 fn check_sqlite_collab_lineage(db: &Connection) -> Result<(), PortError> {
     let bad: bool = db
         .query_row(
@@ -1012,6 +1141,7 @@ pub(crate) fn check_sqlite_blob_owners(
     let revisions = revisions::sqlite(db, cancellation)?;
     check_sqlite_chat_entries(db, cancellation)?;
     check_sqlite_collab_lineage(db)?;
+    check_sqlite_vault_state(db, cancellation)?;
     let bad_proposals: bool = db
         .query_row(
             "SELECT EXISTS (
@@ -1298,6 +1428,7 @@ impl Relations {
                 branches: branches::Branches::default(),
                 replay: ReplayMode::None,
                 full: false,
+                revisions_seen: false,
                 parts: None,
             };
             partition.history.ancestry.reuse(history_index.take());
@@ -1383,6 +1514,7 @@ pub(crate) struct Partition<'a> {
     branches: branches::Branches,
     replay: ReplayMode,
     full: bool,
+    revisions_seen: bool,
     parts: Option<PublicationParts>,
 }
 
@@ -1489,6 +1621,12 @@ impl Partition<'_> {
         }
         if self.full {
             return Ok(());
+        }
+        if table.name == "revisions" {
+            self.revisions_seen = true;
+        } else if self.revisions_seen {
+            self.history.ancestry.mark_complete();
+            self.revisions_seen = false;
         }
         checks.check(table, row, Some(self))?;
         let metadata = self.history_row(table.name, row)?;
@@ -1635,6 +1773,7 @@ impl Partition<'_> {
                 let lifecycle = r.text(const { col("note_heads", "lifecycle_state") })?;
                 if lifecycle == "purged" {
                     self.domain_key("note_purge", &[space, note], &[], REQUIRED);
+                    self.domain_key("vault_obs_note", &[space, note], &[], FORBIDDEN);
                     if doc_class == "agent-memory" {
                         self.domain_key("purged_memory", &[space, note], &[], PRESENT);
                     }
@@ -1935,6 +2074,59 @@ impl Partition<'_> {
                         1,
                     );
                     self.domain_key("current_publication", &[space, publication], hash, 2);
+                }
+            }
+            "vault_bindings" => {
+                PrincipalId::parse(r.text(const { col("vault_bindings", "actor_id") })?)
+                    .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+            }
+            "vault_observations" => {
+                let space = r.text(const { col("vault_observations", "space_id") })?;
+                let generation =
+                    r.bytes(const { col("vault_observations", "binding_generation") })?;
+                let note = r.text(const { col("vault_observations", "note_id") })?;
+                let rel_path = r.text(const { col("vault_observations", "rel_path") })?;
+                let path_key = r.text(const { col("vault_observations", "path_key") })?;
+                let path_key_blake3 =
+                    r.bytes(const { col("vault_observations", "path_key_blake3") })?;
+                let observed_revision =
+                    r.text(const { col("vault_observations", "observed_revision") })?;
+                check_vault_path_row(rel_path, path_key, path_key_blake3, note, observed_revision)?;
+                self.domain_key("vault_obs_note", &[space, note], &[], PRESENT);
+                // Enforce PostgreSQL's expression unique index
+                // `uq_vault_observations_path(space_id, binding_generation, substr(path_key, 1, 512), path_key_blake3)`.
+                if generation.len() != 32 || path_key_blake3.len() != 32 {
+                    return Err(invalid(ValidationReason::InvalidArchive));
+                }
+                let prefix = match path_key.char_indices().nth(512) {
+                    Some((idx, _)) => &path_key[..idx],
+                    None => path_key,
+                };
+                let mut combined = [0u8; 64];
+                combined[..32].copy_from_slice(generation);
+                combined[32..].copy_from_slice(path_key_blake3);
+                self.domain_key("vault_obs_pg_path", &[space, prefix], &combined, UNIQUE);
+            }
+            "vault_handoffs" => {
+                let note = r.text(const { col("vault_handoffs", "note_id") })?;
+                let rel_path = r.text(const { col("vault_handoffs", "rel_path") })?;
+                let path_key = r.text(const { col("vault_handoffs", "path_key") })?;
+                let path_key_blake3 =
+                    r.bytes(const { col("vault_handoffs", "path_key_blake3") })?;
+                let observed_revision =
+                    r.text(const { col("vault_handoffs", "observed_revision") })?;
+                check_vault_path_row(rel_path, path_key, path_key_blake3, note, observed_revision)?;
+                if let Some(succ_note) =
+                    r.opt_text(const { col("vault_handoffs", "successor_note_id") })?
+                {
+                    notarium_core::ids::NoteId::parse(succ_note)
+                        .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+                }
+                if let Some(succ_rev) =
+                    r.opt_text(const { col("vault_handoffs", "successor_revision") })?
+                {
+                    RevisionId::parse(succ_rev)
+                        .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
                 }
             }
             _ => {}
@@ -2359,10 +2551,10 @@ mod tests {
         db.execute(
             "INSERT INTO revisions
                (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
-                metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
-             VALUES ('s',zeroblob(16),'legacyRev001','thread','legacyThread',1,1,?1,'legacyActor1',0,0),
-                    ('s',zeroblob(16),'legacyRev002','thread','legacyThread',2,2,?2,'legacyActor1',0,0),
-                    ('s',zeroblob(16),'legacyRev003','thread','legacyThread',3,3,?3,'legacyActor1',0,0)",
+                parent_rev_id,metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
+             VALUES ('s',zeroblob(16),'legacyRev001','thread','legacyThread',1,1,NULL,?1,'legacyActor1',0,0),
+                    ('s',zeroblob(16),'legacyRev002','thread','legacyThread',2,2,'legacyRev001',?2,'legacyActor1',0,0),
+                    ('s',zeroblob(16),'legacyRev003','thread','legacyThread',3,3,'legacyRev002',?3,'legacyActor1',0,0)",
             [metadata(0), metadata(1), metadata(2)],
         ).unwrap();
         // A full queue from a previous run can coexist with a dismissal
@@ -3123,5 +3315,336 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
             "expected BudgetExceeded on oversized Control row in visit_sqlite_snapshot, got {table_too_big:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_create_deletion_and_parent_chain_rejected_on_sqlite_and_spool() {
+        use notarium_canonical::codec::ThreadRevisionMetadata;
+        use notarium_core::{
+            ids::{ChatThreadId, ThreadEntrySeq},
+            ports::ChatThreadKind,
+        };
+
+        let db = trusted(true).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        let meta = |leaf: u64| {
+            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Thread(ThreadRevisionMetadata {
+                thread_id: ChatThreadId::parse("legacyThread").unwrap(),
+                kind: ChatThreadKind::Personal,
+                owner_id: PrincipalId::parse("legacyActor1").unwrap(),
+                project_folder_id: None,
+                title: "Chat".into(),
+                head_leaf_seq: ThreadEntrySeq::new(leaf).unwrap(),
+                taint_mask: 0,
+            }))
+            .encode()
+            .unwrap()
+        };
+        db.execute_batch(
+            "INSERT INTO spaces VALUES
+               ('s',zeroblob(16),'root','s','s','personal','legacyActor1','active',1,3,0,'{}',0,0);
+             INSERT INTO change_commands VALUES
+               ('s',zeroblob(16),'c1',1,1,'create_chat',NULL,0),
+               ('s',zeroblob(16),'c2',2,2,'append_chat',NULL,0),
+               ('s',zeroblob(16),'c3',3,3,'fork_chat',NULL,0);
+             INSERT INTO change_log VALUES
+               ('s',1,zeroblob(16),'c1',1,1,'thread','legacyThread','create','legacyRev001','active',NULL,NULL,0),
+               ('s',2,zeroblob(16),'c2',2,2,'thread','legacyThread','edit','legacyRev002','active',NULL,NULL,0),
+               ('s',3,zeroblob(16),'c3',3,3,'thread','legacyThread','edit','legacyRev003','active',NULL,NULL,0);
+             INSERT INTO chat_threads VALUES
+               ('s',zeroblob(16),'legacyThread','personal','legacyActor1',NULL,'Chat',0,'legacyRev003',
+                2,NULL,0,1,3,0,0,0,0,NULL,NULL);
+             INSERT INTO chat_entries
+               (space_id,thread_id,entry_seq,revision_id,kind,author_id,inline_text,
+                referenced_notes_json,ext_space_tainted,is_chain_node,branch_depth,created_space_seq,human_origin)
+             VALUES ('s','legacyThread',1,'legacyMsg001','human','legacyActor1','hi','[]',0,1,0,2,1);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO revisions
+               (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
+                parent_rev_id,metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
+             VALUES ('s',zeroblob(16),'legacyRev001','thread','legacyThread',1,1,NULL,?1,'legacyActor1',0,0),
+                    ('s',zeroblob(16),'legacyRev002','thread','legacyThread',2,2,'legacyRev001',?2,'legacyActor1',0,0),
+                    ('s',zeroblob(16),'legacyRev003','thread','legacyThread',3,3,'legacyRev002',?3,'legacyActor1',0,0)",
+            [meta(0), meta(1), meta(0)],
+        )
+        .unwrap();
+        let check = |valid, case: &str| {
+            let cancel = Cancellation::default();
+            let sqlite = revisions::sqlite(&db, &cancel)
+                .and_then(|_| check_sqlite_chat_entries(&db, &cancel));
+            assert_eq!(sqlite.is_ok(), valid, "SQLite {case}: {sqlite:?}");
+            let spool = check_chat_spool(&db, &cancel);
+            assert_eq!(spool.is_ok(), valid, "PG spool {case}: {:?}", spool.err());
+        };
+        check(true, "valid thread creation + append + fork");
+
+        // Deleting create_chat revision and shifting created_seq to fork_chat must fail.
+        db.execute_batch(
+            "SAVEPOINT attack1;
+             DELETE FROM revisions WHERE rev_id='legacyRev001';
+             UPDATE revisions SET parent_rev_id=NULL WHERE rev_id='legacyRev002';
+             UPDATE chat_threads SET created_seq=2 WHERE thread_id='legacyThread';",
+        )
+        .unwrap();
+        check(false, "deleted create_chat revision");
+        db.execute_batch("ROLLBACK TO attack1; RELEASE attack1")
+            .unwrap();
+
+        // Breaking parent_rev_id on a thread revision must fail on both engines.
+        db.execute_batch(
+            "SAVEPOINT attack2;
+             UPDATE revisions SET parent_rev_id='legacyRev003' WHERE rev_id='legacyRev002';",
+        )
+        .unwrap();
+        check(false, "future parent_rev_id on thread");
+        db.execute_batch("ROLLBACK TO attack2; RELEASE attack2")
+            .unwrap();
+
+        // Non-zero head_leaf_seq on creation revision must fail on both engines.
+        db.execute_batch("SAVEPOINT attack3;").unwrap();
+        db.execute(
+            "UPDATE revisions SET metadata_msgpack=?1 WHERE rev_id='legacyRev001'",
+            [meta(1)],
+        )
+        .unwrap();
+        check(false, "non-zero leaf on thread creation");
+        db.execute_batch("ROLLBACK TO attack3; RELEASE attack3")
+            .unwrap();
+    }
+
+    #[test]
+    fn vault_tables_validate_paths_digests_and_purged_observations_on_sqlite_and_spool() {
+        use PostgresSpoolValue::{Bytes, Int, Null, Text};
+        use notarium_core::ids::{FolderId, NoteId, SpaceId};
+
+        let db = trusted(true).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        let space = SpaceId::from_bytes([1; 16]);
+        let root = FolderId::from_bytes([1; 16]);
+        let actor = PrincipalId::from_bytes([1; 16]);
+        let note_live = NoteId::from_bytes([1; 16]);
+        let note_purged = NoteId::from_bytes([2; 16]);
+        let rev = RevisionId::from_bytes([1; 16]);
+        let rel_path = "Team/Guide.md";
+        let path_key = "team/guide.md";
+        let key_hash = blake3::hash(path_key.as_bytes()).as_bytes().to_vec();
+        let handoff_path = "Team/Old.md";
+        let handoff_key = "team/old.md";
+        let handoff_hash = blake3::hash(handoff_key.as_bytes()).as_bytes().to_vec();
+
+        db.execute(
+            "INSERT INTO spaces VALUES (?1,?2,?3,'s','s','personal',?4,'active',1,5,0,'{}',0,0)",
+            params![space.as_str(), vec![1u8; 16], root.as_str(), actor.as_str()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+                head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,
+                created_at_sec,created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+             VALUES (?1,?2,?3,'guide','guide','Guide','guide','user-doc',
+                     ?4,?5,10,'active',1,1,0,0,0,0,?6),
+                    (?1,?7,?3,'purged','purged','','','user-doc',
+                     ?4,NULL,0,'purged',1,2,0,0,0,0,?6)",
+            params![
+                space.as_str(),
+                note_live.as_str(),
+                root.as_str(),
+                rev.as_str(),
+                vec![9u8; 32],
+                actor.as_str(),
+                note_purged.as_str()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO revisions
+               (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
+                content_blake3,metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
+             VALUES (?1,?2,?3,'note',?4,1,1,?5,x'00',?6,0,0)",
+            params![
+                space.as_str(),
+                vec![1u8; 16],
+                rev.as_str(),
+                note_live.as_str(),
+                vec![9u8; 32],
+                actor.as_str(),
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO revision_purge_fences VALUES (?1,?2,?3,2,'purged',NULL,0,0,0)",
+            params![space.as_str(), vec![1u8; 16], note_purged.as_str()],
+        )
+        .unwrap();
+        // Deliberately use a different history_incarnation (0x02 vs space's 0x01) to prove PreserveOnRestore.
+        db.execute(
+            "INSERT INTO vault_bindings VALUES (?1,?2,?3,?4,?5,99,1)",
+            params![
+                space.as_str(),
+                vec![0xAAu8; 32],
+                vec![2u8; 16],
+                vec![0xBBu8; 32],
+                actor.as_str()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO vault_observations VALUES (?1,?2,?3,?4,?5,?6,?7,10,100,0,?8,?9,?10)",
+            params![
+                space.as_str(),
+                vec![0xAAu8; 32],
+                note_live.as_str(),
+                rel_path,
+                path_key,
+                key_hash,
+                vec![0xCCu8; 32],
+                vec![0xDDu8; 32],
+                rev.as_str(),
+                vec![0xEEu8; 32],
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO vault_handoffs VALUES (?1,?2,?3,?4,?5,?6,?7,10,100,0,?8,?9,?10,?11,?12,2)",
+            params![
+                space.as_str(),
+                vec![0xAAu8; 32],
+                note_purged.as_str(),
+                handoff_path,
+                handoff_key,
+                handoff_hash,
+                vec![0x11u8; 32],
+                vec![0x22u8; 32],
+                rev.as_str(),
+                vec![0x33u8; 32],
+                note_live.as_str(),
+                rev.as_str(),
+            ],
+        )
+        .unwrap();
+
+        let check = |valid, case: &str| {
+            let cancel = Cancellation::default();
+            let sqlite = check_sqlite_vault_state(&db, &cancel);
+            assert_eq!(sqlite.is_ok(), valid, "SQLite {case}: {sqlite:?}");
+            let spool = Relations(BTreeMap::new()).verify(&cancel, |keys| {
+                for table in [
+                    "revision_purge_fences",
+                    "note_heads",
+                    "vault_bindings",
+                    "vault_observations",
+                    "vault_handoffs",
+                ] {
+                    let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+                    let cols = stmt.column_count();
+                    let mut rows = stmt.query([]).unwrap();
+                    while let Some(row) = rows.next().unwrap() {
+                        let vals: Vec<_> = (0..cols)
+                            .map(|i| match row.get_ref(i).unwrap() {
+                                ValueRef::Null => Null,
+                                ValueRef::Integer(n) => Int(n),
+                                ValueRef::Text(s) => {
+                                    Text(std::str::from_utf8(s).unwrap().to_owned())
+                                }
+                                ValueRef::Blob(b) => Bytes(b.to_vec()),
+                                ValueRef::Real(_) => unreachable!(),
+                            })
+                            .collect();
+                        if table == "note_heads" {
+                            // Only feed vault-related purged fence keys to isolate vault checks from CAS.
+                            if SpoolRow(&vals)
+                                .text(const { col("note_heads", "lifecycle_state") })?
+                                == "purged"
+                            {
+                                keys.domain_key(
+                                    "vault_obs_note",
+                                    &[
+                                        SpoolRow(&vals)
+                                            .text(const { col("note_heads", "space_id") })?,
+                                        SpoolRow(&vals)
+                                            .text(const { col("note_heads", "note_id") })?,
+                                    ],
+                                    &[],
+                                    FORBIDDEN,
+                                );
+                            }
+                            continue;
+                        }
+                        if table == "revision_purge_fences" {
+                            continue;
+                        }
+                        keys.record_blob_owners(table, &vals, None)?;
+                    }
+                }
+                Ok(())
+            });
+            assert_eq!(spool.is_ok(), valid, "PG spool {case}: {:?}", spool.err());
+        };
+        check(true, "valid vault tables with preserved incarnation");
+
+        let purged_obs_sql = format!(
+            "UPDATE vault_observations SET note_id='{}'",
+            note_purged.as_str()
+        );
+        for (sql, case) in [
+            (
+                "UPDATE vault_bindings SET actor_id='not-a-principal'",
+                "bad binding actor",
+            ),
+            (
+                "UPDATE vault_observations SET path_key_blake3=zeroblob(32)",
+                "forged observation path_key_blake3",
+            ),
+            (
+                "UPDATE vault_observations SET rel_path='.abilities/a.md', path_key='.abilities/a.md'",
+                "dot-prefixed observation path",
+            ),
+            (
+                purged_obs_sql.as_str(),
+                "observation referencing purged note",
+            ),
+            (
+                "UPDATE vault_handoffs SET path_key_blake3=zeroblob(32)",
+                "forged handoff path_key_blake3",
+            ),
+            (
+                "UPDATE vault_handoffs SET successor_note_id='bad-note-id'",
+                "invalid handoff successor_note_id",
+            ),
+        ] {
+            db.execute_batch("SAVEPOINT vcheck").unwrap();
+            assert_eq!(db.execute(sql, []).unwrap(), 1);
+            check(false, case);
+            db.execute_batch("ROLLBACK TO vcheck; RELEASE vcheck")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn multi_event_create_folder_rejected_on_pg_spool() {
+        use PostgresSpoolValue::{Bytes, Int, Null, Text};
+
+        let result = Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
+            keys.history_row(
+                "change_commands",
+                &[
+                    Text("s".into()),
+                    Bytes(vec![1; 16]),
+                    Text("cmd1".into()),
+                    Int(1),
+                    Int(2),
+                    Text("create_folder".into()),
+                    Null,
+                    Int(0),
+                ],
+            )?;
+            Ok(())
+        });
+        assert!(
+            result.is_err(),
+            "multi-event create_folder must fail on PG spool"
+        );
     }
 }

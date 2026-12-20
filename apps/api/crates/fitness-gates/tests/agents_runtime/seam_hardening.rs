@@ -21640,7 +21640,7 @@ async fn verify_part_i_paths_and_subtree(
                 preconditions: Preconditions::default(),
                 input: RenameProject {
                     folder: s2_p1.folder_id.clone(),
-                    name: "s2-p1-renamed".into(),
+                    project_slug: Some("s2-p1-renamed".into()),
                     display_name: None,
                 },
             },
@@ -22605,31 +22605,50 @@ async fn verify_part_i_contract_and_chat_hardening(
     let owner = owner.clone();
     let s2_p1_handle = format!("{s2_slug}/h-s2-p1");
 
-    // 12. MCP `rename_folder` (mutating & no-op) rejects project folders so `slug` cannot
-    //     diverge from `project_slug`.
-    for (tag, new_name) in [(1u8, "renamed-p1"), (2u8, "h-s2-p1")] {
-        let proj_rename_err = call_mcp(
-            &fixture.registry,
-            &owner,
-            [0xF0, 9, 13, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-            "rename_folder",
-            json!({
-                "project": s2_p1_handle,
-                "folder": "h-s2-p1",
-                "name": new_name,
-            }),
-        )
-        .await;
-        assert!(
-            matches!(
-                proj_rename_err,
-                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                    if diagnostic.reason == ValidationReason::InvalidState
-            ),
-            "MCP rename_folder on project folder (name={new_name}) must fail InvalidState, got {:?}",
-            proj_rename_err.err()
-        );
-    }
+    // 12. MCP `rename_folder` rejects key-changing renames on project folders with `InvalidState`
+    //     so folded `slug_fold` cannot diverge from `project_slug`; spelling-only / no-op renames
+    //     are permitted for non-root projects and therefore enforce subtree write-lock checks.
+    let key_change_err = call_mcp(
+        &fixture.registry,
+        &owner,
+        [0xF0, 9, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "rename_folder",
+        json!({
+            "project": s2_p1_handle,
+            "folder": "h-s2-p1",
+            "name": "renamed-p1",
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            key_change_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "MCP rename_folder changing key on project folder must fail InvalidState, got {:?}",
+        key_change_err.err()
+    );
+    let locked_spelling_err = call_mcp(
+        &fixture.registry,
+        &owner,
+        [0xF0, 9, 13, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        "rename_folder",
+        json!({
+            "project": s2_p1_handle,
+            "folder": "h-s2-p1",
+            "name": "h-s2-p1",
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            locked_spelling_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "MCP spelling-only/no-op rename_folder on project with write-locked descendant must fail SpaceReadOnly, got {:?}",
+        locked_spelling_err.err()
+    );
 
     // 13. Pre-lookup syntax validation prevents zero-taint cross-space existence oracles and
     //     un-confirmable ProposedDiffs (`edit_note` whitespace section & control chars,
@@ -23969,9 +23988,7 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                     source: p1_note.clone(),
                     target: LinkTarget::Note(mem_note_id.clone()),
                     relation: "mentions".into(),
-                    target_title: Some(notarium_core::ports::LinkTitle::Text(
-                        "Leaked Memory Title".into(),
-                    )),
+                    target_title: Some("Leaked Memory Title".into()),
                 },
             },
         )
@@ -24002,9 +24019,7 @@ async fn verify_part_k_provenance_link_isolation_and_failover(
                     source: p1_note.clone(),
                     target: LinkTarget::Note(p2_note.clone()),
                     relation: "mentions".into(),
-                    target_title: Some(notarium_core::ports::LinkTitle::Text(
-                        "Leaked Project Two Title".into(),
-                    )),
+                    target_title: Some("Leaked Project Two Title".into()),
                 },
             },
         )
@@ -25526,7 +25541,7 @@ async fn run_mcp_chat_replay_and_isolation_seams(pg: bool) {
                 preconditions: Preconditions::default(),
                 input: RenameProject {
                     folder: proj0_id.clone(),
-                    name: "bulk-proj-000-renamed".into(),
+                    project_slug: Some("bulk-proj-000-renamed".into()),
                     display_name: Some("Renamed Project 0".into()),
                 },
             },

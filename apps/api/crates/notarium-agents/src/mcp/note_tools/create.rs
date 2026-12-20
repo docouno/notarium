@@ -795,9 +795,21 @@ async fn execute(
     {
         replay_scope = call.refresh_space(&placement.read_scope)?;
         let writer = call.corpus_writer(replay_scope.clone()).await?;
+        let proof = Mutation {
+            identity: write.identity.clone(),
+            preconditions: write.preconditions.clone(),
+            input: notarium_core::ports::CreateNoteAtProof {
+                note: write.input.note.clone(),
+                destination: write.input.destination.clone(),
+                slug: write.input.slug.clone(),
+                class: write.input.class,
+                carrier_digest: notarium_syntax::content_digest(&write.input.carrier),
+                folder_page: write.input.folder_page,
+            },
+        };
         call.registry
             .engine
-            .replay_create_note_at(writer, write.clone())
+            .replay_create_note_at(writer, proof)
             .await?
     } else {
         None
@@ -1047,7 +1059,6 @@ async fn resolve_batch_links(
                         preconditions: preconditions.clone(),
                         input: notarium_core::ports::NoteWriteProof::Edit {
                             note: draft.prepared.note.clone(),
-                            rename_to: None,
                             plan_digest: patch::plan_digest(&plan),
                         },
                     },

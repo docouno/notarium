@@ -329,7 +329,7 @@ async fn exercise(pg: bool) {
                 209,
                 RenameProject {
                     folder: FolderId::from_bytes([2; 16]),
-                    name: "renamed-project".into(),
+                    project_slug: Some("renamed-project".into()),
                     display_name: Some("Renamed project".into()),
                 },
             ),

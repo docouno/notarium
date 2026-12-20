@@ -92,12 +92,15 @@ pub struct NoteProvenance {
     pub modified_at: Timestamp,
     pub folder_page: bool,
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FolderProjectMeta {
+    pub slug: String,
+    pub archived: bool,
+}
 #[derive(Clone, Debug)]
 pub struct FolderSnapshot {
     pub is_root: bool,
-    pub is_project: bool,
-    pub project_slug: Option<String>,
-    pub project_archived: bool,
+    pub project_meta: Option<FolderProjectMeta>,
     /// Distance from the Space root, even when higher ancestors are private.
     pub depth: u16,
     pub reference: FolderRef,
@@ -247,16 +250,36 @@ pub struct CreateNoteAt {
     pub folder_page: bool,
 }
 #[derive(Clone, Debug)]
+pub struct CreateNoteAtProof {
+    pub note: NoteId,
+    pub destination: NoteDestination,
+    pub slug: String,
+    pub class: DocClass,
+    pub carrier_digest: ContentDigest,
+    pub folder_page: bool,
+}
+#[derive(Clone, Debug)]
 pub enum NoteWriteProof {
     Edit {
         note: NoteId,
-        rename_to: Option<String>,
         plan_digest: ContentDigest,
+    },
+    Rename {
+        note: NoteId,
+        slug: String,
+        title: Option<String>,
+        plan_digest: Option<ContentDigest>,
     },
     Move {
         note: NoteId,
         destination: NoteDestination,
         slug_digest: ContentDigest,
+    },
+    Link {
+        source: NoteId,
+        target: LinkTarget,
+        relation: String,
+        target_title_digest: Option<ContentDigest>,
     },
 }
 #[derive(Clone, Debug)]
@@ -332,7 +355,7 @@ pub struct SetProjectArchived {
 #[derive(Clone, Debug)]
 pub struct RenameProject {
     pub folder: FolderId,
-    pub name: String,
+    pub project_slug: Option<String>,
     pub display_name: Option<String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -445,14 +468,7 @@ pub struct Link {
     pub source: NoteId,
     pub target: LinkTarget,
     pub relation: String,
-    pub target_title: Option<LinkTitle>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum LinkTitle {
-    Text(String),
-    /// Recover an existing receipt only. Never usable to author a link.
-    Receipt(ContentDigest),
+    pub target_title: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct LinkBatch {

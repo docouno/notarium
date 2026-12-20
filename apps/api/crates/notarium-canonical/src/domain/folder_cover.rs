@@ -19,7 +19,7 @@ use crate::{
     writer::{BatchEventDraft, ItemExecCtx},
 };
 
-pub(crate) const SLUG: &str = "index";
+pub(crate) const SLUG: &str = notarium_syntax::ability::FOLDER_COVER_SLUG;
 
 pub(super) fn validate_create(input: &CreateNote) -> Result<String, PortError> {
     validate_create_fields(&input.slug, input.class, input.folder_page)

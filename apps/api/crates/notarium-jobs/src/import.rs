@@ -248,7 +248,7 @@ fn index_zip<R: Read + Seek>(
             {
                 return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
             }
-            if lookup_key(components[0]) == ".notarium" {
+            if lookup_key(components[0]) == notarium_syntax::ability::NOTARIUM_FOLDER_SLUG {
                 return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
             }
             let (parent, slug) = if directory {
@@ -259,7 +259,7 @@ fn index_zip<R: Read + Seek>(
                     .rsplit_once('.')
                     .filter(|(_, extension)| extension.eq_ignore_ascii_case("md"))
                     .ok_or_else(|| invalid(ValidationReason::UnsupportedArchiveEntry))?;
-                if lookup_key(slug) == "index" {
+                if notarium_syntax::ability::is_folder_cover_slug(slug) {
                     return Err(invalid(ValidationReason::UnsupportedArchiveEntry));
                 }
                 (parent, Some(slug))

@@ -1176,6 +1176,10 @@ impl ProjectionEngine {
                                 && row.norm_path_prefix.is_some()
                         })
                         .ok_or(DomainError::ResourceNotFound)?;
+                    {
+                        let permit = self.await_admission(cut.live.read(&staged.budget)).await?;
+                        can_view_entry(&permit, &staged, &project.folder_id)?;
+                    }
                     if let Some(from) = expected_folder_cut
                         && from != seq
                         && let Err(error) = self

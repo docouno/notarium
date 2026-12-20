@@ -90,9 +90,20 @@ impl FolderCatalog {
         let mut write_locked = false;
         let mut project = None;
         let mut partition = NotePartition::UnassignedOrdinary;
+        let mut seen_large = std::collections::HashSet::new();
         while let Some(id) = parent {
-            if ids.len() > MAX_FOLDER_DEPTH || ids.contains(id) {
+            if ids.len() > MAX_FOLDER_DEPTH
+                || if ids.len() > 16 {
+                    !seen_large.insert(id.clone())
+                } else {
+                    ids.contains(id)
+                }
+            {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            if ids.len() == 16 {
+                seen_large.extend(ids.iter().cloned());
+                seen_large.insert(id.clone());
             }
             let row = self.rows.get(id).ok_or(DomainError::ResourceNotFound)?;
             if row.parent_folder_id.is_some() {
@@ -136,16 +147,26 @@ impl FolderCatalog {
         retained_dense: Option<u32>,
     ) -> Result<(), PortError> {
         let m = folder.metadata;
-        let (dense, count) = match self.rows.get(&m.folder_id) {
-            Some(old) => (old.dense_folder_id, old.active_note_count),
-            None => (
-                match retained_dense {
-                    Some(dense) => dense,
-                    None => allocate_dense(next_dense)?,
-                },
-                0,
-            ),
-        };
+        let (dense, count, norm_path_prefix, display_path_prefix, project_folder_id) =
+            match self.rows.get(&m.folder_id) {
+                Some(old) => (
+                    old.dense_folder_id,
+                    old.active_note_count,
+                    old.norm_path_prefix.clone(),
+                    old.display_path_prefix.clone(),
+                    old.project_folder_id.clone(),
+                ),
+                None => (
+                    match retained_dense {
+                        Some(dense) => dense,
+                        None => allocate_dense(next_dense)?,
+                    },
+                    0,
+                    None,
+                    String::new(),
+                    None,
+                ),
+            };
         self.rows.insert(
             m.folder_id.clone(),
             ProjectedFolder {
@@ -156,11 +177,11 @@ impl FolderCatalog {
                 slug: m.slug,
                 slug_fold: m.slug_fold,
                 display_name: m.display_name,
-                norm_path_prefix: None,
-                display_path_prefix: String::new(),
+                norm_path_prefix,
+                display_path_prefix,
                 is_project: m.is_project,
                 project_slug: m.project_slug,
-                project_folder_id: None,
+                project_folder_id,
                 cover_note_id: m.cover_note_id,
                 write_locked: m.write_locked,
                 lifecycle: m.lifecycle,
@@ -171,20 +192,152 @@ impl FolderCatalog {
         Ok(())
     }
 
-    pub(super) fn refresh_paths(&mut self) -> Result<(), PortError> {
-        // Keep only the keys across iterations. Holding every ancestor vector
-        // until the end multiplies the peak working set by the tree depth.
-        let ids = self.rows.keys().cloned().collect::<Vec<_>>();
-        for id in ids {
-            let location = self.location(&id)?;
+    /// Recompute cached display/normalized paths and nearest-project ownership
+    /// top-down for the subtrees rooted at `roots` in O(F + |subtree|) time.
+    pub(super) fn refresh_subtree(&mut self, roots: &[FolderId]) -> Result<usize, PortError> {
+        if roots.is_empty() {
+            return Ok(0);
+        }
+        let mut children: std::collections::HashMap<FolderId, Vec<FolderId>> =
+            std::collections::HashMap::new();
+        for (id, row) in &self.rows {
+            if let Some(parent) = &row.parent_folder_id {
+                children.entry(parent.clone()).or_default().push(id.clone());
+            }
+        }
+        // Build the affected set once, then propagate strictly top-down from
+        // every root whose parent is outside the affected set.
+        let mut affected = std::collections::HashSet::new();
+        let mut stack: Vec<FolderId> = roots
+            .iter()
+            .filter(|id| self.rows.contains_key(*id))
+            .cloned()
+            .collect();
+        while let Some(id) = stack.pop() {
+            if affected.insert(id.clone())
+                && let Some(kids) = children.get(&id)
+            {
+                stack.extend(kids.iter().cloned());
+            }
+        }
+        let mut queue = std::collections::VecDeque::new();
+        for id in &affected {
+            let parent_affected = self
+                .rows
+                .get(id)
+                .and_then(|row| row.parent_folder_id.as_ref())
+                .is_some_and(|parent| affected.contains(parent));
+            if !parent_affected {
+                queue.push_back(id.clone());
+            }
+        }
+        let mut refreshed = 0usize;
+        let mut visited = std::collections::HashSet::with_capacity(affected.len());
+        while let Some(id) = queue.pop_front() {
+            if !visited.insert(id.clone()) {
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            // Compute the root of each affected component via `location()` once,
+            // then derive every descendant directly from its refreshed parent.
+            let (display_path, norm_path, project_id, depth_ok) = {
+                let row = self.rows.get(&id).ok_or(DomainError::ResourceNotFound)?;
+                let parent_refreshed = row
+                    .parent_folder_id
+                    .as_ref()
+                    .is_some_and(|parent| visited.contains(parent));
+                if parent_refreshed {
+                    let parent_id = row
+                        .parent_folder_id
+                        .as_ref()
+                        .expect("parent_refreshed implies Some(parent)");
+                    let parent = self
+                        .rows
+                        .get(parent_id)
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    let display = if parent.display_path_prefix.is_empty() {
+                        row.slug.clone()
+                    } else {
+                        format!("{}/{}", parent.display_path_prefix, row.slug)
+                    };
+                    let parent_trashed = parent.norm_path_prefix.is_none();
+                    let trashed = parent_trashed || row.lifecycle != Lifecycle::Active;
+                    let norm = (!trashed).then(|| {
+                        let prefix = parent.norm_path_prefix.as_deref().unwrap_or("");
+                        if prefix.is_empty() {
+                            row.slug_fold.clone()
+                        } else {
+                            format!("{prefix}/{}", row.slug_fold)
+                        }
+                    });
+                    // Only the direct `.abilities` child of the physical root
+                    // breaks project inheritance as SpaceService.
+                    let is_root_space_abilities =
+                        parent.parent_folder_id.is_none() && row.slug_fold == ABILITIES_FOLDER_SLUG;
+                    let parent_is_space_abilities = parent.parent_folder_id.is_some()
+                        && parent.project_folder_id.is_none()
+                        && parent
+                            .norm_path_prefix
+                            .as_deref()
+                            .or(Some(parent.display_path_prefix.as_str()))
+                            .is_some_and(|path| {
+                                path.split('/').next().is_some_and(|first| {
+                                    notarium_syntax::unicode::lookup_key(first)
+                                        == ABILITIES_FOLDER_SLUG
+                                })
+                            });
+                    let project = if is_root_space_abilities || parent_is_space_abilities {
+                        None
+                    } else if row.is_project {
+                        Some(id.clone())
+                    } else {
+                        parent.project_folder_id.clone()
+                    };
+                    (display, norm, project, true)
+                } else {
+                    let location = self.location(&id)?;
+                    (
+                        location.display_path,
+                        (!location.trashed).then_some(location.norm_path),
+                        location.project,
+                        true,
+                    )
+                }
+            };
+            let _ = depth_ok;
             let row = self
                 .rows
                 .get_mut(&id)
                 .expect("folder key from this catalog");
-            row.display_path_prefix = location.display_path;
-            row.norm_path_prefix = (!location.trashed).then_some(location.norm_path);
-            row.project_folder_id = location.project;
+            row.display_path_prefix = display_path;
+            row.norm_path_prefix = norm_path;
+            row.project_folder_id = project_id;
+            refreshed += 1;
+            if let Some(kids) = children.get(&id) {
+                for kid in kids {
+                    if affected.contains(kid) {
+                        queue.push_back(kid.clone());
+                    }
+                }
+            }
         }
+        if visited.len() != affected.len() {
+            // A disconnected cycle within `affected` would leave unvisited nodes.
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+        Ok(refreshed)
+    }
+
+    pub(super) fn refresh_paths(&mut self) -> Result<(), PortError> {
+        let roots: Vec<FolderId> = self
+            .rows
+            .iter()
+            .filter_map(|(id, row)| row.parent_folder_id.is_none().then_some(id.clone()))
+            .collect();
+        if roots.len() == 1 && self.refresh_subtree(&roots)? == self.rows.len() {
+            return Ok(());
+        }
+        let ids = self.rows.keys().cloned().collect::<Vec<_>>();
+        self.refresh_subtree(&ids)?;
         Ok(())
     }
 }
@@ -500,4 +653,96 @@ pub(super) fn index_note_with_parts(
         tags,
     })
     .map_err(checkpoint_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder_row(
+        id: FolderId,
+        parent: Option<FolderId>,
+        dense: u32,
+        slug: &str,
+        is_project: bool,
+    ) -> ProjectedFolder {
+        ProjectedFolder {
+            space_id: SpaceId::from_bytes([1; 16]),
+            folder_id: id,
+            dense_folder_id: dense,
+            parent_folder_id: parent,
+            slug: slug.into(),
+            slug_fold: slug.to_ascii_lowercase(),
+            display_name: slug.into(),
+            norm_path_prefix: None,
+            display_path_prefix: String::new(),
+            is_project,
+            project_slug: is_project.then(|| slug.into()),
+            project_folder_id: None,
+            cover_note_id: None,
+            write_locked: false,
+            lifecycle: Lifecycle::Active,
+            head_rev_id: RevisionId::from_bytes([1; 16]),
+            active_note_count: 0,
+        }
+    }
+
+    #[test]
+    fn refresh_subtree_only_recomputes_affected_branch_and_guards_deep_cycles() {
+        let root = FolderId::from_bytes([1; 16]);
+        let branch = FolderId::from_bytes([2; 16]);
+        let child = FolderId::from_bytes([3; 16]);
+        let sibling = FolderId::from_bytes([4; 16]);
+        let sibling_child = FolderId::from_bytes([5; 16]);
+
+        let mut catalog = FolderCatalog::default();
+        for row in [
+            folder_row(root.clone(), None, 0, "root", false),
+            folder_row(branch.clone(), Some(root.clone()), 1, "Branch", false),
+            folder_row(child.clone(), Some(branch.clone()), 2, "Child", false),
+            folder_row(sibling.clone(), Some(root.clone()), 3, "Sibling", false),
+            folder_row(
+                sibling_child.clone(),
+                Some(sibling.clone()),
+                4,
+                "Leaf",
+                false,
+            ),
+        ] {
+            catalog.rows.insert(row.folder_id.clone(), row);
+        }
+        catalog.refresh_paths().unwrap();
+        assert_eq!(catalog.rows[&child].display_path_prefix, "Branch/Child");
+        assert_eq!(
+            catalog.rows[&sibling_child].display_path_prefix,
+            "Sibling/Leaf"
+        );
+
+        // Rename `Branch` -> `Renamed` and refresh only its subtree (2 folders, not all 5).
+        catalog.rows.get_mut(&branch).unwrap().slug = "Renamed".into();
+        catalog.rows.get_mut(&branch).unwrap().slug_fold = "renamed".into();
+        let refreshed = catalog
+            .refresh_subtree(std::slice::from_ref(&branch))
+            .unwrap();
+        assert_eq!(refreshed, 2);
+        assert_eq!(catalog.rows[&branch].display_path_prefix, "Renamed");
+        assert_eq!(catalog.rows[&child].display_path_prefix, "Renamed/Child");
+        assert_eq!(
+            catalog.rows[&sibling_child].display_path_prefix,
+            "Sibling/Leaf"
+        );
+
+        // Deep chain (>16 hops) with a cycle must be caught cleanly by the HashSet guard.
+        let mut cyc_catalog = FolderCatalog::default();
+        for i in 1u128..=20 {
+            let id = FolderId::from_bytes(i.to_be_bytes());
+            let parent = FolderId::from_bytes((if i == 20 { 1 } else { i + 1 }).to_be_bytes());
+            cyc_catalog.rows.insert(
+                id.clone(),
+                folder_row(id, Some(parent), i as u32, &format!("f{i}"), false),
+            );
+        }
+        let target = FolderId::from_bytes(1u128.to_be_bytes());
+        assert!(cyc_catalog.location(&target).is_err());
+    }
 }

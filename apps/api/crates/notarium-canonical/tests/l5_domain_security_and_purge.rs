@@ -557,7 +557,7 @@ async fn check_folder_and_note_history(
                 owner,
                 RenameProject {
                     folder: proj_a.clone(),
-                    name: "alpha-prime".to_owned(),
+                    project_slug: Some("alpha-prime".to_owned()),
                     display_name: Some("Alpha Prime".to_owned()),
                 },
             ),
@@ -573,7 +573,7 @@ async fn check_folder_and_note_history(
                 owner,
                 RenameProject {
                     folder: docs_folder.clone(),
-                    name: "not-a-proj".to_owned(),
+                    project_slug: Some("not-a-proj".to_owned()),
                     display_name: Some("Not A Project".to_owned()),
                 },
             ),

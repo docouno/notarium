@@ -62,7 +62,7 @@ fn historical_parent_windows_cover_moves_between_unchanged_leaf_revisions() {
         add(parent, Some(0), 260);
         let mut stmt = db
             .prepare(
-                "SELECT metadata,(SELECT min(cut) FROM edges WHERE space=?1 AND id=?2 AND cut>?3)
+                "SELECT metadata,cut,(SELECT min(cut) FROM edges WHERE space=?1 AND id=?2 AND cut>?3)
             FROM edges WHERE space=?1 AND id=?2 AND cut<=?3 ORDER BY cut DESC LIMIT 1",
             )
             .unwrap();
@@ -187,10 +187,10 @@ fn historical_parent_windows_share_long_histories_across_depths() {
             &cancel,
             |&n, cut| {
                 reads += 1;
-                let end = if n != project || cut >= last {
-                    i64::MAX
+                let (start, end) = if n != project || cut >= last {
+                    (if n == project { last } else { n as i64 }, i64::MAX)
                 } else {
-                    cut.max(MAX_FOLDER_DEPTH as i64)
+                    (cut, cut.max(MAX_FOLDER_DEPTH as i64))
                 };
                 Ok((
                     Edge {
@@ -198,6 +198,7 @@ fn historical_parent_windows_share_long_histories_across_depths() {
                         project: n == project,
                         name: FolderName::Ordinary,
                     },
+                    start,
                     end,
                 ))
             },
@@ -226,13 +227,17 @@ fn historical_parent_windows_keep_prefixes_and_shorter_suffixes() {
             &cancel,
             |&id, cut| {
                 reads += 1;
-                let (parent, end) = match id {
-                    0 => (None, i64::MAX),
-                    255 if cut >= 1000 => (Some(0), if cut < 5000 { cut } else { i64::MAX }),
-                    255 => (Some(254), 999),
-                    256..=383 => (Some(255), i64::MAX),
-                    384..=511 => (Some(id - 128), i64::MAX),
-                    _ => (Some(id - 1), i64::MAX),
+                let (parent, start, end) = match id {
+                    0 => (None, 0, i64::MAX),
+                    255 if cut >= 1000 => (
+                        Some(0),
+                        if cut < 5000 { cut } else { 5000 },
+                        if cut < 5000 { cut } else { i64::MAX },
+                    ),
+                    255 => (Some(254), 0, 999),
+                    256..=383 => (Some(255), 0, i64::MAX),
+                    384..=511 => (Some(id - 128), 0, i64::MAX),
+                    _ => (Some(id - 1), 0, i64::MAX),
                 };
                 Ok((
                     Edge {
@@ -240,6 +245,7 @@ fn historical_parent_windows_keep_prefixes_and_shorter_suffixes() {
                         project: id == 255,
                         name: FolderName::Ordinary,
                     },
+                    start,
                     end,
                 ))
             },
@@ -268,16 +274,16 @@ fn historical_parent_windows_keep_prefixes_and_shorter_suffixes() {
                 &cancel,
                 |&id, cut| {
                     reads += 1;
-                    let end = if id == 0 {
+                    let (start, end) = if id == 0 {
                         match cut {
-                            ..=2047 => cut.max(1024),
-                            2048..=4095 => cut.max(3072),
-                            _ => i64::MAX,
+                            ..=2047 => (cut, cut.max(1024)),
+                            2048..=4095 => (cut, cut.max(3072)),
+                            _ => (4096, i64::MAX),
                         }
                     } else if cut < 2048 + id {
-                        2047 + id
+                        (id, 2047 + id)
                     } else {
-                        i64::MAX
+                        (2048 + id, i64::MAX)
                     };
                     Ok((
                         Edge {
@@ -285,6 +291,7 @@ fn historical_parent_windows_keep_prefixes_and_shorter_suffixes() {
                             project: id == 0,
                             name: FolderName::Ordinary,
                         },
+                        start,
                         end,
                     ))
                 },
@@ -641,4 +648,191 @@ fn memory_revision_checks_identity_even_when_the_head_agrees() {
         edited.lifecycle = Lifecycle::Purged;
         assert!(!valid(&edited, identity));
     }
+}
+
+#[test]
+fn verify_path_height_ladder_avoids_quadratic_rewalks() {
+    let cancel = Cancellation::default();
+    let mut proofs = Proofs::default();
+    let mut reads = 0usize;
+    let moves = 200_i64;
+    // Nodes 0..=254 form a static depth-254 chain.
+    // Node 255 alternates every cut between parent 254 (height 255) and parent 0 (height 1)
+    // for `moves` cuts, then settles at parent 0 for `[moves, i64::MAX]`.
+    // 255 children (ids 300..555) query node 255 across various cut ranges.
+    let mut check = |node: usize, at: i64| {
+        verify_path(
+            &node,
+            at,
+            Placement::Folder,
+            &mut proofs,
+            &cancel,
+            |&id, cut| {
+                reads += 1;
+                let (parent, start, end) = match id {
+                    0 => (None, 0, i64::MAX),
+                    1..=254 => (Some(id - 1), 0, i64::MAX),
+                    255 => {
+                        if cut < moves {
+                            let p = if cut % 2 == 0 { 254 } else { 0 };
+                            (Some(p), cut, cut)
+                        } else {
+                            (Some(0), moves, i64::MAX)
+                        }
+                    }
+                    300..=399 => (Some(255), at, i64::MAX),
+                    400..=499 => (Some(id - 100), moves, i64::MAX),
+                    _ => unreachable!(),
+                };
+                Ok((
+                    Edge {
+                        parent,
+                        project: false,
+                        name: FolderName::Ordinary,
+                    },
+                    start,
+                    end,
+                ))
+            },
+        )
+    };
+    // Direct children of 255 can survive height 255 across [0, MAX].
+    for i in 0..100 {
+        check(300 + i, i as i64).unwrap();
+    }
+    // Grandchildren of 255 require height <= 254, which holds on [moves, MAX].
+    for i in 0..100 {
+        check(400 + i, moves + i as i64).unwrap();
+    }
+    assert!(
+        reads < 1500,
+        "height ladder rewalked excessively: {reads} lookups"
+    );
+}
+
+#[test]
+fn verify_path_reverse_order_static_tree_and_document_cache() {
+    let cancel = Cancellation::default();
+    let mut proofs = Proofs::default();
+    let mut reads = 0usize;
+    let leaf_count = 500_usize;
+    // Static depth-255 chain (0..=255), with 500 leaf folders created at cuts 1..=500
+    // queried in REVERSE order (simulating SQLite's entity_key DESC scan).
+    for i in (1..=leaf_count).rev() {
+        let node = 1000 + i;
+        verify_path(
+            &node,
+            i as i64,
+            Placement::Folder,
+            &mut proofs,
+            &cancel,
+            |&id, _cut| {
+                reads += 1;
+                let (parent, start, end) = if id == 0 {
+                    (None, 0, i64::MAX)
+                } else if id <= 255 {
+                    (Some(id - 1), 0, i64::MAX)
+                } else {
+                    (Some(255), (id - 1000) as i64, i64::MAX)
+                };
+                Ok((
+                    Edge {
+                        parent,
+                        project: id == 255,
+                        name: FolderName::Ordinary,
+                    },
+                    start,
+                    end,
+                ))
+            },
+        )
+        .unwrap();
+    }
+    // 500 leaf lookups + 256 ancestor lookups on the first leaf = 756 total (not 257 * 500 = 128,500).
+    assert_eq!(reads, leaf_count + 256);
+
+    // 10,000 Document and Project placements in folder 255 should hit the node cache after 1 lookup.
+    let before = reads;
+    for cut in 1..=10_000_i64 {
+        let placement = if cut % 2 == 0 {
+            Placement::Project
+        } else {
+            Placement::Document
+        };
+        verify_path(
+            &255_usize,
+            cut,
+            placement,
+            &mut proofs,
+            &cancel,
+            |&id, _at| {
+                reads += 1;
+                Ok((
+                    Edge {
+                        parent: Some(id - 1),
+                        project: true,
+                        name: FolderName::Ordinary,
+                    },
+                    0,
+                    i64::MAX,
+                ))
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(reads - before, 1, "document/project node cache missed");
+}
+
+#[test]
+fn proofs_eviction_preserves_high_work_ancestor_proofs() {
+    let mut proofs = Proofs::default();
+    let ancestor = (0_usize, true, false);
+    proofs.remember(ancestor, 128, 0, i64::MAX, 255);
+    for i in 1..=(MAX_KEYS_PER_PARTITION + 100) {
+        proofs.remember((i, false, false), 1, i as i64, i as i64, 1);
+    }
+    assert_eq!(
+        proofs.covered(&ancestor, 42, 200),
+        Some((128, 0, i64::MAX)),
+        "cost-weighted eviction must retain high-work ancestor proof"
+    );
+    assert!(proofs.intervals <= MAX_KEYS_PER_PARTITION);
+}
+
+#[test]
+fn historical_parents_compacts_non_structural_revisions() {
+    let id = |name: &str| node_key("s", name);
+    let edge = |parent: Option<&str>, project| Edge {
+        parent: parent.map(id),
+        project,
+        name: FolderName::Ordinary,
+    };
+    let mut history = HistoricalParents::default();
+    history
+        .record(id("root"), (0, 0), edge(None, false))
+        .unwrap();
+    for cut in 1..=2000 {
+        history
+            .record(id("branch"), (cut, cut), edge(Some("root"), true))
+            .unwrap();
+    }
+    history
+        .record(id("leaf"), (10, 10), edge(Some("branch"), false))
+        .unwrap();
+    history.require("s", "leaf", 10, Placement::Folder);
+    history.verify(&Cancellation::default()).unwrap();
+    let count: i64 = history
+        .index
+        .as_ref()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM edges WHERE node=?1",
+            [id("branch")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "consecutive identical structural edges must compact"
+    );
 }

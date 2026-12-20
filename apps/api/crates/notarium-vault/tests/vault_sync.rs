@@ -2309,8 +2309,20 @@ async fn replay_local_conversion(restore_plaintext: bool) {
     let mut invalid = request.clone();
     invalid.preconditions.schema_revision = Some(None);
     assert!(supervisor.mint_and_purge(invalid).await.is_err());
+    let mut bad_scope = request.clone();
+    bad_scope.preconditions.ability_scope = Some(notarium_core::ports::AbilityScope::Space(
+        fixture.scope.space_id.clone(),
+    ));
+    assert!(supervisor.mint_and_purge(bad_scope).await.is_err());
+    let mut bad_cover_slug = request.clone();
+    bad_cover_slug.input.new_slug = Some("INDEX".into());
+    assert!(supervisor.mint_and_purge(bad_cover_slug).await.is_err());
     assert_eq!(disk_id(&target), Some(old.clone()));
     assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+    assert!(
+        !fixture.root.join(".notarium").exists(),
+        "rejected mint_and_purge must not stage a .mint journal"
+    );
     let editor = fs::OpenOptions::new().write(true).open(&target).unwrap();
     let result = supervisor.mint_and_purge(request.clone()).await.unwrap();
     assert_eq!(result.publication, ConversionPublication::CleanupPending);

@@ -1252,9 +1252,9 @@ async fn project_bundle(
         || folder.history != *scope.scope()
         || folder.revision != project.revision
         || folder.project.as_ref() != Some(&reference.folder_id)
-        || !folder.is_project
         || folder.is_root != project.is_root
-        || folder.project_slug.as_ref() != Some(&project.project_slug)
+        || folder.project_meta.as_ref().map(|meta| meta.slug.as_str())
+            != Some(project.project_slug.as_str())
         || folder.path != project.path
     {
         return Err(invalid(ValidationReason::InvalidState));

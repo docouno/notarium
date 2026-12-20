@@ -146,28 +146,31 @@ pub(super) fn path_digest(key: &str) -> ContentDigest {
     ContentDigest::from_bytes(*blake3::hash(key.as_bytes()).as_bytes())
 }
 
-pub(super) fn check_path(path: &VaultPath) -> Result<(), PortError> {
+pub fn validate_vault_path(relative: &str, key: &str) -> Result<(), PortError> {
     let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
-    if path.relative.len() > MAX_RELATIVE_PATH_BYTES || path.key.len() > MAX_RELATIVE_PATH_BYTES {
+    if relative.len() > MAX_RELATIVE_PATH_BYTES || key.len() > MAX_RELATIVE_PATH_BYTES {
         return Err(invalid().into());
     }
-    let mut keys = path.key.split('/');
-    for component in path.relative.split('/') {
+    let mut keys = key.split('/');
+    for component in relative.split('/') {
         PortableFilename::parse(component)?;
-        let key = keys.next().ok_or_else(invalid)?;
-        if component.starts_with('.') || key != lookup_key(component) {
+        let component_key = keys.next().ok_or_else(invalid)?;
+        if component.starts_with('.') || component_key != lookup_key(component) {
             return Err(invalid().into());
         }
     }
     if keys.next().is_some()
-        || !path
-            .relative
+        || !relative
             .rsplit_once('.')
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
     {
         return Err(invalid().into());
     }
     Ok(())
+}
+
+pub(super) fn check_path(path: &VaultPath) -> Result<(), PortError> {
+    validate_vault_path(&path.relative, &path.key)
 }
 
 pub(super) fn check_file(file: &VaultFileStamp) -> Result<(), PortError> {

@@ -15,7 +15,7 @@ use notarium_core::{
     model::FolderRef,
     ports::{
         Committed, FolderRevision, MarkProject, MoveFolder, NoteReadPort, NoteWritePort, PageLimit,
-        PortFuture, SearchPort, SearchQuery, SpaceContext,
+        PortFuture, SearchPort, SearchQuery, SetProjectArchived, SpaceContext,
     },
     query::{FieldFilterAstV1, Predicate},
     receipt::{AwaitWatermarks, CausalBasis},
@@ -107,6 +107,11 @@ pub(crate) async fn run(
 
     let project_move = run.move_branch(root_folder).await;
     run.verify_assignment(root_folder, Some(work)).await;
+    // Non-structural project mutations must skip subtree path refresh completely.
+    let archive_toggle = run.set_archived(work, true).await;
+    let unarchive_toggle = run.set_archived(work, false).await;
+    let non_structural_refreshed_folders =
+        archive_toggle.refreshed_folders + unarchive_toggle.refreshed_folders;
     // Leave the board under the archive for the subsequent import and rebuild.
     run.move_branch(archive).await;
     run.verify_assignment(archive, Some(work)).await;
@@ -142,6 +147,7 @@ pub(crate) async fn run(
         ordinary_move,
         mark_project,
         project_move,
+        non_structural_refreshed_folders,
         seeded_documents,
         tantivy_additions: after_writes - seeded_documents,
         unqualified_move_rewrites,
@@ -209,6 +215,16 @@ impl Workload<'_> {
         });
         command.preconditions.revision = Some(self.revision(folder).await);
         self.change(self.store.move_folder(self.fixture.ctx(), command))
+            .await
+    }
+
+    async fn set_archived(&mut self, folder: &FolderId, archived: bool) -> StructuralChange {
+        let mut command = self.fixture.command(SetProjectArchived {
+            folder: folder.clone(),
+            archived,
+        });
+        command.preconditions.revision = Some(self.revision(folder).await);
+        self.change(self.store.set_project_archived(self.fixture.ctx(), command))
             .await
     }
 

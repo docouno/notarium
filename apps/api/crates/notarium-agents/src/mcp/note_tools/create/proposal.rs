@@ -385,7 +385,18 @@ async fn apply_one(
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.confirmed-create-notes-batch.v1";
     let (write_ctx, identity) = step(&project.scope, "create_note", index)?;
-    let scope = write_ctx.with_confirmed_create_link_targets(draft.link_targets.clone())?;
+    let scope = write_ctx.with_confirmed_create_link_targets(
+        draft
+            .link_targets
+            .iter()
+            .map(|(note, project)| {
+                (
+                    note.clone(),
+                    notarium_core::ports::ConfirmedProject::from_option(project.clone()),
+                )
+            })
+            .collect(),
+    )?;
     let bound = draft.destination.bind(scope.clone(), None)?;
     let leased = owner.fence_confirmed_effect(bound).await?;
     let check_scope = leased.clone();

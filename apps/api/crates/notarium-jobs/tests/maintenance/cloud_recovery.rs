@@ -369,6 +369,9 @@ pub(super) async fn exercise(
     assert_eq!(pending(&mut db, true).await, histories);
     model.set_format(1, 0).await;
     // A lost historical revision can leave the entire current cut intact.
+    // First, leaving a broken parent_rev_id chain must be caught by fsck as InvalidArchive.
+    // Next, splicing the successor's parent_rev_id restores chain integrity while still
+    // failing the restored revision-count check as InvalidDigest.
     sqlx::query(
         "CREATE TEMP TABLE saved_revision AS
            SELECT r.* FROM v1_canonical.revisions r JOIN v1_canonical.chat_threads t
@@ -389,6 +392,21 @@ pub(super) async fn exercise(
     assert!(matches!(
         retry().await,
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidArchive
+    ));
+    let spliced = sqlx::query(
+        "UPDATE v1_canonical.revisions r
+         SET parent_rev_id = s.parent_rev_id
+         FROM saved_revision s
+         WHERE r.space_id = s.space_id AND r.parent_rev_id = s.rev_id",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(spliced.rows_affected(), 1);
+    assert!(matches!(
+        retry().await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::InvalidDigest
     ));
     assert_eq!(pending(&mut db, true).await, histories);
@@ -396,6 +414,20 @@ pub(super) async fn exercise(
         .execute(&mut db)
         .await
         .unwrap();
+    let restored_link = sqlx::query(
+        "UPDATE v1_canonical.revisions r
+         SET parent_rev_id = s.rev_id
+         FROM saved_revision s
+         WHERE r.space_id = s.space_id
+           AND r.entity_type = s.entity_type
+           AND r.entity_key = s.entity_key
+           AND r.space_seq > s.space_seq
+           AND r.parent_rev_id IS NOT DISTINCT FROM s.parent_rev_id",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(restored_link.rows_affected(), 1);
     let (key, replacement) = replace_pinned_version(&mut db, &transport).await;
     assert!(retry().await.is_err());
     assert_eq!(pending(&mut db, true).await, histories);

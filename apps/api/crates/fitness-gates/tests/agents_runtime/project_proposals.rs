@@ -1115,7 +1115,7 @@ async fn folder_receipts(
     ] {
         assert!(matches!(
             call(fixture, owner, key, tool, args).await,
-            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                 if diagnostic.reason == ValidationReason::InvalidState
         ));
     }
@@ -1241,6 +1241,123 @@ async fn folder_receipts(
     let authorized = noop(owner).await.unwrap().structured_content;
     assert_eq!(authorized["versionToken"], original["versionToken"]);
     assert!(authorized.get("path").is_none());
+
+    // IMPL-162: display-only MCP `rename_project` works without `slug` and preserves `project_slug`.
+    let display_only = call(
+        fixture,
+        owner,
+        89,
+        "rename_project",
+        json!({"project": format!("{slug}/team"), "displayName": "Team Display"}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(display_only["outcome"], "applied");
+    assert_eq!(display_only["handle"], format!("{slug}/team"));
+    assert_eq!(display_only["displayName"], "Team Display");
+
+    // IMPL-186: oversized or malformed displayName fails validation before lookup (no existence oracle).
+    let oversized_err = call(
+        fixture,
+        owner,
+        90,
+        "rename_project",
+        json!({"project": format!("{slug}/does-not-exist"), "displayName": "x".repeat(4097)}),
+    )
+    .await;
+    assert!(
+        matches!(
+            oversized_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if matches!(
+                    diagnostic.reason,
+                    ValidationReason::InvalidQuery | ValidationReason::InvalidRange
+                )
+        ),
+        "oversized displayName must fail validation before lookup, got {:?}",
+        oversized_err.err()
+    );
+    let control_err = call(
+        fixture,
+        owner,
+        93,
+        "rename_project",
+        json!({"project": format!("{slug}/does-not-exist"), "displayName": "bad\nname"}),
+    )
+    .await;
+    assert!(
+        matches!(
+            control_err,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidPathComponent
+        ),
+        "control-char displayName must fail InvalidPathComponent before lookup, got {:?}",
+        control_err.err()
+    );
+
+    // IMPL-165: root-project-scoped rename_folder/move_folder cannot reach Space-level R/.abilities.
+    let space_rec = fixture
+        .canonical
+        .read_space(&tree.root.space_id)
+        .await
+        .unwrap();
+    let ab_dir = FolderId::from_bytes([0x91; 16]);
+    let ab_sub = FolderId::from_bytes([0x92; 16]);
+    fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: ctx.scope().clone(),
+            active_epoch: space_rec.active_epoch,
+            folder_id: ab_dir.clone(),
+            parent: None,
+            slug: ".abilities".into(),
+            display_name: ".abilities".into(),
+            is_project: false,
+            project_slug: None,
+            actor: ctx.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: ctx.scope().clone(),
+            active_epoch: space_rec.active_epoch,
+            folder_id: ab_sub,
+            parent: Some(ab_dir),
+            slug: "sub".into(),
+            display_name: "sub".into(),
+            is_project: false,
+            project_slug: None,
+            actor: ctx.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        call(
+            fixture,
+            owner,
+            91,
+            "rename_folder",
+            json!({"project": slug, "folder": ".abilities/sub", "name": "renamed-sub"}),
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    assert!(matches!(
+        call(
+            fixture,
+            owner,
+            92,
+            "move_folder",
+            json!({"project": slug, "folder": ".abilities/sub", "toFolder": "/"}),
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
 }
 
 async fn memory_targets(
@@ -1380,4 +1497,22 @@ async fn memory_targets(
             matches!(result, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) if diagnostic.reason == ValidationReason::InvalidState)
         );
     }
+    // IMPL-189: direct MCP `move_note` on fixed memory must reject with InvalidState too.
+    let direct_move = call(
+        fixture,
+        owner,
+        165,
+        "move_note",
+        json!({"ref": root_slot["noteId"], "toFolder": "Child"}),
+    )
+    .await;
+    assert!(
+        matches!(
+            direct_move,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "direct move_note on fixed memory must fail InvalidState, got {:?}",
+        direct_move.err()
+    );
 }

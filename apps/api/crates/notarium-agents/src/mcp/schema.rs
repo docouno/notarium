@@ -350,8 +350,11 @@ impl ToolName {
             ],
             RenameProject => vec![
                 req("project", key()),
-                req("slug", key()),
-                opt("displayName", key()),
+                opt("slug", key()),
+                opt(
+                    "displayName",
+                    byte_string(1, notarium_core::ports::MAX_PROJECT_DISPLAY_NAME_BYTES),
+                ),
             ],
             Link => link_tool_fields(),
             LinkMany => vec![req("links", array(object(link_tool_fields()), 1, 100))],
@@ -359,6 +362,10 @@ impl ToolName {
         let mut fields = fields;
         fields.push(opt("session", Input::Episode));
         match self {
+            RenameProject => Input::ConstrainedObject {
+                fields,
+                rule: ObjectRule::AnyOfRequired(&["slug", "displayName"]),
+            },
             Link => Input::ConstrainedObject {
                 fields,
                 rule: ObjectRule::OneOfRequired(&["to", "toTitle"]),

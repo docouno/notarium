@@ -7,13 +7,12 @@ use notarium_core::{
     ids::{ContentDigest, RevisionId},
 };
 use notarium_syntax::{
-    ability::{ABILITIES_FOLDER_SLUG, PROJECT_ABILITIES_FOLDER_SLUG},
+    ability::{ABILITIES_FOLDER_SLUG, FolderName},
     unicode::{PortableFilename, lookup_key},
 };
 
 use crate::filesystem::{FileIdentity, FileStamp};
 
-pub(crate) const RESERVED: &str = ".notarium";
 pub(crate) const GIT_LOCK: &str = ".git/index.lock";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +20,12 @@ pub(crate) enum PathUse {
     Notes,
     Reserved,
     Ignore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReservedKind {
+    Notarium,
+    AbilityDir,
 }
 
 /// Match a watcher event to the same portable names that block publication.
@@ -40,33 +45,64 @@ pub(crate) fn watcher_use(path: &Path) -> PathUse {
     usage
 }
 
+/// Classify a normalized or exact vault-relative path into a reserved tree.
+/// Returns the kind (`Notarium` vs `AbilityDir`) and the count of components
+/// up to and including the reserved directory component.
+pub(crate) fn reserved_kind(path: &Path) -> Option<(ReservedKind, usize)> {
+    let mut parts = path.components();
+    let Component::Normal(first) = parts.next()? else {
+        return None;
+    };
+    let first_str = first.to_str();
+    match first_str.map(FolderName::classify) {
+        Some(FolderName::Notarium) => {
+            return parts
+                .all(|part| matches!(part, Component::Normal(_)))
+                .then_some((ReservedKind::Notarium, 1));
+        }
+        Some(FolderName::Abilities | FolderName::ProjectAbilities) => {
+            return parts
+                .all(|part| matches!(part, Component::Normal(_)))
+                .then_some((ReservedKind::AbilityDir, 1));
+        }
+        _ => {}
+    }
+    if first == ".git" || first.as_encoded_bytes().starts_with(b".") {
+        return None;
+    }
+    let mut index = 1usize;
+    while let Some(part) = parts.next() {
+        index += 1;
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        if name == ABILITIES_FOLDER_SLUG {
+            return parts
+                .all(|rest| matches!(rest, Component::Normal(_)))
+                .then_some((ReservedKind::AbilityDir, index));
+        }
+        if name.as_encoded_bytes().starts_with(b".") {
+            return None;
+        }
+    }
+    None
+}
+
 pub(crate) fn path_use(path: &Path) -> PathUse {
+    if reserved_kind(path).is_some() {
+        return PathUse::Reserved;
+    }
     let mut parts = path.components();
     let Some(Component::Normal(first)) = parts.next() else {
         return PathUse::Ignore;
     };
-    if first == RESERVED || first == ABILITIES_FOLDER_SLUG || first == PROJECT_ABILITIES_FOLDER_SLUG
-    {
-        return if parts.all(|part| matches!(part, Component::Normal(_))) {
-            PathUse::Reserved
-        } else {
-            PathUse::Ignore
-        };
-    }
     if first == ".git" || first.as_encoded_bytes().starts_with(b".") {
         return PathUse::Ignore;
     }
-    while let Some(part) = parts.next() {
+    for part in parts {
         let Component::Normal(name) = part else {
             return PathUse::Ignore;
         };
-        if name == ABILITIES_FOLDER_SLUG {
-            return if parts.all(|rest| matches!(rest, Component::Normal(_))) {
-                PathUse::Reserved
-            } else {
-                PathUse::Ignore
-            };
-        }
         if name.as_encoded_bytes().starts_with(b".") {
             return PathUse::Ignore;
         }
@@ -167,7 +203,7 @@ mod tests {
 
     use notarium_core::ids::RevisionId;
 
-    use super::{PathUse, is_note, path_use, watcher_use};
+    use super::{PathUse, ReservedKind, is_note, path_use, reserved_kind, watcher_use};
 
     #[test]
     fn path_use_classifies_root_project_and_nested_ability_directories() {
@@ -220,6 +256,18 @@ mod tests {
                 "{ignored}"
             );
         }
+        assert_eq!(
+            reserved_kind(Path::new(".notarium/.abilities/audit.md")),
+            Some((ReservedKind::Notarium, 1))
+        );
+        assert_eq!(
+            reserved_kind(Path::new(".notarium/.project-abilities/audit.md")),
+            Some((ReservedKind::Notarium, 1))
+        );
+        assert_eq!(
+            reserved_kind(Path::new("team/docs/.abilities/audit.md")),
+            Some((ReservedKind::AbilityDir, 3))
+        );
         assert_eq!(path_use(Path::new("team/docs/note.md")), PathUse::Notes);
     }
 

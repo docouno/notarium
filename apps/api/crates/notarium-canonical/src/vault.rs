@@ -57,7 +57,7 @@ pub use content::{
     SQLITE_VAULT_FOLDER_NOTES_SQL,
 };
 pub use notarium_core::ports::VaultFileStamp;
-pub use storage::MAX_RELATIVE_PATH_BYTES;
+pub use storage::{MAX_RELATIVE_PATH_BYTES, validate_vault_path};
 pub(crate) use storage::{
     active_binding_tx, check_actor, handoff_purged_note_tx, observation_changed,
     require_active_binding_tx, upsert_observation_tx,
@@ -265,10 +265,10 @@ mod tests {
         assert!(
             matches!(
                 write_err,
-                Err(PortError::Unavailable(ref failure))
+                Err(PortError::DeadlineExceeded(ref failure))
                     if failure.effect() == CommitEffect::NotCommitted
             ),
-            "expected Unavailable(NotCommitted) on PostgreSQL statement_timeout execute, got {write_err:?}"
+            "expected DeadlineExceeded(NotCommitted) on PostgreSQL statement_timeout execute, got {write_err:?}"
         );
 
         sqlx::query("RESET statement_timeout")

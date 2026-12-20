@@ -274,6 +274,22 @@ async fn run_projection_reads(store: &CanonicalStore) {
         })
         .await
         .unwrap();
+    let abilities_folder = sample_folder_id(5);
+    store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: epoch,
+            folder_id: abilities_folder.clone(),
+            parent: None,
+            slug: ".abilities".into(),
+            display_name: ".abilities".into(),
+            is_project: false,
+            project_slug: None,
+            actor: actor.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
     let after_keeper_folder = store.read_space(&scope.space_id).await.unwrap().last_seq;
     let skill = sample_note_id(12);
     let skill_create = store
@@ -285,10 +301,29 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 input: CreateNote {
                     folder_page: false,
                     note: skill.clone(),
-                    parent: None,
+                    parent: Some(abilities_folder.clone()),
                     slug: "skill".into(),
                     class: DocClass::Skill,
                     carrier: "---\nclass: skill\ntitle: Audit Skill\n---\n# Audit Skill\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let stray_skill = sample_note_id(19);
+    let stray_create = store
+        .create_note(
+            human.clone(),
+            Mutation {
+                identity: identity(3),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: stray_skill.clone(),
+                    parent: None,
+                    slug: "stray-skill".into(),
+                    class: DocClass::Skill,
+                    carrier: "---\nclass: skill\ntitle: Stray Skill\n---\n# Stray Skill\n".into(),
                 },
             },
         )
@@ -298,8 +333,17 @@ async fn run_projection_reads(store: &CanonicalStore) {
         space_id: scope.space_id.clone(),
         note_id: skill.clone(),
     };
+    let stray_ref = NoteRef {
+        space_id: scope.space_id.clone(),
+        note_id: stray_skill.clone(),
+    };
     let old = store
         .read_projection_note(&projection, scope, skill_create.receipt.seq(), &skill)
+        .await
+        .unwrap()
+        .unwrap();
+    let stray_old = store
+        .read_projection_note(&projection, scope, stray_create.receipt.seq(), &stray_skill)
         .await
         .unwrap()
         .unwrap();
@@ -310,7 +354,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                 AgentRunId::from_bytes([4; 16]),
                 scope.space_id.clone(),
                 Some(keeper_project.clone()),
-                BTreeSet::from([skill_ref]),
+                BTreeSet::from([skill_ref, stray_ref]),
             )
             .unwrap(),
         scope.clone(),
@@ -321,28 +365,47 @@ async fn run_projection_reads(store: &CanonicalStore) {
         let cut = SnapshotCut {
             scope: scope.clone(),
             generation: ProjectionGeneration::new(1).unwrap(),
-            projected_seq: skill_create.receipt.seq(),
-            canonical_seq: skill_create.receipt.seq(),
+            projected_seq: stray_create.receipt.seq(),
+            canonical_seq: stray_create.receipt.seq(),
         };
         let cards = store
-            .hydrate_cards(keeper.clone(), cut, vec![skill.clone()])
+            .hydrate_cards(
+                keeper.clone(),
+                cut,
+                vec![skill.clone(), stray_skill.clone()],
+            )
             .await
             .unwrap();
         let carriers = store
             .read_authorized_documents_for_search(
                 keeper.clone(),
-                vec![notarium_canonical::changes::search::SearchDocumentTarget {
-                    note_id: skill.clone(),
-                    revision: old.revision_id.clone(),
-                    projected_at: Some(skill_create.receipt.seq()),
-                }],
+                vec![
+                    notarium_canonical::changes::search::SearchDocumentTarget {
+                        note_id: skill.clone(),
+                        revision: old.revision_id.clone(),
+                        projected_at: Some(skill_create.receipt.seq()),
+                    },
+                    notarium_canonical::changes::search::SearchDocumentTarget {
+                        note_id: stray_skill.clone(),
+                        revision: stray_old.revision_id.clone(),
+                        projected_at: Some(stray_create.receipt.seq()),
+                    },
+                ],
             )
             .await
             .unwrap();
         assert!(carriers[0].is_some());
         assert!(
+            carriers[1].is_none(),
+            "stray root skill outside .abilities must stay hidden from project-pinned Keeper"
+        );
+        assert!(
             cards[0].is_some(),
             "historical cards must bind the skill note visible at the command cut"
+        );
+        assert!(
+            cards[1].is_none(),
+            "stray root skill card must stay hidden from project-pinned Keeper"
         );
     }
 

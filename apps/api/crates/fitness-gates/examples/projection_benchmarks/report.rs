@@ -124,6 +124,7 @@ pub(crate) struct ProjectMeasurements {
     pub ordinary_move: StructuralChange,
     pub mark_project: StructuralChange,
     pub project_move: StructuralChange,
+    pub non_structural_refreshed_folders: usize,
     pub seeded_documents: usize,
     pub tantivy_additions: usize,
     pub unqualified_move_rewrites: usize,
@@ -483,13 +484,22 @@ impl ProjectMeasurements {
             expect(
                 change.updated_folder_paths == paths
                     && change.command_ns > 0
-                    && change.refreshed_folders == CORPUS_FOLDERS
+                    && change.refreshed_folders == 4
+                    && change.refreshed_folders < CORPUS_FOLDERS
                     && change.refresh_paths_ns > 0
                     && change.projected_after_commit_ns > 0,
                 failures,
                 format!("{label} expected {paths} changed folder paths: {change:?}"),
             );
         }
+        expect(
+            self.non_structural_refreshed_folders == 0,
+            failures,
+            format!(
+                "{label} non-structural archive toggle refreshed {} folders (expected 0)",
+                self.non_structural_refreshed_folders
+            ),
+        );
         expect(
             self.seeded_documents >= CORPUS_NOTES
                 && self.tantivy_additions == 0

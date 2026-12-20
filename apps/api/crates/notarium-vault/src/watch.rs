@@ -319,20 +319,16 @@ fn ignored(path: &Path, event: EventKind) -> bool {
             if schema.starts_with(&key) {
                 return false;
             }
-            let mut parts = key.components();
-            let first = parts.next();
-            let in_ability_dir = first.is_some_and(|part| {
-                part.as_os_str() == notarium_syntax::ability::PROJECT_ABILITIES_FOLDER_SLUG
-                    || part.as_os_str() == notarium_syntax::ability::ABILITIES_FOLDER_SLUG
-            }) || parts
-                .any(|part| part.as_os_str() == notarium_syntax::ability::ABILITIES_FOLDER_SLUG);
-            if !in_ability_dir {
+            let Some((crate::paths::ReservedKind::AbilityDir, dir_len)) =
+                crate::paths::reserved_kind(&key)
+            else {
                 return true;
-            }
-            let Some(name) = parts.next() else {
+            };
+            let mut rest = key.components().skip(dir_len);
+            let Some(name) = rest.next() else {
                 return false;
             };
-            parts.next().is_some()
+            rest.next().is_some()
                 || !Path::new(name.as_os_str())
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))

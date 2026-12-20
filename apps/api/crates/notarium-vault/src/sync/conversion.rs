@@ -91,10 +91,16 @@ impl Worker<'_> {
         self.binding.scope.check(&request.identity.scope)?;
         if let Some(slug) = &request.input.new_slug {
             notarium_syntax::unicode::PortableFilename::note_slug(slug)?;
+            if notarium_syntax::ability::is_folder_cover_slug(slug) {
+                return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
+            }
         }
-        // Only edit_note accepts a schema precondition. Do not stage a
-        // conversion that could be replayed without the caller's condition.
-        if request.preconditions.schema_revision.is_some() {
+        // Only edit_note accepts a schema precondition, and mint_and_purge
+        // rejects ability_scope. Do not stage a conversion that could be
+        // replayed without the caller's condition.
+        if request.preconditions.schema_revision.is_some()
+            || request.preconditions.ability_scope.is_some()
+        {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
         let previous = self

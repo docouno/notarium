@@ -54,7 +54,11 @@ async fn project_mutations_on_both_drivers() {
         let mut explicit = mark(&ctx, &root, current.revision, "shared-home");
         explicit.input.display_name = Some("Team home".into());
         store.mark_project(ctx.clone(), explicit).await.unwrap();
-        assert_eq!(store.root_project(ctx).await.unwrap().name, "Team home");
+        assert_eq!(
+            store.root_project(ctx.clone()).await.unwrap().name,
+            "Team home"
+        );
+        cut_and_fingerprint_regressions(&store, &ctx, &root).await;
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;
@@ -205,11 +209,30 @@ async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Folder
             PortError::Domain(DomainError::AccessDenied)
         );
     }
-    let restricted = make_human_ctx(
+    let editor = make_human_ctx(
         scope,
         owner.clone(),
         SpaceGrant {
             role: SpaceRole::Editor,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        },
+        true,
+        true,
+    );
+    assert_eq!(
+        store
+            .mark_project(editor.clone(), pending.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AccessDenied)
+    );
+    let restricted = make_human_ctx(
+        scope,
+        owner.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
             read_classes: DocClass::all(),
             write_classes: BTreeSet::from([DocClass::Profile]),
             project_root: None,
@@ -302,7 +325,7 @@ async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Folder
         info.revision.clone(),
         RenameProject {
             folder: root.clone(),
-            name: "con".into(),
+            project_slug: Some("con".into()),
             display_name: Some("Home project".into()),
         },
     );
@@ -375,7 +398,13 @@ async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Folder
         ValidationReason::InvalidState,
     );
     let physical = get(store, ctx, root).await;
-    assert!(physical.is_root && physical.is_project && physical.project_archived);
+    assert!(
+        physical.is_root
+            && physical
+                .project_meta
+                .as_ref()
+                .is_some_and(|meta| meta.archived)
+    );
     assert_eq!(physical.cover_note, Some(cover));
     assert_eq!(physical.name, "/");
     assert_eq!(physical.parent, None);
@@ -494,7 +523,12 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
         .await
         .unwrap();
     let child = get(store, ctx, id).await;
-    assert!(!child.project_archived);
+    assert!(
+        child
+            .project_meta
+            .as_ref()
+            .is_some_and(|meta| !meta.archived)
+    );
     assert_eq!(child.name, "docs");
     assert_eq!(child.path, "team/docs");
     assert_eq!(child.reference, docs);
@@ -557,7 +591,7 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
         marked.value.revision,
         RenameProject {
             folder: id.clone(),
-            name: "aux".into(),
+            project_slug: Some("aux".into()),
             display_name: Some("Guide".into()),
         },
     );
@@ -569,13 +603,14 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
     assert_eq!(by_alias.name, "Guide");
     assert_eq!(by_alias.project_slug, "aux");
     assert_eq!(by_alias.path, "team/docs");
+    // Pure display-only edit omits `project_slug` and keeps logical slug & leaf unchanged.
     let display = next_mutation_rev(
         scope,
         owner,
         renamed.value.revision,
         RenameProject {
             folder: id.clone(),
-            name: "AUX".into(),
+            project_slug: None,
             display_name: Some("Short guide".into()),
         },
     );
@@ -584,6 +619,116 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
     assert_eq!(edited.project_slug, "aux");
     assert_eq!(edited.name, "Short guide");
     assert_eq!(edited.path, "team/docs");
+    // Explicit case-only slug spelling update changes `project_slug` cleanly.
+    let case_slug = store
+        .rename_project(
+            ctx.clone(),
+            next_mutation_rev(
+                scope,
+                owner,
+                display.value.revision,
+                RenameProject {
+                    folder: id.clone(),
+                    project_slug: Some("AUX".into()),
+                    display_name: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .project(ctx.clone(), docs.clone())
+            .await
+            .unwrap()
+            .project_slug,
+        "AUX"
+    );
+    // Non-root project allows spelling-only RenameFolder (case change on leaf)
+    // while keeping logical slug and custom display name, and still rejects key change.
+    assert!(matches!(
+        store
+            .rename_folder(
+                ctx.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    case_slug.value.revision.clone(),
+                    RenameFolder {
+                        folder: id.clone(),
+                        name: "other".into(),
+                    },
+                ),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ValidationFailed {
+            diagnostic
+        })) if diagnostic.reason == ValidationReason::InvalidState
+    ));
+    let spelled = store
+        .rename_folder(
+            ctx.clone(),
+            next_mutation_rev(
+                scope,
+                owner,
+                case_slug.value.revision,
+                RenameFolder {
+                    folder: id.clone(),
+                    name: "Docs".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let after_spell = store.project(ctx.clone(), docs.clone()).await.unwrap();
+    assert_eq!(after_spell.path, "team/Docs");
+    assert_eq!(after_spell.project_slug, "AUX");
+    assert_eq!(after_spell.name, "Short guide");
+    // Restore original spelling so downstream assertions keep expecting `team/docs` and `aux`.
+    let restored_spell = store
+        .rename_folder(
+            ctx.clone(),
+            next_mutation_rev(
+                scope,
+                owner,
+                spelled.value.revision,
+                RenameFolder {
+                    folder: id.clone(),
+                    name: "docs".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let restored_slug = store
+        .rename_project(
+            ctx.clone(),
+            next_mutation_rev(
+                scope,
+                owner,
+                restored_spell.value.revision,
+                RenameProject {
+                    folder: id.clone(),
+                    project_slug: Some("aux".into()),
+                    display_name: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    // Editor in Shared Space is rejected from archiving as well.
+    let editor_ctx = make_human_ctx(
+        scope,
+        owner.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        },
+        true,
+        true,
+    );
     let archive = |revision, archived| {
         next_mutation_rev(
             scope,
@@ -595,7 +740,14 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
             },
         )
     };
-    let request = archive(display.value.revision, true);
+    let request = archive(restored_slug.value.revision, true);
+    assert_eq!(
+        store
+            .set_project_archived(editor_ctx, request.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AccessDenied)
+    );
     let archived = store
         .set_project_archived(ctx.clone(), request.clone())
         .await
@@ -631,8 +783,20 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
         .await
         .unwrap();
     assert_eq!(restored.value.folder, docs);
-    assert!(!get(store, ctx, id).await.project_archived);
-    assert!(get(store, ctx, root).await.project_archived);
+    assert!(
+        get(store, ctx, id)
+            .await
+            .project_meta
+            .as_ref()
+            .is_some_and(|m| !m.archived)
+    );
+    assert!(
+        get(store, ctx, root)
+            .await
+            .project_meta
+            .as_ref()
+            .is_some_and(|m| m.archived)
+    );
 
     // Reusing a logical alias as a current slug is permitted. Renaming a
     // coupled project records its previous leaf at the actual parent.
@@ -647,7 +811,7 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
                 owner,
                 RenameProject {
                     folder: parent.folder_id.clone(),
-                    name: "manual".into(),
+                    project_slug: Some("manual".into()),
                     display_name: None,
                 },
             ),
@@ -753,9 +917,15 @@ async fn archive_branch(
         )
         .await
         .unwrap();
-    assert!(get(store, ctx, parent).await.project_archived);
+    assert!(
+        get(store, ctx, parent)
+            .await
+            .project_meta
+            .as_ref()
+            .is_some_and(|m| m.archived)
+    );
     let nested = get(store, ctx, child).await;
-    assert!(!nested.project_archived);
+    assert!(nested.project_meta.as_ref().is_some_and(|m| !m.archived));
     assert_eq!(nested.path, "other/manual/docs");
 
     let cover = sample_note_id(12);
@@ -778,13 +948,25 @@ async fn archive_branch(
         .await
         .unwrap();
     let with_cover = get(store, ctx, parent).await;
-    assert!(with_cover.project_archived);
+    assert!(with_cover.project_meta.as_ref().is_some_and(|m| m.archived));
     assert_eq!(with_cover.cover_note, Some(cover));
 
     archive(child, true).await;
     archive(parent, false).await;
-    assert!(get(store, ctx, child).await.project_archived);
-    assert!(!get(store, ctx, parent).await.project_archived);
+    assert!(
+        get(store, ctx, child)
+            .await
+            .project_meta
+            .as_ref()
+            .is_some_and(|m| m.archived)
+    );
+    assert!(
+        get(store, ctx, parent)
+            .await
+            .project_meta
+            .as_ref()
+            .is_some_and(|m| !m.archived)
+    );
 }
 
 async fn reserved_directories(store: &CanonicalStore, ctx: &SpaceContext) {
@@ -1158,7 +1340,7 @@ async fn races(store: &CanonicalStore, ctx: &SpaceContext) {
         winner.value.folder
     );
     let unchanged = get(store, ctx, &loser.folder_id).await;
-    assert!(!unchanged.is_project);
+    assert!(unchanged.project_meta.is_none());
     let rename = next_mutation_rev(
         scope,
         owner,
@@ -1191,4 +1373,198 @@ async fn races(store: &CanonicalStore, ctx: &SpaceContext) {
             .get(),
         before.get() + 2
     );
+}
+
+async fn cut_and_fingerprint_regressions(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    root: &FolderId,
+) {
+    use notarium_core::ports::{ChildFolderContent, ChildFoldersRequest};
+
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+
+    // Seed parent -> nested project + sibling ordinary folder + root .abilities.
+    let (parent, _, _) = store
+        .create_folder(folder(ctx, 180, None, "outer"))
+        .await
+        .unwrap();
+    let (nested, _, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: sample_folder_id(181),
+            parent: Some(parent.folder_id.clone()),
+            slug: "inner".into(),
+            display_name: "Inner".into(),
+            is_project: true,
+            project_slug: Some("inner".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let (sibling, _, _) = store
+        .create_folder(folder(ctx, 182, None, "unrelated"))
+        .await
+        .unwrap();
+    let (space_abilities, _, _) = store
+        .create_folder(folder(ctx, 183, None, ".abilities"))
+        .await
+        .unwrap();
+    let cover_note = sample_note_id(184);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: true,
+                    note: cover_note.clone(),
+                    parent: Some(nested.folder_id.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Inner cover\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let cut_seq = store.read_space(&scope.space_id).await.unwrap().last_seq;
+
+    // IMPL-163: foreign project-pinned caller gets ResourceNotFound (not CursorStale/Ok).
+    let sibling_pin = pinned(ctx, &sibling.folder_id);
+    assert_eq!(
+        store
+            .check_project_folder_cut(sibling_pin, nested.folder_id.clone(), cut_seq, cut_seq)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+
+    // IMPL-163 & IMPL-164: renaming an unrelated sibling or hidden parent above nested project
+    // must NOT invalidate a nested-project-pinned caller's cut or child-folder listing.
+    store
+        .rename_folder(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                RenameFolder {
+                    folder: sibling.folder_id.clone(),
+                    name: "unrelated-v2".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .rename_folder(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                RenameFolder {
+                    folder: parent.folder_id.clone(),
+                    name: "outer-v2".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let after_unrelated = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let nested_pin = pinned(ctx, &nested.folder_id);
+    store
+        .check_project_folder_cut(
+            nested_pin.clone(),
+            nested.folder_id.clone(),
+            cut_seq,
+            after_unrelated,
+        )
+        .await
+        .expect("unrelated sibling & hidden ancestor edits must not stale pinned project cut");
+    let nested_children = store
+        .list_child_folders(
+            nested_pin.clone(),
+            ChildFoldersRequest::Open {
+                at_seq: Some(cut_seq),
+                folder: Some(nested.folder_id.clone()),
+                content: ChildFolderContent::Project,
+                limit: PageLimit::new(20).unwrap(),
+            },
+        )
+        .await
+        .expect("hidden ancestor rename must not stale pinned list_child_folders(at_seq)");
+    assert!(nested_children.items.is_empty());
+
+    // IMPL-164: editing Space-level R/.abilities must not stale ChildFolderContent::Project on root.
+    let root_cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    store
+        .set_folder_write_lock(ctx.clone(), space_abilities.folder_id.clone(), true)
+        .await
+        .unwrap();
+    let root_children = store
+        .list_child_folders(
+            ctx.clone(),
+            ChildFoldersRequest::Open {
+                at_seq: Some(root_cut),
+                folder: Some(root.clone()),
+                content: ChildFolderContent::Project,
+                limit: PageLimit::new(20).unwrap(),
+            },
+        )
+        .await
+        .expect("R/.abilities change must not stale root ChildFolderContent::Project");
+    assert!(
+        root_children
+            .items
+            .iter()
+            .all(|f| f.reference.folder_id != space_abilities.folder_id)
+    );
+
+    // IMPL-163: clearing cover after cut_seq must return CursorStale even when through < last_seq.
+    let trashed_cover = store
+        .delete_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                DeleteNote {
+                    note: cover_note,
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    // Advance last_seq past `through` with an unrelated note so `through < space.last_seq`.
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(185),
+                    parent: Some(sibling.folder_id),
+                    slug: "after-cover-trash".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Later\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let after_trash = store
+        .check_project_folder_cut(
+            nested_pin,
+            nested.folder_id.clone(),
+            cut_seq,
+            trashed_cover.receipt.seq(),
+        )
+        .await;
+    assert_validation_err(&after_trash, ValidationReason::CursorStale);
 }

@@ -506,18 +506,43 @@ pub(super) async fn interrupted_install(
     }
 
     // Drop a superseded thread revision. No head, cut, or blob owner changes.
+    // First, leaving a dangling parent_rev_id chain must be caught by fsck as InvalidArchive.
+    // Next, splicing the successor's parent_rev_id leaves an internally valid chain whose
+    // revision count still disagrees with the archive report (InvalidDigest).
     let intact = fs::read(data.canonical()).unwrap();
-    let deleted = rusqlite::Connection::open(data.canonical())
+    let (space_id, rev_id, parent_rev_id): (String, String, Option<String>) = {
+        let conn = rusqlite::Connection::open(data.canonical()).unwrap();
+        let row = conn
+            .query_row(
+                "SELECT r.space_id, r.rev_id, r.parent_rev_id FROM revisions r JOIN chat_threads t
+                   ON t.space_id=r.space_id AND t.thread_id=r.entity_key
+                 WHERE r.entity_type='thread' AND r.space_seq>t.created_seq AND r.rev_id<>t.head_rev_id LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        let deleted = conn
+            .execute(
+                "DELETE FROM revisions WHERE space_id=?1 AND rev_id=?2",
+                (&row.0, &row.1),
+            )
+            .unwrap();
+        assert_eq!(deleted, 1);
+        row
+    };
+    assert!(matches!(
+        retry().await,
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::InvalidArchive
+    ));
+    let spliced = rusqlite::Connection::open(data.canonical())
         .unwrap()
         .execute(
-            "DELETE FROM revisions WHERE rowid=(
-               SELECT r.rowid FROM revisions r JOIN chat_threads t
-                 ON t.space_id=r.space_id AND t.thread_id=r.entity_key
-               WHERE r.entity_type='thread' AND r.space_seq>t.created_seq AND r.rev_id<>t.head_rev_id LIMIT 1)",
-            [],
+            "UPDATE revisions SET parent_rev_id=?1 WHERE space_id=?2 AND parent_rev_id=?3",
+            (&parent_rev_id, &space_id, &rev_id),
         )
         .unwrap();
-    assert_eq!(deleted, 1);
+    assert_eq!(spliced, 1);
     assert!(matches!(
         retry().await,
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))

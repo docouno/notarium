@@ -110,10 +110,11 @@ historical aliases and retain the current project boundary.
 A new Personal or Shared Space starts with one ordinary root folder. Use
 `resolve_folder_path` to obtain the target folder and revision, then
 `mark_project` with that revision, its existing ID and a unique project slug.
-A direct human manager with Space-wide write access can mark any eligible
-folder, including the root. The operation retains the folder's path, cover
-and descendants. The mark is permanent. Archive verification matches
-each non-initial folder revision to its journal event and command boundary.
+A direct human Space owner (`SpaceRole::Owner`) with Space-wide write access
+can mark any eligible folder, including the root. The operation retains the
+folder's path, cover and descendants. The mark is permanent. Archive
+verification matches each non-initial folder revision to its journal event and
+command boundary.
 Only creation or a single mark can introduce a project. No later revision
 can mark it again or turn it back into an ordinary folder.
 An Instance Space cannot have projects. Folder moves stay
@@ -126,11 +127,16 @@ repeat across branches. The root project's own display name defaults to
 the current Space slug. Explicit root project names can use up to 256 UTF-8
 bytes. Non-root project names can use up to 4096 UTF-8 bytes. A rename over
 the applicable limit returns `InvalidRange` without consuming the revision
-or command key. Renaming the root project changes only logical metadata.
-A non-root project follows a change of logical slug with a physical rename
-only when its previous slug matched the folder leaf. A display-only edit
-leaves the leaf unchanged. `project_aliases` records previous logical keys
-separately from physical `folder_aliases`. A current key wins even when hidden.
+or command key. Renaming the root project changes only logical metadata. `rename_project`
+accepts an optional `project_slug` and optional `display_name` (at least one
+is required). A non-root project follows a change of logical slug with a
+physical rename only when its previous slug matched the folder leaf. A
+display-only edit omits `project_slug` and leaves the leaf unchanged. On a
+non-root project, `rename_folder` allows spelling-only updates that preserve
+the folded leaf key (under Space-wide write authority, without recording an
+alias and while preserving any custom `display_name`), and rejects key changes.
+`project_aliases` records previous logical keys separately from physical
+`folder_aliases`. A current key wins even when hidden.
 An alias resolves only to one live, authorized project. Large alias sets,
 project reference batches and disclosure lists use short reads. Canonical
 checks for intervening folder events before combining batches, including
@@ -140,8 +146,9 @@ references spans several snapshots, the reader checks for folder changes
 and edits to requested notes between snapshots. A conflicting change or
 a gap above 1,024 events requires a fresh read.
 
-The `set_project_archived` command requires the same management authority
-and an expected folder revision. It changes only that project's list visibility.
+The `set_project_archived` command requires the same Space-owner management
+authority (`SpaceRole::Owner`) and an expected folder revision. It changes only
+that project's list visibility.
 The default `ActiveOnly` list omits archived projects. `ArchivedOnly` and
 `IncludeArchived` select the other list modes. Direct lookups, grants, note
 labels, project slugs and independent child projects survive archival.

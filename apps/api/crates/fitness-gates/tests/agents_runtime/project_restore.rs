@@ -451,7 +451,7 @@ impl Bindings {
         for slug in ["con", "reference"] {
             let input = RenameProject {
                 folder: tree.docs.folder_id.clone(),
-                name: slug.into(),
+                project_slug: Some(slug.into()),
                 display_name: Some("Docs".into()),
             };
             let request = change(store, ctx, &tree.docs, input).await;

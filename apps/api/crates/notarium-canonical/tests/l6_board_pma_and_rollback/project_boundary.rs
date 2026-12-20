@@ -141,5 +141,5 @@ pub(super) async fn check_cover_rollback(
         .unwrap()
         .unwrap();
     assert!(current.cover_note.is_none());
-    assert!(current.is_project);
+    assert!(current.project_meta.is_some());
 }

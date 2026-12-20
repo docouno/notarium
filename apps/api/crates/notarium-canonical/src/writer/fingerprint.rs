@@ -44,23 +44,95 @@ impl UnboundCommand {
     ) -> Self {
         if let Some(step) = ctx.confirmed_chat_step() {
             let witness = step.witness();
-            self.spec.command_hash = hash_parts(
-                self.spec.command_hash,
-                &[
-                    b"confirmed-personal-chat-step-v1",
-                    witness.source().space_id.as_str().as_bytes(),
-                    witness.source().incarnation.as_bytes(),
-                    witness.thread().as_str().as_bytes(),
-                    witness.call_id().as_str().as_bytes(),
-                    &witness.model().seq.get().to_be_bytes(),
-                    witness.model().revision.as_str().as_bytes(),
-                    witness.model().digest.as_bytes(),
-                    &witness.tool().seq.get().to_be_bytes(),
-                    witness.tool().revision.as_str().as_bytes(),
-                    witness.tool().digest.as_bytes(),
-                    witness.envelope_digest().as_bytes(),
-                ],
-            );
+            let mut hash = blake3::Hasher::new_derive_key("notarium command predicates v2");
+            let push = |h: &mut blake3::Hasher, part: &[u8]| {
+                h.update(&(part.len() as u64).to_be_bytes());
+                h.update(part);
+            };
+            let push_confirmed_project =
+                |h: &mut blake3::Hasher,
+                 project: Option<&notarium_core::ports::ConfirmedProject>| {
+                    match project {
+                        None => push(h, &[0]),
+                        Some(notarium_core::ports::ConfirmedProject::Unassigned) => push(h, &[1]),
+                        Some(notarium_core::ports::ConfirmedProject::Project(id)) => {
+                            push(h, &[2]);
+                            push(h, id.as_str().as_bytes());
+                        }
+                    }
+                };
+            hash.update(self.spec.command_hash.as_bytes());
+            for part in [
+                b"confirmed-personal-chat-step-v2".as_slice(),
+                witness.source().space_id.as_str().as_bytes(),
+                witness.source().incarnation.as_bytes(),
+                witness.thread().as_str().as_bytes(),
+                witness.call_id().as_str().as_bytes(),
+                &witness.model().seq.get().to_be_bytes(),
+                witness.model().revision.as_str().as_bytes(),
+                witness.model().digest.as_bytes(),
+                &witness.tool().seq.get().to_be_bytes(),
+                witness.tool().revision.as_str().as_bytes(),
+                witness.tool().digest.as_bytes(),
+                witness.envelope_digest().as_bytes(),
+            ] {
+                push(&mut hash, part);
+            }
+            push_confirmed_project(&mut hash, step.source_project());
+            push_confirmed_project(&mut hash, step.link_target_project());
+            match step.create_link_targets() {
+                None => push(&mut hash, &[0]),
+                Some(targets) => {
+                    push(&mut hash, &[1]);
+                    push(&mut hash, &(targets.len() as u64).to_be_bytes());
+                    for (note_id, project) in targets {
+                        push(&mut hash, note_id.as_str().as_bytes());
+                        push_confirmed_project(&mut hash, Some(project));
+                    }
+                }
+            }
+            match step.destination() {
+                None => push(&mut hash, &[0]),
+                Some(dest) => {
+                    push(&mut hash, &[1]);
+                    push(&mut hash, dest.anchor.space_id.as_str().as_bytes());
+                    push(&mut hash, dest.anchor.folder_id.as_str().as_bytes());
+                    push(&mut hash, dest.anchor_revision.as_str().as_bytes());
+                    push(&mut hash, dest.anchor_path.as_bytes());
+                    match &dest.anchor_project {
+                        None => push(&mut hash, &[0]),
+                        Some(id) => {
+                            push(&mut hash, &[1]);
+                            push(&mut hash, id.as_str().as_bytes());
+                        }
+                    }
+                    push(
+                        &mut hash,
+                        &(dest.anchor_ancestors.len() as u64).to_be_bytes(),
+                    );
+                    for id in &dest.anchor_ancestors {
+                        push(&mut hash, id.as_str().as_bytes());
+                    }
+                    push(
+                        &mut hash,
+                        &(dest.anchor_ancestor_revisions.len() as u64).to_be_bytes(),
+                    );
+                    for rev in &dest.anchor_ancestor_revisions {
+                        push(&mut hash, rev.as_str().as_bytes());
+                    }
+                    push(&mut hash, dest.missing_suffix.as_bytes());
+                    match &dest.move_source {
+                        None => push(&mut hash, &[0]),
+                        Some(source) => {
+                            push(&mut hash, &[1]);
+                            push(&mut hash, source.note.as_str().as_bytes());
+                            push(&mut hash, source.revision.as_str().as_bytes());
+                            push_confirmed_project(&mut hash, Some(&source.project));
+                        }
+                    }
+                }
+            }
+            self.spec.command_hash = ContentDigest::from_bytes(*hash.finalize().as_bytes());
             self.spec.fingerprint_proof = Some(Arc::new(ConfirmedCommandProof {
                 step: step.clone(),
                 kind,
@@ -158,5 +230,158 @@ impl UnboundCommand {
             ],
         );
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, time::Duration};
+
+    use notarium_core::{
+        auth::{
+            AuthenticatedCredential, EngineAuthContext, ProposalHumanAccess, SpaceGrant, SpaceRole,
+            VerifiedHuman,
+        },
+        classes::DocClass,
+        ids::{
+            ChatThreadId, CommandKey, GrantId, HistoryIncarnation, NoteId, PrincipalId, RequestId,
+            SpaceId, ThreadEntrySeq,
+        },
+        model::HistoryScope,
+        ports::{
+            CallBudget, Cancellation, ChatProposalEntryWitness, ChatProposalWitness,
+            ConfirmedEffectKind, ConfirmedProject,
+        },
+        receipt::CommandIdentity,
+    };
+
+    use super::*;
+    use crate::domain::common::derive_command_identity_spec;
+
+    #[test]
+    fn confirmed_chat_step_fields_participate_in_command_hash() {
+        let space = SpaceId::from_bytes([1; 16]);
+        let scope = HistoryScope {
+            space_id: space.clone(),
+            incarnation: HistoryIncarnation::from_bytes([2; 16]),
+        };
+        let principal = PrincipalId::from_bytes([3; 16]);
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: DocClass::all(),
+            write_classes: DocClass::all(),
+            project_root: None,
+        };
+        let human = VerifiedHuman::attest(
+            principal.clone(),
+            GrantId::from_bytes([4; 16]),
+            BTreeMap::from([(space.clone(), grant)]),
+            true,
+        )
+        .with_human_management(true)
+        .with_credential(AuthenticatedCredential::TrustedNone);
+        let auth = EngineAuthContext::for_human(human.clone());
+        let budget = CallBudget {
+            request: RequestId::from_bytes([5; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(10),
+        };
+        let reader = EngineAuthContext::for_proposal_human(
+            &auth,
+            human.clone(),
+            ProposalHumanAccess::ReadOnly,
+        )
+        .unwrap();
+        let confirmed_auth =
+            EngineAuthContext::for_proposal_human(&auth, human, ProposalHumanAccess::Write)
+                .unwrap();
+        let base_ctx = SpaceContext::new(confirmed_auth, scope.clone(), budget).unwrap();
+        let make_witness = |kind| {
+            ChatProposalWitness::attest_canonical(
+                scope.clone(),
+                &reader,
+                ChatThreadId::from_bytes([7; 16]),
+                CommandKey::from_bytes([8; 16]),
+                "create_note".into(),
+                kind,
+                ContentDigest::from_bytes([9; 32]),
+                ChatProposalEntryWitness {
+                    seq: ThreadEntrySeq::new(1).unwrap(),
+                    revision: RevisionId::from_bytes([10; 16]),
+                    digest: ContentDigest::from_bytes([11; 32]),
+                },
+                ChatProposalEntryWitness {
+                    seq: ThreadEntrySeq::new(2).unwrap(),
+                    revision: RevisionId::from_bytes([12; 16]),
+                    digest: ContentDigest::from_bytes([13; 32]),
+                },
+            )
+            .unwrap()
+        };
+        let identity = CommandIdentity {
+            scope: scope.clone(),
+            actor: principal,
+            key: CommandKey::from_bytes([14; 16]),
+            hash: ContentDigest::from_bytes([15; 32]),
+        };
+        let target_note = NoteId::from_bytes([16; 16]);
+        let project_a = FolderId::from_bytes([17; 16]);
+        let project_b = FolderId::from_bytes([18; 16]);
+
+        let hash_for = |ctx: &SpaceContext, kind: &'static str| {
+            derive_command_identity_spec(ctx, &identity, kind, b"payload")
+                .with_confirmed_chat_step(ctx, kind)
+                .spec
+                .command_hash
+        };
+
+        let ctx_create_none = base_ctx
+            .clone()
+            .with_confirmed_chat_step(make_witness(ConfirmedEffectKind::CreateNote), &identity)
+            .unwrap();
+        let ctx_create_proj = base_ctx
+            .clone()
+            .with_confirmed_chat_step(make_witness(ConfirmedEffectKind::CreateNote), &identity)
+            .unwrap()
+            .with_confirmed_create_link_targets(BTreeMap::from([(
+                target_note.clone(),
+                ConfirmedProject::Project(project_a.clone()),
+            )]))
+            .unwrap();
+        let ctx_create_unassigned = base_ctx
+            .clone()
+            .with_confirmed_chat_step(make_witness(ConfirmedEffectKind::CreateNote), &identity)
+            .unwrap()
+            .with_confirmed_create_link_targets(BTreeMap::from([(
+                target_note,
+                ConfirmedProject::Unassigned,
+            )]))
+            .unwrap();
+
+        let h_none = hash_for(&ctx_create_none, "create_note");
+        let h_proj = hash_for(&ctx_create_proj, "create_note");
+        let h_unassigned = hash_for(&ctx_create_unassigned, "create_note");
+        assert_ne!(h_none, h_proj);
+        assert_ne!(h_none, h_unassigned);
+        assert_ne!(h_proj, h_unassigned);
+
+        let ctx_link_a = base_ctx
+            .clone()
+            .with_confirmed_chat_step(make_witness(ConfirmedEffectKind::Link), &identity)
+            .unwrap()
+            .with_confirmed_note_projects(
+                ConfirmedProject::Project(project_a.clone()),
+                Some(ConfirmedProject::Project(project_b)),
+            )
+            .unwrap();
+        let ctx_link_b = base_ctx
+            .with_confirmed_chat_step(make_witness(ConfirmedEffectKind::Link), &identity)
+            .unwrap()
+            .with_confirmed_note_projects(
+                ConfirmedProject::Project(project_a),
+                Some(ConfirmedProject::Unassigned),
+            )
+            .unwrap();
+        assert_ne!(hash_for(&ctx_link_a, "link"), hash_for(&ctx_link_b, "link"));
     }
 }

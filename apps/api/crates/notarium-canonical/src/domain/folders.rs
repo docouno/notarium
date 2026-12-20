@@ -117,7 +117,7 @@ async fn submit(
             "rename_project",
             "rename",
             &r.folder,
-            encode_msgpack(&(&r.folder, &r.name, &r.display_name))?,
+            encode_msgpack(&(&r.folder, &r.project_slug, &r.display_name))?,
             ReplayPolicy::Documents(vec![
                 ReplayResource::SpaceWideWrite,
                 ReplayResource::WriteFolderSubtree(r.folder.clone()),
@@ -192,7 +192,9 @@ pub(crate) fn authorize_project_management(
     space: &Space,
 ) -> Result<(), PortError> {
     auth.authorize_human_management()?;
-    authorize_project_space_write(auth, space)
+    authorize_project_space_write(auth, space)?;
+    auth.authorize_space_owner(&space.id)?;
+    Ok(())
 }
 
 /// The previous address is enough to check collisions and write aliases.
@@ -276,21 +278,40 @@ async fn apply_change(
                 Some(m.new_parent.unwrap_or_else(|| live.root_folder_id.clone()));
         }
         FolderChange::Rename(r) => {
-            if after.is_root || after.is_project {
+            if after.is_root {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
             let key = normalize_slug_key(&r.name)?;
             validate_project_display_name(&r.name)?;
-            if key != after.slug_fold
-                && ((after.parent_folder_id.as_ref() == Some(&live.root_folder_id)
-                    && (is_reserved_folder(&after.slug_fold) || is_reserved_folder(&key)))
-                    || (subtree.contains_project && is_reserved_folder(&key)))
-            {
-                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            if after.is_project {
+                // Non-root projects only allow physical spelling updates via
+                // RenameFolder (for example case/NFC changes in a local vault);
+                // changing the folded folder key still goes through rename_project.
+                if key != after.slug_fold {
+                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                }
+                authorize_project_space_write(auth, space)?;
+                if after.project_slug_fold.as_deref() == Some(after.slug_fold.as_str())
+                    && after.project_slug.as_deref() == Some(before.slug.as_str())
+                {
+                    after.project_slug = Some(r.name.clone());
+                }
+                if after.display_name == before.slug {
+                    after.display_name = r.name.clone();
+                }
+                after.slug = r.name;
+            } else {
+                if key != after.slug_fold
+                    && ((after.parent_folder_id.as_ref() == Some(&live.root_folder_id)
+                        && (is_reserved_folder(&after.slug_fold) || is_reserved_folder(&key)))
+                        || (subtree.contains_project && is_reserved_folder(&key)))
+                {
+                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                }
+                after.slug_fold = key;
+                after.slug = r.name.clone();
+                after.display_name = r.name;
             }
-            after.slug_fold = key;
-            after.slug = r.name.clone();
-            after.display_name = r.name;
         }
         FolderChange::RenameProject(r) => rename_project(&mut after, r)?,
         FolderChange::Mark(m) => {
@@ -351,18 +372,19 @@ async fn apply_change(
 }
 
 /// A logical address follows the physical leaf only while their normalized
-/// keys match. A display-only edit never needs a portable filename.
+/// keys match. A display-only edit omits `project_slug` and never needs a
+/// portable filename.
 fn rename_project(row: &mut FolderHeadRow, request: RenameProject) -> Result<(), PortError> {
-    if !row.is_project {
+    if !row.is_project || (request.project_slug.is_none() && request.display_name.is_none()) {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
-    let key = project_slug_key(&request.name)?;
-    if row.project_slug.as_deref() != Some(request.name.as_str()) {
+    if let Some(slug) = request.project_slug {
+        let key = project_slug_key(&slug)?;
         if !row.is_root && row.project_slug_fold.as_ref() == Some(&row.slug_fold) {
-            row.slug_fold = normalize_slug_key(&request.name)?;
-            row.slug = request.name.clone();
+            row.slug_fold = normalize_slug_key(&slug)?;
+            row.slug = slug.clone();
         }
-        row.project_slug = Some(request.name);
+        row.project_slug = Some(slug);
         row.project_slug_fold = Some(key);
     }
     if row.is_root {

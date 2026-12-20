@@ -36,6 +36,7 @@ struct FolderComponent {
 
 fn vault_folder_key(name: &str) -> Result<String, PortError> {
     PortableFilename::parse(name)?;
+    notarium_syntax::ability::validate_project_display_name(name)?;
     let key = normalize_slug_key(name)?;
     if key.starts_with('.') {
         return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());

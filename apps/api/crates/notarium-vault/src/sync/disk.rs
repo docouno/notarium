@@ -534,6 +534,7 @@ impl Worker<'_> {
         let mut prior = HashSet::new();
         let mut paths: Vec<_> = paths.into_iter().collect();
         paths.sort_unstable();
+        let mut observed_reserved = HashSet::<PathBuf>::new();
         for path in paths {
             self.check_stop()?;
             match watcher_use(&path) {
@@ -542,21 +543,31 @@ impl Worker<'_> {
                     if matches!(self.vault.entry_kind(&path), Ok(Some(EntryKind::Directory))) {
                         self.watcher.cover_subtree(self.vault, &path);
                     }
-                    let (schema, retry) = self.reserved.observe_reserved(self.vault, &path)?;
-                    abilities.extend(retry);
-                    if schema {
-                        self.reserved
-                            .refresh_schema(self.vault, &self.store, &self.config.context)
-                            .await?;
+                    let key = watcher_key(&path);
+                    if !observed_reserved.contains(&key) && !covered_by(&key, &observed_reserved) {
+                        observed_reserved.insert(key);
+                        let (schema, retry) = self.reserved.observe_reserved(self.vault, &path)?;
+                        abilities.extend(retry);
+                        if schema {
+                            self.reserved
+                                .refresh_schema(self.vault, &self.store, &self.config.context)
+                                .await?;
+                        }
                     }
                 }
                 PathUse::Notes => {
                     // A checkout can replace a project folder at any depth with a
                     // single file. Any tracked .abilities tree beneath it needs a
-                    // drift check.
+                    // drift check. Deduplicate overlapping ancestor paths in one batch.
                     if self.reserved.tracks_subtree(&path) {
-                        let (_, retry) = self.reserved.observe_reserved(self.vault, &path)?;
-                        abilities.extend(retry);
+                        let key = watcher_key(&path);
+                        if !observed_reserved.contains(&key)
+                            && !covered_by(&key, &observed_reserved)
+                        {
+                            observed_reserved.insert(key);
+                            let (_, retry) = self.reserved.observe_reserved(self.vault, &path)?;
+                            abilities.extend(retry);
+                        }
                     }
                     // A Markdown name is still allowed to be a directory.
                     let entry = self.note_entry(&path);
@@ -1821,6 +1832,18 @@ impl Worker<'_> {
             }
             Err(error) => return Err(error),
         }
+        // Reject moves into or out of the reserved folder-cover stem (`index`)
+        // before creating any new destination folders in canonical storage.
+        let old_is_cover = Path::new(&old.path.relative)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(notarium_syntax::ability::is_folder_cover_slug);
+        let new_stem = relative.file_stem().and_then(|stem| stem.to_str());
+        if (!old_is_cover && new_stem.is_some_and(notarium_syntax::ability::is_folder_cover_slug))
+            || (old_is_cover && new_stem != Some(notarium_syntax::ability::FOLDER_COVER_SLUG))
+        {
+            return self.conflict(&relative, ConflictReason::UnsafePath, None);
+        }
         let Some((parent, slug)) = self.destination(&relative).await? else {
             return Ok(());
         };
@@ -2130,6 +2153,17 @@ impl Worker<'_> {
             self.conflict(&candidate.relative, ConflictReason::InvalidCarrier, None)?;
             return Ok(None);
         };
+        // Reject the reserved folder-cover stem (`index`) before creating any
+        // canonical parent folders. Covers are created explicitly via folder_page.
+        if candidate
+            .relative
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(notarium_syntax::ability::is_folder_cover_slug)
+        {
+            self.conflict(&candidate.relative, ConflictReason::UnsafePath, None)?;
+            return Ok(None);
+        }
         let Some((parent, slug)) = self.destination(&candidate.relative).await? else {
             return Ok(None);
         };
@@ -2649,6 +2683,15 @@ impl Worker<'_> {
                     let prefix: PathBuf = folders.components().take(index + 1).collect();
                     let key = format!("{}.md", vault_path(&prefix)?.key);
                     self.wait_for_name(key, relative)?;
+                    return Ok(None);
+                }
+                Err(
+                    VaultError::Canonical(PortError::Domain(DomainError::ValidationFailed {
+                        diagnostic,
+                    }))
+                    | VaultError::Domain(DomainError::ValidationFailed { diagnostic }),
+                ) if diagnostic.reason == ValidationReason::InvalidPathComponent => {
+                    self.conflict(relative, ConflictReason::UnsafePath, None)?;
                     return Ok(None);
                 }
                 Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {

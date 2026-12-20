@@ -23,13 +23,67 @@ pub(super) async fn lookup(
     address: Address,
 ) -> Result<ProjectInfo, PortError> {
     let deadline = CommandDeadline::start(&ctx.budget, "lookup_project");
-    let resolved = if let Address::Slug(slug) = &address {
+    let alias_key = match &address {
+        Address::Slug(slug) => {
+            let key = project_slug_key(slug)?;
+            let mut budget = ctx.budget.clone();
+            budget.remaining = deadline.remaining(&budget)?;
+            let ctx_direct = ctx.clone();
+            let key_direct = key.clone();
+            let hit = store
+                .with_read_tx_budget(Some(&budget), move |tx| {
+                    Box::pin(async move {
+                        let space = load_space_record(tx, &ctx_direct.scope().space_id).await?;
+                        ctx_direct.check_current(&space.scope)?;
+                        let current: Option<String> = db!(
+                            read tx,
+                            sqlx::query_scalar(
+                                "SELECT folder_id FROM folder_heads
+                                 WHERE space_id=$1 AND project_slug_fold=$2
+                                   AND lifecycle_state='active' AND is_project=1"
+                            ),
+                            fetch_optional,
+                            space.space.id.as_str(),
+                            key_direct.as_str()
+                        )?;
+                        let Some(id) = current else {
+                            return Ok(None);
+                        };
+                        let reference = FolderRef {
+                            space_id: space.space.id.clone(),
+                            folder_id: FolderId::parse(&id)?,
+                        };
+                        let (row, ancestry) = live_folder(
+                            tx,
+                            ctx_direct.auth(),
+                            &space,
+                            &reference,
+                            &mut FolderAncestryCache::default(),
+                        )
+                        .await?;
+                        Ok(Some(project_info(
+                            ctx_direct.auth(),
+                            &space,
+                            &row,
+                            &ancestry,
+                        )?))
+                    })
+                })
+                .await?;
+            if let Some(info) = hit {
+                return Ok(info);
+            }
+            Some(key)
+        }
+        Address::Folder(_) | Address::Root => None,
+    };
+    let resolved = if let Some(key) = alias_key {
         Some(
             collect(
                 store,
                 AccountContext::new(ctx.auth().clone(), ctx.budget.clone()),
                 ctx.scope().space_id.clone(),
-                Selection::Slug(project_slug_key(slug)?, ctx.scope().clone()),
+                Selection::Slug(key, ctx.scope().clone()),
                 deadline,
             )
             .await?,
@@ -232,13 +286,16 @@ impl ProjectSet {
         if self.space != space.space {
             return Err(DomainError::validation(ValidationReason::CursorStale).into());
         }
+        if self.through > space.last_seq {
+            return Err(DomainError::validation(ValidationReason::CursorStale).into());
+        }
         if self.through == space.last_seq {
             return Ok(());
         }
         let changed: Option<i32> = db!(read tx, sqlx::query_scalar(
-            "SELECT 1 FROM change_log WHERE space_id=$1 AND space_seq>$2 AND entity_type='folder' LIMIT 1"),
-            fetch_optional, space.space.id.as_str(), self.through.get() as i64)?;
-        if changed.is_some() || self.through > space.last_seq {
+            "SELECT 1 FROM change_log WHERE space_id=$1 AND history_incarnation=$2 AND space_seq>$3 AND entity_type='folder' LIMIT 1"),
+            fetch_optional, space.space.id.as_str(), space.scope.incarnation.as_bytes().as_slice(), self.through.get() as i64)?;
+        if changed.is_some() {
             return Err(DomainError::validation(ValidationReason::CursorStale).into());
         }
         Ok(())

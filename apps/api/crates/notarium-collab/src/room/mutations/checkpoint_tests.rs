@@ -239,6 +239,7 @@ async fn check_checkpoint(store: &CanonicalStore) {
                 }),
                 slug,
                 last_self_seq: Default::default(),
+                last_validated_auth_gen: None,
                 policy_eviction_requested: Default::default(),
                 policy_eviction_settled: Default::default(),
                 policy_evicted_scopes: Default::default(),

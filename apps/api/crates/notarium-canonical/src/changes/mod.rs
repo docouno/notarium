@@ -1564,10 +1564,8 @@ impl CanonicalStore {
                             else {
                                 return Ok(Err((hydrated_notes, placements, thread_items)));
                             };
-                            if let Some(witness) = witness {
-                                witness.check(tx, &space, space_auth.as_ref()).await?;
-                            }
                             let mut extra_taint = notarium_core::auth::PendingTaint::CLEAN;
+                            let mut head_advanced = false;
                             for (
                                 note,
                                 SeedPlacement {
@@ -1577,25 +1575,16 @@ impl CanonicalStore {
                                 },
                             ) in hydrated_notes.iter_mut().zip(placements)
                             {
-                                // A head can become historical while its bytes are read outside SQL.
-                                if requires_head && note.document.revision() != &live.revision {
-                                    return Err(DomainError::validation(
-                                        ValidationReason::CursorStale,
-                                    )
-                                    .into());
-                                }
+                                // Withdrawal of a returned note takes precedence over
+                                // staleness checks on head advancement, witnesses, or skipped rows.
                                 if let Some(auth) = &space_auth {
                                     extra_taint.merge(auth.check_read(&live.facts)?);
                                 }
+                                if requires_head && note.document.revision() != &live.revision {
+                                    head_advanced = true;
+                                }
                                 note.current_ability_scope = live.ability_scope;
                                 note.document.bind_current(live.facts, live.lifecycle)?;
-                            }
-                            // Withdrawal of a returned note takes precedence over a
-                            // possible change to a previously hidden row.
-                            if skipped_changed {
-                                return Err(
-                                    DomainError::validation(ValidationReason::CursorStale).into()
-                                );
                             }
                             let mut resolved_threads = Vec::with_capacity(thread_items.len());
                             if !thread_items.is_empty() {
@@ -1650,6 +1639,20 @@ impl CanonicalStore {
                                     }
                                     resolved_threads.push(item.thread);
                                 }
+                            }
+                            // A head can become historical while its bytes are read outside SQL.
+                            if head_advanced {
+                                return Err(
+                                    DomainError::validation(ValidationReason::CursorStale).into()
+                                );
+                            }
+                            if let Some(witness) = witness {
+                                witness.check(tx, &space, space_auth.as_ref()).await?;
+                            }
+                            if skipped_changed {
+                                return Err(
+                                    DomainError::validation(ValidationReason::CursorStale).into()
+                                );
                             }
                             Ok(Ok((hydrated_notes, resolved_threads, extra_taint)))
                         })

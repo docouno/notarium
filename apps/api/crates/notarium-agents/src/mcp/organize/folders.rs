@@ -38,7 +38,7 @@ struct RenameArgs {
 #[serde(rename_all = "camelCase")]
 struct RenameProjectArgs {
     project: String,
-    slug: String,
+    slug: Option<String>,
     display_name: Option<String>,
 }
 
@@ -62,7 +62,7 @@ enum FolderOperation {
 enum ParsedFolderArgs {
     Move(MoveArgs),
     Rename(RenameArgs),
-    RenameProject(RenameProjectArgs, String),
+    RenameProject(RenameProjectArgs, Option<String>),
 }
 
 fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError> {
@@ -81,11 +81,12 @@ fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError
         }
         ToolName::RenameProject => {
             let args: RenameProjectArgs = decode(args)?;
-            let key = project_slug_key(&args.slug)?;
-            if let Some(display_name) = &args.display_name
-                && (display_name.trim().is_empty() || display_name.chars().any(char::is_control))
-            {
-                return Err(invalid(ValidationReason::InvalidPathComponent));
+            if args.slug.is_none() && args.display_name.is_none() {
+                return Err(invalid(ValidationReason::InvalidQuery));
+            }
+            let key = args.slug.as_deref().map(project_slug_key).transpose()?;
+            if let Some(display_name) = &args.display_name {
+                notarium_syntax::ability::validate_project_display_name(display_name)?;
             }
             Ok(ParsedFolderArgs::RenameProject(args, key))
         }
@@ -208,7 +209,11 @@ impl FolderAddress {
         }
         let base = Some(project.reference.folder_id.clone());
         if project.is_root {
-            return resolve_snapshot(call, &self.scope, base, path).await;
+            let folder = resolve_snapshot(call, &self.scope, base, path).await?;
+            if folder.project.is_none() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            return Ok(folder);
         }
         let expected_rel = corpus::join_folder_path(&project.path, path);
         let mut project_alias: Option<FolderSnapshot> = None;
@@ -465,8 +470,13 @@ async fn plan(
             }
             admit_folder_snapshot(call, &address.scope, &source).await?;
             authorize_folder_direct_write(call, &address.scope, &source).await?;
-            if source.is_project {
-                return Err(invalid(ValidationReason::InvalidState));
+            let source_leaf = source.path.rsplit('/').next().unwrap_or("");
+            let key_changed = lookup_key(source_leaf) != lookup_key(&args.name);
+            if source.project_meta.is_some() {
+                if key_changed {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                authorize_space_wide_rename_project(call, &address.scope).await?;
             }
             call.registry
                 .catalog
@@ -476,11 +486,15 @@ async fn plan(
                     FolderWriteCheck::Live(source.revision.clone()),
                 )
                 .await?;
-            let source_leaf = source.path.rsplit('/').next().unwrap_or("");
-            if lookup_key(source_leaf) != lookup_key(&args.name) {
+            if key_changed {
                 check_rename_sibling(call, &address.scope, &source, &args.name).await?;
             }
-            let operation = if same_name(&source, &args.name, &args.name) {
+            let unchanged = if source.project_meta.is_some() {
+                source_leaf == args.name
+            } else {
+                same_name(&source, &args.name, &args.name)
+            };
+            let operation = if unchanged {
                 FolderOperation::Unchanged
             } else {
                 FolderOperation::Rename
@@ -514,40 +528,46 @@ async fn plan(
                 validate_root_project_display_name(display_name)?;
             }
             let old_key = lookup_key(&project.project_slug);
-            if old_key != *new_key {
-                match call
-                    .registry
-                    .catalog
-                    .project_by_slug(scope.clone(), args.slug.clone())
-                    .await
-                {
-                    Ok(existing)
-                        if existing.folder != project.folder
-                            && lookup_key(&existing.project_slug) == *new_key =>
-                    {
-                        return Err(DomainError::PathConflict {
-                            target: PathTarget {
-                                space_id: scope.scope().space_id.clone(),
-                                parent: None,
-                                component: args.slug.clone(),
-                            },
-                        }
-                        .into());
-                    }
-                    Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            // Only projects whose physical leaf still tracks their handle
-            // rename a file-system component when their logical address changes.
             let source_leaf = source.path.rsplit('/').next().unwrap_or("");
-            let slug_changed = project.project_slug != args.slug;
-            if !source.is_root && slug_changed && lookup_key(source_leaf) == old_key {
-                PortableFilename::parse(&args.slug)?;
+            let slug_changed = if let (Some(slug), Some(new_key)) = (&args.slug, new_key) {
                 if old_key != *new_key {
-                    check_rename_sibling(call, &scope, &source, &args.slug).await?;
+                    match call
+                        .registry
+                        .catalog
+                        .project_by_slug(scope.clone(), slug.clone())
+                        .await
+                    {
+                        Ok(existing)
+                            if existing.folder != project.folder
+                                && lookup_key(&existing.project_slug) == *new_key =>
+                        {
+                            return Err(DomainError::PathConflict {
+                                target: PathTarget {
+                                    space_id: scope.scope().space_id.clone(),
+                                    parent: None,
+                                    component: slug.clone(),
+                                },
+                            }
+                            .into());
+                        }
+                        Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
-            }
+                // Only projects whose physical leaf still tracks their handle
+                // rename a file-system component when their logical address changes.
+                let coupled = !source.is_root && lookup_key(source_leaf) == old_key;
+                let changed = project.project_slug != *slug || (coupled && source_leaf != slug);
+                if coupled && changed {
+                    PortableFilename::parse(slug)?;
+                    if old_key != *new_key {
+                        check_rename_sibling(call, &scope, &source, slug).await?;
+                    }
+                }
+                changed
+            } else {
+                false
+            };
             let operation = if !slug_changed && project.name == display_name {
                 FolderOperation::Unchanged
             } else {
@@ -686,7 +706,7 @@ pub(super) async fn handle(
                         preconditions,
                         input: RenameProject {
                             folder: folder.clone(),
-                            name: args.slug,
+                            project_slug: args.slug,
                             display_name: args.display_name,
                         },
                     },

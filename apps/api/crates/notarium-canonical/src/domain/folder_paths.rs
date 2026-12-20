@@ -377,32 +377,193 @@ impl CanonicalStore {
                 Box::pin(async move {
                     let space = load_space_record(tx, &scope.space_id).await?;
                     space.scope.check(&scope)?;
-                    let boundary = auth.check_space_boundary(&space.space)?;
-                    let stale = || DomainError::validation(ValidationReason::CursorStale);
-                    if from > through || through > space.last_seq {
-                        return Ok((Err(stale().into()), boundary));
-                    }
-                    let sql =
-                        "SELECT 1 FROM change_log WHERE space_id=$1 AND history_incarnation=$2
-                           AND space_seq>$3 AND space_seq<=$4
-                           AND (entity_type='folder' OR
-                              (entity_type='note' AND entity_id=(
-                                 SELECT cover_note_id FROM folder_heads WHERE space_id=$1 AND folder_id=$5)))
-                           LIMIT 1";
-                    let changed: Option<i32> = on_backend!(tx, |conn| sqlx::query_scalar(sql)
-                        .bind(scope.space_id.as_str())
-                        .bind(scope.incarnation.as_bytes().as_slice())
-                        .bind(from.get() as i64)
-                        .bind(through.get() as i64)
-                        .bind(folder.as_str())
-                        .fetch_optional(&mut **conn)
-                        .await)
-                    .map_err(|error| crate::runtime::pg_read_error("project_folder_cut", error))?;
-                    let result = if changed.is_some() {
-                        Err(stale().into())
-                    } else {
+                    let mut boundary = auth.check_space_boundary(&space.space)?;
+                    let result = async {
+                        let reference = FolderRef {
+                            space_id: scope.space_id.clone(),
+                            folder_id: folder.clone(),
+                        };
+                        let mut folders = FolderAncestryCache::default();
+                        let (row, ancestry) = crate::catalog::live_folder(
+                            tx,
+                            &auth,
+                            &space,
+                            &reference,
+                            &mut folders,
+                        )
+                        .await?;
+                        boundary.merge(
+                            auth.check_folder_read(&space.space, ancestry.project.as_ref())?,
+                        );
+                        let stale = || DomainError::validation(ValidationReason::CursorStale);
+                        if from > through || through > space.last_seq {
+                            return Err(stale().into());
+                        }
+                        if from == through {
+                            return Ok(());
+                        }
+                        let from_i64 = i64::try_from(from.get()).map_err(|_| stale())?;
+                        let through_i64 = i64::try_from(through.get()).map_err(|_| stale())?;
+                        let space_wide = auth.can_access_space_wide(&scope.space_id);
+
+                        // Step 1: O(1) probe on the partial covering index idx_change_log_folder_cuts.
+                        let any_folder_event: Option<i32> = on_backend!(
+                            tx,
+                            |conn| sqlx::query_scalar(
+                                "SELECT 1 FROM change_log
+                                 WHERE space_id=$1 AND history_incarnation=$2
+                                   AND space_seq>$3 AND space_seq<=$4
+                                   AND entity_type='folder'
+                                 LIMIT 1"
+                            )
+                            .bind(scope.space_id.as_str())
+                            .bind(scope.incarnation.as_bytes().as_slice())
+                            .bind(from_i64)
+                            .bind(through_i64)
+                            .fetch_optional(&mut **conn)
+                            .await
+                        )
+                        .map_err(|error| {
+                            crate::runtime::pg_read_error("project_folder_cut", error)
+                        })?;
+                        if any_folder_event.is_some() {
+                            if space_wide {
+                                return Err(stale().into());
+                            }
+                            // A project-pinned caller only observes changes inside its own
+                            // exact project subtree (excluding Space R/.abilities and
+                            // pre-existing hidden nested projects).
+                            let own_changed_sql = "WITH RECURSIVE own(folder_id) AS (
+                                    SELECT CAST($5 AS TEXT)
+                                    UNION ALL
+                                    SELECT f.folder_id FROM folder_heads f
+                                    JOIN own o ON f.parent_folder_id=o.folder_id
+                                    WHERE f.space_id=$1 AND f.lifecycle_state IN ('active', 'trashed')
+                                      AND f.is_project=0
+                                      AND NOT ($6 AND f.parent_folder_id=$5 AND f.slug_fold=$7)
+                                )
+                                SELECT 1 FROM own o
+                                JOIN folder_heads f ON f.space_id=$1 AND f.folder_id=o.folder_id
+                                WHERE f.updated_seq>$3
+                                UNION ALL
+                                SELECT 1 FROM own o
+                                JOIN folder_heads f ON f.space_id=$1 AND f.parent_folder_id=o.folder_id
+                                WHERE f.space_id=$1 AND f.updated_seq>$3 AND f.is_project=1
+                                  AND EXISTS (
+                                      SELECT 1 FROM change_log l
+                                      JOIN change_commands c
+                                        ON c.space_id=l.space_id
+                                       AND c.history_incarnation=l.history_incarnation
+                                       AND c.command_id=l.command_id
+                                      WHERE l.space_id=$1 AND l.history_incarnation=$2
+                                        AND l.entity_type='folder' AND l.entity_id=f.folder_id
+                                        AND l.space_seq>$3 AND c.command_kind='mark_project'
+                                  )
+                                UNION ALL
+                                SELECT 1 FROM own o
+                                JOIN folder_aliases a ON a.space_id=$1 AND a.old_parent_folder_id=o.folder_id
+                                JOIN folder_heads f ON f.space_id=$1 AND f.folder_id=a.target_folder_id
+                                WHERE a.created_seq>$3
+                                  AND NOT ($6 AND a.old_parent_folder_id=$5 AND a.old_slug_fold=$7)
+                                  AND (f.is_project=0 OR EXISTS (
+                                      SELECT 1 FROM change_log l
+                                      JOIN change_commands c
+                                        ON c.space_id=l.space_id
+                                       AND c.history_incarnation=l.history_incarnation
+                                       AND c.command_id=l.command_id
+                                      WHERE l.space_id=$1 AND l.history_incarnation=$2
+                                        AND l.entity_type='folder' AND l.entity_id=a.target_folder_id
+                                        AND l.space_seq>$3 AND c.command_kind='mark_project'
+                                  ))
+                                LIMIT 1";
+                            let own_changed: Option<i32> = on_backend!(
+                                tx,
+                                |conn| sqlx::query_scalar(own_changed_sql)
+                                    .bind(scope.space_id.as_str())
+                                    .bind(scope.incarnation.as_bytes().as_slice())
+                                    .bind(from_i64)
+                                    .bind(through_i64)
+                                    .bind(folder.as_str())
+                                    .bind(folder == space.root_folder_id)
+                                    .bind(ABILITIES_FOLDER_SLUG)
+                                    .fetch_optional(&mut **conn)
+                                    .await
+                            )
+                            .map_err(|error| {
+                                crate::runtime::pg_read_error("project_folder_cut_own", error)
+                            })?;
+                            if own_changed.is_some() {
+                                return Err(stale().into());
+                            }
+                        }
+
+                        // Step 2: Check cover edits only when the caller can read UserDoc covers.
+                        // If the project folder itself changed after `through`, its cover binding
+                        // at `through` may already differ from the live `cover_note_id`.
+                        let can_read_cover_class = auth
+                            .spaces()
+                            .get(&scope.space_id)
+                            .is_some_and(|grant| grant.read_classes.contains(&DocClass::UserDoc));
+                        if can_read_cover_class {
+                            if row.updated_seq.is_some_and(|seq| seq > through) {
+                                return Err(stale().into());
+                            }
+                            if let Some(cover_id) = &row.cover_note_id {
+                                let cover_req = GetNote {
+                                    note: cover_id.clone(),
+                                    revision: None,
+                                    causal: CausalBasis::Await(Default::default()),
+                                };
+                                let cover_visible = if_visible(
+                                    super::notes::get_note_metadata_tx(
+                                        tx,
+                                        &space,
+                                        &auth,
+                                        &cover_req,
+                                        &mut boundary,
+                                    )
+                                    .await,
+                                )?
+                                .is_some_and(|meta| {
+                                    meta.metadata.lifecycle() == Lifecycle::Active
+                                        && meta.metadata.class() == DocClass::UserDoc
+                                        && meta.parent.as_ref().unwrap_or(&space.root_folder_id)
+                                            == &folder
+                                        && meta.provenance.as_ref().is_some_and(|p| p.folder_page)
+                                });
+                                if cover_visible {
+                                    let cover_changed: Option<i32> = on_backend!(
+                                        tx,
+                                        |conn| sqlx::query_scalar(
+                                            "SELECT 1 FROM revisions
+                                             WHERE space_id=$1 AND history_incarnation=$2
+                                               AND entity_type='note' AND entity_key=$3
+                                               AND space_seq>$4 AND space_seq<=$5
+                                             LIMIT 1"
+                                        )
+                                        .bind(scope.space_id.as_str())
+                                        .bind(scope.incarnation.as_bytes().as_slice())
+                                        .bind(cover_id.as_str())
+                                        .bind(from_i64)
+                                        .bind(through_i64)
+                                        .fetch_optional(&mut **conn)
+                                        .await
+                                    )
+                                    .map_err(|error| {
+                                        crate::runtime::pg_read_error(
+                                            "project_folder_cut_cover",
+                                            error,
+                                        )
+                                    })?;
+                                    if cover_changed.is_some() {
+                                        return Err(stale().into());
+                                    }
+                                }
+                            }
+                        }
                         Ok(())
-                    };
+                    }
+                    .await;
                     Ok((result, boundary))
                 })
             })
@@ -442,28 +603,61 @@ async fn children_tx(
     if content == ChildFolderContent::Project && ancestry.space_service {
         return Err(DomainError::ResourceNotFound.into());
     }
+    // Only a new project or the Space ability directory can change the
+    // assignment one edge below an admitted parent. Filter before lookahead
+    // and in the cut check so hidden ancestors/siblings never form an oracle.
+    let include_projects = auth.can_access_space_wide(&scope.space_id);
+    let include_space_abilities =
+        base != &space.root_folder_id || (include_projects && content == ChildFolderContent::All);
     let cut_seq = at_seq.unwrap_or(space.last_seq);
     if cut_seq > space.last_seq {
         return Err(DomainError::validation(ValidationReason::CursorStale).into());
     }
     if cut_seq < space.last_seq {
-        // Ancestors are cached. Both child-side checks use indexed range seeks,
-        // including aliases left by siblings moved out of this folder.
-        if folders.any_updated_after(&scope.space_id, &ancestry.ancestors, cut_seq) {
+        let visible = auth.visible_ancestor_count(&space.space.id, &ancestry.ancestors)?;
+        if folders.any_updated_after(&scope.space_id, &ancestry.ancestors[..visible], cut_seq) {
             return Err(DomainError::validation(ValidationReason::CursorStale).into());
         }
         let cut_i64 = i64::try_from(cut_seq.get())
             .map_err(|_| DomainError::validation(ValidationReason::InvalidLimit))?;
-        let sql = "SELECT 1 FROM folder_heads
-                   WHERE space_id=$1 AND parent_folder_id=$2 AND updated_seq>$3
+        let sql = "SELECT 1 FROM folder_heads f
+                   WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
+                     AND ($4 OR f.slug_fold<>$5)
+                     AND ($6 OR f.is_project=0 OR EXISTS (
+                         SELECT 1 FROM change_log l
+                         JOIN change_commands c
+                           ON c.space_id=l.space_id
+                          AND c.history_incarnation=l.history_incarnation
+                          AND c.command_id=l.command_id
+                         WHERE l.space_id=$1 AND l.history_incarnation=$7
+                           AND l.entity_type='folder' AND l.entity_id=f.folder_id
+                           AND l.space_seq>$3 AND c.command_kind='mark_project'
+                     ))
                    UNION ALL
-                   SELECT 1 FROM folder_aliases
-                   WHERE space_id=$1 AND old_parent_folder_id=$2 AND created_seq>$3
+                   SELECT 1 FROM folder_aliases a
+                   JOIN folder_heads f
+                     ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
+                   WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
+                     AND ($4 OR a.old_slug_fold<>$5)
+                     AND ($6 OR f.is_project=0 OR EXISTS (
+                         SELECT 1 FROM change_log l
+                         JOIN change_commands c
+                           ON c.space_id=l.space_id
+                          AND c.history_incarnation=l.history_incarnation
+                          AND c.command_id=l.command_id
+                         WHERE l.space_id=$1 AND l.history_incarnation=$7
+                           AND l.entity_type='folder' AND l.entity_id=a.target_folder_id
+                           AND l.space_seq>$3 AND c.command_kind='mark_project'
+                     ))
                    LIMIT 1";
         let changed: Option<i32> = on_backend!(tx, |conn| sqlx::query_scalar(sql)
             .bind(scope.space_id.as_str())
             .bind(base.as_str())
             .bind(cut_i64)
+            .bind(include_space_abilities)
+            .bind(ABILITIES_FOLDER_SLUG)
+            .bind(include_projects)
+            .bind(scope.incarnation.as_bytes().as_slice())
             .fetch_optional(&mut **conn)
             .await)
         .map_err(|err| crate::runtime::pg_read_error("list_child_folders_cut", err))?;
@@ -471,12 +665,6 @@ async fn children_tx(
             return Err(DomainError::validation(ValidationReason::CursorStale).into());
         }
     }
-
-    // Only a new project or the Space ability directory can change the
-    // assignment one edge below an admitted parent. Filter before lookahead.
-    let include_projects = auth.can_access_space_wide(&scope.space_id);
-    let include_space_abilities =
-        base != &space.root_folder_id || (include_projects && content == ChildFolderContent::All);
     let sql_sqlite = "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
             is_project, project_slug, project_slug_fold, project_archived, root_project_display_name,
             description, cover_note_id, write_lock_json, lifecycle_state, head_rev_id, updated_seq
@@ -841,11 +1029,20 @@ fn folder_snapshot(
     let depth = ancestry.ancestors.len().saturating_sub(1) as u16;
     ancestry.ancestors.truncate(visible);
     ancestry.ancestor_revisions.truncate(visible);
+    let project_meta = if row.is_project {
+        let slug = row
+            .project_slug
+            .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
+        Some(notarium_core::ports::FolderProjectMeta {
+            slug,
+            archived: row.project_archived,
+        })
+    } else {
+        None
+    };
     Ok(FolderSnapshot {
         is_root: row.is_root,
-        is_project: row.is_project,
-        project_slug: row.project_slug,
-        project_archived: row.project_archived,
+        project_meta,
         depth,
         reference: FolderRef {
             space_id: space.scope.space_id.clone(),
@@ -1713,7 +1910,7 @@ async fn check_move_source_tx(
         None,
     )
     .await?;
-    if &head.head_rev_id != revision || &source.project != project {
+    if &head.head_rev_id != revision || source.project.as_ref() != project.as_option() {
         return Err(DomainError::RevisionConflict {
             current: head.head_rev_id,
             lineage: None,

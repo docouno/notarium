@@ -20,8 +20,8 @@ use notarium_core::{
 use crate::{
     derived::{
         DerivedMutation, DerivedStore, LinkPosition, ProjectedChatRef, ProjectedChatThread,
-        ProjectedFolderAlias, ProjectedNoteAlias, ProjectionWatermark, SpaceApply, StageBuffer,
-        StageKey, TrustedCheckpoint,
+        ProjectedFolder, ProjectedFolderAlias, ProjectedNoteAlias, ProjectionWatermark, SpaceApply,
+        StageBuffer, StageKey, TrustedCheckpoint,
     },
     index::{FastIndexBuilder, IndexView, L0Delta, PostingKey},
     mmap::{
@@ -825,26 +825,55 @@ pub(super) async fn command_with_folders(
                     aliases.iter().cloned(),
                 )?,
             };
+            let structural_roots: Vec<FolderId> = folder_updates
+                .values()
+                .filter_map(|folder| {
+                    let m = &folder.metadata;
+                    let structural = match folders.rows.get(&m.folder_id) {
+                        None => true,
+                        Some(old) => {
+                            old.parent_folder_id != m.parent_folder_id
+                                || old.slug != m.slug
+                                || old.slug_fold != m.slug_fold
+                                || old.lifecycle != m.lifecycle
+                                || old.is_project != m.is_project
+                        }
+                    };
+                    structural.then_some(m.folder_id.clone())
+                })
+                .collect();
             // Ordinary note edits change counts only on their old and new ancestors.
             let mut previous_counts = BTreeMap::new();
             let old_folders =
-                (!changed_folders.is_empty() || schema_change.is_some() || !purged.is_empty())
+                (!structural_roots.is_empty() || schema_change.is_some() || !purged.is_empty())
                     .then(|| FolderCatalog {
                         rows: folders.rows.clone(),
                     });
+            let old_non_structural: BTreeMap<FolderId, ProjectedFolder> =
+                if old_folders.is_none() && !changed_folders.is_empty() {
+                    changed_folders
+                        .iter()
+                        .filter_map(|id| folders.rows.get(id).map(|row| (id.clone(), row.clone())))
+                        .collect()
+                } else {
+                    BTreeMap::new()
+                };
             if !changed_folders.is_empty() {
                 for folder in folder_updates.into_values() {
                     folders.put(scope, folder, &mut watermark.next_dense_folder_id, None)?;
                 }
-                #[cfg(feature = "test-support")]
-                let started = std::time::Instant::now();
-                folders.refresh_paths()?;
-                #[cfg(feature = "test-support")]
-                {
-                    let elapsed = started.elapsed();
-                    let mut work = engine.path_refresh_work.lock().unwrap();
-                    work.0 += folders.rows.len();
-                    work.1 += elapsed;
+                if !structural_roots.is_empty() {
+                    #[cfg(feature = "test-support")]
+                    let started = std::time::Instant::now();
+                    let refreshed = folders.refresh_subtree(&structural_roots)?;
+                    #[cfg(feature = "test-support")]
+                    {
+                        let elapsed = started.elapsed();
+                        let mut work = engine.path_refresh_work.lock().unwrap();
+                        work.0 += refreshed;
+                        work.1 += elapsed;
+                    }
+                    let _ = refreshed;
                 }
             }
             let new_topology = if topology_changed {
@@ -1018,9 +1047,9 @@ pub(super) async fn command_with_folders(
                     delta,
                 )?;
             }
-            if !bulk_transition && (schema_change.is_some() || !changed_folders.is_empty()) {
+            if !bulk_transition && (schema_change.is_some() || !structural_roots.is_empty()) {
                 let old_folders_ref =
-                    old_folders_ref.expect("folder or schema changes saved old folders");
+                    old_folders_ref.expect("structural folder or schema changes saved old folders");
                 let mut affected = croaring::Bitmap::new();
                 if schema_change.is_none() {
                     for folder in &changed_folders {
@@ -1123,11 +1152,20 @@ pub(super) async fn command_with_folders(
             }
             // Cover bindings can refer to notes created by this command.
             // Resolve them only after all note slots have been assigned.
-            if let Some(active) = &mut delta
-                && let Some(old) = old_folders_ref
-            {
-                let covers_changed =
-                    apply_cover_changes(old, &folders, &changed_folders, &index, active)?;
+            if let Some(active) = &mut delta {
+                let covers_changed = if let Some(old) = old_folders_ref {
+                    apply_cover_changes(&old.rows, &folders, &changed_folders, &index, active)?
+                } else if !old_non_structural.is_empty() {
+                    apply_cover_changes(
+                        &old_non_structural,
+                        &folders,
+                        &changed_folders,
+                        &index,
+                        active,
+                    )?
+                } else {
+                    false
+                };
                 if covers_changed || bulk_transition {
                     replay.require_checkpoint();
                 }
@@ -1139,13 +1177,17 @@ pub(super) async fn command_with_folders(
                     .filter_map(|(id, row)| (old.rows.get(id) != Some(row)).then_some(row))
                     .collect()
             } else {
-                previous_counts
-                    .iter()
-                    .filter_map(|(id, count)| {
-                        folders
-                            .rows
+                let mut touched: BTreeSet<&FolderId> = previous_counts.keys().collect();
+                touched.extend(changed_folders.iter());
+                touched
+                    .into_iter()
+                    .filter_map(|id| {
+                        let row = folders.rows.get(id)?;
+                        let count_changed = previous_counts
                             .get(id)
-                            .filter(|row| row.active_note_count != *count)
+                            .is_some_and(|count| row.active_note_count != *count);
+                        let meta_changed = old_non_structural.get(id).is_some_and(|old| old != row);
+                        (count_changed || meta_changed).then_some(row)
                     })
                     .collect()
             };
@@ -1335,7 +1377,7 @@ fn enforce_l0_budget(delta: &mut Option<L0Delta>) {
 }
 
 fn apply_cover_changes(
-    before: &FolderCatalog,
+    before: &BTreeMap<FolderId, ProjectedFolder>,
     after: &FolderCatalog,
     changed: &[FolderId],
     index: &IndexView,
@@ -1345,7 +1387,6 @@ fn apply_cover_changes(
     let mut added = croaring::Bitmap::new();
     for folder in changed {
         let old = before
-            .rows
             .get(folder)
             .and_then(|row| row.cover_note_id.as_ref());
         let new = after

@@ -92,6 +92,23 @@ pub struct ResolvedSearchEmbeddingModel {
     pub project: Option<FolderRef>,
 }
 
+#[derive(sqlx::FromRow)]
+struct SearchCandidateRow {
+    resource_id: String,
+    resource_runtime_epoch: i64,
+    credential_runtime_epoch: Option<i64>,
+    model_id: String,
+    wire_model_name: String,
+    kind: String,
+    dimension: Option<i64>,
+    tokenizer_profile: String,
+    max_input: i64,
+    max_output: i64,
+    capabilities: String,
+    model_revision: i64,
+    disclosure: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resolve_search_candidate(
     tx: &mut Transaction,
@@ -102,93 +119,65 @@ async fn resolve_search_candidate(
     project: Option<FolderRef>,
     now: i64,
 ) -> Result<Option<ResolvedSearchEmbeddingModel>, PortError> {
-    let Some(resource) = rows!(
-        tx,
-        ProviderResourcesRow,
-        fetch_optional,
-        "SELECT * FROM provider_resources WHERE id=$1",
-        "SELECT * FROM v1_control.provider_resources WHERE id=$1";
-        resource_id
-    )?
-    .filter(|row| row.disabled_at.is_none()) else {
-        return Ok(None);
+    let candidates = if space.kind == SpaceKind::Personal {
+        let Some(owner) = personal_owner else {
+            return Ok(None);
+        };
+        rows!(
+            tx,
+            SearchCandidateRow,
+            fetch_all,
+            "SELECT r.id AS resource_id, r.runtime_epoch AS resource_runtime_epoch, c.runtime_epoch AS credential_runtime_epoch, m.model_id, m.wire_model_name, m.kind, m.dimension, m.tokenizer_profile, m.max_input, m.max_output, m.capabilities, m.revision AS model_revision, a.disclosure FROM provider_resources r JOIN users u ON u.user_id=r.owner_id LEFT JOIN credentials c ON c.id=r.credential_id JOIN provider_models m ON m.resource_id=r.id AND m.model_id=$2 JOIN provider_attachments a ON a.resource_id=r.id WHERE r.id=$1 AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND a.credential_epoch=c.consent_epoch)) AND a.target_kind='personal' AND a.target_owner=$3 AND a.target_space=$4 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND (a.expires_at IS NULL OR a.expires_at>$5) LIMIT 2",
+            "SELECT r.id AS resource_id, r.runtime_epoch AS resource_runtime_epoch, c.runtime_epoch AS credential_runtime_epoch, m.model_id, m.wire_model_name, m.kind, m.dimension, m.tokenizer_profile, m.max_input, m.max_output, m.capabilities, m.revision AS model_revision, a.disclosure FROM v1_control.provider_resources r JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id JOIN v1_control.provider_models m ON m.resource_id=r.id AND m.model_id=$2 JOIN v1_control.provider_attachments a ON a.resource_id=r.id WHERE r.id=$1 AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND a.credential_epoch=c.consent_epoch)) AND a.target_kind='personal' AND a.target_owner=$3 AND a.target_space=$4 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND (a.expires_at IS NULL OR a.expires_at>$5) LIMIT 2";
+            resource_id,
+            model_id,
+            owner,
+            space.id.as_str(),
+            now
+        )?
+    } else {
+        let project_id = project
+            .as_ref()
+            .filter(|p| p.space_id == space.id)
+            .map(|p| p.folder_id.as_str());
+        rows!(
+            tx,
+            SearchCandidateRow,
+            fetch_all,
+            "SELECT r.id AS resource_id, r.runtime_epoch AS resource_runtime_epoch, c.runtime_epoch AS credential_runtime_epoch, m.model_id, m.wire_model_name, m.kind, m.dimension, m.tokenizer_profile, m.max_input, m.max_output, m.capabilities, m.revision AS model_revision, a.disclosure FROM provider_resources r JOIN users u ON u.user_id=r.owner_id LEFT JOIN credentials c ON c.id=r.credential_id JOIN provider_models m ON m.resource_id=r.id AND m.model_id=$2 JOIN provider_attachments a ON a.resource_id=r.id WHERE r.id=$1 AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND a.credential_epoch=c.consent_epoch)) AND a.target_space=$3 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND (a.expires_at IS NULL OR a.expires_at>$4) AND (a.target_kind='space' OR ($5 IS NOT NULL AND a.target_kind='project' AND a.target_project=$5)) LIMIT 2",
+            "SELECT r.id AS resource_id, r.runtime_epoch AS resource_runtime_epoch, c.runtime_epoch AS credential_runtime_epoch, m.model_id, m.wire_model_name, m.kind, m.dimension, m.tokenizer_profile, m.max_input, m.max_output, m.capabilities, m.revision AS model_revision, a.disclosure FROM v1_control.provider_resources r JOIN v1_control.users u ON u.user_id=r.owner_id LEFT JOIN v1_control.credentials c ON c.id=r.credential_id JOIN v1_control.provider_models m ON m.resource_id=r.id AND m.model_id=$2 JOIN v1_control.provider_attachments a ON a.resource_id=r.id WHERE r.id=$1 AND r.disabled_at IS NULL AND u.disabled_at IS NULL AND ((r.credential_id IS NULL AND a.credential_epoch IS NULL) OR (c.kind='provider-header-v1' AND c.owner_id=r.owner_id AND c.disabled_at IS NULL AND a.credential_epoch=c.consent_epoch)) AND a.target_space=$3 AND a.state='approved' AND a.resource_epoch=r.consent_epoch AND (a.expires_at IS NULL OR a.expires_at>$4) AND (a.target_kind='space' OR ($5::TEXT IS NOT NULL AND a.target_kind='project' AND a.target_project=$5)) LIMIT 2";
+            resource_id,
+            model_id,
+            space.id.as_str(),
+            now,
+            project_id
+        )?
     };
-    let owner_active = rows!(
-        tx,
-        (i64,),
-        fetch_one,
-        "SELECT count(*) FROM users WHERE user_id=$1 AND disabled_at IS NULL",
-        "SELECT count(*) FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";
-        &resource.owner_id
-    )?
-    .0;
-    if owner_active != 1 {
+    // Space-wide and project-scoped attachments are mutually exclusive; fail closed on 0 or >1.
+    if candidates.len() != 1 {
         return Ok(None);
     }
-    let credential = match credential_for_selection(tx, &resource).await {
-        Ok(credential) => credential,
-        Err(PortError::Domain(DomainError::AccessDenied | DomainError::ResourceNotFound)) => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
-    let credential_epoch = credential.as_ref().map(|row| row.consent_epoch);
-    let Some(model_row) = rows!(
-        tx,
-        ProviderModelsRow,
-        fetch_optional,
-        "SELECT * FROM provider_models WHERE resource_id=$1 AND model_id=$2",
-        "SELECT * FROM v1_control.provider_models WHERE resource_id=$1 AND model_id=$2";
-        &resource.id,
-        model_id
-    )?
-    else {
-        return Ok(None);
+    let row = candidates
+        .into_iter()
+        .next()
+        .expect("checked single candidate");
+    let model_row = ProviderModelsRow {
+        resource_id: row.resource_id.clone(),
+        model_id: row.model_id,
+        wire_model_name: row.wire_model_name,
+        kind: row.kind,
+        dimension: row.dimension,
+        tokenizer_profile: row.tokenizer_profile,
+        max_input: row.max_input,
+        max_output: row.max_output,
+        capabilities: row.capabilities,
+        revision: row.model_revision,
     };
     let loaded = model_info(&model_row)?;
     let ProviderModelKind::Embedding { dimension } = loaded.model.kind else {
         return Ok(None);
     };
-    let mut disclosure_classes: BTreeSet<DocClass> = if space.kind == SpaceKind::Personal {
-        let Some(owner) = personal_owner else {
-            return Ok(None);
-        };
-        let Some(attachment) = rows!(
-            tx,
-            ProviderAttachmentsRow,
-            fetch_optional,
-            "SELECT * FROM provider_attachments WHERE resource_id=$1 AND target_kind='personal' AND target_owner=$2 AND target_space=$3",
-            "SELECT * FROM v1_control.provider_attachments WHERE resource_id=$1 AND target_kind='personal' AND target_owner=$2 AND target_space=$3";
-            &resource.id,
-            owner,
-            space.id.as_str()
-        )?
-        .filter(|row| active(row, &resource, credential_epoch, now)) else {
-            return Ok(None);
-        };
-        let disclosure: ProviderDisclosure = parse_closed(&attachment.disclosure)?;
-        disclosure.classes
-    } else {
-        let (row, _) = match shared_attachment(
-            tx,
-            &resource,
-            credential_epoch,
-            &space.id,
-            project.as_ref(),
-            now,
-            false,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(PortError::Domain(DomainError::Provider {
-                error: ProviderErrorCode::Unavailable,
-            })) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let disclosure: ProviderDisclosure = parse_closed(&row.disclosure)?;
-        disclosure.classes
-    };
+    let mut disclosure_classes = parse_closed::<ProviderDisclosure>(&row.disclosure)?.classes;
     disclosure_classes.remove(&notarium_core::classes::DocClass::EncryptedNote);
     if space.kind == SpaceKind::Shared {
         disclosure_classes.remove(&notarium_core::classes::DocClass::Profile);
@@ -196,12 +185,22 @@ async fn resolve_search_candidate(
     if disclosure_classes.is_empty() {
         return Ok(None);
     }
+    let epoch = |value| {
+        u64::try_from(value)
+            .ok()
+            .and_then(std::num::NonZeroU64::new)
+            .ok_or_else(unavailable)
+    };
+    let runtime_epochs = ProviderRuntimeEpochs {
+        resource: epoch(row.resource_runtime_epoch)?,
+        credential: row.credential_runtime_epoch.map(epoch).transpose()?,
+    };
     Ok(Some(ResolvedSearchEmbeddingModel {
-        provider: ProviderResourceId::parse(&resource.id)?,
+        provider: ProviderResourceId::parse(&row.resource_id)?,
         model: loaded.model.id,
         dimension,
         max_input_tokens: loaded.model.max_input_tokens,
-        runtime_epochs: runtime_epochs(&resource, credential.as_ref())?,
+        runtime_epochs,
         project,
     }))
 }
@@ -769,34 +768,36 @@ impl ProviderService {
             .run(
                 async {
                     let now = self.control.clock.now_ms()?;
-                    let state = rows!(
-                        tx.inner_mut(),
-                        (String,),
-                        fetch_optional,
-                        "SELECT state FROM space_admission WHERE space_id=$1",
-                        "SELECT state FROM v1_control.space_admission WHERE space_id=$1";
-                        space.space.id.as_str()
-                    )?;
-                    if state.as_ref().map(|(s,)| s.as_str()) != Some("active") {
-                        return Ok(None);
-                    }
                     let personal_owner: Option<String> = if space.space.kind == SpaceKind::Personal
                     {
-                        rows!(
+                        let Some((state, owner)) = rows!(
+                            tx.inner_mut(),
+                            (String, Option<String>),
+                            fetch_optional,
+                            "SELECT sa.state, (SELECT u.user_id FROM users u JOIN space_members m ON u.user_id=m.user_id WHERE u.personal_space_id=sa.space_id AND m.space_id=sa.space_id AND m.role='owner' AND m.admission='active' AND u.disabled_at IS NULL LIMIT 1) FROM space_admission sa WHERE sa.space_id=$1",
+                            "SELECT sa.state, (SELECT u.user_id FROM v1_control.users u JOIN v1_control.space_members m ON u.user_id=m.user_id WHERE u.personal_space_id=sa.space_id AND m.space_id=sa.space_id AND m.role='owner' AND m.admission='active' AND u.disabled_at IS NULL LIMIT 1) FROM v1_control.space_admission sa WHERE sa.space_id=$1";
+                            space.space.id.as_str()
+                        )? else {
+                            return Ok(None);
+                        };
+                        if state != "active" || owner.is_none() {
+                            return Ok(None);
+                        }
+                        owner
+                    } else {
+                        let state = rows!(
                             tx.inner_mut(),
                             (String,),
                             fetch_optional,
-                            "SELECT u.user_id FROM users u JOIN space_members m ON u.user_id=m.user_id WHERE u.personal_space_id=$1 AND m.space_id=$1 AND m.role='owner' AND m.admission='active' AND u.disabled_at IS NULL",
-                            "SELECT u.user_id FROM v1_control.users u JOIN v1_control.space_members m ON u.user_id=m.user_id WHERE u.personal_space_id=$1 AND m.space_id=$1 AND m.role='owner' AND m.admission='active' AND u.disabled_at IS NULL";
+                            "SELECT state FROM space_admission WHERE space_id=$1",
+                            "SELECT state FROM v1_control.space_admission WHERE space_id=$1";
                             space.space.id.as_str()
-                        )?
-                        .map(|(id,)| id)
-                    } else {
+                        )?;
+                        if state.as_ref().map(|(s,)| s.as_str()) != Some("active") {
+                            return Ok(None);
+                        }
                         None
                     };
-                    if space.space.kind == SpaceKind::Personal && personal_owner.is_none() {
-                        return Ok(None);
-                    }
                     if let Some(model_id) = explicit {
                         if space.space.kind == SpaceKind::Personal {
                             let owner = personal_owner.as_deref().expect("checked personal owner");

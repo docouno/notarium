@@ -437,7 +437,7 @@ impl SpaceContext {
             destination: None,
             source_project: None,
             link_target_project: None,
-            create_link_targets: BTreeMap::new(),
+            create_link_targets: None,
         }));
         Ok(self)
     }
@@ -448,16 +448,16 @@ impl SpaceContext {
     /// the observed absence of a project. Authored title links are unbound.
     pub fn with_confirmed_create_link_targets(
         mut self,
-        targets: BTreeMap<NoteId, Option<FolderId>>,
+        targets: BTreeMap<NoteId, ConfirmedProject>,
     ) -> DomainResult<Self> {
         let step = self
             .confirmed_chat_step
             .as_mut()
             .ok_or_else(|| DomainError::validation(ValidationReason::InvalidAuthority))?;
-        if !step.witness.effect_kind().is_create() || !step.create_link_targets.is_empty() {
+        if !step.witness.effect_kind().is_create() || step.create_link_targets.is_some() {
             return Err(DomainError::validation(ValidationReason::InvalidAuthority));
         }
-        Arc::make_mut(step).create_link_targets = targets;
+        Arc::make_mut(step).create_link_targets = Some(targets);
         Ok(self)
     }
     /// Bind the exact project assignments observed for a source note and
@@ -465,8 +465,8 @@ impl SpaceContext {
     /// Create and move steps carry their assignments in the destination.
     pub fn with_confirmed_note_projects(
         mut self,
-        source: Option<FolderId>,
-        link_target: Option<Option<FolderId>>,
+        source: ConfirmedProject,
+        link_target: Option<ConfirmedProject>,
     ) -> DomainResult<Self> {
         let step = self
             .confirmed_chat_step
@@ -658,6 +658,27 @@ pub enum CanonicalEffect {
     ChatStop,
 }
 
+/// Observed project membership for a confirmed chat step target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfirmedProject {
+    Unassigned,
+    Project(FolderId),
+}
+impl ConfirmedProject {
+    pub fn from_option(project: Option<FolderId>) -> Self {
+        match project {
+            Some(id) => Self::Project(id),
+            None => Self::Unassigned,
+        }
+    }
+    pub fn as_option(&self) -> Option<&FolderId> {
+        match self {
+            Self::Unassigned => None,
+            Self::Project(id) => Some(id),
+        }
+    }
+}
+
 /// The step identity and source witness travel together on the trusted writer
 /// context. Neither is accepted from transport payloads.
 #[derive(Clone, Debug)]
@@ -665,9 +686,9 @@ pub struct ConfirmedChatStep {
     witness: ChatProposalWitness,
     identity: CommandIdentity,
     destination: Option<ConfirmedNoteDestination>,
-    source_project: Option<Option<FolderId>>,
-    link_target_project: Option<Option<FolderId>>,
-    create_link_targets: BTreeMap<NoteId, Option<FolderId>>,
+    source_project: Option<ConfirmedProject>,
+    link_target_project: Option<ConfirmedProject>,
+    create_link_targets: Option<BTreeMap<NoteId, ConfirmedProject>>,
 }
 impl ConfirmedChatStep {
     pub fn witness(&self) -> &ChatProposalWitness {
@@ -682,18 +703,18 @@ impl ConfirmedChatStep {
     pub fn move_source(&self) -> Option<&ConfirmedMoveSource> {
         self.destination()?.move_source.as_ref()
     }
-    /// The outer option indicates whether the step has a source note.
-    pub fn source_project(&self) -> Option<&Option<FolderId>> {
+    /// Absent when the step does not target a pre-existing source note.
+    pub fn source_project(&self) -> Option<&ConfirmedProject> {
         self.source_project
             .as_ref()
             .or_else(|| self.move_source().map(|source| &source.project))
     }
-    /// The outer option is absent for authored names without a stable target.
-    pub fn link_target_project(&self) -> Option<&Option<FolderId>> {
+    /// Absent for authored names without a stable target.
+    pub fn link_target_project(&self) -> Option<&ConfirmedProject> {
         self.link_target_project.as_ref()
     }
-    pub fn create_link_targets(&self) -> &BTreeMap<NoteId, Option<FolderId>> {
-        &self.create_link_targets
+    pub fn create_link_targets(&self) -> Option<&BTreeMap<NoteId, ConfirmedProject>> {
+        self.create_link_targets.as_ref()
     }
 }
 
@@ -716,7 +737,7 @@ pub struct ConfirmedNoteDestination {
 pub struct ConfirmedMoveSource {
     pub note: NoteId,
     pub revision: RevisionId,
-    pub project: Option<FolderId>,
+    pub project: ConfirmedProject,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

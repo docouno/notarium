@@ -31,7 +31,14 @@ pub(crate) fn database(_: sqlx::Error) -> PortError {
     unavailable("control database operation", CommitEffect::Unknown)
 }
 
-pub(crate) fn database_not_committed(_: sqlx::Error) -> PortError {
+pub(crate) fn database_not_committed(error: sqlx::Error) -> PortError {
+    if error
+        .as_database_error()
+        .and_then(|db| db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
+        .is_some_and(|db| db.code() == "57014")
+    {
+        return deadline_exceeded("control database timeout", CommitEffect::NotCommitted);
+    }
     unavailable("control database operation", CommitEffect::NotCommitted)
 }
 

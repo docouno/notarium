@@ -101,7 +101,7 @@ pub(super) async fn exercise(
         ctx,
         RenameProject {
             folder: folder.clone(),
-            name: "home".into(),
+            project_slug: Some("home".into()),
             display_name: Some("My library".into()),
         },
     );
@@ -224,7 +224,7 @@ pub(super) async fn exercise(
         ctx,
         RenameProject {
             folder: nested.folder.folder_id,
-            name: "long-display-name".into(),
+            project_slug: None,
             display_name: Some("🗂".repeat(1024)),
         },
     );

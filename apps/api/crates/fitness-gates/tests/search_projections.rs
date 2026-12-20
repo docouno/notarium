@@ -1522,10 +1522,14 @@ async fn verify_run_query_disclosure(
             .search(actor.clone(), query("Indexed"))
             .await
             .unwrap();
-        assert!(matches!(
-            fallback.degraded,
-            Some(SearchDegradation::ProviderUnavailable)
-        ));
+        assert!(
+            matches!(
+                fallback.degraded,
+                Some(SearchDegradation::ProviderUnavailable)
+            ),
+            "expected deterministic ProviderUnavailable fallback for Space-wide caller, got {:?}",
+            fallback.degraded
+        );
         assert!(!fallback.hits.is_empty());
     }
     assert_eq!(wire_inputs.lock().unwrap().len(), initial);

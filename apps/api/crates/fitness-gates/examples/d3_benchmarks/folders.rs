@@ -224,6 +224,25 @@ impl Probes {
                 .map_err(|err| MoveFailure::port("seed_probe_note", None, None, err))?;
             notes.push(created.value);
         }
+        // Seed one non-UserDoc note in the Space root (outside the moving
+        // subtree) so `folder_classes` exercises a non-empty class filter
+        // against real rows under the restricted UserDoc-only write grant.
+        let memory_probe = next_mutation(
+            &space.scope,
+            &space.owner,
+            CreateNote {
+                note: NoteId::from_bytes([0x7e; 16]),
+                parent: None,
+                slug: "space-memory-probe".into(),
+                class: DocClass::AgentMemory,
+                carrier: "Space memory witness outside moved subtree.\n".into(),
+                folder_page: false,
+            },
+        );
+        store
+            .create_note(owner_ctx(&space.scope, space.owner.clone()), memory_probe)
+            .await
+            .map_err(|err| MoveFailure::port("seed_non_user_doc_probe", None, None, err))?;
         let [ordinary, inner]: [NoteRevision; 2] = notes.try_into().expect("two probe notes");
         Ok(Self {
             ordinary,

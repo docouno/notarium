@@ -1664,7 +1664,7 @@ pub(super) async fn parse_explicit_identity(
     call: &ToolCallContext<'_>,
     raw: &str,
 ) -> Result<Option<AbilityIdentity>, PortError> {
-    parse_explicit_identity_scoped(call, raw, None, None).await
+    parse_explicit_identity_scoped(call, raw, None, None, true).await
 }
 
 // Filter project membership before picking a Space. A matching ID in an
@@ -1676,7 +1676,7 @@ async fn scoped_note_identity(
     primary: &SpaceId,
     instance: Option<&SpaceId>,
     project_allowed: impl Fn(&FolderId) -> bool,
-) -> Result<Option<AbilityIdentity>, PortError> {
+) -> Result<Option<(AbilityIdentity, AbilitySummary)>, PortError> {
     for space_id in std::iter::once(primary).chain(instance.filter(|id| *id != primary)) {
         let identity = AbilityIdentity::Note {
             note: NoteRef {
@@ -1699,7 +1699,7 @@ async fn scoped_note_identity(
                     AbilityScope::System => false,
                 } =>
             {
-                return Ok(Some(identity));
+                return Ok(Some((identity, summary)));
             }
             Ok(_) => {}
             Err(err) if corpus::hidden(&err) => {}
@@ -1714,6 +1714,7 @@ async fn parse_explicit_identity_scoped(
     raw: &str,
     scoped_space: Option<&SpaceId>,
     project: Option<&FolderRef>,
+    allow_any_project: bool,
 ) -> Result<Option<AbilityIdentity>, PortError> {
     let trimmed = raw.trim();
     if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
@@ -1728,31 +1729,53 @@ async fn parse_explicit_identity_scoped(
                 .flatten()
         });
         if let Some(space_id) = target_space {
-            return scoped_note_identity(
+            return Ok(scoped_note_identity(
                 call.registry,
                 call.account(),
                 note_id,
                 space_id,
                 call.auth.instance_space(),
-                |id| scoped_space.is_none() || project.is_some_and(|p| &p.folder_id == id),
+                |id| allow_any_project || project.is_some_and(|p| &p.folder_id == id),
             )
-            .await;
+            .await?
+            .map(|(identity, _)| identity));
         }
-        match call
-            .registry
-            .catalog
-            .locate_note(call.account(), note_id)
-            .await
-        {
-            Ok(located) if located.facts.class == DocClass::Skill => {
-                return Ok(Some(AbilityIdentity::Note {
-                    note: located.reference,
-                }));
+        let mut matched: Option<AbilityIdentity> = None;
+        for (space_id, grant) in call.auth.spaces() {
+            if !grant.read_classes.contains(&DocClass::Skill) {
+                continue;
             }
-            Ok(_) => return Ok(None),
-            Err(err) if corpus::hidden(&err) => return Ok(None),
-            Err(err) => return Err(err),
+            let identity = AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: space_id.clone(),
+                    note_id: note_id.clone(),
+                },
+            };
+            match call
+                .registry
+                .catalog
+                .ability_summary(call.account(), identity.clone())
+                .await
+            {
+                Ok(summary)
+                    if match &summary.reference.scope {
+                        AbilityScope::Project(folder) => {
+                            allow_any_project || project.is_some_and(|p| p == folder)
+                        }
+                        AbilityScope::Space(_) | AbilityScope::Instance => true,
+                        AbilityScope::System => false,
+                    } =>
+                {
+                    if matched.replace(identity).is_some() {
+                        return Err(invalid(ValidationReason::ScopeMismatch));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if corpus::hidden(&err) => {}
+                Err(err) => return Err(err),
+            }
         }
+        return Ok(matched);
     }
     Ok(None)
 }
@@ -1806,9 +1829,15 @@ async fn resolve_ability(
         .as_ref()
         .or_else(|| target_scope.project.as_ref().map(|p| &p.space_id));
 
-    if let Some(identity) =
-        parse_explicit_identity_scoped(call, selector, scoped_space, target_scope.project.as_ref())
-            .await?
+    let allow_any_project = allow_muted && target_scope.project.is_none();
+    if let Some(identity) = parse_explicit_identity_scoped(
+        call,
+        selector,
+        scoped_space,
+        target_scope.project.as_ref(),
+        allow_any_project,
+    )
+    .await?
     {
         if !external && let AbilityIdentity::Note { note } = &identity {
             if is_foreign_non_instance(call, &note.space_id) {
@@ -3491,13 +3520,19 @@ pub async fn bind_chat_role(
         .control
         .ability_mute_filter(owner_account.clone())
         .await?;
+    let run_account = AccountContext::new(primary.auth().clone(), primary.budget.clone());
     let trimmed = selector.trim();
-    let explicit_identity = if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
-        Some(identity)
+    let explicit_ability = if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
+        Some(
+            registry
+                .catalog
+                .ability_summary(run_account.clone(), identity)
+                .await?,
+        )
     } else if let Ok(note_id) = NoteId::parse_v1(trimmed) {
         scoped_note_identity(
             registry,
-            AccountContext::new(primary.auth().clone(), primary.budget.clone()),
+            run_account.clone(),
             note_id,
             &primary.scope().space_id,
             primary.auth().instance_space(),
@@ -3507,21 +3542,18 @@ pub async fn bind_chat_role(
             },
         )
         .await?
+        .map(|(_, summary)| summary)
     } else {
         None
     };
-    let ability = if let Some(identity) = explicit_identity {
-        let summary = registry
-            .catalog
-            .ability_summary(owner_account.clone(), identity)
-            .await?;
+    let ability = if let Some(summary) = explicit_ability {
         if mutes.is_muted(&summary.reference) {
             return Err(DomainError::ResourceNotFound.into());
         }
         summary
     } else {
         let wanted = normalize_ability_name(trimmed)?;
-        let mut candidates = list_system_abilities(&owner_account);
+        let mut candidates = list_system_abilities(&run_account);
         if let Some(instance_id) = primary.auth().instance_space() {
             match registry
                 .catalog

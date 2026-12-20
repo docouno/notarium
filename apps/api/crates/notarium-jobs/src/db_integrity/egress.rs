@@ -118,12 +118,13 @@ mod tests {
             ))
             .encode()
             .unwrap();
+            let parent = (seq > 1).then(|| format!("legacyRev00{}", seq - 1));
             db.execute(
                 "INSERT INTO revisions
                    (space_id,history_incarnation,rev_id,entity_type,entity_key,space_seq,visibility_seq,
-                    metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
-                 VALUES ('legacySpace1',zeroblob(16),'legacyRev00'||?1,'thread','legacyThread',?1,?1,?2,'legacyActor1',0,0)",
-                params![seq, metadata],
+                    parent_rev_id,metadata_msgpack,actor_id,created_at_sec,created_at_nsec)
+                 VALUES ('legacySpace1',zeroblob(16),'legacyRev00'||?1,'thread','legacyThread',?1,?1,?2,?3,'legacyActor1',0,0)",
+                params![seq, parent, metadata],
             ).unwrap();
         }
         db.execute_batch(

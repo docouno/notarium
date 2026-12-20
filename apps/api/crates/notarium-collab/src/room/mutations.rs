@@ -376,11 +376,30 @@ impl Room {
         // command separately before disclosing the resulting revision.
         // A move or project mark can change access during checkpoint.
         let budget = command_budget(context, request_start)?;
-        let facts = self.refresh_metadata(&budget).await.inspect_err(|error| {
-            if is_fatal_room_metadata_error(error) {
-                *fatal = Some(error.clone());
+        let facts = match self.refresh_metadata(&budget).await {
+            Ok(facts) => facts,
+            Err(error) => {
+                if is_fatal_room_metadata_error(&error) {
+                    *fatal = Some(error.clone());
+                    if matches!(
+                        error,
+                        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                            if matches!(
+                                diagnostic.reason,
+                                ValidationReason::InvalidState
+                                    | ValidationReason::InvalidAuthority
+                                    | ValidationReason::SourceMismatch
+                            )
+                    ) {
+                        return Err(operation_error(
+                            b"collab_command_checkpoint_fatal",
+                            CommitEffect::NotCommitted,
+                        ));
+                    }
+                }
+                return Err(error);
             }
-        })?;
+        };
         command_budget(context, request_start)?;
         self.recheck_peer_access(&facts);
         context.auth().authorize_direct_write(&facts, &facts)?;

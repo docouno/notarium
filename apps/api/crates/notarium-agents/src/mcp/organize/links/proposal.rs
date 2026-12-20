@@ -453,23 +453,37 @@ pub(in crate::mcp) async fn apply_links(
                 .clone()
                 .with_confirmed_chat_step(witness.clone(), &identity)?
                 .with_confirmed_note_projects(
-                    plan.source_project.clone(),
+                    notarium_core::ports::ConfirmedProject::from_option(
+                        plan.source_project.clone(),
+                    ),
                     match &plan.target {
-                        Target::Stable { project, .. } => Some(project.clone()),
+                        Target::Stable { project, .. } => Some(
+                            notarium_core::ports::ConfirmedProject::from_option(project.clone()),
+                        ),
                         Target::Authored { .. } => None,
                     },
                 )?;
             let pinned = call.fence_confirmed_effect(pinned).await?;
             let proof = authorize_confirmed_link(call, &pinned, plan).await?;
-            let mut mutation = plan.mutation(identity, proof);
-            mutation.preconditions.revision = Some(
-                applied
-                    .get(&source)
-                    .or(plan.expected_revision.as_ref())
-                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?
-                    .clone(),
-            );
-            let persisted = call.registry.engine.link(pinned, mutation).await?;
+            let revision = applied
+                .get(&source)
+                .or(plan.expected_revision.as_ref())
+                .ok_or_else(|| invalid(ValidationReason::InvalidState))?
+                .clone();
+            let persisted = if let Some(digest) = proof {
+                call.registry
+                    .engine
+                    .replay_note_write(
+                        pinned,
+                        plan.proof_mutation(identity, digest, Some(revision)),
+                    )
+                    .await?
+                    .ok_or(DomainError::ResourceNotFound)?
+            } else {
+                let mut mutation = plan.mutation(identity);
+                mutation.preconditions.revision = Some(revision);
+                call.registry.engine.link(pinned, mutation).await?
+            };
             call.mark_committed();
             if persisted.value.note != plan.source || persisted.receipt.scope() != &plan.scope {
                 return Err(PortError::Unavailable(

@@ -52,7 +52,8 @@ pub(super) struct NoteAdmission<'a> {
     pub cut: &'a SnapshotCut,
     pub overlay: &'a Overlay,
     pub recipient: Option<&'a dyn SearchRecipient>,
-    /// Canonical admission is also needed for a direct, project-pinned reader.
+    pub pinned_project: bool,
+    /// Canonical admission is needed for a recipient or a lagging project-pinned cut.
     pub preflight: bool,
     /// Recipient decisions made for lexical fallback and graph expansion in this query.
     pub checked: HashMap<NoteId, bool>,
@@ -63,7 +64,10 @@ impl NoteAdmission<'_> {
     /// Placement is checked by the live fence even when a separate
     /// canonical metadata lookup is unnecessary.
     pub(super) fn scoped(&self) -> bool {
-        self.preflight || self.placement.folder.is_some() || self.placement.exclude_space_service
+        self.pinned_project
+            || self.preflight
+            || self.placement.folder.is_some()
+            || self.placement.exclude_space_service
     }
 
     /// Only the admitted weak matches needed to complete the floor contribute
@@ -354,7 +358,9 @@ impl SearchEngine {
             recall_max_notes,
             delivery,
         } = task;
-        let mut truncated = selected.len() > top_k;
+        // Overflow truncation (`selected.len() > top_k`) is decided only after
+        // `finish_hits` validates the `note_overflow` witness against live state.
+        let mut truncated = false;
         let recheck = admission.recipient;
         selected.truncate(top_k);
         let NoteAdmission {
@@ -621,6 +627,7 @@ impl SearchEngine {
         hits: Vec<SearchHit>,
         top_k: usize,
         delivery: QueryDelivery<'_>,
+        classes: &std::collections::BTreeSet<notarium_core::classes::DocClass>,
         note_overflow: Option<OverflowNote>,
         chats: &mut Vec<ChatSearchHit>,
         chat_overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
@@ -667,13 +674,14 @@ impl SearchEngine {
             }
             if visibility_head != initial_head {
                 // The extra match has no hydrated card. Recheck the revision
-                // selected at the same indexed cut or exact receipt.
+                // selected at the same indexed cut or exact receipt against
+                // classes, egress preflight, and any filtering recipient.
                 if let Some(extra) = &note_overflow
                     && flags[hits.len()]
                 {
                     check_ctx.budget = clock.remaining()?;
                     let staged = check_ctx.with_staged_taint();
-                    flags[hits.len()] = if let Some(revision) = &extra.overlay {
+                    let extra_card = if let Some(revision) = &extra.overlay {
                         let query = GetNote {
                             note: extra.note.clone(),
                             revision: Some(revision.clone()),
@@ -685,8 +693,8 @@ impl SearchEngine {
                         if rows.len() != 1 {
                             return Err(internal("canonical_metadata_batch"));
                         }
-                        rows.pop().flatten().is_some_and(|meta| {
-                            ClassEgressFence::search_preflight(meta, ctx.auth()).is_ok()
+                        rows.pop().flatten().and_then(|meta| {
+                            ClassEgressFence::search_preflight(meta, ctx.auth()).ok()
                         })
                     } else {
                         canonical
@@ -696,7 +704,19 @@ impl SearchEngine {
                                 vec![extra.note.clone()],
                             )
                             .await?
-                            .contains_key(&extra.note)
+                            .remove(&extra.note)
+                    };
+                    flags[hits.len()] = match extra_card {
+                        Some(card)
+                            if classes.contains(&card.provenance().class())
+                                && classes.contains(&card.provenance().current_class()) =>
+                        {
+                            match delivery.recipient.filter(|r| r.filters_notes()) {
+                                Some(recipient) => recipient.admit(card.provenance()).await?,
+                                None => true,
+                            }
+                        }
+                        _ => false,
                     };
                 }
                 // A former head can become historical after its carrier was
@@ -763,6 +783,7 @@ impl SearchEngine {
                 .iter()
                 .any(|key| !chat_admission.entries.contains_key(key)),
         };
+        let note_overflow_truncated = flags.get(hits.len()) == Some(&true);
         let mut visible: Vec<_> = hits
             .into_iter()
             .zip(flags)
@@ -770,7 +791,8 @@ impl SearchEngine {
             .collect();
         let truncated = delivery
             .recall
-            .is_some_and(|recall| pack(&mut visible, recall, delivery.recipient, top_k));
+            .is_some_and(|recall| pack(&mut visible, recall, delivery.recipient, top_k))
+            || note_overflow_truncated;
         // Commit cross-space taint onto the caller's live auth ONLY for
         // hits that survived live visibility and recall packing.
         visible.retain(|hit| {

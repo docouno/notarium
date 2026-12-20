@@ -1665,7 +1665,9 @@ impl Destination {
                 move_source: expected_source.map(|route| ConfirmedMoveSource {
                     note: route.note.clone(),
                     revision: route.revision.clone(),
-                    project: route.project.clone(),
+                    project: notarium_core::ports::ConfirmedProject::from_option(
+                        route.project.clone(),
+                    ),
                 }),
             })?,
         )
@@ -2016,7 +2018,10 @@ pub(in crate::mcp) async fn apply_proposal(
             edited_view,
         } => {
             let (scope, identity) = step(&route.scope, "edit_note", 0)?;
-            let scope = scope.with_confirmed_note_projects(route.project.clone(), None)?;
+            let scope = scope.with_confirmed_note_projects(
+                notarium_core::ports::ConfirmedProject::from_option(route.project.clone()),
+                None,
+            )?;
             let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
             if let Some(committed) = super::edit::replay_edit(
                 owner,
@@ -2103,7 +2108,10 @@ pub(in crate::mcp) async fn apply_proposal(
         }
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
-            let scope = scope.with_confirmed_note_projects(route.project.clone(), None)?;
+            let scope = scope.with_confirmed_note_projects(
+                notarium_core::ports::ConfirmedProject::from_option(route.project.clone()),
+                None,
+            )?;
             let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
             super::verify_proposal_note_replay_write(
                 owner,
@@ -2181,7 +2189,10 @@ pub(in crate::mcp) async fn apply_proposal(
         }
         PreparedNoteAction::Rename { route, slug, title } => {
             let (scope, identity) = step(&route.scope, "rename_note", 0)?;
-            let scope = scope.with_confirmed_note_projects(route.project.clone(), None)?;
+            let scope = scope.with_confirmed_note_projects(
+                notarium_core::ports::ConfirmedProject::from_option(route.project.clone()),
+                None,
+            )?;
             let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
             super::verify_proposal_note_replay_write(
                 owner,

@@ -159,6 +159,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "unchanged_vector_files": projects.unchanged_vector_files,
             "post_move_destination_hits": projects.destination_hits,
             "exact_project_queries": projects.pinned_queries,
+            "exact_project_query_ms": Latency(projects.pinned_query_ms).report(),
         },
         "lane_2_chunks_before_lane_0": foreground,
         "embedding_queue_depths_on_release": queued_on_release,

@@ -2,7 +2,9 @@
 use super::*;
 use notarium_canonical::codec::NoteRevisionMetadata;
 use notarium_core::ports::{MAX_ABILITIES_PER_FOLDER, MemorySlotBinding, MemoryTarget};
-use notarium_syntax::ability::{ABILITIES_FOLDER_SLUG, FolderName, PROJECT_ABILITIES_FOLDER_SLUG};
+use notarium_syntax::ability::{
+    ABILITIES_FOLDER_SLUG, FolderName, NOTARIUM_FOLDER_SLUG, PROJECT_ABILITIES_FOLDER_SLUG,
+};
 
 #[cfg(test)]
 mod tests;
@@ -119,7 +121,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
             WHERE f.is_root=1 AND f.parent_folder_id IS NULL AND f.lifecycle_state='active'
             UNION ALL
             SELECT c.space_id, c.folder_id, t.depth+1,
-                   t.project_blocked OR c.slug_fold IN (?2,?3,'.notarium'), c.is_project, t.root_project
+                   t.project_blocked OR c.slug_fold IN (?2,?3,?4), c.is_project, t.root_project
             FROM tree t
             JOIN folder_heads c ON c.space_id=t.space_id AND c.parent_folder_id=t.folder_id
             WHERE t.depth < ?1
@@ -130,7 +132,12 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
             OR EXISTS (SELECT 1 FROM folder_heads
                        WHERE typeof(is_root)<>'integer' OR typeof(is_project)<>'integer'
                           OR typeof(project_archived)<>'integer')",
-        params![MAX_FOLDER_DEPTH as i64, ABILITIES_FOLDER_SLUG, PROJECT_ABILITIES_FOLDER_SLUG],
+        params![
+            MAX_FOLDER_DEPTH as i64,
+            ABILITIES_FOLDER_SLUG,
+            PROJECT_ABILITIES_FOLDER_SLUG,
+            NOTARIUM_FOLDER_SLUG
+        ],
         |row| row.get(0),
     ).map_err(sql_error)?;
     if bad_tree {
@@ -243,64 +250,269 @@ impl<N> Edge<N> {
 // proof is reusable for descendants at different depths.
 type Constraints<N> = (N, bool, bool);
 
+#[derive(Clone, Copy)]
+struct Segment {
+    end: i64,
+    height: usize,
+    work: u64,
+}
+
 struct Proofs<N> {
-    by_height: BTreeMap<(Constraints<N>, usize), BTreeMap<i64, i64>>,
+    // Disjoint piecewise-constant intervals `[start, end] -> (height, work)`.
+    // Tighter height bounds overwrite looser ones on overlapping sub-intervals,
+    // and adjacent equal-height intervals coalesce.
+    by_key: BTreeMap<Constraints<N>, BTreeMap<i64, Segment>>,
+    // Per-node existence and `is_project` intervals for `Document`/`Project`
+    // placements so note/thread checks avoid repeated folder lookups.
+    nodes: BTreeMap<N, BTreeMap<i64, (i64, bool)>>,
     intervals: usize,
+    node_intervals: usize,
 }
 
 impl<N> Default for Proofs<N> {
     fn default() -> Self {
         Self {
-            by_height: BTreeMap::new(),
+            by_key: BTreeMap::new(),
+            nodes: BTreeMap::new(),
             intervals: 0,
+            node_intervals: 0,
         }
     }
 }
 
 impl<N: Ord + Clone> Proofs<N> {
-    // A long interval can have a taller path than one of its suffixes.
-    // Keep tighter proofs usable for deeper descendants after a move.
-    fn covered(&self, key: &Constraints<N>, at: i64, height: usize) -> Option<(usize, i64)> {
-        self.by_height
-            .range((key.clone(), 0)..=(key.clone(), height))
-            .filter_map(|((_, h), ranges)| {
-                let (_, end) = ranges.range(..=at).next_back()?;
-                (*end >= at).then_some((*h, *end))
-            })
-            .max_by_key(|(h, end)| (*end, std::cmp::Reverse(*h)))
+    fn node_at(&self, node: &N, at: i64) -> Option<bool> {
+        let ranges = self.nodes.get(node)?;
+        let (_, &(end, project)) = ranges.range(..=at).next_back()?;
+        (end >= at).then_some(project)
     }
 
-    fn remember(&mut self, key: Constraints<N>, height: usize, mut start: i64, mut end: i64) {
-        if self.intervals >= MAX_KEYS_PER_PARTITION {
-            *self = Self::default();
+    fn remember_node(&mut self, node: N, mut start: i64, mut end: i64, project: bool) {
+        if start > end {
+            return;
         }
-        let ranges = self.by_height.entry((key, height)).or_default();
-        // Files are grouped by folder on SQLite and ordered by cut in
-        // the spool index. Neither order may discard an earlier prefix.
-        while let Some((&left, &right)) = ranges.range(..=end.saturating_add(1)).next_back() {
-            if right.saturating_add(1) < start {
+        const MAX_NODE_INTERVALS: usize = MAX_KEYS_PER_PARTITION / 4;
+        if self.node_intervals >= MAX_NODE_INTERVALS {
+            self.evict_half_nodes(MAX_NODE_INTERVALS / 2);
+        }
+        let ranges = self.nodes.entry(node).or_default();
+        if let Some(next_start) = end.checked_add(1)
+            && let Some(&(r_end, r_proj)) = ranges.get(&next_start)
+            && r_proj == project
+        {
+            ranges.remove(&next_start);
+            self.node_intervals -= 1;
+            end = r_end;
+        }
+        while let Some((&left, &(right, existing_project))) = ranges.range(..=end).next_back() {
+            if right.checked_add(1).is_some_and(|next| next < start) {
                 break;
+            }
+            if existing_project != project {
+                if right < start {
+                    break;
+                }
+                return;
             }
             if left <= start && right >= end {
                 return;
             }
             ranges.remove(&left);
-            self.intervals -= 1;
+            self.node_intervals -= 1;
             start = start.min(left);
             end = end.max(right);
         }
-        ranges.insert(start, end);
-        self.intervals += 1;
+        ranges.insert(start, (end, project));
+        self.node_intervals += 1;
+    }
+
+    fn evict_half_nodes(&mut self, target: usize) {
+        let mut spans: Vec<u64> = Vec::with_capacity(self.node_intervals);
+        for ranges in self.nodes.values() {
+            for (&start, &(end, _)) in ranges {
+                spans.push(end.abs_diff(start));
+            }
+        }
+        if spans.is_empty() {
+            return;
+        }
+        let mid = spans.len() / 2;
+        let (_, &mut threshold, _) = spans.select_nth_unstable(mid);
+        let above = spans.iter().filter(|&&s| s > threshold).count();
+        let mut equal_budget = target.saturating_sub(above);
+        let mut kept = 0usize;
+        self.nodes.retain(|_, ranges| {
+            ranges.retain(|&start, &mut (end, _)| {
+                let span = end.abs_diff(start);
+                let keep = if span > threshold {
+                    true
+                } else if span == threshold && equal_budget > 0 {
+                    equal_budget -= 1;
+                    true
+                } else {
+                    false
+                };
+                if keep {
+                    kept += 1;
+                }
+                keep
+            });
+            !ranges.is_empty()
+        });
+        self.node_intervals = kept;
+    }
+
+    fn covered(&self, key: &Constraints<N>, at: i64, height: usize) -> Option<(usize, i64, i64)> {
+        let ranges = self.by_key.get(key)?;
+        let (&start, &seg) = ranges.range(..=at).next_back()?;
+        (seg.end >= at && seg.height <= height).then_some((seg.height, start, seg.end))
+    }
+
+    fn insert_disjoint(
+        ranges: &mut BTreeMap<i64, Segment>,
+        intervals: &mut usize,
+        mut l: i64,
+        mut r: i64,
+        height: usize,
+        mut work: u64,
+    ) {
+        if let Some((&left_l, &left_seg)) = ranges.range(..l).next_back()
+            && left_seg.end.checked_add(1) == Some(l)
+            && left_seg.height == height
+        {
+            ranges.remove(&left_l);
+            *intervals -= 1;
+            l = left_l;
+            work = work.saturating_add(left_seg.work);
+        }
+        if let Some(next_start) = r.checked_add(1)
+            && let Some(&right_seg) = ranges.get(&next_start)
+            && right_seg.height == height
+        {
+            ranges.remove(&next_start);
+            *intervals -= 1;
+            r = right_seg.end;
+            work = work.saturating_add(right_seg.work);
+        }
+        ranges.insert(
+            l,
+            Segment {
+                end: r,
+                height,
+                work,
+            },
+        );
+        *intervals += 1;
+    }
+
+    fn evict_half_proofs(&mut self) {
+        let mut scores: Vec<(u64, u64)> = Vec::with_capacity(self.intervals);
+        for ranges in self.by_key.values() {
+            for (&start, seg) in ranges {
+                scores.push((seg.work, seg.end.abs_diff(start)));
+            }
+        }
+        if scores.is_empty() {
+            return;
+        }
+        let target = MAX_KEYS_PER_PARTITION / 2;
+        let mid = scores.len() / 2;
+        let (_, &mut threshold, _) = scores.select_nth_unstable(mid);
+        let above = scores.iter().filter(|&&s| s > threshold).count();
+        let mut equal_budget = target.saturating_sub(above);
+        let mut kept = 0usize;
+        self.by_key.retain(|_, ranges| {
+            ranges.retain(|&start, seg| {
+                let score = (seg.work, seg.end.abs_diff(start));
+                let keep = if score > threshold {
+                    true
+                } else if score == threshold && equal_budget > 0 {
+                    equal_budget -= 1;
+                    true
+                } else {
+                    false
+                };
+                if keep {
+                    kept += 1;
+                }
+                keep
+            });
+            !ranges.is_empty()
+        });
+        self.intervals = kept;
+    }
+
+    fn remember(&mut self, key: Constraints<N>, height: usize, start: i64, end: i64, work: u64) {
+        if start > end {
+            return;
+        }
+        if self.intervals >= MAX_KEYS_PER_PARTITION {
+            self.evict_half_proofs();
+        }
+        let ranges = self.by_key.entry(key).or_default();
+        let mut overlaps = Vec::new();
+        if let Some((&l, &seg)) = ranges.range(..=start).next_back()
+            && seg.end >= start
+        {
+            overlaps.push((l, seg));
+        }
+        for (&l, &seg) in ranges.range((
+            std::ops::Bound::Excluded(start),
+            std::ops::Bound::Included(end),
+        )) {
+            overlaps.push((l, seg));
+        }
+        if overlaps.is_empty() {
+            Self::insert_disjoint(ranges, &mut self.intervals, start, end, height, work);
+            return;
+        }
+        let mut cur = Some(start);
+        let mut to_insert = Vec::new();
+        for (l, seg) in overlaps {
+            let Some(c) = cur else {
+                break;
+            };
+            if l > c {
+                to_insert.push((c, l - 1, height, work));
+            }
+            let ov_l = c.max(l);
+            let ov_r = end.min(seg.end);
+            if seg.height > height {
+                ranges.remove(&l);
+                self.intervals -= 1;
+                if l < ov_l {
+                    to_insert.push((l, ov_l - 1, seg.height, seg.work));
+                }
+                to_insert.push((ov_l, ov_r, height, work));
+                if seg.end > ov_r {
+                    to_insert.push((ov_r + 1, seg.end, seg.height, seg.work));
+                }
+            } else if seg.height == height
+                && work > seg.work
+                && let Some(entry) = ranges.get_mut(&l)
+            {
+                entry.work = work;
+            }
+            cur = ov_r.checked_add(1).filter(|&next| next <= end);
+        }
+        if let Some(c) = cur {
+            to_insert.push((c, end, height, work));
+        }
+        for (l, r, h, w) in to_insert {
+            Self::insert_disjoint(ranges, &mut self.intervals, l, r, h, w);
+        }
     }
 }
 
 struct HistoricalWalk<N> {
-    key: (N, bool, bool),
-    start: i64,
+    key: Constraints<N>,
     cut: i64,
     through: i64,
+    edge_start: i64,
     edge_end: i64,
+    first_from: Option<i64>,
     height: usize,
+    work: u64,
 }
 
 impl<N> HistoricalWalk<N> {
@@ -311,31 +523,39 @@ impl<N> HistoricalWalk<N> {
                 project_below || edge.project,
                 edge.name == FolderName::ProjectAbilities,
             ),
-            start: cut,
             cut,
             through,
+            edge_start: cut,
             edge_end: i64::MAX,
+            first_from: None,
             height: 0,
+            work: 0,
         })
     }
 }
 
 // Verify the full lifetime of the starting edge. Split at ancestor changes,
-// retaining the proven suffix when a stable ancestor outlives that edge.
+// retaining per-segment tight proofs and propagating maximal intervals back to
+// each edge's start so reverse-ordered scans reuse prior ancestor walks.
 fn verify_path<N: Ord + Clone>(
     node: &N,
     cut: i64,
     placement: Placement,
     cache: &mut Proofs<N>,
     cancellation: &Cancellation,
-    mut lookup: impl FnMut(&N, i64) -> Result<(Edge<N>, i64), PortError>,
+    mut lookup: impl FnMut(&N, i64) -> Result<(Edge<N>, i64, i64), PortError>,
 ) -> Result<(), PortError> {
     check_cancelled(cancellation)?;
-    let (edge, end) = lookup(node, cut)?;
     if placement != Placement::Folder {
+        if let Some(project) = cache.node_at(node, cut) {
+            return placement.check(project);
+        }
+        let (edge, edge_start, edge_end) = lookup(node, cut)?;
+        cache.remember_node(node.clone(), edge_start, edge_end, edge.project);
         return placement.check(edge.project);
     }
-    let Some(parent) = HistoricalWalk::parent(edge, cut, end, false) else {
+    let (edge, _edge_start, edge_end) = lookup(node, cut)?;
+    let Some(parent) = HistoricalWalk::parent(edge, cut, edge_end, false) else {
         return Ok(());
     };
     let mut stack = vec![parent];
@@ -346,41 +566,62 @@ fn verify_path<N: Ord + Clone>(
             return Err(invalid_history());
         }
         let current = stack.last_mut().expect("nonempty path");
-        let mut verified_to;
-        if let Some((height, end)) =
+        let (mut seg_from, mut seg_to, mut seg_height, mut seg_work, mut from_cache);
+        if let Some((height, cov_start, cov_end)) =
             cache.covered(&current.key, current.cut, MAX_FOLDER_DEPTH - depth)
         {
-            current.height = current.height.max(height);
-            verified_to = end;
+            seg_from = cov_start;
+            seg_to = cov_end;
+            seg_height = height;
+            seg_work = 1;
+            from_cache = true;
         } else {
-            let (edge, end) = lookup(&current.key.0, current.cut)?;
+            let (edge, edge_start, edge_end) = lookup(&current.key.0, current.cut)?;
             if current.key.1 && edge.name != FolderName::Ordinary
                 || current.key.2 && edge.parent.is_none() && !edge.project
             {
                 return Err(invalid_history());
             }
-            current.edge_end = end;
-            if let Some(parent) =
-                HistoricalWalk::parent(edge, current.cut, end.min(current.through), current.key.1)
-            {
+            current.edge_start = edge_start;
+            current.edge_end = edge_end;
+            if let Some(parent) = HistoricalWalk::parent(
+                edge,
+                current.cut,
+                edge_end.min(current.through),
+                current.key.1,
+            ) {
                 stack.push(parent);
                 continue;
             }
-            verified_to = end;
+            seg_from = edge_start;
+            seg_to = edge_end;
+            seg_height = 0;
+            seg_work = 1;
+            from_cache = false;
         }
         loop {
             let current = stack.last_mut().expect("nonempty path");
-            if verified_to < current.through {
-                current.cut = verified_to + 1;
+            if !from_cache {
+                cache.remember(current.key.clone(), seg_height, seg_from, seg_to, seg_work);
+            }
+            current.first_from.get_or_insert(seg_from);
+            current.height = current.height.max(seg_height);
+            current.work = current.work.saturating_add(seg_work);
+            if seg_to < current.through {
+                current.cut = seg_to + 1;
                 break;
             }
             let done = stack.pop().expect("verified ancestor");
-            cache.remember(done.key, done.height, done.start, verified_to);
             let Some(child) = stack.last_mut() else {
                 return Ok(());
             };
-            child.height = child.height.max(done.height + 1);
-            verified_to = verified_to.min(child.edge_end);
+            seg_from = child
+                .edge_start
+                .max(done.first_from.expect("at least one segment"));
+            seg_to = seg_to.min(child.edge_end);
+            seg_height = done.height + 1;
+            seg_work = done.work.saturating_add(1);
+            from_cache = false;
         }
     }
 }
@@ -428,9 +669,11 @@ pub(super) fn check_parent_chain(
             else {
                 return Err(invalid_history());
             };
-            let next: Option<i64> = row.get(1).map_err(sql_error)?;
+            let edge_start: i64 = row.get(1).map_err(sql_error)?;
+            let next: Option<i64> = row.get(2).map_err(sql_error)?;
             Ok((
                 Edge::new(&folder, Clone::clone),
+                edge_start,
                 next.map_or(i64::MAX, |n| n - 1),
             ))
         },
@@ -440,11 +683,17 @@ pub(super) fn check_parent_chain(
 // PostgreSQL spool rows are unordered. Index only hashed folder identities,
 // structural flags and sequence numbers, never paths or payloads. The unnamed
 // database can spill pages, and SQLite removes it when verification ends.
+pub(in crate::db_integrity) struct VerifiedHistoryIndex {
+    db: Option<Connection>,
+    compacted: bool,
+}
+
 #[derive(Default)]
 pub(in crate::db_integrity) struct HistoricalParents {
     index: Option<Connection>,
     requests: Vec<(i64, Key, Placement)>,
     complete: bool,
+    compacted: bool,
 }
 
 impl HistoricalParents {
@@ -497,17 +746,35 @@ impl HistoricalParents {
             .push((cut, node_key(space, folder), placement));
     }
 
+    pub(super) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub(in crate::db_integrity) fn mark_complete(&mut self) {
+        self.complete = true;
+    }
+
     pub(in crate::db_integrity) fn pending(&self) -> usize {
         self.requests.len()
     }
 
-    pub(in crate::db_integrity) fn verified_index(&mut self) -> Option<Connection> {
-        self.complete.then(|| self.index.take()).flatten()
+    pub(in crate::db_integrity) fn verified_index(&mut self) -> Option<VerifiedHistoryIndex> {
+        self.complete.then(|| VerifiedHistoryIndex {
+            db: self.index.take(),
+            compacted: self.compacted,
+        })
     }
 
-    pub(in crate::db_integrity) fn reuse(&mut self, index: Option<Connection>) {
-        self.complete = index.is_some();
-        self.index = index;
+    pub(in crate::db_integrity) fn reuse(&mut self, index: Option<VerifiedHistoryIndex>) {
+        if let Some(verified) = index {
+            self.complete = true;
+            self.index = verified.db;
+            self.compacted = verified.compacted;
+        } else {
+            self.complete = false;
+            self.index = None;
+            self.compacted = false;
+        }
     }
 
     pub(in crate::db_integrity) fn verify(
@@ -515,13 +782,44 @@ impl HistoricalParents {
         cancellation: &Cancellation,
     ) -> Result<(), PortError> {
         self.complete = true;
+        if !self.compacted
+            && let Some(db) = self.index.as_ref()
+        {
+            check_cancelled(cancellation)?;
+            db.execute_batch(
+                "DELETE FROM edges WHERE (node, cut, seq) IN (
+                    SELECT node, cut, seq FROM (
+                        SELECT node, cut, seq,
+                               ROW_NUMBER() OVER (PARTITION BY node, cut ORDER BY seq DESC) AS rn
+                        FROM edges
+                    ) WHERE rn > 1
+                 );
+                 DELETE FROM edges WHERE (node, cut, seq) IN (
+                    SELECT node, cut, seq FROM (
+                        SELECT node, cut, seq, parent, project, reserved, project_abilities,
+                               LAG(parent) OVER (PARTITION BY node ORDER BY cut) AS prev_parent,
+                               LAG(project) OVER (PARTITION BY node ORDER BY cut) AS prev_project,
+                               LAG(reserved) OVER (PARTITION BY node ORDER BY cut) AS prev_reserved,
+                               LAG(project_abilities) OVER (PARTITION BY node ORDER BY cut) AS prev_pa,
+                               ROW_NUMBER() OVER (PARTITION BY node ORDER BY cut) AS rn
+                        FROM edges
+                    ) WHERE rn > 1
+                      AND parent IS prev_parent
+                      AND project = prev_project
+                      AND reserved = prev_reserved
+                      AND project_abilities = prev_pa
+                 );",
+            )
+            .map_err(sql_error)?;
+            self.compacted = true;
+        }
         if self.requests.is_empty() {
             return Ok(());
         }
         let db = self.index.as_ref().ok_or_else(invalid_history)?;
         let mut stmt = db
             .prepare(
-                "SELECT parent,project,reserved,project_abilities,
+                "SELECT parent,project,reserved,project_abilities,cut,
                 (SELECT min(cut) FROM edges WHERE node=?1 AND cut>?2)
              FROM edges WHERE node=?1 AND cut<=?2 ORDER BY cut DESC,seq DESC LIMIT 1",
             )
@@ -553,8 +851,9 @@ impl HistoricalParents {
                         project: row.get(1).map_err(sql_error)?,
                         name,
                     };
-                    let next: Option<i64> = row.get(4).map_err(sql_error)?;
-                    Ok((edge, next.map_or(i64::MAX, |n| n - 1)))
+                    let edge_start: i64 = row.get(4).map_err(sql_error)?;
+                    let next: Option<i64> = row.get(5).map_err(sql_error)?;
+                    Ok((edge, edge_start, next.map_or(i64::MAX, |n| n - 1)))
                 },
             )?;
         }

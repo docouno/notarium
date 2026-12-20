@@ -796,6 +796,17 @@ fn nested_keepers_can_only_retain_parent_package_exceptions() {
     resource.ancestor_folders.clear();
     resource.project = None;
     resource.note = Some(approved.note_id.clone());
+    // Stray skills outside the Space .abilities directory are never exposed to
+    // a project-pinned Keeper even when listed in readonly_abilities.
+    assert_eq!(
+        parent.check_read(&resource),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        child.check_read(&resource),
+        Err(DomainError::ResourceNotFound)
+    );
+    resource.space_ability = true;
     assert!(parent.check_read(&resource).is_ok());
     assert!(child.check_read(&resource).is_ok());
     assert_eq!(

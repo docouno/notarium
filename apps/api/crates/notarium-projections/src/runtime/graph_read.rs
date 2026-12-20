@@ -633,16 +633,8 @@ fn lens_scope(
         let folder_taint = ctx
             .auth()
             .check_folder_read(&facts.space, facts.project.as_ref())?;
-        let Some(dense) = index.dense_folder_id(project) else {
-            folder_taint.discard();
-            return Err(DomainError::ResourceNotFound.into());
-        };
         pending_taint.merge(folder_taint);
-        scope.and_inplace(
-            &index
-                .posting(&PostingKey::FolderSubtree(dense))
-                .map_err(checkpoint_error)?,
-        );
+        scope.and_inplace(&crate::query::folder_notes(index, project, true)?);
         crate::query::exclude_space_service(index, &mut scope)?;
     }
     let mut exact_tags = None;

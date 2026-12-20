@@ -417,6 +417,9 @@ async fn route_inner(
             let proof = match precheck {
                 RoutePrecheck::None => DirectProof::None,
                 RoutePrecheck::Move { destination } => {
+                    if current.fixed_memory {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
                     let slug_digest =
                         notarium_syntax::content_digest(&note_slug(current.provenance.as_ref())?);
                     let class = current.metadata.class();

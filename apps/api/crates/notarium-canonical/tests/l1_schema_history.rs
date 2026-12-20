@@ -2928,7 +2928,7 @@ async fn oversized_project_rename_preserves_revision_and_command_key() {
         },
         input: RenameProject {
             folder: folder.clone(),
-            name: "renamed".into(),
+            project_slug: Some("renamed".into()),
             display_name: Some(display_name),
         },
     };

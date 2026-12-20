@@ -354,7 +354,7 @@ macro_rules! canonical_port {
 }
 
 canonical_port!(NoteWritePort;
-    replay_create_note_at(Mutation<CreateNoteAt>) -> Option<Committed<NotePlacement>>,
+    replay_create_note_at(Mutation<notarium_core::ports::CreateNoteAtProof>) -> Option<Committed<NotePlacement>>,
     replay_note_write(Mutation<NoteWriteProof>) -> Option<Committed<NoteRevision>>,
     mint_and_purge(Mutation<MintAndPurge>) -> Committed<MintAndPurgeResult>,
     rename_note(Mutation<RenameNote>) -> Committed<NoteRevision>,

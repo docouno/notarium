@@ -260,7 +260,7 @@ async fn resolve_role_skill_refs(
     for raw in raw_skills {
         let trimmed = raw.trim();
         let summary = if let Some(identity) =
-            super::parse_explicit_identity_scoped(call, trimmed, space, project).await?
+            super::parse_explicit_identity_scoped(call, trimmed, space, project, false).await?
         {
             call.ability_summary(identity).await?
         } else {
@@ -1140,6 +1140,22 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
     // After a folder transfer the previous revision can belong to a different
     // project. A committed retry reads only the authorized result revision.
     let committed = if replayed {
+        let proof = if saved.rename_file {
+            let slug = validated_name
+                .clone()
+                .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            notarium_core::ports::NoteWriteProof::Rename {
+                note: note.note_id.clone(),
+                slug,
+                title: None,
+                plan_digest: Some(saved.plan_digest),
+            }
+        } else {
+            notarium_core::ports::NoteWriteProof::Edit {
+                note: note.note_id.clone(),
+                plan_digest: saved.plan_digest,
+            }
+        };
         call.registry
             .engine
             .replay_note_write(
@@ -1147,11 +1163,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 Mutation {
                     identity: identity.clone(),
                     preconditions: preconditions.clone(),
-                    input: notarium_core::ports::NoteWriteProof::Edit {
-                        note: note.note_id.clone(),
-                        rename_to: validated_name.clone().filter(|_| saved.rename_file),
-                        plan_digest: saved.plan_digest,
-                    },
+                    input: proof,
                 },
             )
             .await?

@@ -251,14 +251,18 @@ impl Embedder {
                 let models = Arc::clone(services);
                 services
                     .remote_scheduler
-                    .submit(
+                    .submit_with_wait(
                         Priority::InteractiveSearchQuery,
                         ctx.budget.clone(),
-                        move |budget| async move {
+                        move |budget, waited| async move {
                             let started = std::time::Instant::now();
                             ctx.budget = budget;
                             let implicit = selection.is_some();
-                            if let Some(expected) = selection {
+                            // Skip the duplicate model_target lookup when the worker
+                            // started immediately without queueing: search_vector_index
+                            // just resolved it and ProviderService::embed re-verifies
+                            // the default atomically inside its transaction.
+                            if waited && let Some(expected) = selection {
                                 let current =
                                     models.model_target(ctx.scope(), None, &ctx.budget).await?;
                                 if current

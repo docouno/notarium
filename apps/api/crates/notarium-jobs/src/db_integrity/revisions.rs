@@ -620,19 +620,25 @@ pub(super) fn sqlite_folder_tree_and_covers(
 pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64, PortError> {
     sqlite_rebound(db, cancellation)?;
     changes::sqlite(db, cancellation)?;
-    // A folder event must retain its placement. A no-op rollback uses
-    // the root to publish the run revision without editing a folder.
+    // A folder event or thread creation must retain its placement revision. A
+    // no-op rollback uses the root to publish the run revision without editing
+    // a folder.
     if db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM change_log l
           LEFT JOIN revisions r ON r.space_id=l.space_id AND r.rev_id=l.rev_id
-          WHERE l.entity_type='folder' AND (r.rev_id IS NULL OR NOT (
+          WHERE (l.entity_type='folder' OR (l.entity_type='thread' AND l.op_kind='create'))
+            AND (r.rev_id IS NULL OR NOT (
              r.space_seq=l.space_seq AND r.visibility_seq=l.command_last_seq AND
-             ((r.entity_type='folder' AND r.entity_key=l.entity_id) OR
-              (r.entity_type='agent_run' AND l.op_kind='edit'
+             ((r.entity_type=l.entity_type AND r.entity_key=l.entity_id) OR
+              (l.entity_type='folder' AND r.entity_type='agent_run' AND l.op_kind='edit'
                AND l.command_first_seq=l.command_last_seq AND EXISTS (
-                 SELECT 1 FROM spaces s JOIN change_commands c ON c.space_id=s.space_id
+                 SELECT 1 FROM spaces s
+                 JOIN change_commands c INDEXED BY uq_change_commands_last_seq
+                   ON c.space_id=s.space_id
                  WHERE s.space_id=l.space_id AND s.root_folder_id=l.entity_id
+                   AND c.history_incarnation=l.history_incarnation
+                   AND c.last_seq=l.space_seq AND c.first_seq=l.space_seq
                    AND c.command_id=l.command_id AND c.command_kind='rollback_agent_run'))))))",
             [],
             |row| row.get::<_, bool>(0),
@@ -651,6 +657,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 r.space_id,r.content_blake3,c.raw_size,s.root_folder_id,
                 CASE r.entity_type
                  WHEN 'folder' THEN EXISTS(SELECT 1 FROM folder_heads f WHERE f.space_id=r.space_id AND f.folder_id=r.entity_key)
+                   AND (r.parent_rev_id IS NULL OR EXISTS(
+                     SELECT 1 FROM revisions p WHERE p.space_id=r.space_id AND p.rev_id=r.parent_rev_id
+                       AND p.entity_type='folder' AND p.entity_key=r.entity_key AND p.space_seq<r.space_seq))
                  WHEN 'note' THEN n.note_id IS NOT NULL AND (n.lifecycle_state<>'purged' OR r.content_blake3 IS NULL)
                    AND EXISTS(SELECT 1 FROM change_log l WHERE l.space_id=r.space_id
                       AND l.space_seq=r.space_seq AND l.command_last_seq=r.visibility_seq
@@ -664,6 +673,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                  WHEN 'thread' THEN EXISTS(SELECT 1 FROM change_log l WHERE l.space_id=r.space_id
                       AND l.space_seq=r.space_seq AND l.command_last_seq=r.visibility_seq
                       AND l.entity_type='thread' AND l.entity_id=r.entity_key AND l.rev_id=r.rev_id)
+                   AND (r.parent_rev_id IS NULL OR EXISTS(
+                     SELECT 1 FROM revisions p WHERE p.space_id=r.space_id AND p.rev_id=r.parent_rev_id
+                       AND p.entity_type='thread' AND p.entity_key=r.entity_key AND p.space_seq<r.space_seq))
                  WHEN 'agent_run' THEN EXISTS(SELECT 1 FROM agent_run_heads a WHERE a.space_id=r.space_id AND a.run_id=r.entity_key)
                  ELSE 1 END,
                 t.ext_space_tainted_mask,
@@ -699,7 +711,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
     // when the head has since moved to a different project.
     let mut parent_at = db
         .prepare(
-            "SELECT metadata_msgpack, (SELECT min(visibility_seq) FROM revisions
+            "SELECT metadata_msgpack, visibility_seq, (SELECT min(visibility_seq) FROM revisions
            WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq>?3)
          FROM revisions WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq<=?3
          ORDER BY visibility_seq DESC, space_seq DESC LIMIT 1",
@@ -841,10 +853,21 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
          ORDER BY visibility_seq DESC,space_seq DESC LIMIT 2",
         )
         .map_err(sql_error)?;
-    let mut first_thread=db.prepare(
-        "SELECT space_seq FROM revisions WHERE space_id=?1 AND entity_type='thread' AND entity_key=?2
-         ORDER BY visibility_seq,space_seq LIMIT 1"
-    ).map_err(sql_error)?;
+    let mut first_thread = db
+        .prepare(
+            "SELECT space_seq, parent_rev_id IS NULL, metadata_msgpack,
+                (SELECT count(*) FROM revisions
+                 WHERE space_id=?1 AND entity_type='thread' AND entity_key=?2 AND parent_rev_id IS NULL)
+             FROM revisions WHERE space_id=?1 AND entity_type='thread' AND entity_key=?2
+             ORDER BY visibility_seq, space_seq LIMIT 1",
+        )
+        .map_err(sql_error)?;
+    let mut folder_roots = db
+        .prepare(
+            "SELECT count(*)=1 FROM revisions
+             WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND parent_rev_id IS NULL",
+        )
+        .map_err(sql_error)?;
     let mut roots = db.prepare(
         "SELECT count(*)=1 FROM revisions WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq=0 AND space_seq=0",
     ).map_err(sql_error)?;
@@ -883,10 +906,22 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
             )?;
         }
         if kind == "thread" {
-            let first: i64 = first_thread
-                .query_row(params![space, owner], |r| r.get(0))
-                .map_err(sql_error)?;
-            if first != row.get::<_, i64>(11).map_err(sql_error)? {
+            let (first_seq, first_is_root, first_meta, root_count): (i64, bool, Vec<u8>, i64) =
+                first_thread
+                    .query_row(params![space, owner], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
+                    .map_err(sql_error)?;
+            let RevisionMetadataPayload::Thread(first_payload) =
+                metadata("thread", &owner, &first_meta)?
+            else {
+                return Err(invalid_history());
+            };
+            if first_seq != row.get::<_, i64>(11).map_err(sql_error)?
+                || !first_is_root
+                || root_count != 1
+                || first_payload.head_leaf_seq.get() != 0
+            {
                 return Err(invalid_history());
             }
             timestamp(
@@ -979,6 +1014,13 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 second.get::<_, i64>(2).map_err(sql_error)?,
                 second.get::<_, i64>(3).map_err(sql_error)?,
             ) == order
+        {
+            return Err(invalid_history());
+        }
+        if kind == "folder"
+            && !folder_roots
+                .query_row(params![space, owner], |r| r.get::<_, bool>(0))
+                .map_err(sql_error)?
         {
             return Err(invalid_history());
         }
@@ -1082,13 +1124,15 @@ struct Entity {
     tie: bool,
     at_zero: bool,
     root: bool,
+    is_folder: bool,
+    folder_roots: u32,
     purged: bool,
     requires_note_head: bool,
     has_memory_slot: Option<bool>,
 }
 
 #[derive(Default)]
-struct NoteRevision {
+struct ParentRevision {
     sequence: Option<i64>,
     first_reference: Option<i64>,
 }
@@ -1099,7 +1143,7 @@ pub(super) struct Histories {
     project_starts: BTreeMap<Key, ProjectStart>,
     placements: BTreeMap<Key, PlacementChange>,
     rollback_runs: BTreeMap<Key, (Key, bool)>,
-    note_revisions: BTreeMap<Key, NoteRevision>,
+    parent_revisions: BTreeMap<Key, ParentRevision>,
     effects: BTreeMap<Key, changes::EffectSource>,
     effect_owners: BTreeSet<(Key, Key)>,
     schemas: BTreeMap<Key, SchemaWitness>,
@@ -1139,6 +1183,9 @@ struct ThreadEntries {
     required_mask: u32,
     live_mask: i64,
     created: i64,
+    created_has_parent: bool,
+    created_leaf_seq: u64,
+    root_revs: u32,
     updated: i64,
 }
 
@@ -1224,7 +1271,7 @@ impl Histories {
             + self.project_starts.len()
             + self.placements.len()
             + self.rollback_runs.len()
-            + self.note_revisions.len()
+            + self.parent_revisions.len()
             + self.effects.len()
             + self.effect_owners.len()
             + self.schemas.len()
@@ -1495,61 +1542,66 @@ impl Partition<'_> {
             }
             return Ok(None);
         }
-        if table == "change_commands"
-            && r.int(const { col("change_commands", "first_seq") })?
-                == r.int(const { col("change_commands", "last_seq") })?
-            && (!self.history.schemas.is_empty()
-                || !self.history.thread_changes.is_empty()
-                || !self.history.project_starts.is_empty()
-                || !self.history.placements.is_empty()
-                || !self.history.rollback_runs.is_empty())
-        {
-            let space = r.text(const { col("change_commands", "space_id") })?;
+        if table == "change_commands" {
+            let first_seq = r.int(const { col("change_commands", "first_seq") })?;
             let last_seq = r.int(const { col("change_commands", "last_seq") })?;
-            match r.text(const { col("change_commands", "command_kind") })? {
-                kind @ ("mark_project" | "create_folder") => {
-                    let seq = sequence_key(space, last_seq);
-                    if let Some(start) = self.history.project_starts.get_mut(&seq) {
-                        start.command = Some(FolderCommand::from_kind(kind));
+            let kind = r.text(const { col("change_commands", "command_kind") })?;
+            if matches!(kind, "mark_project" | "create_folder") && first_seq != last_seq {
+                return Err(invalid_history());
+            }
+            if first_seq == last_seq
+                && (!self.history.schemas.is_empty()
+                    || !self.history.thread_changes.is_empty()
+                    || !self.history.project_starts.is_empty()
+                    || !self.history.placements.is_empty()
+                    || !self.history.rollback_runs.is_empty())
+            {
+                let space = r.text(const { col("change_commands", "space_id") })?;
+                match kind {
+                    kind @ ("mark_project" | "create_folder") => {
+                        let seq = sequence_key(space, last_seq);
+                        if let Some(start) = self.history.project_starts.get_mut(&seq) {
+                            start.command = Some(FolderCommand::from_kind(kind));
+                        }
+                        if kind == "create_folder"
+                            && self
+                                .history
+                                .placements
+                                .get(&seq)
+                                .is_some_and(|p| p.has_parent)
+                        {
+                            return Err(invalid_history());
+                        }
                     }
-                    if kind == "create_folder"
-                        && self
+                    "rollback_agent_run" => {
+                        if let Some((_, noop)) = self
                             .history
-                            .placements
-                            .get(&seq)
-                            .is_some_and(|p| p.has_parent)
-                    {
-                        return Err(invalid_history());
+                            .rollback_runs
+                            .get_mut(&sequence_key(space, last_seq))
+                        {
+                            *noop = true;
+                        }
                     }
-                }
-                "rollback_agent_run" => {
-                    if let Some((_, noop)) = self
-                        .history
-                        .rollback_runs
-                        .get_mut(&sequence_key(space, last_seq))
-                    {
-                        *noop = true;
+                    "update_space_schema" => {
+                        let id = sequence_key(space, last_seq);
+                        if let Some(SchemaWitness::Command(history)) = self.history.schemas.get(&id)
+                            && history.as_slice()
+                                == r.bytes(const { col("change_commands", "history_incarnation") })?
+                        {
+                            self.history.schemas.remove(&id);
+                        }
                     }
-                }
-                "update_space_schema" => {
-                    let id = sequence_key(space, last_seq);
-                    if let Some(SchemaWitness::Command(history)) = self.history.schemas.get(&id)
-                        && history.as_slice()
-                            == r.bytes(const { col("change_commands", "history_incarnation") })?
-                    {
-                        self.history.schemas.remove(&id);
+                    kind @ ("append_chat" | "consume_chat_input") => {
+                        let id = sequence_key(space, last_seq);
+                        if let Some(change) = self.history.thread_changes.get_mut(&id) {
+                            change.consume = kind == "consume_chat_input";
+                            change.event = ChatEvent::AppendCommand(key(&[
+                                r.text(const { col("change_commands", "command_id") })?
+                            ]));
+                        }
                     }
+                    _ => {}
                 }
-                kind @ ("append_chat" | "consume_chat_input") => {
-                    let id = sequence_key(space, last_seq);
-                    if let Some(change) = self.history.thread_changes.get_mut(&id) {
-                        change.consume = kind == "consume_chat_input";
-                        change.event = ChatEvent::AppendCommand(key(&[
-                            r.text(const { col("change_commands", "command_id") })?
-                        ]));
-                    }
-                }
-                _ => {}
             }
         }
         if table == "change_log" {
@@ -1566,10 +1618,12 @@ impl Partition<'_> {
                     {
                         return Err(invalid_history());
                     }
-                } else if kind == "folder"
+                } else if (kind == "folder"
                     && !(self.history.rollback_runs.remove(&seq) == Some((key(&[revision]), true))
                         && r.text(const { col("change_log", "op_kind") })? == "edit"
-                        && self.history.folders.is_root(space, owner)?)
+                        && self.history.folders.is_root(space, owner)?))
+                    || (kind == "thread"
+                        && r.text(const { col("change_log", "op_kind") })? == "create")
                 {
                     return Err(invalid_history());
                 }
@@ -1733,28 +1787,33 @@ impl Partition<'_> {
                     }
                 }
             }
-            if kind == "note" {
+            if matches!(kind, "note" | "folder" | "thread") {
                 // A rollback may restore a tombstone. Use event order within
                 // the command, since multiple events share a visibility cut.
                 // The earliest incoming link suffices regardless of spool order.
-                let source = key(&[space, owner, rev]);
+                let source = key(&[space, kind, owner, rev]);
                 if self.includes(&source) {
                     self.history
-                        .note_revisions
+                        .parent_revisions
                         .entry(source)
                         .or_default()
                         .sequence = Some(space_seq);
                 }
+                let restored = if kind == "note" {
+                    r.opt_text(const { col("revisions", "restored_from_rev_id") })?
+                } else {
+                    None
+                };
                 for target in [
                     r.opt_text(const { col("revisions", "parent_rev_id") })?,
-                    r.opt_text(const { col("revisions", "restored_from_rev_id") })?,
+                    restored,
                 ]
                 .into_iter()
                 .flatten()
                 {
-                    let id = key(&[space, owner, target]);
+                    let id = key(&[space, kind, owner, target]);
                     if self.includes(&id) {
-                        let revision = self.history.note_revisions.entry(id).or_default();
+                        let revision = self.history.parent_revisions.entry(id).or_default();
                         revision.first_reference =
                             Some(revision.first_reference.unwrap_or(space_seq).min(space_seq));
                     }
@@ -1788,6 +1847,12 @@ impl Partition<'_> {
             } else {
                 None
             };
+            // Decode only when this partition owns the entity, its event cut,
+            // a schema/thread/creation witness, or is still populating the
+            // reusable folder edge index.
+            let need_ancestry_edge = kind == "folder" && !self.history.ancestry.is_complete();
+            let need_placement =
+                self.includes(&seq) && matches!(kind, "note" | "folder" | "thread");
             let carrier = if kind == "note" && !self.history.schemas.is_empty() {
                 self.history
                     .schemas
@@ -1795,13 +1860,12 @@ impl Partition<'_> {
             } else {
                 None
             };
-            // Every partition needs the historical edges, including those
-            // belonging to ancestors outside the current partition.
             if included
                 || creation
                 || carrier.is_some()
                 || change.is_some()
-                || matches!(kind, "note" | "folder" | "thread")
+                || need_ancestry_edge
+                || need_placement
             {
                 timestamp(
                     r.int(const { col("revisions", "created_at_sec") })?,
@@ -1823,7 +1887,7 @@ impl Partition<'_> {
                     &value,
                     visibility_seq,
                     space_seq,
-                    !r.is_null(const { col("revisions", "parent_rev_id") })?,
+                    has_parent,
                 )?;
                 if let Some(sequence) = change
                     && let RevisionMetadataPayload::Thread(t) = &value
@@ -1891,8 +1955,13 @@ impl Partition<'_> {
                     // The latest revision is checked against the head. All
                     // earlier entries inherit that same immutable audience.
                     thread.observe_revision(t)?;
+                    if !has_parent {
+                        thread.root_revs = thread.root_revs.saturating_add(1);
+                    }
                     if thread.created == 0 || space_seq < thread.created {
                         thread.created = space_seq;
+                        thread.created_has_parent = has_parent;
+                        thread.created_leaf_seq = t.head_leaf_seq.get();
                     }
                 }
                 let state = self.history.entities.entry(id).or_default();
@@ -1913,6 +1982,10 @@ impl Partition<'_> {
                     );
                 let order = (visibility_seq, space_seq);
                 if let RevisionMetadataPayload::Folder(folder) = &value {
+                    state.is_folder = true;
+                    if !has_parent {
+                        state.folder_roots = state.folder_roots.saturating_add(1);
+                    }
                     let history = state.project.get_or_insert_default();
                     let previous = history.first_project;
                     if history.observe(folder.is_project, order)? {
@@ -2016,7 +2089,11 @@ impl Partition<'_> {
                 thread.live_mask =
                     r.int(const { col("chat_threads", "ext_space_tainted_mask") })?;
                 check_taint(thread.live_mask, thread.required_mask, false)?;
-                if thread.created != r.int(const { col("chat_threads", "created_seq") })? {
+                if thread.created != r.int(const { col("chat_threads", "created_seq") })?
+                    || thread.created_has_parent
+                    || thread.created_leaf_seq != 0
+                    || thread.root_revs != 1
+                {
                     return Err(invalid_history());
                 }
                 thread.updated = r.int(const { col("chat_threads", "updated_seq") })?;
@@ -2126,6 +2203,7 @@ impl Partition<'_> {
                 _ => return Err(invalid_history()),
             });
             state.root = kind == "folder" && link.is_none();
+            state.is_folder |= kind == "folder";
         }
         Ok(None)
     }
@@ -2133,7 +2211,7 @@ impl Partition<'_> {
     pub(super) fn check_histories(&mut self) -> Result<(), PortError> {
         self.history.folders.resolve_in_memory()?;
         if self.history.cuts.values().any(|cut| !cut.valid())
-            || self.history.note_revisions.values().any(|r| {
+            || self.history.parent_revisions.values().any(|r| {
                 r.sequence
                     .is_none_or(|seq| r.first_reference.is_some_and(|first| seq >= first))
             })
@@ -2167,6 +2245,7 @@ impl Partition<'_> {
                 e.tie
                     || e.latest.is_none_or(|(_, expected)| e.head != expected)
                     || e.root && !e.at_zero
+                    || e.is_folder && e.folder_roots != 1
             })
         {
             return Err(invalid_history());

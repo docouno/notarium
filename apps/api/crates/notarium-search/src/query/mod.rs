@@ -253,8 +253,11 @@ impl SearchEngine {
             exclude_space_service: filter.exclude_space_service,
         };
         // The live projection fence checks folder and service membership
-        // without an additional metadata query for a Space-wide reader.
-        let preflight = pinned_project || recipient.is_some();
+        // without an additional metadata query for a Space-wide reader, and
+        // for a project-pinned reader without a recipient when the projection
+        // cut matches the live canonical head (finish_hits rechecks on any move).
+        let preflight = recipient.is_some()
+            || (pinned_project && aligned.base_cut.projected_seq != aligned.cut.canonical_seq);
         let mut admission = hydrate::NoteAdmission {
             placement,
             context: &ctx,
@@ -262,6 +265,7 @@ impl SearchEngine {
             cut: &aligned.base_cut,
             overlay: &aligned.overlay,
             recipient,
+            pinned_project,
             preflight,
             checked: Default::default(),
             lost_admission: false,
@@ -347,8 +351,9 @@ impl SearchEngine {
         let graph_depth = recall.map_or(0, |recall| recall.graph_depth);
         let mut graph_budget = ranking::GraphBudget::new(scoped, graph_depth);
         // Keep the original ranking inputs until live delivery succeeds. A
-        // move can invalidate both the fallback floor and the widening decision.
-        let mut retry = scoped.then(|| (notes.clone(), vectors.hits.clone()));
+        // live deletion or move can invalidate top-k or the overflow witness
+        // even for unscoped Space-wide queries.
+        let mut retry = Some((notes.clone(), vectors.hits.clone()));
         loop {
             let strict_overflow = notes.strict_len > initial_cap;
             let weak_overflow = !strict_overflow && notes.hits.len() > initial_cap;
@@ -508,17 +513,18 @@ impl SearchEngine {
                         .await?
                 }
             };
-            let note_overflow = selected
-                .get(hydrate_limit)
-                .map(|item| hydrate::OverflowNote {
-                    note: item.note.clone(),
-                    cut: aligned.base_cut.projected_seq,
-                    overlay: aligned
-                        .overlay
-                        .get(&item.note)
-                        .and_then(Option::as_ref)
-                        .map(|row| row.document.revision().clone()),
-                });
+            let note_overflow_candidate =
+                selected
+                    .get(hydrate_limit)
+                    .map(|item| hydrate::OverflowNote {
+                        note: item.note.clone(),
+                        cut: aligned.base_cut.projected_seq,
+                        overlay: aligned
+                            .overlay
+                            .get(&item.note)
+                            .and_then(Option::as_ref)
+                            .map(|row| row.document.revision().clone()),
+                    });
             let (hits, notes_truncated, lost) = self
                 .hydrate_notes(hydrate::Hydration {
                     admission,
@@ -530,6 +536,11 @@ impl SearchEngine {
                     delivery,
                 })
                 .await?;
+            // Skip overflow-witness verification when recall packing or batch
+            // budgets already truncated the page.
+            let note_overflow = (!notes_truncated)
+                .then_some(note_overflow_candidate)
+                .flatten();
             let (mut chat_hits, chat_truncated, chat_overflow_witness) = if let Some(state) =
                 state.clone().filter(|_| {
                     recall.is_none()
@@ -587,6 +598,7 @@ impl SearchEngine {
                     hits,
                     top_k,
                     delivery,
+                    &filter.classes,
                     note_overflow,
                     &mut chat_hits,
                     chat_overflow_witness,
@@ -594,10 +606,9 @@ impl SearchEngine {
                     aligned.cut.canonical_seq,
                 )
                 .await?;
-            if scoped
-                && (delivery_lost.note_overflow
-                    || (lost || delivery_lost.notes) && hits.len() < top_k
-                    || placement.folder.is_some() && delivery_lost.chats)
+            if delivery_lost.note_overflow
+                || (lost || delivery_lost.notes) && hits.len() < top_k
+                || (scoped && placement.folder.is_some() && delivery_lost.chats)
             {
                 // Never re-embed the query or reset the deadline or graph limits.
                 (notes, vectors.hits) = retry
@@ -625,7 +636,10 @@ impl SearchEngine {
                     cut: &aligned.base_cut,
                     overlay: &aligned.overlay,
                     recipient,
-                    preflight,
+                    pinned_project,
+                    // A live mutation or lagging projection already rejected a
+                    // candidate; always run canonical preflight on retry.
+                    preflight: true,
                     checked: Default::default(),
                     lost_admission: false,
                 };

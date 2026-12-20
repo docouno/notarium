@@ -2186,6 +2186,22 @@ impl EngineAuthContext {
         }
         Ok(())
     }
+    /// Require an interactive Space owner without project-pinning for
+    /// irreversible Space-level project lifecycle operations.
+    pub fn authorize_space_owner(&self, space: &SpaceId) -> DomainResult<()> {
+        self.authorize_human_management()?;
+        let grant = self
+            .spaces
+            .get(space)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if grant.project_root.is_some() {
+            return Err(DomainError::ResourceNotFound);
+        }
+        if grant.role != SpaceRole::Owner {
+            return Err(DomainError::AccessDenied);
+        }
+        Ok(())
+    }
     /// Narrow lifecycle-transition authority strictly for an inactive
     /// (`Closing` or `Archived`) Space admitted via `for_inactive_space_management`.
     pub fn authorize_inactive_space_lifecycle(&self, space: &SpaceId) -> DomainResult<()> {
