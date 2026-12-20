@@ -18,7 +18,7 @@ import {
   MenuSubTrigger,
   MenuTrigger,
 } from '@docouno/unica';
-import { Board, BoardCard } from './board/board.proto.js';
+import { Board, BoardCard } from '../../unica-shims/board/board.proto.js';
 import {
   CalendarDays,
   ChevronLeft,
