@@ -644,6 +644,7 @@ struct EditContentPlan {
     version: AbilityVersion,
     resolved_skills: Option<Vec<AbilityIdentity>>,
     rename_file: bool,
+    plan_digest: ContentDigest,
 }
 
 fn version_preconditions(version: &AbilityVersion) -> Preconditions {
@@ -659,6 +660,7 @@ async fn load_saved_edit_source(
     space_ctx: &SpaceContext,
     note: &NoteRef,
     saved: &EditContentPlan,
+    revision: RevisionId,
     validated_name: Option<String>,
     validated_desc: Option<Option<String>>,
 ) -> Result<(String, String, Option<String>, Vec<String>), PortError> {
@@ -669,7 +671,7 @@ async fn load_saved_edit_source(
             space_ctx.clone(),
             GetNote {
                 note: note.note_id.clone(),
-                revision: Some(saved.version.revision.clone()),
+                revision: Some(revision),
                 causal: CausalBasis::Await(Default::default()),
             },
         )
@@ -1087,7 +1089,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 }
                 None => None,
             };
-            let _ = build_edit_plan(
+            let plan = build_edit_plan(
                 &source,
                 validated_name.as_deref(),
                 validated_desc.as_ref().map(|inner| inner.as_deref()),
@@ -1106,6 +1108,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 },
                 resolved_skills: new_skills,
                 rename_file,
+                plan_digest: patch::plan_digest(&plan),
             })
         })
         .await?;
@@ -1116,6 +1119,30 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
     require_skill_write(call, &note.space_id)?;
     let space_ctx = session::space(call, &note.space_id).await?;
     space_ctx.scope().check(&saved.history)?;
+    let write_ctx = writer(call, space_ctx.scope()).await?;
+    let preconditions = version_preconditions(&saved.version);
+    let identity = call.command_identity(space_ctx.scope(), "edit-ability-note", 0);
+    // After a folder transfer the previous revision can belong to a different
+    // project. A committed retry reads only the authorized result revision.
+    let committed = if replayed {
+        call.registry
+            .engine
+            .replay_ability_edit(
+                write_ctx.clone(),
+                Mutation {
+                    identity: identity.clone(),
+                    preconditions: preconditions.clone(),
+                    input: notarium_core::ports::AbilityEditReceipt {
+                        note: note.note_id.clone(),
+                        rename_to: validated_name.clone().filter(|_| saved.rename_file),
+                        plan_digest: saved.plan_digest,
+                    },
+                },
+            )
+            .await?
+    } else {
+        None
+    };
     let fresh = fresh_edit.into_inner().unwrap_or_else(|e| e.into_inner());
     let (source, final_name, final_description, final_skills) =
         if !replayed && let Some(data) = fresh {
@@ -1126,58 +1153,63 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 &space_ctx,
                 note,
                 &saved,
+                committed
+                    .clone()
+                    .unwrap_or_else(|| saved.version.revision.clone()),
                 validated_name.clone(),
                 validated_desc.clone(),
             )
             .await?
         };
-    let plan = build_edit_plan(
-        &source,
-        validated_name.as_deref(),
-        validated_desc.as_ref().map(|inner| inner.as_deref()),
-        saved.resolved_skills.as_deref(),
-        validated_inst,
-    )?;
-    let write_ctx = writer(call, space_ctx.scope()).await?;
-    let preconditions = version_preconditions(&saved.version);
-    let version_token = if saved.rename_file
-        && let Some(rename_slug) = validated_name.clone()
-    {
-        call.registry
-            .engine
-            .rename_note(
-                write_ctx,
-                Mutation {
-                    identity: call.command_identity(space_ctx.scope(), "edit-ability-note", 0),
-                    preconditions,
-                    input: RenameNote {
-                        note: note.note_id.clone(),
-                        slug: rename_slug,
-                        title: None,
-                        plan: Some(plan),
-                    },
-                },
-            )
-            .await?
-            .value
-            .revision
+    let version_token = if let Some(revision) = committed {
+        revision
     } else {
-        call.registry
-            .engine
-            .edit_note(
-                write_ctx,
-                Mutation {
-                    identity: call.command_identity(space_ctx.scope(), "edit-ability-note", 0),
-                    preconditions,
-                    input: EditNote {
-                        note: note.note_id.clone(),
-                        plan,
+        let plan = build_edit_plan(
+            &source,
+            validated_name.as_deref(),
+            validated_desc.as_ref().map(|inner| inner.as_deref()),
+            saved.resolved_skills.as_deref(),
+            validated_inst,
+        )?;
+        if saved.rename_file
+            && let Some(rename_slug) = validated_name.clone()
+        {
+            call.registry
+                .engine
+                .rename_note(
+                    write_ctx,
+                    Mutation {
+                        identity,
+                        preconditions,
+                        input: RenameNote {
+                            note: note.note_id.clone(),
+                            slug: rename_slug,
+                            title: None,
+                            plan: Some(plan),
+                        },
                     },
-                },
-            )
-            .await?
-            .value
-            .revision
+                )
+                .await?
+                .value
+                .revision
+        } else {
+            call.registry
+                .engine
+                .edit_note(
+                    write_ctx,
+                    Mutation {
+                        identity,
+                        preconditions,
+                        input: EditNote {
+                            note: note.note_id.clone(),
+                            plan,
+                        },
+                    },
+                )
+                .await?
+                .value
+                .revision
+        }
     };
     call.mark_committed();
 

@@ -101,7 +101,7 @@ pub struct LexicalHit {
 }
 
 /// Strict matches precede any weaker single-clause matches in the shared window.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RankedLexical {
     pub hits: Vec<LexicalHit>,
     pub strict_len: usize,

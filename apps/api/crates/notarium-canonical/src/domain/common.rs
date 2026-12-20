@@ -2501,6 +2501,10 @@ impl RevisionAccess {
 }
 
 impl HistoricalFolderCache {
+    pub(crate) fn read_historical_rows(&self) -> bool {
+        !self.intervals.is_empty()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn revision_access_tx(
         &mut self,

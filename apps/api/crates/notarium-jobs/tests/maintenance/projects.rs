@@ -322,13 +322,14 @@ async fn reject_root_revisions(
     };
     // A later project revision cannot legitimize an initially marked root.
     // Also check a malformed historical display name and a one-sided status change.
-    for rev in [
-        None,
-        Some(marked),
-        Some(archived),
-        Some(previous_memory),
-        Some(ordinary),
-        Some(renamed),
+    for (rev, missing_parent) in [
+        (None, false),
+        (Some(marked), false),
+        (Some(archived), false),
+        (Some(previous_memory), false),
+        (Some(ordinary), false),
+        (Some(ordinary), true),
+        (Some(renamed), false),
     ] {
         let corrupt = |bytes: &[u8]| {
             let mut envelope = RevisionMetadataEnvelope::decode(bytes).unwrap();
@@ -340,6 +341,11 @@ async fn reject_root_revisions(
             let RevisionMetadataPayload::Folder(f) = &mut envelope.payload else {
                 unreachable!()
             };
+            if missing_parent {
+                assert!(!f.is_root);
+                f.parent_folder_id = Some(FolderId::from_bytes(codec::ordered_id_16().unwrap()));
+                return envelope.encode().unwrap();
+            }
             if rev == Some(ordinary) {
                 // A create can start a project, but then a later mark cannot.
                 assert!(!f.is_project);

@@ -3,6 +3,33 @@ use notarium_core::{
     DomainError, DomainResult, error::ValidationReason, ids::*, patch::*, span::*,
 };
 
+/// Bind a command to the exact carrier operations without retaining their text.
+pub fn plan_digest(plan: &CarrierPatchPlan) -> ContentDigest {
+    let mut hash = blake3::Hasher::new();
+    hash.update(plan.base_content_hash.as_bytes());
+    hash.update(&(plan.body_range.start() as u64).to_be_bytes());
+    hash.update(&(plan.body_range.end() as u64).to_be_bytes());
+    hash.update(&(plan.edits.len() as u64).to_be_bytes());
+    for edit in &plan.edits {
+        hash.update(&[match edit.origin {
+            CarrierEditOrigin::Header => 0,
+            CarrierEditOrigin::Body => 1,
+        }]);
+        for offset in [
+            edit.bytes.0.start(),
+            edit.bytes.0.end(),
+            edit.utf16.0.start(),
+            edit.utf16.0.end(),
+            edit.replacement_utf16_len,
+            edit.replacement.len(),
+        ] {
+            hash.update(&(offset as u64).to_be_bytes());
+        }
+        hash.update(edit.replacement.as_bytes());
+    }
+    ContentDigest::from_bytes(*hash.finalize().as_bytes())
+}
+
 /// Keep the unchanged UTF-8 prefix and suffix out of a single replacement.
 /// The returned coordinates refer to the original carrier.
 pub fn minimal_edit(

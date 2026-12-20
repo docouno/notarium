@@ -247,6 +247,12 @@ pub struct CreateNoteAt {
     pub folder_page: bool,
 }
 #[derive(Clone, Debug)]
+pub struct AbilityEditReceipt {
+    pub note: NoteId,
+    pub rename_to: Option<String>,
+    pub plan_digest: ContentDigest,
+}
+#[derive(Clone, Debug)]
 pub struct EditNote {
     pub note: NoteId,
     pub plan: CarrierPatchPlan,

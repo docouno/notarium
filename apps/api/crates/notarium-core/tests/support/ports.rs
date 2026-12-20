@@ -59,6 +59,11 @@ impl NoteWritePort for RejectingPorts {
             ctx: SpaceContext,
             request: Mutation<CreateNoteAt>,
         ) -> PortFuture<'_, Committed<NotePlacement>>;
+    fn replay_ability_edit(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<AbilityEditReceipt>,
+    ) -> PortFuture<'_, Option<RevisionId>>;
     fn edit_note(
             &self,
             ctx: SpaceContext,

@@ -313,8 +313,8 @@ pub trait ControlCatalogPort: Send + Sync {
             Ok(out)
         })
     }
-    /// Verify a batch of candidate project references across admitted Spaces in
-    /// a single read transaction, returning only active visible projects.
+    /// Return only active, visible projects from one consistent snapshot
+    /// across all admitted Spaces. Preserve input order and duplicates.
     fn existing_projects(
         &self,
         ctx: AccountContext,

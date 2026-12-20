@@ -692,6 +692,14 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
              AND e.thread_id=CASE WHEN r.entity_type='thread' THEN r.entity_key END
          ORDER BY r.space_id DESC, r.entity_type DESC, r.entity_key DESC, r.visibility_seq, r.space_seq",
     ).map_err(sql_error)?;
+    // A historical placement must resolve on its own visibility cut, even
+    // when the head has since moved to a different project.
+    let mut parent_visible = db
+        .prepare(
+            "SELECT EXISTS(SELECT 1 FROM revisions
+            WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND visibility_seq<=?3)",
+        )
+        .map_err(sql_error)?;
     // Stream idx_revisions_entity_vis_seq. Keep one folder's history at a time.
     let mut previous_folder = None;
     let mut history = ProjectHistory::default();
@@ -727,6 +735,21 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
             .as_blob()
             .map_err(|_| invalid_history())?;
         let value = metadata(text(0)?, text(1)?, raw)?;
+        if let Some(parent) = head_link(&value)
+            && (text(0)? == "folder" && text(1)? == parent
+                || !parent_visible
+                    .query_row(
+                        rusqlite::params![
+                            text(8)?,
+                            parent,
+                            row.get::<_, i64>(19).map_err(sql_error)?
+                        ],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(sql_error)?)
+        {
+            return Err(invalid_history());
+        }
         match value {
             RevisionMetadataPayload::Thread(t) => {
                 check_taint(row.get(13).map_err(sql_error)?, t.taint_mask, false)?;
@@ -969,6 +992,8 @@ pub(super) fn key(fields: &[&str]) -> Key {
 // Cloud spool rows can arrive in any order, including across replay passes.
 #[derive(Default)]
 struct ProjectHistory {
+    first_visible: Option<i64>,
+    required_by: Option<i64>,
     first_project: Option<(i64, i64)>,
     last_ordinary: Option<(i64, i64)>,
 }
@@ -976,6 +1001,7 @@ struct ProjectHistory {
 impl ProjectHistory {
     /// Only the earliest project revision must witness creation or mark.
     fn observe(&mut self, project: bool, order: (i64, i64)) -> Result<bool, PortError> {
+        self.first_visible = Some(self.first_visible.unwrap_or(order.0).min(order.0));
         let earlier = project && self.first_project.is_none_or(|old| order < old);
         if project {
             if earlier {
@@ -1732,7 +1758,14 @@ impl Partition<'_> {
             } else {
                 None
             };
-            if included || creation || carrier.is_some() || change.is_some() {
+            // Parent references can belong to a different partition than
+            // the child. Keep only the earliest cut required of each folder.
+            if included
+                || creation
+                || carrier.is_some()
+                || change.is_some()
+                || matches!(kind, "note" | "folder" | "thread")
+            {
                 timestamp(
                     r.int(const { col("revisions", "created_at_sec") })?,
                     r.int(const { col("revisions", "created_at_nsec") })?,
@@ -1787,6 +1820,27 @@ impl Partition<'_> {
                             .try_into()
                             .map_err(|_| invalid_history())?,
                     );
+                }
+                if let Some(parent) = head_link(&value) {
+                    if kind == "folder" && parent == owner {
+                        return Err(invalid_history());
+                    }
+                    let parent_key = key(&[space, "folder", parent]);
+                    if self.includes(&parent_key) {
+                        let history = self
+                            .history
+                            .entities
+                            .entry(parent_key)
+                            .or_default()
+                            .project
+                            .get_or_insert_default();
+                        history.required_by = Some(
+                            history
+                                .required_by
+                                .unwrap_or(visibility_seq)
+                                .min(visibility_seq),
+                        );
+                    }
                 }
                 if creation && matches!(&value, RevisionMetadataPayload::Folder(f) if f.is_project)
                 {
@@ -2076,6 +2130,12 @@ impl Partition<'_> {
                 })
             })
             || self.history.entities.values().any(|e| {
+                if let Some(history) = &e.project
+                    && let Some(required) = history.required_by
+                    && history.first_visible.is_none_or(|first| first > required)
+                {
+                    return true;
+                }
                 if e.purged {
                     return e.requires_note_head;
                 }

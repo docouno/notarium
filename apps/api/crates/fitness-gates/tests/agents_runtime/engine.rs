@@ -349,6 +349,7 @@ macro_rules! canonical_port {
 }
 
 canonical_port!(NoteWritePort;
+    replay_ability_edit(Mutation<AbilityEditReceipt>) -> Option<RevisionId>,
     mint_and_purge(Mutation<MintAndPurge>) -> Committed<MintAndPurgeResult>,
     rename_note(Mutation<RenameNote>) -> Committed<NoteRevision>,
     move_folder(Mutation<MoveFolder>) -> Committed<FolderRevision>,

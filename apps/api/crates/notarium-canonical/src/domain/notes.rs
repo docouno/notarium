@@ -557,37 +557,90 @@ fn edit_note_identity(
     input: &EditNote,
     preconditions: &Preconditions,
 ) -> crate::writer::CommandIdentitySpec {
+    edit_identity(
+        ctx,
+        identity,
+        preconditions,
+        &input.note,
+        notarium_syntax::patch::plan_digest(&input.plan),
+    )
+}
+
+fn edit_identity(
+    ctx: &SpaceContext,
+    identity: &CommandIdentity,
+    preconditions: &Preconditions,
+    note: &NoteId,
+    plan: ContentDigest,
+) -> crate::writer::CommandIdentitySpec {
     let mut hash = blake3::Hasher::new();
-    hash.update(input.note.as_str().as_bytes());
-    hash_carrier_plan(&mut hash, &input.plan);
+    hash.update(note.as_str().as_bytes());
+    hash.update(plan.as_bytes());
     derive_command_identity_spec(ctx, identity, "edit_note", hash.finalize().as_bytes())
         .with_preconditions(preconditions)
         .with_confirmed_chat_step(ctx, "edit_note")
-        .for_note(ctx.auth(), &input.note)
+        .for_note(ctx.auth(), note)
 }
 
-fn hash_carrier_plan(hash: &mut blake3::Hasher, plan: &CarrierPatchPlan) {
-    hash.update(plan.base_content_hash.as_bytes());
-    hash.update(&(plan.body_range.start() as u64).to_be_bytes());
-    hash.update(&(plan.body_range.end() as u64).to_be_bytes());
-    hash.update(&(plan.edits.len() as u64).to_be_bytes());
-    for edit in &plan.edits {
-        hash.update(&[match edit.origin {
-            CarrierEditOrigin::Header => 0,
-            CarrierEditOrigin::Body => 1,
-        }]);
-        for offset in [
-            edit.bytes.0.start(),
-            edit.bytes.0.end(),
-            edit.utf16.0.start(),
-            edit.utf16.0.end(),
-            edit.replacement_utf16_len,
-            edit.replacement.len(),
-        ] {
-            hash.update(&(offset as u64).to_be_bytes());
-        }
-        hash.update(edit.replacement.as_bytes());
+fn rename_identity(
+    ctx: &SpaceContext,
+    identity: &CommandIdentity,
+    preconditions: &Preconditions,
+    note: &NoteId,
+    slug: &str,
+    title: Option<&str>,
+    plan: Option<ContentDigest>,
+) -> crate::writer::CommandIdentitySpec {
+    let fp = format!(
+        "note={}\0slug={slug}\0title={}",
+        note.as_str(),
+        title.unwrap_or("<none>")
+    );
+    derive_command_identity_spec(ctx, identity, "rename_note", fp.as_bytes())
+        .with_preconditions(preconditions)
+        .with_rename_title(title)
+        .with_rename_plan_hash(plan.as_ref().map(ContentDigest::as_bytes))
+        .with_confirmed_chat_step(ctx, "rename_note")
+        .for_note(ctx.auth(), note)
+}
+
+pub(super) async fn replay_ability_edit_impl(
+    store: &CanonicalStore,
+    ctx: SpaceContext,
+    request: Mutation<notarium_core::ports::AbilityEditReceipt>,
+) -> Result<Option<RevisionId>, PortError> {
+    super::common::validate_mutation_identity(&ctx, &request.identity)?;
+    super::common::reject_schema_precondition(&request.preconditions)?;
+    if request.preconditions.ability_scope.is_none() || request.preconditions.revision.is_none() {
+        return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
     }
+    let input = request.input;
+    let identity = match &input.rename_to {
+        Some(slug) => rename_identity(
+            &ctx,
+            &request.identity,
+            &request.preconditions,
+            &input.note,
+            slug,
+            None,
+            Some(input.plan_digest),
+        ),
+        None => edit_identity(
+            &ctx,
+            &request.identity,
+            &request.preconditions,
+            &input.note,
+            input.plan_digest,
+        ),
+    };
+    let receipt = try_replay_completed_receipt::<StoredCommittedNoteRevV1>(
+        store,
+        ctx.scope(),
+        &identity,
+        Some(&ctx.budget),
+    )
+    .await?;
+    Ok(receipt.map(|stored| stored.into_committed(true).value.revision))
 }
 
 fn check_schema_revision_precondition(
@@ -3748,23 +3801,19 @@ pub(crate) async fn rename_note_impl(
     }
     let new_slug_fold = normalize_slug_key(&request.input.slug)?;
 
-    let fp = format!(
-        "note={}\0slug={}\0title={}",
-        request.input.note.as_str(),
-        request.input.slug,
-        request.input.title.as_deref().unwrap_or("<none>")
+    let idemp = rename_identity(
+        &ctx,
+        &request.identity,
+        &request.preconditions,
+        &request.input.note,
+        &request.input.slug,
+        request.input.title.as_deref(),
+        request
+            .input
+            .plan
+            .as_ref()
+            .map(notarium_syntax::patch::plan_digest),
     );
-    let plan_hash = request.input.plan.as_ref().map(|plan| {
-        let mut h = blake3::Hasher::new();
-        hash_carrier_plan(&mut h, plan);
-        *h.finalize().as_bytes()
-    });
-    let idemp = derive_command_identity_spec(&ctx, &request.identity, "rename_note", fp.as_bytes())
-        .with_preconditions(&request.preconditions)
-        .with_rename_title(request.input.title.as_deref())
-        .with_rename_plan_hash(plan_hash.as_ref())
-        .with_confirmed_chat_step(&ctx, "rename_note")
-        .for_note(ctx.auth(), &request.input.note);
 
     if let Some(replayed) = deadline
         .wait(&ctx.budget, || {
@@ -5998,7 +6047,7 @@ fn observed_body_plan(
 
 fn observation_plan_fingerprint(plan: &CarrierPatchPlan) -> ContentDigest {
     let mut hash = blake3::Hasher::new_derive_key("notarium external observation plan v1");
-    hash_carrier_plan(&mut hash, plan);
+    hash.update(notarium_syntax::patch::plan_digest(plan).as_bytes());
     ContentDigest::from_bytes(*hash.finalize().as_bytes())
 }
 

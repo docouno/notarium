@@ -638,6 +638,28 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                 return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
             }
 
+            // Only folder IDs cross the short reads. The pinned snapshot
+            // checks their history, authorization and exact disclosure digest.
+            let mut ctx = ctx;
+            let scan_deadline =
+                crate::domain::common::CommandDeadline::start(&ctx.budget, "project_origins");
+            let mut projects_by_space = BTreeMap::new();
+            for origin in &request.origins {
+                if let ProviderOrigin::SpaceProjects { history, .. } = origin
+                    && !projects_by_space.contains_key(&history.space_id)
+                {
+                    let found = tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => return Err(cancelled()),
+                        result = projects::collect(
+                            self, ctx.clone(), history.space_id.clone(),
+                            projects::Selection::Active(MAX_SPACE_PROJECTS_DISCLOSURE), scan_deadline
+                        ) => result?,
+                    };
+                    projects_by_space.insert(history.space_id.clone(), found);
+                }
+            }
+            ctx.budget.remaining = scan_deadline.remaining(&ctx.budget)?;
             let mut guard = self
                 .pin_disclosure(
                     &ctx.budget,
@@ -663,6 +685,7 @@ impl ProviderEgressCatalogPort for CanonicalStore {
                         &disclosure_space_ids,
                         &ability_space_ids,
                         optional_shadow_instance.as_ref(),
+                        &projects_by_space,
                         &boundary,
                     ) => rows,
                 }
@@ -951,6 +974,7 @@ async fn snapshot(
     disclosure_space_ids: &BTreeSet<SpaceId>,
     ability_space_ids: &BTreeSet<SpaceId>,
     optional_shadow_instance: Option<&SpaceId>,
+    projects_by_space: &BTreeMap<SpaceId, projects::ProjectSet>,
     boundary: &BoundaryTaint,
 ) -> Result<
     (
@@ -994,6 +1018,7 @@ async fn snapshot(
         disclosure_spaces,
         request,
         &mut live_ancestry,
+        projects_by_space,
         boundary,
     )
     .await
@@ -1005,6 +1030,7 @@ async fn verify_disclosure_origins_tx(
     disclosure_spaces: DisclosureSpaces,
     request: &ProviderEgressRequest,
     live_ancestry: &mut FolderAncestryCache,
+    projects_by_space: &BTreeMap<SpaceId, projects::ProjectSet>,
     boundary: &BoundaryTaint,
 ) -> Result<
     (
@@ -1257,7 +1283,11 @@ async fn verify_disclosure_origins_tx(
                 meta.into_current()
             }
             ProviderOrigin::SpaceProjects { .. } => {
-                let (meta, item_taint) = space_projects_content(tx, ctx.auth(), record).await?;
+                let found = projects_by_space
+                    .get(&record.space.id)
+                    .ok_or(DomainError::ResourceNotFound)?;
+                let (meta, item_taint) =
+                    space_projects_content(tx, ctx.auth(), record, found).await?;
                 taint.stage(item_taint);
                 meta.into_current()
             }
@@ -2213,7 +2243,25 @@ pub(super) async fn metadata(
     ctx: AccountContext,
     source: CatalogDisclosure,
 ) -> Result<CanonicalMetadataContent, PortError> {
-    let budget = ctx.budget.clone();
+    let mut budget = ctx.budget.clone();
+    let projects = if let CatalogDisclosure::SpaceProjects(scope) = &source {
+        if !ctx.auth().spaces().contains_key(&scope.space_id) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let deadline = crate::domain::common::CommandDeadline::start(&budget, "space_projects");
+        let found = projects::collect(
+            store,
+            ctx.clone(),
+            scope.space_id.clone(),
+            projects::Selection::Active(MAX_SPACE_PROJECTS_DISCLOSURE),
+            deadline,
+        )
+        .await?;
+        budget.remaining = deadline.remaining(&budget)?;
+        Some(found)
+    } else {
+        None
+    };
     let auth = ctx.auth().clone();
     let (tx_result, mut boundary) = store
         .with_read_tx_budget(Some(&budget), move |tx| {
@@ -2247,16 +2295,14 @@ pub(super) async fn metadata(
                         Ok((inner, boundary))
                     }
                     CatalogDisclosure::SpaceProjects(scope) => {
-                        if !auth.spaces().contains_key(&scope.space_id) {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
+                        let found = projects.ok_or(DomainError::ResourceNotFound)?;
                         let space = load_space_record(tx, &scope.space_id).await?;
                         space.scope.check(&scope)?;
                         if space.space.lifecycle != SpaceLifecycle::Active {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         let boundary = auth.check_space_boundary(&space.space)?;
-                        let inner = space_projects_content(tx, &auth, &space).await;
+                        let inner = space_projects_content(tx, &auth, &space, &found).await;
                         Ok((inner, boundary))
                     }
                 }
@@ -2534,9 +2580,10 @@ async fn space_projects_content(
     tx: &mut BackendConn<'_>,
     auth: &EngineAuthContext,
     space: &SpaceRecord,
+    found: &projects::ProjectSet,
 ) -> Result<(CanonicalMetadataContent, notarium_core::auth::PendingTaint), PortError> {
     let space_taint = auth.check_space_wide_read(&space.space)?;
-    let encoded = projects::active_headers(tx, space, MAX_SPACE_PROJECTS_DISCLOSURE)
+    let encoded = projects::active_headers(tx, space, MAX_SPACE_PROJECTS_DISCLOSURE, found)
         .await
         .and_then(|rows| build_project_disclosure(&space.space, &space.slug, rows));
     let meta = encoded.and_then(|(text, digest)| {

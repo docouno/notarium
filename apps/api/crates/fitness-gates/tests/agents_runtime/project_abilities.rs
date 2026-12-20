@@ -639,10 +639,22 @@ async fn check_move(
         );
     }
 
-    // The edit was planned after the directory move. Its source revision
-    // was still written under Docs, where this owner can also read it.
+    // A destination-only author loses historical access to the pre-move
+    // source after the edit, but must still be able to recover the receipt.
+    let destination_only = AccountContext::new(
+        ctx.auth().restrict_to_project(&tree.duplicate).unwrap(),
+        budget(),
+    );
     let in_destination = json!({"ref":skill["ref"], "instructions":"Changed in destination"});
-    let edit_here = || call(fixture, human, 43, "edit_ability", in_destination.clone());
+    let edit_here = || {
+        call(
+            fixture,
+            &destination_only,
+            43,
+            "edit_ability",
+            in_destination.clone(),
+        )
+    };
     let committed = edit_here().await.unwrap();
     let repeated = edit_here().await.unwrap();
     assert_eq!(repeated.structured_content, committed.structured_content);

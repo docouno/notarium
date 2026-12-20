@@ -203,6 +203,10 @@ atomically on write, `edit_ability` separates canonical content edits from
 per-user `muted` toggles and applies combined rename-plus-edit updates in one
 atomic canonical `RenameNote` command, and `start_session` validates role
 activation budgets and persists `active_role` atomically inside `StartEpisode`.
+A retry of a content edit checks the canonical receipt using a digest of
+the planned patch. For a committed edit the response uses the authorized
+result revision. The caller needs no access to the previous project's
+history, and the control journal stores no copy of the skill text.
 After `start_session` commits, a batch budget failure in an optional
 section preserves the session ID. The response identifies the affected
 section through `profile.truncated`, `role_unavailable`, `abilitiesTruncated`,

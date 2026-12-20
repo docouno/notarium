@@ -307,7 +307,7 @@ impl SearchEngine {
     pub(super) async fn hydrate_notes(
         &self,
         task: Hydration<'_>,
-    ) -> Result<(Vec<SearchHit>, bool), PortError> {
+    ) -> Result<(Vec<SearchHit>, bool, bool), PortError> {
         let Hydration {
             admission,
             text,
@@ -319,10 +319,8 @@ impl SearchEngine {
             delivery,
         } = task;
         let mut truncated = selected.len() > top_k;
-        // The ranked overflow candidate can fill a slot lost to a concurrent
-        // move. Read its body only if the hydrated prefix actually needs it.
         let recheck = admission.recipient.filter(|_| scoped);
-        selected.truncate(top_k + usize::from(recheck.is_some()));
+        selected.truncate(top_k);
         let NoteAdmission {
             context,
             clock,
@@ -332,7 +330,7 @@ impl SearchEngine {
         } = admission;
         let structural = &self.services.deps.structural;
         if selected.is_empty() {
-            return Ok((Vec::new(), truncated));
+            return Ok((Vec::new(), truncated, false));
         }
 
         let projected: Vec<_> = selected
@@ -380,6 +378,7 @@ impl SearchEngine {
                 },
             );
         }
+        let mut lost = selected.len() != cards.len();
         let mut ordered = Vec::with_capacity(selected.len());
         for candidate in selected {
             let Some(card) = cards.remove(&candidate.note) else {
@@ -388,7 +387,7 @@ impl SearchEngine {
             ordered.push((candidate, card));
         }
         if ordered.is_empty() {
-            return Ok((Vec::new(), truncated));
+            return Ok((Vec::new(), truncated, lost));
         }
 
         // Hydrate projected notes in bounded batches (backed by bounded
@@ -470,6 +469,7 @@ impl SearchEngine {
                     docs.insert(candidate.note.clone(), Arc::new(row.document.clone()));
                 }
             }
+            lost |= docs.len() != batch_len;
             let batch_items: Vec<_> = ordered.drain(..batch_len).collect();
             let batch_relevance = relevance
                 .take()
@@ -512,6 +512,7 @@ impl SearchEngine {
                     && card.document.provenance().has_multiple_placements()
                     && !recipient.admit(card.document.provenance()).await?
                 {
+                    lost = true;
                     truncated = true;
                     continue;
                 }
@@ -572,7 +573,7 @@ impl SearchEngine {
                 }
             }
         }
-        Ok((hits, truncated))
+        Ok((hits, truncated, lost))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -586,9 +587,9 @@ impl SearchEngine {
         chats: &mut Vec<ChatSearchHit>,
         chat_overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
         mut visibility_head: SpaceSeq,
-    ) -> Result<(Vec<SearchHit>, bool), PortError> {
+    ) -> Result<(Vec<SearchHit>, bool, bool), PortError> {
         if hits.is_empty() && chats.is_empty() && chat_overflow_witness.is_none() {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), false, false));
         }
         let ids: Vec<_> = hits
             .iter()
@@ -671,6 +672,7 @@ impl SearchEngine {
             }
             visibility_head = admission.head;
         };
+        let lost = flags.contains(&false);
         let mut visible: Vec<_> = hits
             .into_iter()
             .zip(flags)
@@ -708,7 +710,7 @@ impl SearchEngine {
             ctx.auth()
                 .mark_chat_read_taint_mask(&chat_admission.space, taint_mask);
         }
-        Ok((visible, truncated || witness_truncated))
+        Ok((visible, truncated || witness_truncated, lost))
     }
 
     #[allow(clippy::type_complexity)]

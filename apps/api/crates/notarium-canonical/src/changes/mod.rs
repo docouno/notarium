@@ -936,9 +936,27 @@ impl CanonicalStore {
                 limit,
             } => {
                 caller.enforce_space_scope(&after.scope)?;
-                let (page, taint) = self
-                    .read_change_log_page(caller, after, through, limit, deadline)
-                    .await?;
+                let mut page_size = limit.get();
+                let (page, taint) = loop {
+                    let result = self
+                        .read_change_log_page(
+                            caller,
+                            after.clone(),
+                            through,
+                            PageLimit::new(page_size)?,
+                            deadline,
+                        )
+                        .await;
+                    match result {
+                        // A log page is an upper bound. Retry the same cursor
+                        // and cutoff under the original caller deadline.
+                        Err(PortError::DeadlineExceeded(_)) if page_size > 1 => {
+                            deadline.remaining(caller.budget())?;
+                            page_size = (page_size / 4).max(1);
+                        }
+                        result => break result?,
+                    }
+                };
                 Ok((ChangeReadResult::Log(page), taint))
             }
             ChangeRead::Seed {
@@ -1039,7 +1057,7 @@ impl CanonicalStore {
                         }
 
                         let space_auth = space_auth_in;
-                        let (rows, has_more) = load_log_rows(
+                        let (rows, mut has_more) = load_log_rows(
                             tx,
                             &after,
                             validated_through,
@@ -1116,8 +1134,21 @@ impl CanonicalStore {
                         let mut latest_complete_in_page: Option<SpaceSeq> = None;
                         let mut page_taint = notarium_core::auth::PendingTaint::CLEAN;
 
+                        // Stop at the last processed event when independent
+                        // ancestry reads consume half a snapshot. The cursor
+                        // advances even over events filtered out by policy.
+                        let mut processed = after.after;
+                        let started = tokio::time::Instant::now();
                         for row in page_rows {
+                            if access.is_some()
+                                && processed != after.after
+                                && started.elapsed() >= crate::runtime::PG_READ_SNAPSHOT_LIMIT / 2
+                            {
+                                has_more = true;
+                                break;
+                            }
                             let seq = i64_to_space_seq(row.space_seq)?;
+                            processed = seq;
                             let first_seq = i64_to_space_seq(row.command_first_seq)?;
                             let last_seq = i64_to_space_seq(row.command_last_seq)?;
                             let command_range = CommandSeqRange::new(first_seq, last_seq)?;
@@ -1288,9 +1319,7 @@ impl CanonicalStore {
                         let next_seq = if complete {
                             validated_through
                         } else {
-                            i64_to_space_seq(
-                                page_rows.last().expect("nonempty limited page").space_seq,
-                            )?
+                            processed
                         };
 
                         let safe_ack_end = match latest_complete_in_page {
@@ -1830,7 +1859,9 @@ impl SeedScan {
             let mut parents = BTreeMap::new();
             let mut revisions = 0;
             for key in &candidates {
-                if revisions == SEED_PATHS_PER_READ {
+                // One historical placement can need two distinct revisions
+                // of every ancestor. Leave the next key for a fresh snapshot.
+                if revisions == SEED_PATHS_PER_READ || visibility.recorded.read_historical_rows() {
                     return Ok(false);
                 }
                 let parent = FolderId::parse(&key.parent_folder_id)?;

@@ -62,6 +62,14 @@ impl NoteWritePort for CanonicalStore {
         Box::pin(async move { notes::create_note_at_impl(&store, ctx, request).await })
     }
 
+    fn replay_ability_edit(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<notarium_core::ports::AbilityEditReceipt>,
+    ) -> PortFuture<'_, Option<notarium_core::ids::RevisionId>> {
+        Box::pin(notes::replay_ability_edit_impl(self, ctx, request))
+    }
+
     fn edit_note(
         &self,
         ctx: SpaceContext,

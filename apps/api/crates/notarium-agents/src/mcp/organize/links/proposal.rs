@@ -526,21 +526,44 @@ pub(in crate::mcp) async fn describe_links(
         super::super::super::note_tools::authorize_proposal_note_class(
             authorize(call, &scope, plan, false).await?,
         )?;
-        let source = metadata_snapshot(
-            call,
-            &scope,
-            &plan.source,
-            None,
-            ReceiptSet::default(),
-            false,
-        )
-        .await?;
-        if plan.expected_revision.as_ref() != Some(source.metadata.revision()) {
-            return Err(DomainError::RevisionConflict {
-                current: source.metadata.revision().clone(),
-                lineage: None,
+        // A folder move can change both endpoints without revising either
+        // note. Observe their current projects together before previewing.
+        let mut endpoints = vec![(&plan.source, &plan.source_project)];
+        if let Target::Stable { note, project, .. } = &plan.target {
+            endpoints.push((note, project));
+        }
+        let requests = endpoints
+            .iter()
+            .map(|(note, _)| GetNote {
+                note: (*note).clone(),
+                revision: None,
+                causal: CausalBasis::Exact(ReceiptSet::default()),
+            })
+            .collect();
+        let snapshots = call
+            .registry
+            .engine
+            .get_note_metadata_batch(call.refresh_space(&scope)?, requests)
+            .await?;
+        if snapshots.len() != endpoints.len() {
+            return Err(invalid(ValidationReason::SourceMismatch));
+        }
+        for ((id, project), metadata) in endpoints.into_iter().zip(snapshots) {
+            let metadata = metadata.ok_or(DomainError::ResourceNotFound)?;
+            if metadata.reference().space_id != plan.scope.space_id
+                || metadata.reference().note_id != *id
+                || metadata.current_project().as_ref().map(|p| &p.folder_id) != project.as_ref()
+                || super::super::super::note_tools::is_note_metadata_hidden(&metadata, false)
+            {
+                return Err(DomainError::ResourceNotFound.into());
             }
-            .into());
+            if id == &plan.source && plan.expected_revision.as_ref() != Some(metadata.revision()) {
+                return Err(DomainError::RevisionConflict {
+                    current: metadata.revision().clone(),
+                    lineage: None,
+                }
+                .into());
+            }
         }
         let target = match &plan.target {
             Target::Stable {

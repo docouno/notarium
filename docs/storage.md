@@ -131,7 +131,11 @@ A non-root project follows a change of logical slug with a physical rename
 only when its previous slug matched the folder leaf. A display-only edit
 leaves the leaf unchanged. `project_aliases` records previous logical keys
 separately from physical `folder_aliases`. A current key wins even when hidden.
-An alias resolves only to one live, authorized project.
+An alias resolves only to one live, authorized project. Large alias sets,
+project reference batches and disclosure lists use short reads. Canonical
+checks for intervening folder events before combining batches, including
+under the provider disclosure pin. A conflicting folder change invalidates
+the scan. Unrelated note edits can proceed.
 
 The `set_project_archived` command requires the same management authority
 and an expected folder revision. It changes only that project's list visibility.
@@ -159,6 +163,9 @@ consumers crossing an erased command payload must resync.
 
 The Rust `recent_activity` reader allows 128 MiB for titles and paths
 across the returned changes. The ordinary change log skips those strings.
+When visibility checks need deep paths, a log page can end early. Its
+cursor advances through the last examined event, including hidden events.
+Consumers use the continuation even when the visible page is empty.
 Each `ChangeRead::Seed` page shares a 128 MiB allowance for encoded revision
 metadata across visible notes and chat threads. The extra row used to detect
 another page is excluded. The scan can cross several short read transactions
