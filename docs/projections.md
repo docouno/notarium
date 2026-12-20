@@ -121,6 +121,12 @@ queries exclude Space services even for a Space-wide reader. Recursive
 listings apply this rule as soon as the folder becomes a project, including
 when the published cut still precedes the mark.
 
+An explicit folder path in a stored `nota` source starts at the Space root
+for every reader. A reader pinned to a nested project cannot resolve a
+source path that uses hidden ancestor names. Use the canonical folder ID
+to address that folder across grants, or a project source for the view's
+own project. A missing path never falls back to an ID lookup.
+
 When publication lags, the bounded journal identifies revisions that may
 have changed. A writer batch can span several published cuts. The reader
 compares revision IDs before requiring access at write time for a superseded

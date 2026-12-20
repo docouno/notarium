@@ -135,7 +135,10 @@ An alias resolves only to one live, authorized project. Large alias sets,
 project reference batches and disclosure lists use short reads. Canonical
 checks for intervening folder events before combining batches, including
 under the provider disclosure pin. A conflicting folder change invalidates
-the scan. Unrelated note edits can proceed.
+the scan. Unrelated note edits can proceed. When a batch of note or folder
+references spans several snapshots, the reader checks for folder changes
+and edits to requested notes between snapshots. A conflicting change or
+a gap above 1,024 events requires a fresh read.
 
 The `set_project_archived` command requires the same management authority
 and an expected folder revision. It changes only that project's list visibility.
@@ -171,8 +174,9 @@ metadata across visible notes and chat threads. The extra row used to detect
 another page is excluded. The scan can cross several short read transactions
 under the same cutoff and caller deadline. Its private position advances
 over hidden rows. A public cursor points to the last delivered item and
-requires another visible item. Placement is checked again after loading
-the blobs if the Space or its sequence changed.
+requires another visible item. After loading the blobs, the reader checks
+the extra item's current eligibility along with the page's placements.
+An item that was visible only as the head must still be the head.
 
 A direct `CanonicalStore::hydrate_cards` call
 allows 128 MiB for titles, paths and previews combined. A structural read

@@ -682,7 +682,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     AND l.entity_type='folder' AND l.entity_id=r.entity_key AND l.rev_id=r.rev_id
                     AND (cmd.command_kind NOT IN ('mark_project','create_folder')
                          OR cmd.first_seq=cmd.last_seq)
-                ) END
+                ) END, t.project_folder_id, t.owner_id
          FROM revisions r LEFT JOIN spaces s ON s.space_id=r.space_id
          LEFT JOIN note_heads n ON r.entity_type='note' AND n.space_id=r.space_id AND n.note_id=r.entity_key
          LEFT JOIN blob_catalog c ON r.entity_type='note' AND c.space_id=r.space_id AND c.content_blake3=r.content_blake3
@@ -703,6 +703,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         )
         .map_err(sql_error)?;
     // Stream idx_revisions_entity_vis_seq. Keep one folder's history at a time.
+    let mut coverage = projects::Coverage::default();
     let mut previous_folder = None;
     let mut history = ProjectHistory::default();
     let mut revision_count = 0;
@@ -744,7 +745,8 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 text(8)?,
                 if folder { text(1)? } else { parent },
                 row.get(19).map_err(sql_error)?,
-                folder,
+                projects::Placement::of(&value),
+                &mut coverage,
                 cancellation,
             )?;
         }
@@ -754,6 +756,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 // A fork can later select another leaf. At creation the new
                 // entry itself was the leaf, even if it has since been erased.
                 if text(18)? != chat_thread_kind_to_db(t.kind)
+                    || text(27)? != t.owner_id.as_str()
+                    || sqlite_optional_text(row.get_ref(26).map_err(sql_error)?)?
+                        != t.project_folder_id.as_ref().map(FolderId::as_str)
                     || row.get::<_, bool>(17).map_err(sql_error)?
                     || row
                         .get::<_, Option<i64>>(16)
@@ -1113,7 +1118,7 @@ fn sequence_key(space: &str, sequence: i64) -> Key {
 
 #[derive(Default)]
 struct ThreadEntries {
-    kind: Option<ChatThreadKind>,
+    identity: Option<Key>,
     pending: u8,
     missing_tip: i64,
     next: i64,
@@ -1122,6 +1127,28 @@ struct ThreadEntries {
     live_mask: i64,
     created: i64,
     updated: i64,
+}
+
+impl ThreadEntries {
+    fn observe_revision(
+        &mut self,
+        t: &notarium_canonical::codec::ThreadRevisionMetadata,
+    ) -> Result<(), PortError> {
+        let identity = key(&[
+            chat_thread_kind_to_db(t.kind),
+            t.owner_id.as_str(),
+            t.project_folder_id.as_ref().map_or("", FolderId::as_str),
+        ]);
+        if self
+            .identity
+            .replace(identity)
+            .is_some_and(|old| old != identity)
+        {
+            return Err(invalid_history());
+        }
+        self.required_mask |= t.taint_mask;
+        Ok(())
+    }
 }
 
 // Only an append can bind an entry to a thread revision. A fork can
@@ -1832,7 +1859,7 @@ impl Partition<'_> {
                         space,
                         if folder { owner } else { parent },
                         visibility_seq,
-                        folder,
+                        projects::Placement::of(&value),
                     );
                 }
                 if creation && matches!(&value, RevisionMetadataPayload::Folder(f) if f.is_project)
@@ -1848,16 +1875,9 @@ impl Partition<'_> {
                 }
                 if let RevisionMetadataPayload::Thread(t) = &value {
                     let thread = self.history.threads.entry(id).or_default();
-                    // Historical revisions use the same inheritance policy
-                    // as the live thread, whose kind is part of the head key.
-                    if thread
-                        .kind
-                        .replace(t.kind)
-                        .is_some_and(|kind| kind != t.kind)
-                    {
-                        return Err(invalid_history());
-                    }
-                    thread.required_mask |= t.taint_mask;
+                    // The latest revision is checked against the head. All
+                    // earlier entries inherit that same immutable audience.
+                    thread.observe_revision(t)?;
                 }
                 let state = self.history.entities.entry(id).or_default();
                 // Fixed slots derive their note ID from the binding. All
@@ -2389,6 +2409,29 @@ mod tests {
         assert!(note_lookup_keys(note, slug, slug, "", "invoice", true).is_err());
         assert!(note_lookup_keys(note, slug, slug, "Report", "report", true).is_err());
         assert!(note_lookup_keys(note, "old", "old", "", "", true).is_err());
+    }
+
+    #[test]
+    fn thread_revision_keeps_the_same_project_and_owner() {
+        let mut revision = notarium_canonical::codec::ThreadRevisionMetadata {
+            thread_id: notarium_core::ids::ChatThreadId::from_bytes([1; 16]),
+            kind: ChatThreadKind::SpaceGroup,
+            owner_id: PrincipalId::from_bytes([2; 16]),
+            project_folder_id: Some(FolderId::from_bytes([3; 16])),
+            title: "Group".into(),
+            head_leaf_seq: notarium_core::ids::ThreadEntrySeq::ZERO,
+            taint_mask: 0,
+        };
+        let mut entries = ThreadEntries::default();
+        entries.observe_revision(&revision).unwrap();
+        revision.title = "Renamed".into();
+        entries.observe_revision(&revision).unwrap();
+        revision.project_folder_id = Some(FolderId::from_bytes([4; 16]));
+        assert!(entries.observe_revision(&revision).is_err());
+        let mut entries = ThreadEntries::default();
+        entries.observe_revision(&revision).unwrap();
+        revision.owner_id = PrincipalId::from_bytes([5; 16]);
+        assert!(entries.observe_revision(&revision).is_err());
     }
 
     #[test]

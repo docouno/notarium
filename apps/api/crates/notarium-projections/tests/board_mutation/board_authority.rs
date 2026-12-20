@@ -3068,6 +3068,22 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
         .await
         .unwrap();
     assert!(root_snapshot.lookup(&skill).unwrap().is_some());
+    for (folder, expected) in [(None, true), (Some(&home.reference.folder_id), false)] {
+        assert_eq!(
+            engine
+                .filter_live_visible(
+                    &home_keeper,
+                    std::slice::from_ref(&skill),
+                    notarium_core::ports::NotePlacementFilter {
+                        folder,
+                        exclude_space_service: false
+                    }
+                )
+                .await
+                .unwrap(),
+            [expected]
+        );
+    }
     assert_eq!(
         root_snapshot
             .folder_subtree(&home.reference.folder_id)

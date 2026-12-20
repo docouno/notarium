@@ -1069,7 +1069,116 @@ async fn context(store: &CanonicalStore, seed: u8) -> (SpaceContext, FolderRef) 
     (ctx, root)
 }
 
+async fn concurrent_project_reads(store: &CanonicalStore) {
+    use notarium_canonical::test_pause::pause_once;
+    use std::{sync::Arc, time::Duration};
+    use tokio::{sync::Barrier, time::timeout};
+    let (ctx, root) = context(store, 203).await;
+    mark(store, &ctx, &root, "home").await;
+    let docs = FolderRef {
+        space_id: root.space_id.clone(),
+        folder_id: sample_folder_id(202),
+    };
+    store
+        .create_folder(CreateFolderSpec {
+            scope: ctx.scope().clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: docs.folder_id.clone(),
+            parent: None,
+            slug: "docs".into(),
+            display_name: "Docs".into(),
+            is_project: false,
+            project_slug: None,
+            actor: ctx.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let mut notes = Vec::new();
+    for seed in 1..=9 {
+        notes.push(note(store, &ctx, &docs.folder_id, seed, DocClass::UserDoc).await);
+    }
+    notes.sort_by(|a, b| a.note.as_str().cmp(b.note.as_str()));
+    let references = || {
+        notes
+            .iter()
+            .map(|n| NoteRef {
+                space_id: root.space_id.clone(),
+                note_id: n.note.clone(),
+            })
+            .collect()
+    };
+    let barrier = Arc::new(Barrier::new(2));
+    let batch = pause_once(
+        barrier.clone(),
+        store.visible_notes_batch(account(&pinned(&ctx, &root)), references()),
+    );
+    let unrelated = async {
+        barrier.wait().await;
+        note(store, &ctx, &root.folder_id, 20, DocClass::UserDoc).await;
+        barrier.wait().await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(batch, unrelated)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().len(), 9);
+    let barrier = Arc::new(Barrier::new(2));
+    let batch = pause_once(
+        barrier.clone(),
+        store.visible_notes_batch(account(&pinned(&ctx, &root)), references()),
+    );
+    let change = async {
+        barrier.wait().await;
+        mark(store, &ctx, &docs, "docs").await;
+        barrier.wait().await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(batch, change)
+    })
+    .await
+    .unwrap();
+    assert_validation_err(&result, ValidationReason::CursorStale);
+
+    // Every revision predates the new project. Only a current head can
+    // authorize its old placement for the new project grant.
+    let barrier = Arc::new(Barrier::new(2));
+    let seed = pause_once(
+        barrier.clone(),
+        store.read_changes(
+            pinned(&ctx, &docs),
+            ChangeRead::Seed {
+                scope: ctx.scope().clone(),
+                cutoff: None,
+                limit: PageLimit::new(1).unwrap(),
+            },
+        ),
+    );
+    let replace_second = async {
+        barrier.wait().await;
+        let mut change = command(
+            &ctx,
+            MoveNote {
+                note: notes[1].note.clone(),
+                parent: Some(docs.folder_id.clone()),
+                slug: "renamed".into(),
+            },
+        );
+        change.preconditions.revision = Some(notes[1].revision.clone());
+        store.move_note(ctx.clone(), change).await.unwrap();
+        barrier.wait().await;
+    };
+    let (result, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(seed, replace_second)
+    })
+    .await
+    .unwrap();
+    assert_validation_err(&result, ValidationReason::CursorStale);
+}
+
 async fn check(store: &CanonicalStore) {
+    Box::pin(concurrent_project_reads(store)).await;
     let (ctx, root) = context(store, 201).await;
     Box::pin(root_and_space(store, &ctx, &root)).await;
     Box::pin(nested(store, &ctx, &root)).await;

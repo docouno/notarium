@@ -1664,13 +1664,14 @@ pub(super) async fn parse_explicit_identity(
     call: &ToolCallContext<'_>,
     raw: &str,
 ) -> Result<Option<AbilityIdentity>, PortError> {
-    parse_explicit_identity_scoped(call, raw, None).await
+    parse_explicit_identity_scoped(call, raw, None, None).await
 }
 
 async fn parse_explicit_identity_scoped(
     call: &ToolCallContext<'_>,
     raw: &str,
     scoped_space: Option<&SpaceId>,
+    project: Option<&FolderRef>,
 ) -> Result<Option<AbilityIdentity>, PortError> {
     let trimmed = raw.trim();
     if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
@@ -1697,7 +1698,18 @@ async fn parse_explicit_identity_scoped(
                 )
                 .await
             {
-                Ok(found) if found.facts.class == DocClass::Skill => {
+                // A skill belonging to another project is outside this lookup.
+                // Its ID must not shadow the Instance skill in the requested scope.
+                Ok(found)
+                    if found.facts.class == DocClass::Skill
+                        && project.is_none_or(|p| {
+                            found
+                                .facts
+                                .project
+                                .as_ref()
+                                .is_none_or(|id| id == &p.folder_id)
+                        }) =>
+                {
                     return Ok(Some(AbilityIdentity::Note {
                         note: found.reference,
                     }));
@@ -1801,7 +1813,10 @@ async fn resolve_ability(
         .as_ref()
         .or_else(|| target_scope.project.as_ref().map(|p| &p.space_id));
 
-    if let Some(identity) = parse_explicit_identity_scoped(call, selector, scoped_space).await? {
+    if let Some(identity) =
+        parse_explicit_identity_scoped(call, selector, scoped_space, target_scope.project.as_ref())
+            .await?
+    {
         if !external && let AbilityIdentity::Note { note } = &identity {
             if is_foreign_non_instance(call, &note.space_id) {
                 let matching_proj = target_scope

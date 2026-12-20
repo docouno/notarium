@@ -188,10 +188,39 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
     Ok(())
 }
 
-// A folder's path can change between two of its own revisions. One
-// rootward walk proves the whole interval up to the first changed edge.
-// Resume at that edge's visibility cut. The next revision of the starting
-// folder has its own walk, so intervals never cross that boundary.
+// Every child must have a parent at its visibility cut. Project-only
+// bindings additionally require that the mark already exists at that cut.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum Placement {
+    Folder,
+    Document,
+    Project,
+}
+
+impl Placement {
+    pub(super) fn of(value: &RevisionMetadataPayload) -> Self {
+        match value {
+            RevisionMetadataPayload::Folder(_) => Self::Folder,
+            RevisionMetadataPayload::Thread(_) => Self::Project,
+            RevisionMetadataPayload::Note(n)
+                if n.memory_slot
+                    .as_ref()
+                    .is_some_and(MemorySlotBinding::is_project) =>
+            {
+                Self::Project
+            }
+            _ => Self::Document,
+        }
+    }
+
+    fn check(self, project: bool) -> Result<(), PortError> {
+        if self == Self::Project && !project {
+            return Err(invalid_history());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Edge<N> {
     parent: Option<N>,
@@ -209,61 +238,91 @@ impl<N> Edge<N> {
     }
 }
 
+// Propagate the interval of a revision to its parent, splitting only
+// where the parent changes. Siblings with the same requirements can
+// share the entire suffix, even if an ancestor moves many times.
+#[derive(Clone)]
 struct HistoricalWalk<N> {
-    start: N,
     node: N,
     cut: i64,
+    through: i64,
     depth: usize,
-    end: Option<i64>,
-    resume: Option<i64>,
     project_below: bool,
-    child: FolderName,
+    project_abilities: bool,
 }
 
-impl<N: Clone> HistoricalWalk<N> {
-    fn new(start: N, cut: i64) -> Self {
+impl<N> HistoricalWalk<N> {
+    fn new(node: N, cut: i64) -> Self {
         Self {
-            node: start.clone(),
-            start,
+            node,
             cut,
+            through: i64::MAX,
             depth: 0,
-            end: None,
-            resume: None,
             project_below: false,
-            child: FolderName::Ordinary,
+            project_abilities: false,
         }
     }
 
-    fn step(&mut self, edge: Edge<N>, next: Option<i64>) -> Result<bool, PortError> {
-        if self.depth == 0 {
-            self.end = next;
-        } else if let Some(at) = next
-            && self.end.is_none_or(|end| at < end)
-            && self.resume.is_none_or(|resume| at < resume)
-        {
-            self.resume = Some(at);
-        }
+    fn step(&self, edge: Edge<N>, through: i64) -> Result<Option<Self>, PortError> {
         if self.project_below && edge.name != FolderName::Ordinary {
             return Err(invalid_history());
         }
-        if let Some(parent) = edge.parent {
-            self.depth += 1;
-            if self.depth > MAX_FOLDER_DEPTH {
+        let Some(node) = edge.parent else {
+            if self.project_abilities && !edge.project {
                 return Err(invalid_history());
             }
-            self.node = parent;
-            self.project_below |= edge.project;
-            self.child = edge.name;
-        } else {
-            if self.child == FolderName::ProjectAbilities && !edge.project {
-                return Err(invalid_history());
-            }
-            let Some(at) = self.resume else {
-                return Ok(false);
-            };
-            *self = Self::new(self.start.clone(), at);
+            return Ok(None);
+        };
+        if self.depth >= MAX_FOLDER_DEPTH {
+            return Err(invalid_history());
         }
-        Ok(true)
+        Ok(Some(Self {
+            node,
+            cut: self.cut,
+            through,
+            depth: self.depth + 1,
+            project_below: self.project_below || edge.project,
+            project_abilities: edge.name == FolderName::ProjectAbilities,
+        }))
+    }
+
+    fn end(&self, next: Option<i64>) -> i64 {
+        next.map_or(self.through, |next| self.through.min(next - 1))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Coverage {
+    space: String,
+    last: BTreeMap<(FolderId, usize, bool, bool), (i64, i64)>,
+}
+
+impl Coverage {
+    fn covered(&mut self, walk: &mut HistoricalWalk<FolderId>) -> bool {
+        let key = (
+            walk.node.clone(),
+            walk.depth,
+            walk.project_below,
+            walk.project_abilities,
+        );
+        if self.last.len() == MAX_KEYS_PER_PARTITION {
+            self.last.clear();
+        }
+        let range = self.last.entry(key).or_insert((0, -1));
+        if range.0 <= walk.cut && range.1 >= walk.through {
+            return true;
+        }
+        let (start, end) = (walk.cut, walk.through);
+        if range.0 <= start && start <= range.1 {
+            walk.cut = range.1 + 1;
+            range.1 = end;
+        } else if start < range.0 && range.0 <= end && end <= range.1 {
+            walk.through = range.0 - 1;
+            range.0 = start;
+        } else {
+            *range = (start, end);
+        }
+        false
     }
 }
 
@@ -272,12 +331,23 @@ pub(super) fn check_parent_chain(
     space: &str,
     start: &str,
     cut: i64,
-    is_folder: bool,
+    placement: Placement,
+    coverage: &mut Coverage,
     cancellation: &Cancellation,
 ) -> Result<(), PortError> {
-    let mut walk = HistoricalWalk::new(FolderId::parse(start).map_err(|_| invalid_history())?, cut);
-    loop {
+    if space != coverage.space {
+        coverage.last.clear();
+        space.clone_into(&mut coverage.space);
+    }
+    let mut pending = vec![(
+        HistoricalWalk::new(FolderId::parse(start).map_err(|_| invalid_history())?, cut),
+        false,
+    )];
+    while let Some((mut walk, resumed)) = pending.pop() {
         check_cancelled(cancellation)?;
+        if walk.depth != 0 && !resumed && coverage.covered(&mut walk) {
+            continue;
+        }
         let mut rows = parent_at
             .query(params![space, walk.node.as_str(), walk.cut])
             .map_err(sql_error)?;
@@ -285,9 +355,7 @@ pub(super) fn check_parent_chain(
             .next()
             .map_err(sql_error)?
             .ok_or_else(invalid_history)?;
-        // For documents only immediate visibility is needed. The folder's
-        // own intervals already prove all paths above it, including this cut.
-        if !is_folder {
+        if placement == Placement::Document {
             return Ok(());
         }
         let raw = row
@@ -299,13 +367,20 @@ pub(super) fn check_parent_chain(
         else {
             return Err(invalid_history());
         };
-        if !walk.step(
-            Edge::new(&folder, Clone::clone),
-            row.get(1).map_err(sql_error)?,
-        )? {
-            return Ok(());
+        if placement == Placement::Project {
+            return placement.check(folder.is_project);
+        }
+        let through = walk.end(row.get(1).map_err(sql_error)?);
+        let parent = walk.step(Edge::new(&folder, Clone::clone), through)?;
+        if walk.depth != 0 && through < walk.through {
+            walk.cut = through + 1;
+            pending.push((walk, true));
+        }
+        if let Some(parent) = parent {
+            pending.push((parent, false));
         }
     }
+    Ok(())
 }
 
 type Position = (i64, i64);
@@ -315,13 +390,33 @@ type ParentAt = (Position, Edge<Key>);
 struct Window {
     at: Option<ParentAt>,
     next: Option<i64>,
+    through: i64,
+}
+
+// Split large histories into bounded batches, not one spool pass per edge.
+// Each extra split can add at most one waiting interval per ancestor level.
+const EXTRA_EDGES: usize = 2048;
+
+fn coalesce(walks: &mut Vec<HistoricalWalk<Key>>) {
+    let group = |w: &HistoricalWalk<Key>| (w.node, w.project_below, w.project_abilities);
+    walks.sort_unstable_by_key(|w| (group(w), w.cut));
+    walks.dedup_by(|b, a| {
+        if group(a) != group(b) || a.through.saturating_add(1) < b.cut {
+            return false;
+        }
+        a.through = a.through.max(b.through);
+        true
+    });
 }
 
 #[derive(Default)]
 pub(in crate::db_integrity) struct HistoricalParents {
     // At most one walk per partitioned sequence, even for long histories.
     walks: Vec<HistoricalWalk<Key>>,
-    documents: BTreeSet<(Key, i64)>,
+    deferred: Vec<Vec<HistoricalWalk<Key>>>,
+    documents: BTreeSet<(Key, i64, Placement)>,
+    changes: BTreeMap<(Key, i64), ParentAt>,
+    omitted: Option<(Key, i64)>,
     known: BTreeMap<(Key, Position), Edge<Key>>,
     buckets: BTreeMap<(Key, i64), Window>,
     overflow: bool,
@@ -347,12 +442,12 @@ impl HistoricalParents {
         }
     }
 
-    pub(super) fn require(&mut self, space: &str, folder: &str, cut: i64, is_folder: bool) {
+    pub(super) fn require(&mut self, space: &str, folder: &str, cut: i64, placement: Placement) {
         let node = node_key(space, folder);
-        if is_folder {
+        if placement == Placement::Folder {
             self.walks.push(HistoricalWalk::new(node, cut));
         } else {
-            self.documents.insert((node, cut));
+            self.documents.insert((node, cut, placement));
         }
     }
 
@@ -363,13 +458,25 @@ impl HistoricalParents {
     pub(in crate::db_integrity) fn prepare_scan(&mut self) -> bool {
         if self.overflow {
             self.buckets.clear();
-            for key in self
-                .walks
-                .iter()
-                .map(|w| (w.node, w.cut))
-                .chain(self.documents.iter().copied())
-            {
-                self.buckets.entry(key).or_default();
+            self.omitted = None;
+            self.changes.clear();
+            for w in &self.walks {
+                let b = self.buckets.entry((w.node, w.cut)).or_default();
+                if w.depth != 0 {
+                    b.through = b.through.max(w.through);
+                }
+            }
+            for &(node, cut, _) in &self.documents {
+                self.buckets.entry((node, cut)).or_default();
+            }
+            let mut last = None;
+            let mut through = 0;
+            for (&(node, _), window) in &mut self.buckets {
+                if last.replace(node) != Some(node) {
+                    through = 0;
+                }
+                through = through.max(window.through);
+                window.through = through;
             }
         }
         self.overflow
@@ -390,9 +497,22 @@ impl HistoricalParents {
             .buckets
             .range_mut((node, i64::MIN)..(node, order.0))
             .next_back()
-            && window.next.is_none_or(|next| order.0 < next)
         {
-            window.next = Some(order.0);
+            if window.next.is_none_or(|next| order.0 < next) {
+                window.next = Some(order.0);
+            }
+            // Also collect interior boundaries of the requested intervals.
+            // Keep the first keys in sorted order regardless of spool order.
+            let k = (node, order.0);
+            if order.0 <= window.through && self.omitted.is_none_or(|end| k < end) {
+                let change = self.changes.entry(k).or_insert((order, edge));
+                if order > change.0 {
+                    *change = (order, edge);
+                }
+                if self.changes.len() > EXTRA_EDGES {
+                    self.omitted = self.changes.pop_last().map(|(key, _)| key);
+                }
+            }
         }
     }
 
@@ -413,6 +533,15 @@ impl HistoricalParents {
             }
             window.next = next;
         }
+        let mut following = self.omitted;
+        for (&(node, cut), &at) in self.changes.iter().rev() {
+            self.buckets.entry((node, cut)).or_insert(Window {
+                at: Some(at),
+                next: following.filter(|(id, _)| *id == node).map(|(_, cut)| cut),
+                through: 0,
+            });
+            following = Some((node, cut));
+        }
         let lookup = |node: Key, cut: i64| -> Result<_, PortError> {
             if self.overflow {
                 let w = self.buckets.get(&(node, cut)).ok_or_else(invalid_history)?;
@@ -432,17 +561,43 @@ impl HistoricalParents {
             });
             Ok((edge, next))
         };
-        for (node, cut) in std::mem::take(&mut self.documents) {
-            lookup(node, cut)?;
+        for (node, cut, placement) in std::mem::take(&mut self.documents) {
+            placement.check(lookup(node, cut)?.0.project)?;
         }
-        let mut pending = Vec::new();
-        for mut walk in std::mem::take(&mut self.walks) {
-            let (edge, next) = lookup(walk.node, walk.cut)?;
-            if walk.step(edge, next)? {
-                pending.push(walk);
+        let mut parents = Vec::new();
+        let mut deferred = Vec::new();
+        let mut splits = 0;
+        let mut work = std::mem::take(&mut self.walks).into_iter();
+        while let Some(mut walk) = work.next() {
+            loop {
+                let (edge, next) = lookup(walk.node, walk.cut)?;
+                let through = walk.end(next);
+                parents.extend(walk.step(edge, through)?);
+                if walk.depth == 0 || through == walk.through {
+                    break;
+                }
+                splits += 1;
+                walk.cut = through + 1;
+                if splits == EXTRA_EDGES
+                    || self.overflow && !self.buckets.contains_key(&(walk.node, walk.cut))
+                {
+                    deferred.push(walk);
+                    break;
+                }
+            }
+            if splits == EXTRA_EDGES {
+                deferred.extend(work);
+                break;
             }
         }
-        self.walks = pending;
+        if !deferred.is_empty() {
+            self.deferred.push(deferred);
+        }
+        coalesce(&mut parents);
+        self.walks = parents;
+        if self.walks.is_empty() {
+            self.walks = self.deferred.pop().unwrap_or_default();
+        }
         Ok(())
     }
 }

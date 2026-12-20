@@ -1282,7 +1282,10 @@ impl LiveReadPermit {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         };
         if active_ancestors_only && trashed
-            || placement.exclude_space_service && service
+            || service
+                && (placement.exclude_space_service
+                    || placement.folder.is_some()
+                        && !ctx.auth().can_access_space_wide(&state.record.space.id))
             || placement.folder.is_some_and(|id| {
                 !facts.ancestor_folders.contains(id)
                     || (!ctx.auth().can_access_space_wide(&state.record.space.id)

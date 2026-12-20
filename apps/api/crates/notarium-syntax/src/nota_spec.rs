@@ -549,7 +549,6 @@ fn parse_source_folder(value: &str) -> DomainResult<SourceFolder> {
     if let Ok(id) = FolderId::parse_v1(value) {
         return Ok(SourceFolder::Id(id));
     }
-    // Keep a single path name a path even when it has a legacy ID's length.
     // Root-relative path lookup belongs to the retained projection cut.
     if value == "/" {
         return Ok(SourceFolder::Path(value.to_owned()));

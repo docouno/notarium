@@ -361,10 +361,7 @@ pub fn resolve_source_folder(
         Some(SourceFolder::Path(path)) if path == "/" => Ok(Some(root.clone())),
         Some(SourceFolder::Path(path)) => {
             let normalized = normalized_source_path(path);
-            // Canonical v1 IDs were parsed by the compiler. Legacy spellings
-            // may be ordinary path names, so resolve the path first.
             by_path(&normalized)
-                .or_else(|| FolderId::parse(path).ok())
                 .map(Some)
                 .ok_or(DomainError::ResourceNotFound)
         }
@@ -378,6 +375,17 @@ pub fn resolve_source_folder(
             SourceScope::Folder => Err(DomainError::ResourceNotFound),
         },
     }
+}
+
+/// An explicit path is written from the Space root, regardless of who
+/// opens the view. A project grant can name only the components at and
+/// below its own root. Folder IDs need no ancestor names.
+pub(crate) fn path_anchor<'a>(
+    source: &ViewSource,
+    root: &FolderId,
+    pinned: Option<&'a FolderId>,
+) -> Option<&'a FolderId> {
+    pinned.filter(|pin| matches!(source.folder, Some(SourceFolder::Path(_))) && *pin != root)
 }
 
 /// The resolved folder narrows the candidates. An unqualified Space source

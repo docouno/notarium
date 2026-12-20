@@ -674,6 +674,25 @@ impl ProjectionEngine {
                     schema_revision,
                     &cut.fields,
                 )?;
+                let grant = ctx
+                    .auth()
+                    .spaces()
+                    .get(&cut.cut.scope.space_id)
+                    .ok_or(DomainError::ResourceNotFound)?;
+                if let Some(pin) = query::path_anchor(
+                    &descriptor.source,
+                    &cut.root_folder_id,
+                    grant.project_root.as_ref(),
+                ) {
+                    let anchor = cut
+                        .store
+                        .folder_by_id(&cut.cut.scope, cut.cut.projected_seq, pin)
+                        .await?
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    if anchor.parent_folder_id.as_ref() != Some(&cut.root_folder_id) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                }
                 let folder = self
                     .resolve_view_folder(&cut, &row, &descriptor.source)
                     .await?;

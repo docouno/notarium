@@ -40,6 +40,46 @@ pub(crate) mod egress;
 pub(crate) mod memory;
 mod projects;
 
+// A single projection of an account's references can span multiple
+// transactions. Do not mix two placements in the same Space.
+async fn batch_space(
+    tx: &mut BackendConn<'_>,
+    id: &SpaceId,
+    opened: Option<SpaceRecord>,
+    notes: &[NoteId],
+) -> Result<Option<SpaceRecord>, PortError> {
+    let current = match load_space_record(tx, id).await {
+        Ok(record) if record.space.lifecycle == SpaceLifecycle::Active => Some(record),
+        Ok(_)
+        | Err(PortError::Domain(DomainError::ResourceNotFound | DomainError::AccessDenied)) => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(first) = opened {
+        let stale = || DomainError::validation(ValidationReason::CursorStale);
+        let live = current.as_ref().ok_or_else(stale)?;
+        live.scope.check(&first.scope)?;
+        if first.space != live.space
+            || first.last_seq > live.last_seq
+            || live.last_seq.get() - first.last_seq.get() > 1024
+        {
+            return Err(stale().into());
+        }
+        // Unrelated note edits need not restart a long batch. Every
+        // placement change has either a folder event or a note revision.
+        if first.last_seq != live.last_seq {
+            let changes: Vec<(String, String)> = db!(read tx, sqlx::query_as(
+                "SELECT entity_type,entity_id FROM change_log WHERE space_id=$1 AND space_seq>$2 AND entity_type IN ('note','folder')"),
+                fetch_all, id.as_str(), first.last_seq.get() as i64)?;
+            for (kind, key) in changes {
+                if kind == "folder" || notes.binary_search(&NoteId::parse(&key)?).is_ok() {
+                    return Err(stale().into());
+                }
+            }
+        }
+    }
+    Ok(current)
+}
+
 fn catalog_space(record: SpaceRecord) -> CatalogSpace {
     CatalogSpace {
         space: record.space,
@@ -304,22 +344,23 @@ impl ControlCatalogPort for CanonicalStore {
             for (space_id, mut folder_ids) in by_space {
                 folder_ids.sort();
                 folder_ids.dedup();
+                let mut opened = None;
                 for chunk in folder_ids.chunks(200) {
+                    #[cfg(feature = "test-support")]
+                    if opened.is_some() {
+                        crate::test_pause::pause().await;
+                    }
                     let mut iter_budget = ctx.budget.clone();
                     iter_budget.remaining = deadline.remaining(&ctx.budget)?;
                     let space_id = space_id.clone();
                     let chunk = chunk.to_vec();
                     let auth = auth.clone();
-                    let chunk_visible = self
+                    let chunk_result = self
                         .with_read_tx_budget(Some(&iter_budget), move |tx| {
                             Box::pin(async move {
-                                let rec = match load_space_record(tx, &space_id).await {
-                                    Ok(rec) if rec.space.lifecycle == SpaceLifecycle::Active => rec,
-                                    Ok(_)
-                                    | Err(PortError::Domain(
-                                        DomainError::ResourceNotFound | DomainError::AccessDenied,
-                                    )) => return Ok(Vec::new()),
-                                    Err(error) => return Err(error),
+                                let Some(rec) = batch_space(tx, &space_id, opened, &[]).await?
+                                else {
+                                    return Ok(None);
                                 };
                                 let mut ancestry =
                                     crate::domain::common::FolderAncestryCache::default();
@@ -353,10 +394,14 @@ impl ControlCatalogPort for CanonicalStore {
                                         });
                                     }
                                 }
-                                Ok(out)
+                                Ok(Some((rec, out)))
                             })
                         })
                         .await?;
+                    let Some((record, chunk_visible)) = chunk_result else {
+                        break;
+                    };
+                    opened = Some(record);
                     visible.extend(chunk_visible);
                 }
             }
@@ -535,22 +580,26 @@ impl ControlCatalogPort for CanonicalStore {
                 note_ids.dedup();
                 // Each note may need an independent maximum-depth ancestry.
                 // Keep one caller deadline across bounded read transactions.
+                let mut opened = None;
+                let note_ids = std::sync::Arc::new(note_ids);
                 for chunk in note_ids.chunks(8) {
+                    let watched = note_ids.clone();
+                    #[cfg(feature = "test-support")]
+                    if opened.is_some() {
+                        crate::test_pause::pause().await;
+                    }
                     let mut iter_budget = ctx.budget.clone();
                     iter_budget.remaining = deadline.remaining(&ctx.budget)?;
                     let space_id = space_id.clone();
                     let chunk = chunk.to_vec();
                     let auth = auth.clone();
-                    let chunk_visible = self
+                    let chunk_result = self
                         .with_read_tx_budget(Some(&iter_budget), move |tx| {
                             Box::pin(async move {
-                                let rec = match load_space_record(tx, &space_id).await {
-                                    Ok(rec) if rec.space.lifecycle == SpaceLifecycle::Active => rec,
-                                    Ok(_)
-                                    | Err(PortError::Domain(
-                                        DomainError::ResourceNotFound | DomainError::AccessDenied,
-                                    )) => return Ok(Vec::new()),
-                                    Err(error) => return Err(error),
+                                let Some(rec) =
+                                    batch_space(tx, &space_id, opened, &watched).await?
+                                else {
+                                    return Ok(None);
                                 };
                                 let fenced =
                                     crate::domain::common::load_purge_fenced_notes_batch_tx(
@@ -611,10 +660,14 @@ impl ControlCatalogPort for CanonicalStore {
                                         });
                                     }
                                 }
-                                Ok(out)
+                                Ok(Some((rec, out)))
                             })
                         })
                         .await?;
+                    let Some((record, chunk_visible)) = chunk_result else {
+                        break;
+                    };
+                    opened = Some(record);
                     visible.extend(chunk_visible);
                 }
             }

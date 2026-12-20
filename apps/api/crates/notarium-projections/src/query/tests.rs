@@ -135,6 +135,11 @@ fn source_filter_resolves_relative_paths_and_nearest_project() {
         resolve_source_folder(&source, &root, None, |_| None),
         Err(DomainError::ResourceNotFound),
     );
+    source.folder = Some(SourceFolder::Path(path.as_str().to_owned()));
+    assert_eq!(
+        resolve_source_folder(&source, &root, None, |_| None),
+        Err(DomainError::ResourceNotFound)
+    );
     source.folder = Some(SourceFolder::Path("Architecture".into()));
     assert_eq!(
         resolve_source_folder(&source, &root, None, |normalized| {

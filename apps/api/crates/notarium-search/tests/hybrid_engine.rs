@@ -1698,7 +1698,21 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
             &owner_ctx,
             ChatThreadKind::SpaceGroup,
             Some(other_project.clone()),
-            "otherprojectterm".to_owned(),
+            "otherprojectterm overflowmarker overflowmarker".to_owned(),
+        ),
+        (
+            ChatThreadId::from_bytes([0x6e; 16]),
+            &owner_ctx,
+            ChatThreadKind::SpaceGroup,
+            Some(project.clone()),
+            "overflowmarker ".repeat(12),
+        ),
+        (
+            ChatThreadId::from_bytes([0x6f; 16]),
+            &owner_ctx,
+            ChatThreadKind::SpaceGroup,
+            Some(project.clone()),
+            format!("overflowmarker {}", "background ".repeat(32)),
         ),
         (
             root_chat.clone(),
@@ -1986,7 +2000,7 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         .unwrap();
     {
         let mut view = projection.snapshot.write().unwrap();
-        view.folder(destination.clone(), project);
+        view.folder(destination.clone(), project.clone());
         view.advance(moved.receipt.seq());
     }
     let after = acknowledged(&store, &root, &space.scope, moved.receipt.seq()).await;
@@ -2018,6 +2032,47 @@ async fn chat_candidate_visibility(store: Arc<CanonicalStore>, root: DataRoot) {
         shared
     );
     let lifecycle_ctx = context(&space.scope, &owner);
+    // Only the second-ranked thread leaves. A third thread still proves
+    // truncation, although the first hit never changed.
+    let mut overflow = query("overflowmarker");
+    overflow.include_chats = true;
+    overflow.folder = Some(project);
+    let ranked = engine
+        .search(lifecycle_ctx.clone(), overflow.clone())
+        .await
+        .unwrap();
+    assert_eq!(ranked.chat_hits.len(), 3);
+    assert_eq!(ranked.chat_hits[1].thread, other_project_chat);
+    overflow.top_k = PageLimit::new(1).unwrap();
+    carriers.hold_hydrated_chat.store(true, Ordering::SeqCst);
+    let (page, ()) = tokio::join!(engine.search(lifecycle_ctx.clone(), overflow), async {
+        tokio::time::timeout(Duration::from_secs(3), carriers.chat_held.notified())
+            .await
+            .unwrap();
+        let change = store
+            .move_folder(
+                lifecycle_ctx.clone(),
+                mutation(
+                    &lifecycle_ctx,
+                    MoveFolder {
+                        folder: destination.clone(),
+                        new_parent: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        {
+            let mut view = projection.snapshot.write().unwrap();
+            view.folder(destination.clone(), folder.clone());
+            view.advance(change.receipt.seq());
+        }
+        carriers.release_chat.notify_one();
+    });
+    let page = page.unwrap();
+    assert_eq!(page.chat_hits.len(), 1);
+    assert_eq!(page.chat_hits[0].thread, ranked.chat_hits[0].thread);
+    assert!(page.truncated);
     let mut subtree = query("otherprojectterm");
     subtree.include_chats = true;
     subtree.folder = Some(destination);

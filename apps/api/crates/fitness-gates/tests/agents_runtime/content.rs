@@ -529,6 +529,20 @@ pub(super) async fn edit_folder_cover_and_view(fixture: &RuntimeFixture, space: 
             .await
             .unwrap();
     }
+    let replayed = call(
+        fixture,
+        account,
+        145,
+        "rename_note",
+        json!({"ref":note,"title":"Renamed guide"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        replayed.structured_content["versionToken"],
+        renamed.structured_content["versionToken"]
+    );
+    assert_eq!(replayed.structured_content["noteId"], note);
     assert!(matches!(
         call(fixture, account, 153, "get_note", json!({"ref":note})).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))

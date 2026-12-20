@@ -181,6 +181,18 @@ async fn check_same_id(
         budget(),
     );
     for (key, account) in [(72, &fixture.human), (73, &narrow)] {
+        for (offset, tool, field) in [(3, "get_ability", "ref"), (5, "use_skill", "skill")] {
+            let direct = call(
+                fixture,
+                account,
+                key + offset,
+                tool,
+                json!({"project":handle,(field):note}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(direct.structured_content["instructions"], "Instance guide");
+        }
         let result = call(
             fixture,
             account,

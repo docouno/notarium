@@ -306,13 +306,15 @@ retries the recorded deletion with backoff.
   Each retained note revision and each folder revision after sequence zero
   must match its change event and become visible at the end of that command.
   A recorded parent folder must have a revision visible by the child's
-  own visibility cutoff, even after a later move. This also applies to a
-  thread's project folder. A folder must have an acyclic path to its Space
+  own visibility cutoff, even after a later move. For a project memory
+  slot or project chat the folder must already be a project at that cutoff.
+  The owner, kind and project of a thread must agree across all revisions. A folder must have an acyclic path to its Space
   root within the depth limit throughout each visibility interval. An ancestor
   move can change that path even when no descendant has a new revision.
-  Verification resumes at the earliest changed edge and rejects historical
-  projects under reserved folders. PostgreSQL bounds the history cache and
-  rescans the revisions table for outstanding ancestor lookups.
+  Verification splits the interval at parent changes and rejects historical
+  projects under reserved folders. Siblings can share verified intervals.
+  When the PostgreSQL history cache fills, each replay collects outstanding
+  parent lookups and up to 2,048 additional changes inside those intervals.
   Folder events require the corresponding revision. A rollback with no
   document changes can use a root edit event to publish the run revision.
   The root starts as an ordinary folder at sequence zero. Personal and shared

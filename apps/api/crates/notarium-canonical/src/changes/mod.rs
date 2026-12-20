@@ -1393,7 +1393,7 @@ impl CanonicalStore {
             remaining: MAX_METADATA_BYTES,
             notes: Vec::new(),
             threads: Vec::new(),
-            more: false,
+            witness: None,
         };
         let boundary = crate::runtime::taint::BoundaryTaint::new();
         loop {
@@ -1442,7 +1442,11 @@ impl CanonicalStore {
             scope,
             after: scan.cutoff.expect("validated seed cutoff"),
         };
-        let next_cursor = scan.more.then(|| {
+        #[cfg(feature = "test-support")]
+        if scan.witness.is_some() {
+            crate::test_pause::pause().await;
+        }
+        let next_cursor = scan.witness.as_ref().map(|_| {
             let after = if let Some(last) = scan.threads.last() {
                 SeedPosition::ThreadsAfter(last.thread.id.clone())
             } else {
@@ -1523,6 +1527,7 @@ impl CanonicalStore {
             let (notes, threads, extra_taint) = loop {
                 let space_auth = space_auth.clone();
                 let cutoff = pinned_cutoff.clone();
+                let witness = scan.witness.clone();
                 budget.remaining = deadline.remaining(&budget)?;
                 let delivery = self
                     .with_read_tx_budget(Some(&budget), |tx| {
@@ -1549,6 +1554,9 @@ impl CanonicalStore {
                             }
                             if !refresh_seed_placements(tx, &space, &mut placements).await? {
                                 return Ok(Err((hydrated_notes, placements, thread_items)));
+                            }
+                            if let Some(witness) = witness {
+                                witness.check(tx, &space, space_auth.as_ref()).await?;
                             }
                             let mut extra_taint = notarium_core::auth::PendingTaint::CLEAN;
                             for (
@@ -1787,7 +1795,67 @@ struct SeedScan {
     remaining: usize,
     notes: Vec<PendingSeedNote>,
     threads: Vec<PendingSeedThread>,
-    more: bool,
+    witness: Option<SeedWitness>,
+}
+
+// A cursor discloses a further eligible row, but not its body or taint.
+#[derive(Clone)]
+enum SeedWitness {
+    Note {
+        note: NoteId,
+        required_head: Option<RevisionId>,
+    },
+    Thread(ChatThreadId),
+}
+
+impl SeedWitness {
+    async fn check(
+        self,
+        tx: &mut BackendConn<'_>,
+        space: &SpaceRecord,
+        auth: Option<&EngineAuthContext>,
+    ) -> Result<(), PortError> {
+        let stale = || DomainError::validation(ValidationReason::CursorStale);
+        match self {
+            Self::Note {
+                note,
+                required_head,
+            } => {
+                let live = FolderAncestryCache::default()
+                    .live_note_facts(tx, &space.space, &note, false)
+                    .await?
+                    .ok_or_else(stale)?;
+                if required_head
+                    .as_ref()
+                    .is_some_and(|id| id != &live.revision)
+                    || auth.is_some_and(|auth| auth.can_view_resource(&live.facts).is_err())
+                {
+                    return Err(stale().into());
+                }
+            }
+            Self::Thread(id) => {
+                let heads = crate::chats::load_thread_heads_batch_tx(
+                    tx,
+                    &space.space.id,
+                    std::slice::from_ref(&id),
+                )
+                .await?;
+                let head = heads.get(&id).ok_or_else(stale)?;
+                if let Some(auth) = auth {
+                    auth.can_view_chat_thread(
+                        &space.space,
+                        &id,
+                        head.kind,
+                        &head.owner,
+                        head.project_folder.as_ref(),
+                        head.taint_mask() != 0,
+                    )
+                    .map_err(|_| stale())?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct PendingSeedThread {
@@ -1937,7 +2005,13 @@ impl SeedScan {
                 };
 
                 if self.notes.len() == max_items {
-                    self.more = true;
+                    self.witness = Some(SeedWitness::Note {
+                        note: note_meta.note_id,
+                        required_head: access
+                            .deferred_origin
+                            .is_some()
+                            .then_some(rev_rec.revision_id),
+                    });
                     return Ok(true);
                 }
                 charge_metadata(&mut self.remaining, bytes)?;
@@ -2067,7 +2141,7 @@ impl SeedScan {
             }
 
             if self.threads.len() + self.notes.len() == max_items {
-                self.more = true;
+                self.witness = Some(SeedWitness::Thread(thread_id));
                 return Ok(true);
             }
             charge_metadata(&mut self.remaining, bytes)?;

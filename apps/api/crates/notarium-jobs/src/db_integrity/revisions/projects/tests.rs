@@ -67,8 +67,41 @@ fn historical_parent_windows_cover_moves_between_unchanged_leaf_revisions() {
             )
             .unwrap();
         assert_eq!(
-            check_parent_chain(&mut stmt, "s", id(leaf).as_str(), 257, true, &cancel).is_ok(),
+            check_parent_chain(
+                &mut stmt,
+                "s",
+                id(leaf).as_str(),
+                257,
+                Placement::Folder,
+                &mut Coverage::default(),
+                &cancel
+            )
+            .is_ok(),
             valid
+        );
+        assert!(
+            check_parent_chain(
+                &mut stmt,
+                "s",
+                id(parent).as_str(),
+                258,
+                Placement::Project,
+                &mut Coverage::default(),
+                &cancel
+            )
+            .is_err()
+        );
+        assert!(
+            check_parent_chain(
+                &mut stmt,
+                "s",
+                id(leaf).as_str(),
+                258,
+                Placement::Project,
+                &mut Coverage::default(),
+                &cancel
+            )
+            .is_ok()
         );
         for overflow in [false, true] {
             let mut history = HistoricalParents {
@@ -78,9 +111,9 @@ fn historical_parent_windows_cover_moves_between_unchanged_leaf_revisions() {
             for (cut, folder) in &edges {
                 history.observe("s", (*cut, *cut), folder);
             }
-            history.require("s", id(leaf).as_str(), 257, true);
-            history.require("s", id(parent).as_str(), 258, false);
-            history.require("s", id(parent).as_str(), 260, false);
+            history.require("s", id(leaf).as_str(), 257, Placement::Folder);
+            history.require("s", id(parent).as_str(), 258, Placement::Document);
+            history.require("s", id(parent).as_str(), 260, Placement::Document);
             let mut outcome = Ok(());
             while history.pending() != 0 && outcome.is_ok() {
                 if history.prepare_scan() {
@@ -100,6 +133,66 @@ fn historical_parent_windows_cover_moves_between_unchanged_leaf_revisions() {
                 "replay {overflow}, destination {destination}"
             );
         }
+    }
+}
+
+#[test]
+fn historical_parent_windows_batch_long_unordered_histories() {
+    let (a, b, folder, leaf) = ("a", "b", "ancestor", "leaf");
+    let id = |name: &str| node_key("s", name);
+    let edge = |parent: Option<&str>, project| Edge {
+        parent: parent.map(id),
+        project,
+        name: FolderName::Ordinary,
+    };
+    for bad in [
+        None,
+        Some(3),
+        Some(EXTRA_EDGES as i64 + 4),
+        Some(2 * EXTRA_EDGES as i64 + 6),
+    ] {
+        let mut history = HistoricalParents {
+            overflow: true,
+            ..Default::default()
+        };
+        history.require("s", leaf, 2, Placement::Folder);
+        let mut scans = 0;
+        let mut outcome = Ok(());
+        while history.pending() != 0 && outcome.is_ok() {
+            assert!(history.prepare_scan());
+            scans += 1;
+            assert!(scans <= 12, "spool was replayed once per revision");
+            for cut in (1..=2 * EXTRA_EDGES as i64 + 10).rev() {
+                let parent = if Some(cut) == bad {
+                    leaf
+                } else if cut % 2 == 0 {
+                    a
+                } else {
+                    b
+                };
+                let mut current = edge(Some(parent), true);
+                if Some(cut) == bad {
+                    current.name = FolderName::Abilities;
+                }
+                history.record(id(folder), (cut, cut), current);
+            }
+            history.record(id(leaf), (2, 2), edge(Some(folder), true));
+            history.record(id(a), (0, 0), edge(None, true));
+            history.record(id(b), (0, 0), edge(None, true));
+            outcome = history.advance();
+        }
+        assert_eq!(outcome.is_ok(), bad.is_none());
+    }
+    for (cut, valid) in [(0, false), (1, true), (2, true)] {
+        let mut history = HistoricalParents {
+            overflow: true,
+            ..Default::default()
+        };
+        history.require("s", a, cut, Placement::Project);
+        assert!(history.prepare_scan());
+        history.record(id(a), (1, 1), edge(None, true));
+        history.record(id(a), (0, 0), edge(None, false));
+        assert_eq!(history.advance().is_ok(), valid);
     }
 }
 

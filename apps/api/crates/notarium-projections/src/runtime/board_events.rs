@@ -117,6 +117,7 @@ pub(super) enum BoardAudience {
 pub(super) struct BoardSourceFacts {
     carrier: BoardNoteFacts,
     source_folder: Option<(FolderId, Option<FolderId>)>,
+    hidden_path_prefix: bool,
     source_classes: BTreeSet<DocClass>,
     recursive: bool,
     scope: SourceScope,
@@ -131,7 +132,8 @@ impl BoardSourceFacts {
         let space = permit.space();
         let auth = ctx.auth();
         let grant = auth.spaces().get(&space.id)?;
-        if self.source_classes.is_disjoint(&grant.read_classes)
+        if self.hidden_path_prefix && grant.project_root.is_some()
+            || self.source_classes.is_disjoint(&grant.read_classes)
             || !self.carrier.visible(ctx, permit)
         {
             return None;
@@ -288,6 +290,7 @@ pub(super) fn test_board_notice_data(
                 write_locked: false,
             },
             source_folder: None,
+            hidden_path_prefix: false,
             source_classes: BTreeSet::from([DocClass::UserDoc]),
             recursive: true,
             scope: SourceScope::Space,
@@ -358,6 +361,7 @@ impl ProjectionEngine {
             Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
             Err(error) => return Err(error),
         };
+        let mut hidden_path_prefix = false;
         let source_folder = if let Some(folder) = folder {
             let Some(location) = cut
                 .try_location_at(seq, &folder)
@@ -366,6 +370,13 @@ impl ProjectionEngine {
             else {
                 return Ok(None);
             };
+            if let Some(pin) = crate::query::path_anchor(
+                &descriptor.source,
+                &cut.root_folder_id,
+                location.project.as_ref(),
+            ) {
+                hidden_path_prefix = location.ids.iter().rev().nth(1) != Some(pin);
+            }
             Some((folder, location.project))
         } else {
             None
@@ -373,6 +384,7 @@ impl ProjectionEngine {
         let source = BoardSourceFacts {
             carrier: BoardNoteFacts::new(&carrier, location),
             source_folder,
+            hidden_path_prefix,
             source_classes: descriptor.source.classes.clone(),
             recursive: descriptor.source.recursive,
             scope: descriptor.source.scope,

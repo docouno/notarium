@@ -568,7 +568,6 @@ impl SearchEngine {
             } else {
                 (Vec::new(), false, None)
             };
-            let planned_chats = chat_hits.len();
             let delivery_ctx = ctx.with_staged_taint();
             let (hits, packing_truncated, delivery_lost) = self
                 .finish_hits(
@@ -584,8 +583,8 @@ impl SearchEngine {
                 )
                 .await?;
             if scoped
-                && ((lost || delivery_lost) && hits.len() < top_k
-                    || placement.folder.is_some() && chat_hits.len() < planned_chats)
+                && ((lost || delivery_lost.notes) && hits.len() < top_k
+                    || placement.folder.is_some() && delivery_lost.chats)
             {
                 // Never re-embed the query or reset the deadline or graph limits.
                 (notes, vectors.hits) = retry

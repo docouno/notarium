@@ -750,6 +750,12 @@ impl BoardCut {
         {
             return Err(DomainError::ResourceNotFound.into());
         }
+        if let Some(pin) =
+            crate::query::path_anchor(source, &self.root, grant.project_root.as_ref())
+            && self.folders.get(pin).and_then(|row| row.parent.as_ref()) != Some(&self.root)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         let entry = crate::query::view_authorization_folder(source, source_folder);
         if grant.project_root.is_some() && entry.is_none() {
             return Err(DomainError::ResourceNotFound.into());
@@ -1380,8 +1386,26 @@ mod tests {
             crate::board::board_plan(&cut, &ctx, &view)
                 .unwrap()
                 .source_folder,
-            Some(nested)
+            Some(nested.clone())
         );
+        let exact = ctx
+            .clone()
+            .restrict_to_project(&notarium_core::model::FolderRef {
+                space_id: cut.scope.space_id.clone(),
+                folder_id: nested.clone(),
+            })
+            .unwrap();
+        let mut source = crate::board::board_plan(&cut, &ctx, &view)
+            .unwrap()
+            .descriptor
+            .source;
+        assert!(matches!(
+            cut.authorize_board_source(&exact, &source, Some(&nested)),
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ));
+        source.folder = Some(crate::nota::SourceFolder::Id(nested.clone()));
+        cut.authorize_board_source(&exact, &source, Some(&nested))
+            .unwrap();
         let ctx = ctx
             .restrict_to_project(&notarium_core::model::FolderRef {
                 space_id: cut.scope.space_id.clone(),

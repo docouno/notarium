@@ -68,6 +68,9 @@ struct DirectNoteRoute {
 enum DirectProof {
     None,
     Edit(ContentDigest),
+    Rename {
+        folder_page: bool,
+    },
     Move {
         slug_digest: ContentDigest,
         base: Option<FolderId>,
@@ -354,11 +357,6 @@ pub(super) struct FreshEditPrecheck {
     pub(super) schema_revision: Option<RevisionId>,
 }
 
-enum FreshRouteData {
-    Rename(Box<(SpaceContext, NoteMetadataSnapshot)>),
-    Edit(Box<FreshEditPrecheck>),
-}
-
 pub(super) async fn route_for_edit(
     call: &ToolCallContext<'_>,
     input: &edit::EditInput,
@@ -378,27 +376,22 @@ pub(super) async fn route_for_edit(
         RoutePrecheck::Edit { input },
     )
     .await?;
-    let fresh_edit = match fresh {
-        Some(FreshRouteData::Edit(data)) => Some(data),
-        _ => None,
-    };
     let DirectProof::Edit(digest) = route.proof else {
         return Err(invalid(ValidationReason::SourceMismatch));
     };
-    Ok((route.route, digest, trashed_replay, fresh_edit))
+    Ok((route.route, digest, trashed_replay, fresh))
 }
 
 async fn route_for_rename(
     call: &ToolCallContext<'_>,
     note: &NoteId,
     title: &str,
-) -> Result<(NoteRoute, Option<(SpaceContext, NoteMetadataSnapshot)>), PortError> {
-    let (route, _, fresh) = route_inner(call, note, None, RoutePrecheck::Rename { title }).await?;
-    let fresh_meta = match fresh {
-        Some(FreshRouteData::Rename(pair)) => Some(*pair),
-        _ => None,
+) -> Result<(NoteRoute, bool), PortError> {
+    let (route, _, _) = route_inner(call, note, None, RoutePrecheck::Rename { title }).await?;
+    let DirectProof::Rename { folder_page } = route.proof else {
+        return Err(invalid(ValidationReason::SourceMismatch));
     };
-    Ok((route.route, fresh_meta))
+    Ok((route.route, folder_page))
 }
 
 async fn route_for_delete(
@@ -415,8 +408,8 @@ async fn route_inner(
     note: &NoteId,
     expected: Option<&RevisionId>,
     precheck: RoutePrecheck<'_>,
-) -> Result<(DirectNoteRoute, bool, Option<FreshRouteData>), PortError> {
-    let mut fresh_data: Option<FreshRouteData> = None;
+) -> Result<(DirectNoteRoute, bool, Option<Box<FreshEditPrecheck>>), PortError> {
+    let mut fresh_data: Option<Box<FreshEditPrecheck>> = None;
     let fresh_slot = &mut fresh_data;
     let (saved, replayed): (DirectNoteRoute, bool) = call
         .journal_plan("note_route", || async move {
@@ -478,8 +471,9 @@ async fn route_inner(
                     {
                         return Err(invalid(ValidationReason::InvalidPathComponent));
                     }
-                    *fresh_slot = Some(FreshRouteData::Rename(Box::new((scope, current))));
-                    DirectProof::None
+                    DirectProof::Rename {
+                        folder_page: metadata.folder_page,
+                    }
                 }
                 RoutePrecheck::Edit { input } => {
                     let read_scope = call.refresh_space(&scope)?;
@@ -516,13 +510,13 @@ async fn route_inner(
                         (plan, None)
                     };
                     let digest = notarium_syntax::patch::plan_digest(&plan);
-                    *fresh_slot = Some(FreshRouteData::Edit(Box::new(FreshEditPrecheck {
+                    *fresh_slot = Some(Box::new(FreshEditPrecheck {
                         scope: read_scope,
                         observed,
                         source,
                         plan,
                         schema_revision,
-                    })));
+                    }));
                     DirectProof::Edit(digest)
                 }
             };
@@ -1179,23 +1173,15 @@ fn generated_slug(title: &str, note: &NoteId) -> String {
 
 async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Value, PortError> {
     let title = validated_title(&input.title)?;
-    let (route, fresh_meta) = route_for_rename(call, &input.target.note, &title).await?;
-    let (scope, before) = match fresh_meta {
-        Some((scope, before)) => (call.refresh_space(&scope)?, before),
-        None => route_metadata_snapshot(call, &route).await?,
-    };
-    let metadata = before
-        .provenance
-        .as_ref()
-        .ok_or_else(|| invalid(ValidationReason::NotReady))?;
-    let slug = if metadata.folder_page {
+    let (route, folder_page) = route_for_rename(call, &input.target.note, &title).await?;
+    let scope = call.space(route.scope.clone())?;
+    // Trashing a cover clears the live binding. Replay the original command
+    // after authorizing the current note, including when it is in the trash.
+    let slug = if folder_page {
         "index".to_owned()
     } else {
         generated_slug(&title, &route.note)
     };
-    if !metadata.folder_page && notarium_syntax::unicode::lookup_key(&slug) == "index" {
-        return Err(invalid(ValidationReason::InvalidPathComponent));
-    }
     let committed = call
         .registry
         .engine

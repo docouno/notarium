@@ -32,6 +32,12 @@ const MAX_CHAT_PAGES: usize = 8;
 // Bound independent folder paths in each canonical read transaction.
 const HYDRATE_BATCH: usize = 8;
 
+#[derive(Default)]
+pub(super) struct DeliveryLoss {
+    pub notes: bool,
+    pub chats: bool,
+}
+
 pub(super) struct NoteAdmission<'a> {
     pub placement: notarium_core::ports::NotePlacementFilter<'a>,
     pub context: &'a SpaceContext,
@@ -612,9 +618,9 @@ impl SearchEngine {
         chat_overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
         placement: notarium_core::ports::NotePlacementFilter<'_>,
         mut visibility_head: SpaceSeq,
-    ) -> Result<(Vec<SearchHit>, bool, bool), PortError> {
+    ) -> Result<(Vec<SearchHit>, bool, DeliveryLoss), PortError> {
         if hits.is_empty() && chats.is_empty() && chat_overflow_witness.is_none() {
-            return Ok((Vec::new(), false, false));
+            return Ok((Vec::new(), false, DeliveryLoss::default()));
         }
         let ids: Vec<_> = hits
             .iter()
@@ -702,7 +708,14 @@ impl SearchEngine {
             }
             visibility_head = admission.head;
         };
-        let lost = flags.contains(&false);
+        // The extra match proves truncation. Losing it also requires a
+        // new search, even if the whole requested page survived.
+        let lost = DeliveryLoss {
+            notes: flags.contains(&false),
+            chats: keys
+                .iter()
+                .any(|key| !chat_admission.entries.contains_key(key)),
+        };
         let mut visible: Vec<_> = hits
             .into_iter()
             .zip(flags)
