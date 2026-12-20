@@ -4752,7 +4752,7 @@ mod tests {
                 .map(|issue| issue.reason),
             Some(ConflictReason::ClaimedPurgedIdentity)
         );
-        let _competing = env.create("a", 234, "# Competing note\n").await;
+        let competing = env.create("a", 234, "# Competing note\n").await;
         fs::remove_file(env.root.join("a.md")).unwrap();
 
         let _ = worker.reconcile_all(&mut Dirty::default()).await.unwrap();
@@ -4769,6 +4769,40 @@ mod tests {
             !env.root.join("a.md").exists(),
             "competing note must not publish onto an active conversion handoff path"
         );
+
+        // ChangedWhilePublishing on a missing file with an active conversion handoff must
+        // likewise stay intact, and materialize_inner must reserve conversion_paths even
+        // if no conflict is present on the target path.
+        worker.clear_conflict(Path::new("a.md")).unwrap();
+        worker
+            .conflict(
+                Path::new("a.md"),
+                ConflictReason::ChangedWhilePublishing,
+                None,
+            )
+            .unwrap();
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("a.md")]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("a.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ChangedWhilePublishing),
+            "admit_paths Missing must not clear ChangedWhilePublishing while a conversion handoff is active"
+        );
+        worker.clear_conflict(Path::new("a.md")).unwrap();
+        worker.materialize(&competing).await.unwrap();
+        assert!(
+            !env.root.join("a.md").exists(),
+            "materialize_inner must reserve active conversion_paths against competing notes"
+        );
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }
@@ -4784,7 +4818,16 @@ mod tests {
         assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
 
         let doc = Path::new("doc.md");
-        let stamp = worker.read_disk(doc).unwrap().unwrap().stamp;
+        // Use a distinct inode for the unlocated capture so filter_handoffs does NOT reject
+        // live doc.md via has_capture_identity, and target a case-alias ("Doc.md") to prove
+        // captures_for_key guards resume_quarantined_owner across case aliases.
+        fs::write(env.root.join("other-inode.md"), "# Distinct inode\n").unwrap();
+        let distinct_stamp = worker
+            .read_disk(Path::new("other-inode.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+        fs::remove_file(env.root.join("other-inode.md")).unwrap();
         worker
             .conflict(doc, ConflictReason::ClaimedPurgedIdentity, None)
             .unwrap();
@@ -4793,9 +4836,9 @@ mod tests {
             .journal
             .set_capture(ArchivedCapture {
                 operation: cap_doc,
-                target: doc.to_owned(),
+                target: PathBuf::from("Doc.md"),
                 slot: PathBuf::from(".notarium-doc.tmp"),
-                expected: stamp.clone(),
+                expected: distinct_stamp.clone(),
                 retained_at: env
                     .roots
                     .data_root()
@@ -4808,9 +4851,14 @@ mod tests {
                 disposing: false,
             })
             .unwrap();
+        let doc_identity = worker.read_disk(doc).unwrap().unwrap().stamp.identity;
+        assert!(
+            !worker.journal.has_capture_identity(doc_identity),
+            "test setup must let doc.md pass filter_handoffs to exercise resume_quarantined_owner"
+        );
         assert!(
             worker.blocks_ordinary_input(doc, true),
-            "unlocated capture on doc.md must block allow_own_quarantine"
+            "unlocated capture on case-alias Doc.md must block allow_own_quarantine for doc.md"
         );
         worker
             .process_dirty(Dirty {
@@ -4826,11 +4874,11 @@ mod tests {
                 .get("doc.md")
                 .map(|issue| issue.reason),
             Some(ConflictReason::ClaimedPurgedIdentity),
-            "resume_quarantined_owner must not clear ClaimedPurgedIdentity while an unlocated capture remains"
+            "resume_quarantined_owner must not clear ClaimedPurgedIdentity while a case-alias unlocated capture remains"
         );
 
-        // Unbound path with unlocated capture + ClaimedPurgedIdentity: creating a new file
-        // must neither import nor clear ClaimedPurgedIdentity.
+        // Unbound path with case-alias unlocated capture + ClaimedPurgedIdentity: creating
+        // a new file must neither import nor clear ClaimedPurgedIdentity.
         let gone = Path::new("gone.md");
         worker
             .conflict(gone, ConflictReason::ClaimedPurgedIdentity, None)
@@ -4840,9 +4888,9 @@ mod tests {
             .journal
             .set_capture(ArchivedCapture {
                 operation: cap_gone,
-                target: gone.to_owned(),
+                target: PathBuf::from("Gone.md"),
                 slot: PathBuf::from(".notarium-gone.tmp"),
-                expected: stamp,
+                expected: distinct_stamp,
                 retained_at: env
                     .roots
                     .data_root()
@@ -5006,6 +5054,113 @@ mod tests {
                 .map(|issue| issue.reason),
             Some(ConflictReason::UnresolvedPublication),
             "withdraw_handoff must respect blocks_input before clearing UnresolvedPublication"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirm_installation_reloads_handoff_index_and_preserves_quarantine_on_concurrent_purge()
+     {
+        use crate::journal::{ArchivedCapture, CaptureOwner, DesiredFile};
+
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("race-p", 218, "# Race purge\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+
+        let target = Path::new("race-p.md");
+        let head = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let stamp = worker.read_disk(target).unwrap().unwrap().stamp;
+
+        // Purge note concurrently in SQL while worker.handoffs.index is still empty,
+        // attach an unrelated unlocated capture for the same purged note on moved-race.md,
+        // and seed an already-installed Publish intent + ClaimedPurgedIdentity on target.
+        env.store
+            .delete_note(
+                ctx,
+                Mutation {
+                    identity: test_identity(&env.scope, 219),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: note.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let capture_op = ContentDigest::from_bytes([0xd4; 32]);
+        worker
+            .journal
+            .set_capture(ArchivedCapture {
+                operation: capture_op,
+                target: PathBuf::from("moved-race.md"),
+                slot: PathBuf::from(".notarium-moved-race.tmp"),
+                expected: stamp.clone(),
+                retained_at: env
+                    .roots
+                    .data_root()
+                    .root()
+                    .join("vault-recovery")
+                    .join("missing-race"),
+                owner: CaptureOwner::Note(note.clone()),
+                parked: false,
+                unlocated: true,
+                disposing: false,
+            })
+            .unwrap();
+        let mut intent = crate::publication::plan(
+            &mut worker.journal,
+            target.to_owned(),
+            None,
+            DesiredFile {
+                note,
+                revision: head.note.revision,
+                carrier_digest: head.carrier_digest,
+                disk_digest: stamp.digest,
+                conversion_path: None,
+            },
+            PublishPurpose::Note,
+            None,
+        )
+        .unwrap();
+        if let Action::Publish(action) = &mut intent.action {
+            action.staged = Some(stamp);
+        }
+        worker.journal.save_intent(&intent).unwrap();
+        worker
+            .conflict(target, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        worker.handoffs.index = disk::HandoffIndex::default();
+
+        // recover_publications sees Placement::Applied -> confirm_installation (defer_withdrawal = true)
+        // followed by recover_withdrawal -> complete_withdrawal. Without reloading handoffs.index in
+        // confirm_installation, complete_withdrawal would not see the purge handoff's unresolved
+        // capture on moved-race.md and would clear ClaimedPurgedIdentity.
+        worker.recover_publications(&[]).await.unwrap();
+        assert!(
+            !env.root.join(target).exists(),
+            "post-loop recover_withdrawal should dispose the installed purged file"
+        );
+        assert!(
+            worker.handoffs.index.has_purge(),
+            "confirm_installation must reload handoffs.index on a concurrent purge handoff"
+        );
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("race-p.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "confirm_installation + complete_withdrawal must preserve ClaimedPurgedIdentity while unresolved purge work exists on another path"
         );
         drop(worker);
         env.runtime.shutdown().await.unwrap();

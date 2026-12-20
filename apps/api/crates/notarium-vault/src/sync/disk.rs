@@ -980,58 +980,56 @@ impl Worker<'_> {
                     .as_ref()
                     .is_some_and(|old| old.path.relative == path.relative)
                 && matches!(self.vault.entry_kind_exact(&relative), Ok(None));
-            let observed = match classify_file(read, missing_alias)? {
-                FileClassification::Observed(observed) => observed,
-                FileClassification::Missing => {
-                    if let Some(binding) = binding
-                        && binding.path.relative == path.relative
-                    {
-                        missing.push(binding);
-                    } else if self
-                        .journal
-                        .conflicts()
-                        .get(&path.relative)
-                        .is_some_and(|issue| {
-                            matches!(
-                                issue.reason,
-                                ConflictReason::ClaimedPurgedIdentity
-                                    | ConflictReason::ChangedWhilePublishing
-                            ) && issue.preserved_path.is_none()
-                                && !self.journal.blocks_input(&relative)
-                                && (issue.reason != ConflictReason::ClaimedPurgedIdentity
-                                    || !self.has_unresolved_handoff_at(&path.key, &relative, None))
-                        })
-                    {
-                        self.clear_conflict(&relative)?;
-                    } else {
-                        self.clear_disk_conflict(&relative)?;
-                    }
-                    continue;
-                }
-                FileClassification::Unsafe(error) => {
-                    // A directory occupying a bound filename is a local
-                    // conflict. Its accessible subtree was already scanned.
-                    if !self.directory_in_place_of_note(&relative, &error) {
-                        self.inventory_incomplete = true;
-                        // Preserve the event, not an inferred identity. When the
-                        // target is readable, move_source checks the old binding,
-                        // physical identity and source absence again.
-                        for old in &origins {
-                            self.remember_pair(old, &relative, false, false)?;
+            let observed =
+                match classify_file(read, missing_alias)? {
+                    FileClassification::Observed(observed) => observed,
+                    FileClassification::Missing => {
+                        if let Some(binding) = binding
+                            && binding.path.relative == path.relative
+                        {
+                            missing.push(binding);
+                        } else if self.journal.conflicts().get(&path.relative).is_some_and(
+                            |issue| {
+                                matches!(
+                                    issue.reason,
+                                    ConflictReason::ClaimedPurgedIdentity
+                                        | ConflictReason::ChangedWhilePublishing
+                                ) && issue.preserved_path.is_none()
+                                    && !self.journal.blocks_input(&relative)
+                                    && !self.has_unresolved_handoff_at(&path.key, &relative, None)
+                            },
+                        ) {
+                            self.clear_conflict(&relative)?;
+                        } else {
+                            self.clear_disk_conflict(&relative)?;
                         }
+                        continue;
                     }
-                    if let Some(previous) = spelling.insert(path.key.clone(), relative.clone()) {
-                        self.inventory_incomplete = true;
-                        if !unsafe_spellings.contains(&previous) {
-                            self.conflict(&previous, ConflictReason::NameCollision, None)?;
+                    FileClassification::Unsafe(error) => {
+                        // A directory occupying a bound filename is a local
+                        // conflict. Its accessible subtree was already scanned.
+                        if !self.directory_in_place_of_note(&relative, &error) {
+                            self.inventory_incomplete = true;
+                            // Preserve the event, not an inferred identity. When the
+                            // target is readable, move_source checks the old binding,
+                            // physical identity and source absence again.
+                            for old in &origins {
+                                self.remember_pair(old, &relative, false, false)?;
+                            }
                         }
-                        collisions.insert(path.key.clone());
+                        if let Some(previous) = spelling.insert(path.key.clone(), relative.clone())
+                        {
+                            self.inventory_incomplete = true;
+                            if !unsafe_spellings.contains(&previous) {
+                                self.conflict(&previous, ConflictReason::NameCollision, None)?;
+                            }
+                            collisions.insert(path.key.clone());
+                        }
+                        unsafe_spellings.insert(relative.clone());
+                        self.conflict(&relative, ConflictReason::UnsafePath, None)?;
+                        continue;
                     }
-                    unsafe_spellings.insert(relative.clone());
-                    self.conflict(&relative, ConflictReason::UnsafePath, None)?;
-                    continue;
-                }
-            };
+                };
             let duplicate = spelling.insert(path.key.clone(), relative.clone());
             if let Some(previous) = &duplicate {
                 self.inventory_incomplete = true;
@@ -1421,10 +1419,6 @@ impl Worker<'_> {
                     && issue.preserved_path.is_none()
             })
             && !self.journal.blocks_input(relative)
-            && !self
-                .journal
-                .captures_at(relative)
-                .any(|capture| capture.unlocated || !capture.parked)
             && vault_path(relative)
                 .is_ok_and(|path| !self.has_unresolved_handoff_at(&path.key, relative, None));
         if resolved {
@@ -1440,7 +1434,7 @@ impl Worker<'_> {
         exclude_intent: Option<ContentDigest>,
     ) -> bool {
         self.journal
-            .captures_at(relative)
+            .captures_for_key(relative)
             .any(|capture| capture.unlocated || !capture.parked)
             || self
                 .handoffs
@@ -1467,7 +1461,7 @@ impl Worker<'_> {
         }
         let has_capture = self
             .journal
-            .captures_at(relative)
+            .captures_for_key(relative)
             .any(|capture| capture.unlocated || !capture.parked);
         let exact = relative.to_string_lossy();
         self.journal.conflicts_for_key(relative).any(|issue| {

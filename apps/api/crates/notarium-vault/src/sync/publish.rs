@@ -276,7 +276,12 @@ impl Worker<'_> {
         // Purge can be visible in the feed before the old binding retires.
         let key = vault_path(&target)?.key;
         let occupied = self.known.get(&key).is_some_and(|old| &old.note != id);
-        let reserved = occupied || self.handoffs.purge_paths.contains(&key);
+        let reserved = occupied
+            || self.handoffs.purge_paths.contains(&key)
+            || self
+                .handoffs
+                .conversion_paths
+                .contains(&watcher_key(&target));
         // An unapplied plan for a successor must not hold up the purge
         // that will allow it to publish. Keep uncertain stages for recovery.
         self.release_former_targets(
@@ -492,6 +497,10 @@ impl Worker<'_> {
                 || self.deferred_disk.contains_key(id)
                 || self.handoffs.conversion_sources.contains_key(id)
                 || self.handoffs.purge_paths.contains(key)
+                || self
+                    .handoffs
+                    .conversion_paths
+                    .contains(&watcher_key(Path::new(key)))
                 || self.journal.blocks_input(path)
                 || self.journal.conflicts_for_key(path).next().is_some()
             {
@@ -727,6 +736,10 @@ impl Worker<'_> {
             .vault_handoff_for(ctx, &self.binding, &desired.note)
             .await?
         {
+            // A concurrent purge or conversion handoff can appear after the
+            // last index refresh; reload the index before finishing intents.
+            let handoffs = super::HandoffTracker::load(&self.store, ctx, &self.binding).await?;
+            self.handoffs.index = super::disk::index_handoffs(&handoffs);
             if let Some(next) = &handoff.new_note {
                 let conversion_owner =
                     CaptureOwner::conversion(Some(handoff.old_note), next.note.clone());
@@ -746,6 +759,9 @@ impl Worker<'_> {
                     }
                     return Ok(false);
                 }
+                if watcher_key(source) == watcher_key(&intent.target) {
+                    clear_quarantine = false;
+                }
                 owner_override = Some(conversion_owner);
                 if let Action::Publish(action) = &mut intent.action
                     && action
@@ -756,10 +772,6 @@ impl Worker<'_> {
                     action.retire = None;
                 }
             } else {
-                // A concurrent purge handoff can appear after the last index
-                // refresh; reload the index and preserve quarantine.
-                let handoffs = super::HandoffTracker::load(&self.store, ctx, &self.binding).await?;
-                self.handoffs.index = super::disk::index_handoffs(&handoffs);
                 clear_quarantine = false;
             }
         }
@@ -1205,7 +1217,7 @@ impl Worker<'_> {
         }
         clear_quarantine &= !self
             .journal
-            .captures_at(&intent.target)
+            .captures_for_key(&intent.target)
             .any(|capture| capture.unlocated || !capture.parked);
         self.finish_intent(&intent, clear_quarantine)?;
         if let Some(retirement) = retirement {
@@ -2067,7 +2079,7 @@ impl Worker<'_> {
                 })
             || self
                 .journal
-                .captures_at(former_path)
+                .captures_for_key(former_path)
                 .chain(self.journal.captures_with_identity(identity))
                 .chain(
                     self.journal

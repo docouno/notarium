@@ -1111,13 +1111,12 @@ impl Journal {
             .contains_key(&file_identity(&identity))
     }
 
-    pub fn captures_at<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a ArchivedCapture> {
+    pub fn captures_for_key(&self, path: &Path) -> impl Iterator<Item = &ArchivedCapture> {
         self.captures_by_path
             .get(&watcher_key(path))
             .into_iter()
             .flatten()
             .map(|id| &self.captures[id])
-            .filter(move |capture| capture.target == path)
     }
 
     pub fn captures_with_identity(
