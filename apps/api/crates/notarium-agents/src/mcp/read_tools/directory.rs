@@ -864,6 +864,7 @@ async fn folder_page(
             class: DocClass::UserDoc,
             project: facts.project,
             ancestor_folders: facts.ancestor_folders,
+            space_ability: false,
             folder_write_locked: facts.write_locked,
             note: None,
         };

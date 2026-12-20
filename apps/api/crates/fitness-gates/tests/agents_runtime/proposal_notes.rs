@@ -441,7 +441,7 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
     let batch_args = json!({
         "project": project,
         "notes": [
-            {"title": "Lost ack direct note", "body": "Persisted before ack dropped."},
+            {"path":"loose", "title": "Lost ack direct note", "body": "Persisted before ack dropped."},
             {"fileName": "batch.md\n", "body": "Invalid filename."}
         ],
     });
@@ -458,6 +458,29 @@ async fn confirmed_notes_use_fixed_destinations_and_revisions(
         ),
         "create_notes must surface CommitEffect::Unknown + RetrySameCommand on lost ack: {unknown_direct:?}"
     );
+    let store = &fixture.canonical;
+    let loose = store
+        .resolve_folder_path(
+            personal.clone(),
+            Some(project_folder.clone()),
+            "loose".into(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .reference;
+    let mark = MarkProject {
+        folder: loose.folder_id.clone(),
+        project_slug: "loose".into(),
+        display_name: None,
+    };
+    store
+        .mark_project(
+            personal.clone(),
+            super::project_tree::change(store, personal, &loose, mark).await,
+        )
+        .await
+        .unwrap();
     let replayed_direct = call(fixture, owner, 71, "create_notes", batch_args)
         .await
         .expect("replaying create_notes with the same key must recover the committed note");

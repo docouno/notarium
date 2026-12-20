@@ -176,6 +176,28 @@ async fn check_same_id(
             .await
             .unwrap();
     }
+    let authored = create(
+        fixture,
+        79,
+        json!({
+            "kind":"role", "scope":{"kind":"project","project":handle},
+            "name":"docs-authored", "instructions":"Docs role", "skills":[note]
+        }),
+    )
+    .await;
+    let active = call(
+        fixture,
+        &fixture.human,
+        80,
+        "use_role",
+        json!({"role":authored["ref"],"project":handle}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        active.structured_content["skills"][0]["instructions"],
+        "Instance guide"
+    );
     let narrow = AccountContext::new(
         ctx.auth().restrict_to_project(&tree.docs).unwrap(),
         budget(),

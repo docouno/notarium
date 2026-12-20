@@ -259,6 +259,7 @@ async fn project_placement(
         class: DocClass::UserDoc,
         project: active_project,
         ancestor_folders,
+        space_ability: false,
         folder_write_locked: write_locked,
         note: None,
     };
@@ -786,12 +787,33 @@ async fn execute(
         CausalBasis::Await(Default::default()),
     )
     .await?;
-    let writer = call.corpus_writer(scope.clone()).await?;
-    let committed = call.registry.engine.create_note_at(writer, write).await?;
+    // A project may have been marked below the original destination since
+    // commit. Only a read-only receipt lookup may use the caller's live scope.
+    let mut replay_scope = scope.clone();
+    let receipt = if !checked_before
+        && (placement.replayed || suffix_replayed)
+        && matches!(call.target, EgressTarget::ExternalMcp)
+    {
+        replay_scope = call.refresh_space(&placement.read_scope)?;
+        let writer = call.corpus_writer(replay_scope.clone()).await?;
+        call.registry
+            .engine
+            .replay_create_note_at(writer, write.clone())
+            .await?
+    } else {
+        None
+    };
+    let committed = if let Some(committed) = receipt {
+        committed
+    } else {
+        replay_scope = scope.clone();
+        let writer = call.corpus_writer(scope).await?;
+        call.registry.engine.create_note_at(writer, write).await?
+    };
     if committed.replayed && !checked_before {
         super::verify_note_replay_write(
             call,
-            &scope,
+            &replay_scope,
             &prepared.note,
             false,
             CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),

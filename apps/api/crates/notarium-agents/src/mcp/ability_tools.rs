@@ -1667,6 +1667,48 @@ pub(super) async fn parse_explicit_identity(
     parse_explicit_identity_scoped(call, raw, None, None).await
 }
 
+// Filter project membership before picking a Space. A matching ID in an
+// unrelated project must not shadow the Instance ability.
+async fn scoped_note_identity(
+    registry: &ToolRegistry,
+    account: AccountContext,
+    note_id: NoteId,
+    primary: &SpaceId,
+    instance: Option<&SpaceId>,
+    project_allowed: impl Fn(&FolderId) -> bool,
+) -> Result<Option<AbilityIdentity>, PortError> {
+    for space_id in std::iter::once(primary).chain(instance.filter(|id| *id != primary)) {
+        match registry
+            .catalog
+            .note(
+                account.clone(),
+                NoteRef {
+                    space_id: space_id.clone(),
+                    note_id: note_id.clone(),
+                },
+            )
+            .await
+        {
+            Ok(note)
+                if note.facts.class == DocClass::Skill
+                    && note
+                        .facts
+                        .project
+                        .as_ref()
+                        .is_none_or(|id| space_id == primary && project_allowed(id)) =>
+            {
+                return Ok(Some(AbilityIdentity::Note {
+                    note: note.reference,
+                }));
+            }
+            Ok(_) => {}
+            Err(err) if corpus::hidden(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
 async fn parse_explicit_identity_scoped(
     call: &ToolCallContext<'_>,
     raw: &str,
@@ -1686,64 +1728,15 @@ async fn parse_explicit_identity_scoped(
                 .flatten()
         });
         if let Some(space_id) = target_space {
-            match call
-                .registry
-                .catalog
-                .note(
-                    call.account(),
-                    NoteRef {
-                        space_id: space_id.clone(),
-                        note_id: note_id.clone(),
-                    },
-                )
-                .await
-            {
-                // A skill belonging to another project is outside this lookup.
-                // Its ID must not shadow the Instance skill in the requested scope.
-                Ok(found)
-                    if found.facts.class == DocClass::Skill
-                        && project.is_none_or(|p| {
-                            found
-                                .facts
-                                .project
-                                .as_ref()
-                                .is_none_or(|id| id == &p.folder_id)
-                        }) =>
-                {
-                    return Ok(Some(AbilityIdentity::Note {
-                        note: found.reference,
-                    }));
-                }
-                Ok(_) => {}
-                Err(err) if corpus::hidden(&err) => {}
-                Err(err) => return Err(err),
-            }
-            if let Some(instance_space) = call.auth.instance_space()
-                && instance_space != space_id
-            {
-                match call
-                    .registry
-                    .catalog
-                    .note(
-                        call.account(),
-                        NoteRef {
-                            space_id: instance_space.clone(),
-                            note_id,
-                        },
-                    )
-                    .await
-                {
-                    Ok(found) if found.facts.class == DocClass::Skill => {
-                        return Ok(Some(AbilityIdentity::Note {
-                            note: found.reference,
-                        }));
-                    }
-                    Ok(_) => return Ok(None),
-                    Err(err) if corpus::hidden(&err) => return Ok(None),
-                    Err(err) => return Err(err),
-                }
-            }
-            return Ok(None);
+            return scoped_note_identity(
+                call.registry,
+                call.account(),
+                note_id,
+                space_id,
+                call.auth.instance_space(),
+                |id| scoped_space.is_none() || project.is_some_and(|p| &p.folder_id == id),
+            )
+            .await;
         }
         match call
             .registry
@@ -3502,34 +3495,18 @@ pub async fn bind_chat_role(
     let explicit_identity = if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
         Some(identity)
     } else if let Ok(note_id) = NoteId::parse_v1(trimmed) {
-        // Bare NoteId in chat role binding stays strictly within primary Space + Instance Space.
-        let mut found = None;
-        for space_id in std::iter::once(primary.scope().space_id.clone())
-            .chain(primary.auth().instance_space().cloned())
-        {
-            match registry
-                .catalog
-                .note(
-                    owner_account.clone(),
-                    NoteRef {
-                        space_id,
-                        note_id: note_id.clone(),
-                    },
-                )
-                .await
-            {
-                Ok(note) if note.facts.class == DocClass::Skill => {
-                    found = Some(AbilityIdentity::Note {
-                        note: note.reference,
-                    });
-                    break;
-                }
-                Ok(_) => {}
-                Err(err) if corpus::hidden(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        found
+        scoped_note_identity(
+            registry,
+            owner_account.clone(),
+            note_id,
+            &primary.scope().space_id,
+            primary.auth().instance_space(),
+            |id| {
+                project
+                    .is_some_and(|p| &p.folder_id == id && p.space_id == primary.scope().space_id)
+            },
+        )
+        .await?
     } else {
         None
     };
@@ -3838,6 +3815,7 @@ mod tests {
                 class: DocClass::Skill,
                 project: None,
                 ancestor_folders: Vec::new(),
+                space_ability: false,
                 folder_write_locked: false,
                 note: Some(note_id),
             };

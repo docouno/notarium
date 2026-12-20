@@ -114,6 +114,7 @@ fn resource_facts(class: DocClass) -> ResourceFacts {
         class,
         project: None,
         ancestor_folders: vec![],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     }
@@ -1193,6 +1194,7 @@ impl StructuralReadPort for StructuralFixture {
                         class: DocClass::UserDoc,
                         project: None,
                         ancestor_folders: vec![],
+                        space_ability: false,
                         folder_write_locked: false,
                         note: None,
                     },

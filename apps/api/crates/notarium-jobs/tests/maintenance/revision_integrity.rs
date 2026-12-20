@@ -196,6 +196,7 @@ enum HistoryCase {
     FolderLifecycle,
     FolderCutoff,
     ThreadCutoff,
+    ThreadCreationCut,
     MissingRank,
     WrongPlacementActor,
     RankAfterRemoval,
@@ -485,6 +486,10 @@ impl HistoryCase {
             FolderCutoff => assert_eq!(db.execute(
                 "UPDATE folder_heads SET updated_seq=created_seq
                  WHERE slug='.abilities' AND created_seq=rev_seq AND created_seq<updated_seq", [],
+            ).unwrap(), 1),
+            ThreadCreationCut => assert_eq!(db.execute(
+                "UPDATE revisions SET visibility_seq=visibility_seq+1 WHERE entity_type='thread'
+                 AND space_seq=(SELECT min(space_seq) FROM revisions WHERE entity_type='thread')", []
             ).unwrap(), 1),
             ThreadCutoff => assert_eq!(db.execute(
                 "UPDATE chat_threads SET updated_seq=updated_seq+1 WHERE head_rev_id=(
@@ -904,6 +909,24 @@ impl HistoryCase {
                     );
                     assert_ne!(folder[created], folder[updated]);
                     folder[updated] = folder[created].clone();
+                });
+            }
+            ThreadCreationCut => {
+                return change_table(spool, "revisions", |rows| {
+                    let kind = column_index("revisions", "entity_type");
+                    let cut = column_index("revisions", "visibility_seq");
+                    let first = rows
+                        .iter_mut()
+                        .filter(|row| matches!(&row[kind],Text(t) if t=="thread"))
+                        .min_by_key(|row| match row[cut] {
+                            Int(n) => n,
+                            _ => panic!(),
+                        })
+                        .unwrap();
+                    let Int(visibility) = &mut first[cut] else {
+                        panic!()
+                    };
+                    *visibility += 1;
                 });
             }
             ThreadCutoff => {
@@ -1470,6 +1493,7 @@ pub(super) async fn reject_corrupt_history(path: &Path, scratch: &Path, target: 
         HistoryCase::FolderLifecycle,
         HistoryCase::FolderCutoff,
         HistoryCase::ThreadCutoff,
+        HistoryCase::ThreadCreationCut,
         HistoryCase::MissingRank,
         HistoryCase::WrongPlacementActor,
         HistoryCase::RankAfterRemoval,

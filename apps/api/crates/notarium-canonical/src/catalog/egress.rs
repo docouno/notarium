@@ -1533,6 +1533,7 @@ async fn verify_chat_branch_egress_scopes_tx(
             class: bucket.class,
             project: bucket.project.clone(),
             ancestor_folders,
+            space_ability: false,
             folder_write_locked,
         };
         taint.stage(auth.check_read(&facts)?);

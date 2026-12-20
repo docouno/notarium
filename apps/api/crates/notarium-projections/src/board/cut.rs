@@ -823,6 +823,11 @@ impl BoardCut {
                 class: note.class,
                 project: ancestry.project_for(note).cloned(),
                 ancestor_folders: ancestry.ids,
+                space_ability: note.class == DocClass::Skill
+                    && self
+                        .folders
+                        .get(&note.parent_folder)
+                        .is_some_and(|parent| parent.is_space_abilities(&self.root)),
                 folder_write_locked: ancestry.locked,
                 note: Some(id.clone()),
             })

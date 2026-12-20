@@ -1282,6 +1282,7 @@ impl Relations {
         mut scan: impl FnMut(&mut Partition<'_>) -> Result<(), PortError>,
     ) -> Result<SpoolChatChecks, PortError> {
         let mut chats = SpoolChatChecks::default();
+        let mut history_index = None;
         let mut pending = vec![(0, 0)];
         while let Some((bits, prefix)) = pending.pop() {
             check_cancelled(cancellation)?;
@@ -1299,6 +1300,7 @@ impl Relations {
                 full: false,
                 parts: None,
             };
+            partition.history.ancestry.reuse(history_index.take());
             scan(&mut partition)?;
             partition.finish_parts();
             if partition.full {
@@ -1342,15 +1344,7 @@ impl Relations {
                 if partition.history.folders.pending() != 0 {
                     return Err(invalid(ValidationReason::InvalidArchive));
                 }
-                while partition.history.ancestry.pending() != 0 {
-                    check_cancelled(cancellation)?;
-                    if partition.history.ancestry.prepare_scan() {
-                        partition.replay = ReplayMode::FolderHistory;
-                        scan(&mut partition)?;
-                    }
-                    partition.history.ancestry.advance()?;
-                }
-                partition.replay = ReplayMode::None;
+                partition.history.ancestry.verify(cancellation)?;
                 for blob in partition.references.values() {
                     if blob.count != 0 {
                         return Err(invalid(ValidationReason::InvalidArchive));
@@ -1363,6 +1357,7 @@ impl Relations {
                     }
                 }
             }
+            history_index = partition.history.ancestry.verified_index();
         }
         Ok(chats)
     }
@@ -1374,7 +1369,6 @@ enum ReplayMode {
     None,
     ChatBranches,
     FolderTree,
-    FolderHistory,
 }
 
 pub(crate) struct Partition<'a> {
@@ -1432,7 +1426,6 @@ impl Partition<'_> {
         match self.replay {
             ReplayMode::ChatBranches => Some("chat_entries"),
             ReplayMode::FolderTree => Some("folder_heads"),
-            ReplayMode::FolderHistory => Some("revisions"),
             ReplayMode::None => None,
         }
     }
@@ -1441,7 +1434,7 @@ impl Partition<'_> {
         match self.replay {
             ReplayMode::ChatBranches => self.branches.pending() == 0,
             ReplayMode::FolderTree => self.history.folders.frontier_empty(),
-            ReplayMode::None | ReplayMode::FolderHistory => false,
+            ReplayMode::None => false,
         }
     }
 
@@ -1483,12 +1476,6 @@ impl Partition<'_> {
             ReplayMode::ChatBranches => {
                 if table.name == "chat_entries" && self.branches.pending() != 0 {
                     self.chat_branch(row)?;
-                }
-                return Ok(());
-            }
-            ReplayMode::FolderHistory => {
-                if table.name == "revisions" {
-                    self.replay_ancestry(row)?;
                 }
                 return Ok(());
             }

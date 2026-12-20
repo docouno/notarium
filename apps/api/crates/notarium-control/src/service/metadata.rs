@@ -339,6 +339,30 @@ impl ControlService {
         notes.sort_unstable();
         notes.dedup();
         let mut visible = std::collections::BTreeSet::new();
+        // One context set can straddle two catalog requests. Only Spaces
+        // crossing a sorted batch boundary need a cross-request check.
+        let cut = async |id: &SpaceId| {
+            let current = AccountContext::new(
+                ctx.auth().clone(),
+                budget.context(ctx.budget.request.clone()),
+            );
+            match self.catalog_space(&current, id).await {
+                Ok(v) => Ok(Some((v.history, v.space, v.last_seq))),
+                Err(err) if hidden(&err) => Ok(None),
+                Err(err) => Err(err),
+            }
+        };
+        let mut spanning = std::collections::BTreeMap::new();
+        for boundary in
+            (MAX_CATALOG_VISIBILITY_BATCH..notes.len()).step_by(MAX_CATALOG_VISIBILITY_BATCH)
+        {
+            let id = &notes[boundary].space_id;
+            if id == &notes[boundary - 1].space_id
+                && let std::collections::btree_map::Entry::Vacant(slot) = spanning.entry(id)
+            {
+                slot.insert(cut(id).await?);
+            }
+        }
         for batch in notes.chunks(MAX_CATALOG_VISIBILITY_BATCH) {
             budget.check(CommitEffect::NotCommitted)?;
             let mut current = ctx.clone();
@@ -351,6 +375,11 @@ impl ControlService {
                 return Err(invalid(ValidationReason::InvalidState));
             }
             visible.extend(found);
+        }
+        for (id, at) in spanning {
+            if cut(id).await? != at {
+                return Err(invalid(ValidationReason::CursorStale));
+            }
         }
         Ok(visible)
     }

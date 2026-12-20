@@ -62,6 +62,7 @@ fn note_with_id(
                 class: DocClass::UserDoc,
                 project: project.clone(),
                 ancestor_folders: project.into_iter().collect(),
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             },
@@ -1510,6 +1511,20 @@ async fn context_set_visibility_batches(pg: bool) {
             .unwrap();
         sets.push(saved.value);
     }
+    fixture
+        .catalog
+        .advance_on_full_batch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let stale = service
+        .list_context_sets(
+            ctx.clone(),
+            home.clone(),
+            ControlPageRequest::new(1, None).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(stale, Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic })) if diagnostic.reason==ValidationReason::CursorStale)
+    );
     let hidden = sets[0].notes.pop().unwrap();
     fixture
         .catalog

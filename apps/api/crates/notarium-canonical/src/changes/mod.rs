@@ -1394,6 +1394,7 @@ impl CanonicalStore {
             notes: Vec::new(),
             threads: Vec::new(),
             witness: None,
+            skipped: None,
         };
         let boundary = crate::runtime::taint::BoundaryTaint::new();
         loop {
@@ -1528,6 +1529,7 @@ impl CanonicalStore {
                 let space_auth = space_auth.clone();
                 let cutoff = pinned_cutoff.clone();
                 let witness = scan.witness.clone();
+                let skipped = scan.skipped.clone();
                 budget.remaining = deadline.remaining(&budget)?;
                 let delivery = self
                     .with_read_tx_budget(Some(&budget), |tx| {
@@ -1552,9 +1554,16 @@ impl CanonicalStore {
                                     DomainError::validation(ValidationReason::CursorStale).into()
                                 );
                             }
-                            if !refresh_seed_placements(tx, &space, &mut placements).await? {
+                            let SeedRefresh::Ready { skipped_changed } = refresh_seed_placements(
+                                tx,
+                                &space,
+                                &mut placements,
+                                skipped.as_ref(),
+                            )
+                            .await?
+                            else {
                                 return Ok(Err((hydrated_notes, placements, thread_items)));
-                            }
+                            };
                             if let Some(witness) = witness {
                                 witness.check(tx, &space, space_auth.as_ref()).await?;
                             }
@@ -1580,6 +1589,13 @@ impl CanonicalStore {
                                 }
                                 note.current_ability_scope = live.ability_scope;
                                 note.document.bind_current(live.facts, live.lifecycle)?;
+                            }
+                            // Withdrawal of a returned note takes precedence over a
+                            // possible change to a previously hidden row.
+                            if skipped_changed {
+                                return Err(
+                                    DomainError::validation(ValidationReason::CursorStale).into()
+                                );
                             }
                             let mut resolved_threads = Vec::with_capacity(thread_items.len());
                             if !thread_items.is_empty() {
@@ -1718,38 +1734,63 @@ struct SeedPlacement {
 // A concurrent edit can invalidate placement proofs while we read CAS.
 // Recheck only affected notes in bounded snapshots. A busy Space must
 // still make progress when other notes keep changing between snapshots.
+enum SeedRefresh {
+    Pending,
+    Ready { skipped_changed: bool },
+}
+
 async fn refresh_seed_placements(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     placements: &mut [SeedPlacement],
-) -> Result<bool, PortError> {
+    skipped: Option<&SkippedNotes>,
+) -> Result<SeedRefresh, PortError> {
     let head = space.last_seq;
-    let Some(oldest) = placements.iter().map(|p| p.at).min() else {
-        return Ok(true);
+    let Some(oldest) = placements
+        .iter()
+        .map(|p| p.at)
+        .chain(skipped.map(|s| s.at))
+        .min()
+    else {
+        return Ok(SeedRefresh::Ready {
+            skipped_changed: false,
+        });
     };
     // Bound the journal span independently of the duration of the CAS
     // reads. Anything older is recomputed without relying on the log.
     let after = oldest.get().max(head.get().saturating_sub(1024));
+    let mut skipped_changed = skipped.is_some_and(|s| s.at.get() < after);
     let mut changed = HashMap::new();
     if after < head.get() {
-        let rows: Vec<(String, i64)> = crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as(
-            "SELECT entity_id, space_seq FROM change_log
+        let rows: Vec<(String, i64, String)> =
+            crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as(
+                "SELECT entity_id, space_seq, entity_type FROM change_log
              WHERE space_id=$1 AND history_incarnation=$2 AND space_seq>$3
                AND entity_type IN ('note','folder') ORDER BY space_seq"
-        )
-        .bind(space.space.id.as_str())
-        .bind(space.scope.incarnation.as_bytes().as_slice())
-        .bind(after as i64)
-        .fetch_all(&mut **conn)
-        .await)
-        .map_err(|err| {
-            if tx.is_postgres() {
-                crate::runtime::pg_read_error("pg_seed_changes", err)
-            } else {
-                internal_not_committed("sqlite_seed_changes", err.to_string())
+            )
+            .bind(space.space.id.as_str())
+            .bind(space.scope.incarnation.as_bytes().as_slice())
+            .bind(after as i64)
+            .fetch_all(&mut **conn)
+            .await)
+            .map_err(|err| {
+                if tx.is_postgres() {
+                    crate::runtime::pg_read_error("pg_seed_changes", err)
+                } else {
+                    internal_not_committed("sqlite_seed_changes", err.to_string())
+                }
+            })?;
+        for (id, seq, kind) in rows {
+            // A skipped row can become visible without any returned row
+            // changing. Do not advance a public cursor across such a gap.
+            if let Some(s) = skipped
+                && seq > s.at.get() as i64
+                && (kind == "folder" || (s.first <= id && id <= s.last))
+            {
+                skipped_changed = true;
             }
-        })?;
-        changed.extend(rows);
+            changed.insert(id, seq);
+        }
     }
     let mut current = FolderAncestryCache::default();
     let mut refreshed = 0;
@@ -1773,7 +1814,7 @@ async fn refresh_seed_placements(
                 .any(|id| modified(id.as_str()))
         {
             if refreshed == SEED_PATHS_PER_READ {
-                return Ok(false);
+                return Ok(SeedRefresh::Pending);
             }
             *live = current
                 .live_note_facts(tx, &space.space, note, false)
@@ -1783,7 +1824,7 @@ async fn refresh_seed_placements(
         }
         *at = head;
     }
-    Ok(true)
+    Ok(SeedRefresh::Ready { skipped_changed })
 }
 
 // Only authorized rows can produce a public cursor. The private position
@@ -1796,6 +1837,15 @@ struct SeedScan {
     notes: Vec<PendingSeedNote>,
     threads: Vec<PendingSeedThread>,
     witness: Option<SeedWitness>,
+    skipped: Option<SkippedNotes>,
+}
+
+// Bound memory for long runs of hidden rows, including a completely empty page.
+#[derive(Clone)]
+struct SkippedNotes {
+    at: SpaceSeq,
+    first: String,
+    last: String,
 }
 
 // A cursor discloses a further eligible row, but not its body or taint.
@@ -1952,6 +2002,12 @@ impl SeedScan {
                 // A pinned ability can grant access to one particular note.
                 live.note = Some(NoteId::parse(&key.note_id)?);
                 if auth.is_some_and(|auth| auth.can_view_resource(live).is_err()) {
+                    let skipped = self.skipped.get_or_insert_with(|| SkippedNotes {
+                        at: space_rec.last_seq,
+                        first: key.note_id.clone(),
+                        last: String::new(),
+                    });
+                    skipped.last.clone_from(&key.note_id);
                     continue;
                 }
                 revisions += 1;

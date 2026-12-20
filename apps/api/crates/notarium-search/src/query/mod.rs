@@ -508,6 +508,7 @@ impl SearchEngine {
                         .await?
                 }
             };
+            let note_overflow = selected.get(hydrate_limit).map(|item| item.note.clone());
             let (hits, notes_truncated, lost) = self
                 .hydrate_notes(hydrate::Hydration {
                     admission,
@@ -576,6 +577,7 @@ impl SearchEngine {
                     hits,
                     top_k,
                     delivery,
+                    note_overflow,
                     &mut chat_hits,
                     chat_overflow_witness,
                     placement,
@@ -583,7 +585,8 @@ impl SearchEngine {
                 )
                 .await?;
             if scoped
-                && ((lost || delivery_lost.notes) && hits.len() < top_k
+                && (delivery_lost.note_overflow
+                    || (lost || delivery_lost.notes) && hits.len() < top_k
                     || placement.folder.is_some() && delivery_lost.chats)
             {
                 // Never re-embed the query or reset the deadline or graph limits.

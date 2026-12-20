@@ -35,6 +35,7 @@ const HYDRATE_BATCH: usize = 8;
 #[derive(Default)]
 pub(super) struct DeliveryLoss {
     pub notes: bool,
+    pub note_overflow: bool,
     pub chats: bool,
 }
 
@@ -614,17 +615,23 @@ impl SearchEngine {
         hits: Vec<SearchHit>,
         top_k: usize,
         delivery: QueryDelivery<'_>,
+        note_overflow: Option<NoteId>,
         chats: &mut Vec<ChatSearchHit>,
         chat_overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
         placement: notarium_core::ports::NotePlacementFilter<'_>,
         mut visibility_head: SpaceSeq,
     ) -> Result<(Vec<SearchHit>, bool, DeliveryLoss), PortError> {
-        if hits.is_empty() && chats.is_empty() && chat_overflow_witness.is_none() {
+        if hits.is_empty()
+            && note_overflow.is_none()
+            && chats.is_empty()
+            && chat_overflow_witness.is_none()
+        {
             return Ok((Vec::new(), false, DeliveryLoss::default()));
         }
         let ids: Vec<_> = hits
             .iter()
             .map(|hit| hit.card.document.provenance().reference().note_id.clone())
+            .chain(note_overflow)
             .collect();
         let mut keys: Vec<_> = chats
             .iter()
@@ -649,7 +656,7 @@ impl SearchEngine {
                     .filter_live_visible(&check_ctx, &ids, placement)
                     .await?
             };
-            if flags.len() != hits.len() {
+            if flags.len() != ids.len() {
                 return Err(internal("projection_live_batch"));
             }
             if visibility_head != initial_head {
@@ -711,7 +718,8 @@ impl SearchEngine {
         // The extra match proves truncation. Losing it also requires a
         // new search, even if the whole requested page survived.
         let lost = DeliveryLoss {
-            notes: flags.contains(&false),
+            notes: flags[..hits.len()].contains(&false),
+            note_overflow: flags.get(hits.len()) == Some(&false),
             chats: keys
                 .iter()
                 .any(|key| !chat_admission.entries.contains_key(key)),
@@ -1218,6 +1226,7 @@ mod pack_tests {
             class: DocClass::UserDoc,
             project: None,
             ancestor_folders: vec![],
+            space_ability: false,
             folder_write_locked: false,
             note: Some(note_id.clone()),
         };

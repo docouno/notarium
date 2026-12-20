@@ -566,6 +566,16 @@ async fn folder_page_during_move(store: &CanonicalStore, runtime: &ProjectorRunt
         .unwrap()
         .value;
     let child = create_note(store, &owner, Some(api.clone()), "plan", "# Plan".into()).await;
+    let (old_path, _) = create_view(
+        store,
+        &owner,
+        &team,
+        "old-path",
+        "table",
+        "{scope: folder, folder: /docs/api}",
+        "",
+    )
+    .await;
     sync(store, runtime, &scope).await;
     let engine = runtime.engine();
     let pause = engine.pause_before_projection_for_test(&scope, 1).unwrap();
@@ -600,6 +610,10 @@ async fn folder_page_during_move(store: &CanonicalStore, runtime: &ProjectorRunt
     let page = broad.page.unwrap();
     let provenance = page.provenance.unwrap();
     let pat = project_pat(&owner, &team);
+    assert!(matches!(
+        query(&engine, pat.clone(), old_path).await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
     let narrow = list(pat.clone()).await.unwrap();
     assert!(narrow.children.items.is_empty());
     assert_eq!(provenance.path, "docs/api/index.md");

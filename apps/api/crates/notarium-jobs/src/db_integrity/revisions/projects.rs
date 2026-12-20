@@ -238,92 +238,131 @@ impl<N> Edge<N> {
     }
 }
 
-// Propagate the interval of a revision to its parent, splitting only
-// where the parent changes. Siblings with the same requirements can
-// share the entire suffix, even if an ancestor moves many times.
-#[derive(Clone)]
+// A proof covers a contiguous interval for one set of restrictions inherited
+// from below. Height is an upper bound measured from this ancestor, so the
+// proof is reusable for descendants at different depths.
+#[derive(Clone, Copy)]
+struct Proof {
+    start: i64,
+    end: i64,
+    height: usize,
+}
+
+type Proofs<N> = BTreeMap<(N, bool, bool), Proof>;
+
 struct HistoricalWalk<N> {
-    node: N,
+    key: (N, bool, bool),
+    start: i64,
     cut: i64,
     through: i64,
-    depth: usize,
-    project_below: bool,
-    project_abilities: bool,
+    edge_end: i64,
+    height: usize,
 }
 
 impl<N> HistoricalWalk<N> {
-    fn new(node: N, cut: i64) -> Self {
-        Self {
-            node,
+    fn parent(edge: Edge<N>, cut: i64, through: i64, project_below: bool) -> Option<Self> {
+        Some(Self {
+            key: (
+                edge.parent?,
+                project_below || edge.project,
+                edge.name == FolderName::ProjectAbilities,
+            ),
+            start: cut,
             cut,
-            through: i64::MAX,
-            depth: 0,
-            project_below: false,
-            project_abilities: false,
-        }
+            through,
+            edge_end: i64::MAX,
+            height: 0,
+        })
     }
+}
 
-    fn step(&self, edge: Edge<N>, through: i64) -> Result<Option<Self>, PortError> {
-        if self.project_below && edge.name != FolderName::Ordinary {
+// Verify the full lifetime of the starting edge. Split at ancestor changes,
+// retaining the proven suffix when a stable ancestor outlives that edge.
+fn verify_path<N: Ord>(
+    node: &N,
+    cut: i64,
+    placement: Placement,
+    cache: &mut Proofs<N>,
+    cancellation: &Cancellation,
+    mut lookup: impl FnMut(&N, i64) -> Result<(Edge<N>, i64), PortError>,
+) -> Result<(), PortError> {
+    check_cancelled(cancellation)?;
+    let (edge, end) = lookup(node, cut)?;
+    if placement != Placement::Folder {
+        return placement.check(edge.project);
+    }
+    let Some(parent) = HistoricalWalk::parent(edge, cut, end, false) else {
+        return Ok(());
+    };
+    let mut stack = vec![parent];
+    loop {
+        check_cancelled(cancellation)?;
+        let depth = stack.len();
+        if depth > MAX_FOLDER_DEPTH {
             return Err(invalid_history());
         }
-        let Some(node) = edge.parent else {
-            if self.project_abilities && !edge.project {
+        let current = stack.last_mut().expect("nonempty path");
+        let mut verified_to;
+        if let Some(proof) = cache.get(&current.key)
+            && proof.start <= current.cut
+            && current.cut <= proof.end
+            && depth + proof.height <= MAX_FOLDER_DEPTH
+        {
+            current.height = current.height.max(proof.height);
+            verified_to = proof.end;
+        } else {
+            let (edge, end) = lookup(&current.key.0, current.cut)?;
+            if current.key.1 && edge.name != FolderName::Ordinary
+                || current.key.2 && edge.parent.is_none() && !edge.project
+            {
                 return Err(invalid_history());
             }
-            return Ok(None);
-        };
-        if self.depth >= MAX_FOLDER_DEPTH {
-            return Err(invalid_history());
+            current.edge_end = end;
+            if let Some(parent) =
+                HistoricalWalk::parent(edge, current.cut, end.min(current.through), current.key.1)
+            {
+                stack.push(parent);
+                continue;
+            }
+            verified_to = end;
         }
-        Ok(Some(Self {
-            node,
-            cut: self.cut,
-            through,
-            depth: self.depth + 1,
-            project_below: self.project_below || edge.project,
-            project_abilities: edge.name == FolderName::ProjectAbilities,
-        }))
-    }
-
-    fn end(&self, next: Option<i64>) -> i64 {
-        next.map_or(self.through, |next| self.through.min(next - 1))
+        loop {
+            let current = stack.last_mut().expect("nonempty path");
+            if verified_to < current.through {
+                current.cut = verified_to + 1;
+                break;
+            }
+            let done = stack.pop().expect("verified ancestor");
+            if cache.len() >= MAX_KEYS_PER_PARTITION {
+                cache.clear();
+            }
+            // A hit on a smaller interval must not narrow a previous proof.
+            if !cache
+                .get(&done.key)
+                .is_some_and(|p| p.start <= done.start && p.end >= verified_to)
+            {
+                cache.insert(
+                    done.key,
+                    Proof {
+                        start: done.start,
+                        end: verified_to,
+                        height: done.height,
+                    },
+                );
+            }
+            let Some(child) = stack.last_mut() else {
+                return Ok(());
+            };
+            child.height = child.height.max(done.height + 1);
+            verified_to = verified_to.min(child.edge_end);
+        }
     }
 }
 
 #[derive(Default)]
 pub(super) struct Coverage {
     space: String,
-    last: BTreeMap<(FolderId, usize, bool, bool), (i64, i64)>,
-}
-
-impl Coverage {
-    fn covered(&mut self, walk: &mut HistoricalWalk<FolderId>) -> bool {
-        let key = (
-            walk.node.clone(),
-            walk.depth,
-            walk.project_below,
-            walk.project_abilities,
-        );
-        if self.last.len() == MAX_KEYS_PER_PARTITION {
-            self.last.clear();
-        }
-        let range = self.last.entry(key).or_insert((0, -1));
-        if range.0 <= walk.cut && range.1 >= walk.through {
-            return true;
-        }
-        let (start, end) = (walk.cut, walk.through);
-        if range.0 <= start && start <= range.1 {
-            walk.cut = range.1 + 1;
-            range.1 = end;
-        } else if start < range.0 && range.0 <= end && end <= range.1 {
-            walk.through = range.0 - 1;
-            range.0 = start;
-        } else {
-            *range = (start, end);
-        }
-        false
-    }
+    last: Proofs<FolderId>,
 }
 
 pub(super) fn check_parent_chain(
@@ -339,297 +378,160 @@ pub(super) fn check_parent_chain(
         coverage.last.clear();
         space.clone_into(&mut coverage.space);
     }
-    let mut pending = vec![(
-        HistoricalWalk::new(FolderId::parse(start).map_err(|_| invalid_history())?, cut),
-        false,
-    )];
-    while let Some((mut walk, resumed)) = pending.pop() {
-        check_cancelled(cancellation)?;
-        if walk.depth != 0 && !resumed && coverage.covered(&mut walk) {
-            continue;
-        }
-        let mut rows = parent_at
-            .query(params![space, walk.node.as_str(), walk.cut])
-            .map_err(sql_error)?;
-        let row = rows
-            .next()
-            .map_err(sql_error)?
-            .ok_or_else(invalid_history)?;
-        if placement == Placement::Document {
-            return Ok(());
-        }
-        let raw = row
-            .get_ref(0)
-            .map_err(sql_error)?
-            .as_blob()
-            .map_err(|_| invalid_history())?;
-        let RevisionMetadataPayload::Folder(folder) = metadata("folder", walk.node.as_str(), raw)?
-        else {
-            return Err(invalid_history());
-        };
-        if placement == Placement::Project {
-            return placement.check(folder.is_project);
-        }
-        let through = walk.end(row.get(1).map_err(sql_error)?);
-        let parent = walk.step(Edge::new(&folder, Clone::clone), through)?;
-        if walk.depth != 0 && through < walk.through {
-            walk.cut = through + 1;
-            pending.push((walk, true));
-        }
-        if let Some(parent) = parent {
-            pending.push((parent, false));
-        }
-    }
-    Ok(())
+    let start = FolderId::parse(start).map_err(|_| invalid_history())?;
+    verify_path(
+        &start,
+        cut,
+        placement,
+        &mut coverage.last,
+        cancellation,
+        |node, at| {
+            let mut rows = parent_at
+                .query(params![space, node.as_str(), at])
+                .map_err(sql_error)?;
+            let row = rows
+                .next()
+                .map_err(sql_error)?
+                .ok_or_else(invalid_history)?;
+            let raw = row
+                .get_ref(0)
+                .map_err(sql_error)?
+                .as_blob()
+                .map_err(|_| invalid_history())?;
+            let RevisionMetadataPayload::Folder(folder) = metadata("folder", node.as_str(), raw)?
+            else {
+                return Err(invalid_history());
+            };
+            let next: Option<i64> = row.get(1).map_err(sql_error)?;
+            Ok((
+                Edge::new(&folder, Clone::clone),
+                next.map_or(i64::MAX, |n| n - 1),
+            ))
+        },
+    )
 }
 
-type Position = (i64, i64);
-type ParentAt = (Position, Edge<Key>);
-
-#[derive(Default, Clone, Copy)]
-struct Window {
-    at: Option<ParentAt>,
-    next: Option<i64>,
-    through: i64,
-}
-
-// Split large histories into bounded batches, not one spool pass per edge.
-// Each extra split can add at most one waiting interval per ancestor level.
-const EXTRA_EDGES: usize = 2048;
-
-fn coalesce(walks: &mut Vec<HistoricalWalk<Key>>) {
-    let group = |w: &HistoricalWalk<Key>| (w.node, w.project_below, w.project_abilities);
-    walks.sort_unstable_by_key(|w| (group(w), w.cut));
-    walks.dedup_by(|b, a| {
-        if group(a) != group(b) || a.through.saturating_add(1) < b.cut {
-            return false;
-        }
-        a.through = a.through.max(b.through);
-        true
-    });
-}
-
+// PostgreSQL spool rows are unordered. Index only hashed folder identities,
+// structural flags and sequence numbers, never paths or payloads. The unnamed
+// database can spill pages, and SQLite removes it when verification ends.
 #[derive(Default)]
 pub(in crate::db_integrity) struct HistoricalParents {
-    // At most one walk per partitioned sequence, even for long histories.
-    walks: Vec<HistoricalWalk<Key>>,
-    deferred: Vec<Vec<HistoricalWalk<Key>>>,
-    documents: BTreeSet<(Key, i64, Placement)>,
-    changes: BTreeMap<(Key, i64), ParentAt>,
-    omitted: Option<(Key, i64)>,
-    known: BTreeMap<(Key, Position), Edge<Key>>,
-    buckets: BTreeMap<(Key, i64), Window>,
-    overflow: bool,
+    index: Option<Connection>,
+    requests: Vec<(i64, Key, Placement)>,
+    complete: bool,
 }
 
 impl HistoricalParents {
+    fn record(&mut self, node: Key, order: (i64, i64), edge: Edge<Key>) -> Result<(), PortError> {
+        if self.index.is_none() {
+            let db = Connection::open("").map_err(sql_error)?;
+            db.execute_batch(
+                "BEGIN;
+              CREATE TABLE edges(node BLOB, cut INTEGER, seq INTEGER, parent BLOB,
+                project INTEGER, reserved INTEGER, project_abilities INTEGER,
+                PRIMARY KEY(node,cut,seq)) WITHOUT ROWID;",
+            )
+            .map_err(sql_error)?;
+            self.index = Some(db);
+        }
+        let db = self.index.as_ref().expect("initialized history");
+        db.prepare_cached("INSERT INTO edges VALUES (?1,?2,?3,?4,?5,?6,?7)")
+            .map_err(sql_error)?
+            .execute(params![
+                node,
+                order.0,
+                order.1,
+                edge.parent,
+                edge.project,
+                edge.name != FolderName::Ordinary,
+                edge.name == FolderName::ProjectAbilities
+            ])
+            .map_err(sql_error)?;
+        Ok(())
+    }
+
     pub(super) fn observe(
         &mut self,
         space: &str,
-        order: Position,
+        order: (i64, i64),
         folder: &FolderRevisionMetadata,
-    ) {
-        if !self.overflow {
-            if self.known.len() < MAX_KEYS_PER_PARTITION {
-                self.known.insert(
-                    (node_key(space, folder.folder_id.as_str()), order),
-                    Edge::new(folder, |id| node_key(space, id.as_str())),
-                );
-            } else {
-                self.overflow = true;
-                self.known.clear();
-            }
-        }
-    }
-
-    pub(super) fn require(&mut self, space: &str, folder: &str, cut: i64, placement: Placement) {
-        let node = node_key(space, folder);
-        if placement == Placement::Folder {
-            self.walks.push(HistoricalWalk::new(node, cut));
-        } else {
-            self.documents.insert((node, cut, placement));
-        }
-    }
-
-    pub(in crate::db_integrity) fn pending(&self) -> usize {
-        self.walks.len() + self.documents.len()
-    }
-
-    pub(in crate::db_integrity) fn prepare_scan(&mut self) -> bool {
-        if self.overflow {
-            self.buckets.clear();
-            self.omitted = None;
-            self.changes.clear();
-            for w in &self.walks {
-                let b = self.buckets.entry((w.node, w.cut)).or_default();
-                if w.depth != 0 {
-                    b.through = b.through.max(w.through);
-                }
-            }
-            for &(node, cut, _) in &self.documents {
-                self.buckets.entry((node, cut)).or_default();
-            }
-            let mut last = None;
-            let mut through = 0;
-            for (&(node, _), window) in &mut self.buckets {
-                if last.replace(node) != Some(node) {
-                    through = 0;
-                }
-                through = through.max(window.through);
-                window.through = through;
-            }
-        }
-        self.overflow
-    }
-
-    fn record(&mut self, node: Key, order: Position, edge: Edge<Key>) {
-        // For unordered input keep one candidate on either side of each
-        // requested cut. Prefix maxima and suffix minima fill the gaps.
-        if let Some((_, window)) = self
-            .buckets
-            .range_mut((node, order.0)..=(node, i64::MAX))
-            .next()
-            && window.at.is_none_or(|(pos, _)| pos < order)
-        {
-            window.at = Some((order, edge));
-        }
-        if let Some((_, window)) = self
-            .buckets
-            .range_mut((node, i64::MIN)..(node, order.0))
-            .next_back()
-        {
-            if window.next.is_none_or(|next| order.0 < next) {
-                window.next = Some(order.0);
-            }
-            // Also collect interior boundaries of the requested intervals.
-            // Keep the first keys in sorted order regardless of spool order.
-            let k = (node, order.0);
-            if order.0 <= window.through && self.omitted.is_none_or(|end| k < end) {
-                let change = self.changes.entry(k).or_insert((order, edge));
-                if order > change.0 {
-                    *change = (order, edge);
-                }
-                if self.changes.len() > EXTRA_EDGES {
-                    self.omitted = self.changes.pop_last().map(|(key, _)| key);
-                }
-            }
-        }
-    }
-
-    pub(in crate::db_integrity) fn advance(&mut self) -> Result<(), PortError> {
-        let mut previous = None;
-        let mut best = None;
-        for (&(node, _), window) in &mut self.buckets {
-            if previous.replace(node) != Some(node) || window.at.is_some() {
-                best = window.at;
-            }
-            window.at = best;
-        }
-        let mut previous = None;
-        let mut next = None;
-        for (&(node, _), window) in self.buckets.iter_mut().rev() {
-            if previous.replace(node) != Some(node) || window.next.is_some() {
-                next = window.next;
-            }
-            window.next = next;
-        }
-        let mut following = self.omitted;
-        for (&(node, cut), &at) in self.changes.iter().rev() {
-            self.buckets.entry((node, cut)).or_insert(Window {
-                at: Some(at),
-                next: following.filter(|(id, _)| *id == node).map(|(_, cut)| cut),
-                through: 0,
-            });
-            following = Some((node, cut));
-        }
-        let lookup = |node: Key, cut: i64| -> Result<_, PortError> {
-            if self.overflow {
-                let w = self.buckets.get(&(node, cut)).ok_or_else(invalid_history)?;
-                return Ok((w.at.ok_or_else(invalid_history)?.1, w.next));
-            }
-            let edge = *self
-                .known
-                .range((node, (i64::MIN, i64::MIN))..=(node, (cut, i64::MAX)))
-                .next_back()
-                .ok_or_else(invalid_history)?
-                .1;
-            let next = cut.checked_add(1).and_then(|after| {
-                self.known
-                    .range((node, (after, i64::MIN))..=(node, (i64::MAX, i64::MAX)))
-                    .next()
-                    .map(|((_, pos), _)| pos.0)
-            });
-            Ok((edge, next))
-        };
-        for (node, cut, placement) in std::mem::take(&mut self.documents) {
-            placement.check(lookup(node, cut)?.0.project)?;
-        }
-        let mut parents = Vec::new();
-        let mut deferred = Vec::new();
-        let mut splits = 0;
-        let mut work = std::mem::take(&mut self.walks).into_iter();
-        while let Some(mut walk) = work.next() {
-            loop {
-                let (edge, next) = lookup(walk.node, walk.cut)?;
-                let through = walk.end(next);
-                parents.extend(walk.step(edge, through)?);
-                if walk.depth == 0 || through == walk.through {
-                    break;
-                }
-                splits += 1;
-                walk.cut = through + 1;
-                if splits == EXTRA_EDGES
-                    || self.overflow && !self.buckets.contains_key(&(walk.node, walk.cut))
-                {
-                    deferred.push(walk);
-                    break;
-                }
-            }
-            if splits == EXTRA_EDGES {
-                deferred.extend(work);
-                break;
-            }
-        }
-        if !deferred.is_empty() {
-            self.deferred.push(deferred);
-        }
-        coalesce(&mut parents);
-        self.walks = parents;
-        if self.walks.is_empty() {
-            self.walks = self.deferred.pop().unwrap_or_default();
+    ) -> Result<(), PortError> {
+        if !self.complete {
+            self.record(
+                node_key(space, folder.folder_id.as_str()),
+                order,
+                Edge::new(folder, |id| node_key(space, id.as_str())),
+            )?;
         }
         Ok(())
     }
-}
 
-impl Partition<'_> {
-    pub(in crate::db_integrity) fn replay_ancestry(
+    pub(super) fn require(&mut self, space: &str, folder: &str, cut: i64, placement: Placement) {
+        self.requests
+            .push((cut, node_key(space, folder), placement));
+    }
+
+    pub(in crate::db_integrity) fn pending(&self) -> usize {
+        self.requests.len()
+    }
+
+    pub(in crate::db_integrity) fn verified_index(&mut self) -> Option<Connection> {
+        self.complete.then(|| self.index.take()).flatten()
+    }
+
+    pub(in crate::db_integrity) fn reuse(&mut self, index: Option<Connection>) {
+        self.complete = index.is_some();
+        self.index = index;
+    }
+
+    pub(in crate::db_integrity) fn verify(
         &mut self,
-        row: &[PostgresSpoolValue],
+        cancellation: &Cancellation,
     ) -> Result<(), PortError> {
-        let r = SpoolRow(row);
-        if r.text(const { col("revisions", "entity_type") })? != "folder" {
+        self.complete = true;
+        if self.requests.is_empty() {
             return Ok(());
         }
-        let space = r.text(const { col("revisions", "space_id") })?;
-        let owner = r.text(const { col("revisions", "entity_key") })?;
-        let order = (
-            r.int(const { col("revisions", "visibility_seq") })?,
-            r.int(const { col("revisions", "space_seq") })?,
-        );
-        let RevisionMetadataPayload::Folder(folder) = metadata(
-            "folder",
-            owner,
-            r.bytes(const { col("revisions", "metadata_msgpack") })?,
-        )?
-        else {
-            return Err(invalid_history());
-        };
-        self.history.ancestry.record(
-            node_key(space, owner),
-            order,
-            Edge::new(&folder, |id| node_key(space, id.as_str())),
-        );
+        let db = self.index.as_ref().ok_or_else(invalid_history)?;
+        let mut stmt = db
+            .prepare(
+                "SELECT parent,project,reserved,project_abilities,
+                (SELECT min(cut) FROM edges WHERE node=?1 AND cut>?2)
+             FROM edges WHERE node=?1 AND cut<=?2 ORDER BY cut DESC,seq DESC LIMIT 1",
+            )
+            .map_err(sql_error)?;
+        let mut cache = Proofs::new();
+        self.requests.sort_unstable();
+        for (cut, node, placement) in self.requests.drain(..) {
+            verify_path(
+                &node,
+                cut,
+                placement,
+                &mut cache,
+                cancellation,
+                |node, at| {
+                    let mut rows = stmt.query(params![node, at]).map_err(sql_error)?;
+                    let row = rows
+                        .next()
+                        .map_err(sql_error)?
+                        .ok_or_else(invalid_history)?;
+                    let name = if row.get(3).map_err(sql_error)? {
+                        FolderName::ProjectAbilities
+                    } else if row.get(2).map_err(sql_error)? {
+                        FolderName::Abilities
+                    } else {
+                        FolderName::Ordinary
+                    };
+                    let edge = Edge {
+                        parent: row.get(0).map_err(sql_error)?,
+                        project: row.get(1).map_err(sql_error)?,
+                        name,
+                    };
+                    let next: Option<i64> = row.get(4).map_err(sql_error)?;
+                    Ok((edge, next.map_or(i64::MAX, |n| n - 1)))
+                },
+            )?;
+        }
         Ok(())
     }
 }

@@ -1565,7 +1565,7 @@ async fn check_hidden_seed_run(
                 Box::pin(async move {
                     let space = load_space_record(tx, &space_id).await?;
                     assert_eq!(
-                        super::refresh_seed_placements(tx, &space, &mut placements).await?,
+                        super::refresh_seed_placements(tx, &space, &mut placements, None).await?,
                         ready
                     );
                     Ok(placements)

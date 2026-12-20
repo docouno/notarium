@@ -1932,6 +1932,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
                 class: DocClass::Skill,
                 project: None,
                 ancestor_folders: vec![],
+                space_ability: false,
                 folder_write_locked: false,
                 note: Some(ability_note.note_id),
             },

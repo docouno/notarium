@@ -344,6 +344,7 @@ pub(super) fn decode_room_facts_rows(
             class: doc_class,
             project: if space_service { None } else { project },
             ancestor_folders: ancestors,
+            space_ability: doc_class == DocClass::Skill && first.space_abilities,
             folder_write_locked: write_locked,
             note: Some(note.clone()),
         },

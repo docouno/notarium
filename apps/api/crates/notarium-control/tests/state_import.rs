@@ -86,6 +86,7 @@ async fn state_import(pg: bool) {
                 class: DocClass::UserDoc,
                 project: Some(project.folder_id.clone()),
                 ancestor_folders: vec![project.folder_id.clone()],
+                space_ability: false,
                 folder_write_locked: false,
                 note: Some(note.note_id.clone()),
             },

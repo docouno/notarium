@@ -897,6 +897,7 @@ pub(super) async fn authorize_folder_direct_write(
         class,
         project: folder.project.clone(),
         ancestor_folders: folder.ancestor_folders.clone(),
+        space_ability: false,
         folder_write_locked: folder.write_locked,
         note: None,
     };

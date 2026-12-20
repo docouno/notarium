@@ -123,6 +123,7 @@ pub struct Catalog {
     pub abilities_calls: AtomicUsize,
     pub project_calls: AtomicUsize,
     pub space_read_fault: AtomicU8,
+    pub advance_on_full_batch: AtomicBool,
     pub space_reads: AtomicUsize,
     lifecycle_receipts:
         Mutex<BTreeMap<CommandKey, (ContentDigest, HistoryScope, SpaceLifecycle, CatalogSpace)>>,
@@ -292,6 +293,7 @@ impl ControlCatalogPort for Catalog {
                 class: notarium_core::classes::DocClass::UserDoc,
                 project: Some(project.folder_id.clone()),
                 ancestor_folders: vec![project.folder_id.clone()],
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             })?;
@@ -504,6 +506,13 @@ impl ControlCatalogPort for Catalog {
         notes: Vec<NoteRef>,
     ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
         Box::pin(async move {
+            if notes.len() == MAX_CATALOG_VISIBILITY_BATCH
+                && self.advance_on_full_batch.swap(false, Ordering::SeqCst)
+            {
+                let mut entries = self.entries.lock().unwrap();
+                let record = &mut entries.get_mut(&notes[0].space_id).unwrap().2;
+                record.last_seq = SpaceSeq::new(record.last_seq.get() + 1).unwrap();
+            }
             // Mirror the production catalog's visibility request limit.
             if notes.len() > MAX_CATALOG_VISIBILITY_BATCH {
                 return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
@@ -617,6 +626,7 @@ impl ControlCatalogPort for Catalog {
                 class,
                 project: value.project,
                 ancestor_folders: value.ancestor_folders,
+                space_ability: false,
                 folder_write_locked: value.write_locked,
                 note: None,
             };
@@ -708,6 +718,7 @@ impl ControlCatalogPort for Catalog {
                 class: notarium_core::classes::DocClass::AgentMemory,
                 project: ancestors.first().cloned(),
                 ancestor_folders: ancestors,
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             };

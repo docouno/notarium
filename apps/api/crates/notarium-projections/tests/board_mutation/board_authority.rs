@@ -2944,7 +2944,7 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     let shared = folder(&store, &author, None, ".abilities", false)
         .await
         .unwrap();
-    let private = folder(&store, &author, Some(sibling), ".abilities", false)
+    let private = folder(&store, &author, Some(sibling.clone()), ".abilities", false)
         .await
         .unwrap();
     let skill = NoteId::from_bytes(random_bytes());
@@ -2956,7 +2956,7 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
                 CreateNote {
                     folder_page: false,
                     note: skill.clone(),
-                    parent: Some(shared.clone()),
+                    parent: Some(private.clone()),
                     slug: "shared-skill".into(),
                     class: DocClass::Skill,
                     carrier: "---\nkind: skill\nname: shared-skill\n---\nShared skill.\n".into(),
@@ -2965,21 +2965,6 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
         )
         .await
         .unwrap();
-    let home = store
-        .resolve_folder_path(author.clone(), None, String::new())
-        .await
-        .unwrap()
-        .unwrap();
-    let mut mark = mutation(
-        &author,
-        MarkProject {
-            folder: home.reference.folder_id.clone(),
-            project_slug: "keeper-home".into(),
-            display_name: None,
-        },
-    );
-    mark.preconditions.revision = Some(home.revision);
-    store.mark_project(author.clone(), mark).await.unwrap();
     let keeper_for = |project| {
         SpaceContext::new(
             owner
@@ -2999,13 +2984,87 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
         )
         .unwrap()
     };
-    let keeper = keeper_for(project);
-    let home_keeper = keeper_for(home.reference.folder_id.clone());
+    let keeper = keeper_for(sibling.clone());
     let request = |revision| notarium_core::ports::GetNote {
         note: skill.clone(),
         revision,
         causal: causal(),
     };
+    // No root project yet. Moving the whole directory leaves the original
+    // Skill revision intact, but does not make it a Space ability.
+    assert!(store.get_note(keeper.clone(), request(None)).await.is_ok());
+    let ordinary = folder(&store, &author, None, "ordinary", false)
+        .await
+        .unwrap();
+    let mut revision = store
+        .resolve_folder_path(author.clone(), Some(sibling.clone()), ".abilities".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    for (parent, visible) in [(ordinary, false), (sibling, true)] {
+        let mut change = mutation(
+            &author,
+            notarium_core::ports::MoveFolder {
+                folder: private.clone(),
+                new_parent: Some(parent),
+            },
+        );
+        change.preconditions.revision = Some(revision);
+        revision = store
+            .move_folder(author.clone(), change)
+            .await
+            .unwrap()
+            .value
+            .revision;
+        let meta = store.get_note_metadata(keeper.clone(), request(None)).await;
+        let body = store
+            .get_note(
+                keeper.clone(),
+                request(Some(created.value.revision.clone())),
+            )
+            .await;
+        if visible {
+            meta.unwrap();
+            body.unwrap();
+        } else {
+            assert!(matches!(
+                meta,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ));
+            assert!(matches!(
+                body,
+                Err(PortError::Domain(DomainError::ResourceNotFound))
+            ));
+        }
+    }
+    let mut transfer = mutation(
+        &author,
+        MoveNote {
+            note: skill.clone(),
+            parent: Some(shared.clone()),
+            slug: "shared-skill".into(),
+        },
+    );
+    transfer.preconditions.revision = Some(created.value.revision);
+    let created = store.move_note(author.clone(), transfer).await.unwrap();
+    let keeper = keeper_for(project);
+    let home = store
+        .resolve_folder_path(author.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut mark = mutation(
+        &author,
+        MarkProject {
+            folder: home.reference.folder_id.clone(),
+            project_slug: "keeper-home".into(),
+            display_name: None,
+        },
+    );
+    mark.preconditions.revision = Some(home.revision);
+    store.mark_project(author.clone(), mark).await.unwrap();
+    let home_keeper = keeper_for(home.reference.folder_id.clone());
     for reader in [&keeper, &home_keeper] {
         let read = store.get_note(reader.clone(), request(None)).await.unwrap();
         assert_eq!(read.parent, None);
@@ -3094,12 +3153,40 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     );
     let counts = engine
         .note_reads()
-        .project_note_counts(home_keeper, home.reference, causal(), None)
+        .project_note_counts(home_keeper.clone(), home.reference.clone(), causal(), None)
         .await
         .unwrap();
     assert!(counts.counts.is_empty());
     assert!(counts.known_tags.is_empty());
 
+    let (skills, _) = create_view(
+        &store,
+        &author,
+        &home.reference.folder_id,
+        "home-skills",
+        "table",
+        "{scope: folder, folder: '/', classes: [skill]}",
+        "",
+    )
+    .await;
+    sync(&store, &runtime, &scope).await;
+    assert_eq!(
+        query(&engine, author.clone(), skills.clone())
+            .await
+            .unwrap()
+            .rows
+            .items
+            .len(),
+        1
+    );
+    assert!(
+        query(&engine, home_keeper, skills)
+            .await
+            .unwrap()
+            .rows
+            .items
+            .is_empty()
+    );
     let relocate = |parent, revision| {
         let mut request = mutation(
             &author,

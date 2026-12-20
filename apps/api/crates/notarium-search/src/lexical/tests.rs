@@ -193,6 +193,7 @@ fn note_with_id(
             },
             class,
             ancestor_folders: vec![],
+            space_ability: false,
             folder_write_locked: false,
             note: None,
         },

@@ -244,9 +244,24 @@ async fn resolve_role_skill_refs(
     let mut out = Vec::with_capacity(raw_skills.len());
     let mut seen = BTreeSet::new();
     let mut slug_pool: Option<Vec<AbilitySummary>> = None;
+    let (space, project) = match role_scope {
+        AbilityScope::Project(folder) => (Some(&folder.space_id), Some(folder)),
+        AbilityScope::Space(space) => (Some(space), None),
+        AbilityScope::Instance => (
+            Some(
+                call.auth
+                    .instance_space()
+                    .ok_or(DomainError::ResourceNotFound)?,
+            ),
+            None,
+        ),
+        AbilityScope::System => (None, None),
+    };
     for raw in raw_skills {
         let trimmed = raw.trim();
-        let summary = if let Some(identity) = parse_explicit_identity(call, trimmed).await? {
+        let summary = if let Some(identity) =
+            super::parse_explicit_identity_scoped(call, trimmed, space, project).await?
+        {
             call.ability_summary(identity).await?
         } else {
             let wanted = normalize_ability_name(trimmed)?;

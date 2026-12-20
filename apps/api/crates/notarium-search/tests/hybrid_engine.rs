@@ -2972,6 +2972,27 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
         first.hits[0].card.document.provenance().reference().note_id,
         note_a
     );
+    assert!(first.truncated);
+    carriers.hold_hydrated_notes.store(true, Ordering::SeqCst);
+    let (page, ()) = tokio::join!(
+        engine.search(project_viewer.clone(), scoped.clone()),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
+                .await
+                .unwrap();
+            assert!(projection.live.write().unwrap().remove(&note_b));
+            carriers.release_notes.notify_one();
+        }
+    );
+    let page = page.unwrap();
+    assert!(projection.live.write().unwrap().insert(note_b.clone()));
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(
+        page.hits[0].card.document.provenance().reference().note_id,
+        note_a
+    );
+    assert!(!page.truncated);
+
     // A broad reader using only a folder filter also needs the reserve
     // of weak matches when the first hit leaves that folder after ranking.
     let mut direct_fallback = scoped.clone();

@@ -2002,6 +2002,9 @@ impl FolderAncestryFacts {
             class,
             project: self.project.clone(),
             ancestor_folders: self.ancestors.clone(),
+            space_ability: class == DocClass::Skill
+                && self.ancestors.len() == 2
+                && self.leaf_name == FolderName::Abilities,
             folder_write_locked: self.write_locked,
             note: None,
         }

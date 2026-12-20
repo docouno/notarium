@@ -62,6 +62,13 @@ impl NoteWritePort for CanonicalStore {
         Box::pin(async move { notes::create_note_at_impl(&store, ctx, request).await })
     }
 
+    fn replay_create_note_at(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<CreateNoteAt>,
+    ) -> PortFuture<'_, Option<Committed<NotePlacement>>> {
+        Box::pin(notes::replay_create_note_at_impl(self, ctx, request))
+    }
     fn replay_note_write(
         &self,
         ctx: SpaceContext,

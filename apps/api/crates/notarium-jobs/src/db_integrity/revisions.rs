@@ -661,6 +661,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                    AND (r.restored_from_rev_id IS NULL OR EXISTS(
                      SELECT 1 FROM revisions p WHERE p.space_id=r.space_id AND p.rev_id=r.restored_from_rev_id
                        AND p.entity_type='note' AND p.entity_key=r.entity_key AND p.space_seq<r.space_seq))
+                 WHEN 'thread' THEN EXISTS(SELECT 1 FROM change_log l WHERE l.space_id=r.space_id
+                      AND l.space_seq=r.space_seq AND l.command_last_seq=r.visibility_seq
+                      AND l.entity_type='thread' AND l.entity_id=r.entity_key AND l.rev_id=r.rev_id)
                  WHEN 'agent_run' THEN EXISTS(SELECT 1 FROM agent_run_heads a WHERE a.space_id=r.space_id AND a.run_id=r.entity_key)
                  ELSE 1 END,
                 t.ext_space_tainted_mask,
@@ -1543,7 +1546,7 @@ impl Partition<'_> {
             let space = r.text(const { col("change_log", "space_id") })?;
             let seq = sequence_key(space, r.int(const { col("change_log", "space_seq") })?);
             let kind = r.text(const { col("change_log", "entity_type") })?;
-            if self.includes(&seq) && matches!(kind, "note" | "folder") {
+            if self.includes(&seq) && matches!(kind, "note" | "folder" | "thread") {
                 let owner = r.text(const { col("change_log", "entity_id") })?;
                 let revision = r.text(const { col("change_log", "rev_id") })?;
                 if let Some(change) = self.history.placements.remove(&seq) {
@@ -1748,12 +1751,12 @@ impl Partition<'_> {
                 }
             }
             let has_parent = !r.is_null(const { col("revisions", "parent_rev_id") })?;
-            if kind == "note" && space_seq == 0 {
+            if matches!(kind, "note" | "thread") && space_seq == 0 {
                 return Err(invalid_history());
             }
             let seq = sequence_key(space, space_seq);
             if space_seq > 0 && self.includes(&seq) {
-                if matches!(kind, "note" | "folder") {
+                if matches!(kind, "note" | "folder" | "thread") {
                     let change = PlacementChange {
                         revision: key(&[kind, owner, rev]),
                         visibility: visibility_seq,
@@ -1849,7 +1852,7 @@ impl Partition<'_> {
                 if let RevisionMetadataPayload::Folder(folder) = &value {
                     self.history
                         .ancestry
-                        .observe(space, (visibility_seq, space_seq), folder);
+                        .observe(space, (visibility_seq, space_seq), folder)?;
                 }
                 if let Some(parent) = parent
                     && self.includes(&seq)

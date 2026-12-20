@@ -75,6 +75,7 @@ impl AffectedBoards {
 }
 
 struct BoardNoteFacts {
+    space_ability: bool,
     note: NoteId,
     class: DocClass,
     ancestors: Vec<FolderId>,
@@ -88,6 +89,7 @@ impl BoardNoteFacts {
             note: note.note_id.clone(),
             class: note.doc_class,
             project: location.note_project(note.doc_class, note.memory_slot.as_ref()),
+            space_ability: location.space_ability(note.doc_class),
             ancestors: location.ids,
             write_locked: location.write_locked,
         }
@@ -100,6 +102,7 @@ impl BoardNoteFacts {
                 class: self.class,
                 project: self.project.clone(),
                 ancestor_folders: self.ancestors.clone(),
+                space_ability: self.space_ability,
                 folder_write_locked: self.write_locked,
                 note: Some(self.note.clone()),
             })
@@ -285,6 +288,7 @@ pub(super) fn test_board_notice_data(
             carrier: BoardNoteFacts {
                 note: view.note.clone(),
                 class: DocClass::UserDoc,
+                space_ability: false,
                 ancestors: Vec::new(),
                 project: None,
                 write_locked: false,

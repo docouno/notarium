@@ -50,6 +50,10 @@ pub(super) struct FolderLocation {
 }
 
 impl FolderLocation {
+    pub(super) fn space_ability(&self, class: DocClass) -> bool {
+        class == DocClass::Skill && self.norm_path == ABILITIES_FOLDER_SLUG
+    }
+
     pub(super) fn note_partition(
         &self,
         class: DocClass,

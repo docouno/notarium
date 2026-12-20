@@ -1937,6 +1937,7 @@ fn content_part_releases_full_document_arc_immediately() {
                 class: DocClass::UserDoc,
                 project: None,
                 ancestor_folders: vec![FolderId::from_bytes([4; 16])],
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             },
@@ -1984,6 +1985,7 @@ fn content_part_from_chunk_shared_rejects_metadata_facts_or_lifecycle_mismatch()
         class: DocClass::UserDoc,
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([4; 16])],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };

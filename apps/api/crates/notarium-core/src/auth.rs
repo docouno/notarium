@@ -526,6 +526,9 @@ pub struct ResourceFacts {
     pub project: Option<FolderId>,
     /// Leaf first. Used for structural filters and path presentation.
     pub ancestor_folders: Vec<FolderId>,
+    /// A Skill placed directly in the Space root's ability directory.
+    /// An unassigned note outside all projects does not qualify.
+    pub space_ability: bool,
     pub folder_write_locked: bool,
     pub note: Option<NoteId>,
 }
@@ -2549,6 +2552,13 @@ impl EngineAuthContext {
     /// Content reading and provider egress must still call `check_read` and
     /// commit the returned `PendingTaint` on delivery.
     pub fn can_view_resource(&self, resource: &ResourceFacts) -> DomainResult<()> {
+        if resource.class == DocClass::Skill
+            && resource.project.is_none()
+            && !resource.space_ability
+            && !self.can_access_space_wide(&resource.space.id)
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
         self.can_view_class_in_space(
             &resource.space,
             resource.class,
@@ -3213,9 +3223,18 @@ mod keeper_narrowing_tests {
             note: Some(skill_note.clone()),
             ancestor_folders: vec![FolderId::from_bytes([0x55; 16]), root_folder.clone()],
             project: None,
+            space_ability: true,
             folder_write_locked: false,
         };
         assert!(keeper.can_view_resource(&space_root_skill).is_ok());
+        let ordinary = ResourceFacts {
+            space_ability: false,
+            ..space_root_skill.clone()
+        };
+        assert_eq!(
+            keeper.can_view_resource(&ordinary),
+            Err(DomainError::ResourceNotFound)
+        );
         assert!(
             keeper
                 .can_view_class_in_space(&space, DocClass::Skill, Some(&pinned.note_id), None)

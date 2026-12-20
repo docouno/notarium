@@ -31,6 +31,7 @@ async fn admissions(pg: bool) {
             class: DocClass::EncryptedNote,
             project: None,
             ancestor_folders: vec![],
+            space_ability: false,
             folder_write_locked: false,
             note: None,
         },

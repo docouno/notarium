@@ -1175,6 +1175,74 @@ async fn concurrent_project_reads(store: &CanonicalStore) {
     .await
     .unwrap();
     assert_validation_err(&result, ValidationReason::CursorStale);
+
+    // All nine children leave and return together. No valid snapshot
+    // contains only the ninth child.
+    let loose = sample_folder_id(203);
+    for seed in 203..=212 {
+        let folder = sample_folder_id(seed);
+        store
+            .create_folder(CreateFolderSpec {
+                scope: ctx.scope().clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                folder_id: folder.clone(),
+                parent: (seed != 203).then(|| loose.clone()),
+                slug: format!("folder-{seed}"),
+                display_name: format!("Folder {seed}"),
+                is_project: false,
+                project_slug: None,
+                actor: ctx.auth().principal().clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        if seed != 203 {
+            note(store, &ctx, &folder, seed, DocClass::UserDoc).await;
+        }
+    }
+    let move_loose = async |parent| {
+        let mut change = command(
+            &ctx,
+            MoveFolder {
+                folder: loose.clone(),
+                new_parent: parent,
+            },
+        );
+        change.preconditions.revision = Some(
+            store
+                .resolve_folder_path(ctx.clone(), Some(loose.clone()), String::new())
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+        );
+        store.move_folder(ctx.clone(), change).await.unwrap();
+    };
+    let cutoff = store.read_space(&root.space_id).await.unwrap().last_seq;
+    move_loose(Some(docs.folder_id.clone())).await;
+    let barrier = Arc::new(Barrier::new(2));
+    let seed = pause_once(
+        barrier.clone(),
+        store.read_changes(
+            pinned(&ctx, &root),
+            ChangeRead::Seed {
+                scope: ctx.scope().clone(),
+                cutoff: Some(cutoff),
+                limit: PageLimit::new(20).unwrap(),
+            },
+        ),
+    );
+    let return_branch = async {
+        barrier.wait().await;
+        move_loose(None).await;
+        barrier.wait().await;
+    };
+    let (page, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(seed, return_branch)
+    })
+    .await
+    .unwrap();
+    assert_validation_err(&page, ValidationReason::CursorStale);
 }
 
 async fn check(store: &CanonicalStore) {

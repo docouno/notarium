@@ -1499,6 +1499,40 @@ async fn authorize_create_at_placement(
         .await
 }
 
+/// Retry an acknowledged destination plan without permitting a fresh write
+/// through the caller's wider, current grants.
+pub(super) async fn replay_create_note_at_impl(
+    store: &CanonicalStore,
+    ctx: SpaceContext,
+    request: Mutation<CreateNoteAt>,
+) -> Result<Option<Committed<NotePlacement>>, PortError> {
+    let deadline = CommandDeadline::start(&ctx.budget, "replay_create_note_at");
+    super::common::validate_mutation_identity(&ctx, &request.identity)?;
+    validate_create_preconditions(&request.preconditions, request.input.class)?;
+    let space = deadline
+        .prepare(&ctx.budget, || {
+            store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
+        })
+        .await?;
+    space.scope.check(ctx.scope())?;
+    let resolved = super::folder_paths::parse_note_destination(
+        &request.input.destination,
+        &space.root_folder_id,
+    )?;
+    let identity = create_note_at_identity(
+        &ctx,
+        &request.identity,
+        &request.input,
+        request.preconditions.ability_scope.as_ref(),
+        &resolved,
+        &space.root_folder_id,
+        notarium_syntax::content_digest(&request.input.carrier),
+    );
+    let receipt =
+        replay_command::<StoredCommittedNotePlacementV1>(store, &ctx, deadline, &identity).await?;
+    Ok(receipt.map(|stored| stored.into_committed(true)))
+}
+
 pub(crate) async fn create_note_at_impl(
     store: &CanonicalStore,
     mut ctx: SpaceContext,

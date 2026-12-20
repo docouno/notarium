@@ -103,34 +103,21 @@ fn historical_parent_windows_cover_moves_between_unchanged_leaf_revisions() {
             )
             .is_ok()
         );
-        for overflow in [false, true] {
-            let mut history = HistoricalParents {
-                overflow,
-                ..Default::default()
-            };
+        for reverse in [false, true] {
+            let mut history = HistoricalParents::default();
+            if reverse {
+                edges.reverse();
+            }
             for (cut, folder) in &edges {
-                history.observe("s", (*cut, *cut), folder);
+                history.observe("s", (*cut, *cut), folder).unwrap();
             }
             history.require("s", id(leaf).as_str(), 257, Placement::Folder);
             history.require("s", id(parent).as_str(), 258, Placement::Document);
             history.require("s", id(parent).as_str(), 260, Placement::Document);
-            let mut outcome = Ok(());
-            while history.pending() != 0 && outcome.is_ok() {
-                if history.prepare_scan() {
-                    for (cut, folder) in edges.iter().rev() {
-                        history.record(
-                            node_key("s", folder.folder_id.as_str()),
-                            (*cut, *cut),
-                            Edge::new(folder, |p| node_key("s", p.as_str())),
-                        );
-                    }
-                }
-                outcome = history.advance();
-            }
             assert_eq!(
-                outcome.is_ok(),
+                history.verify(&cancel).is_ok(),
                 valid,
-                "replay {overflow}, destination {destination}"
+                "reverse {reverse}, destination {destination}"
             );
         }
     }
@@ -145,55 +132,82 @@ fn historical_parent_windows_batch_long_unordered_histories() {
         project,
         name: FolderName::Ordinary,
     };
-    for bad in [
-        None,
-        Some(3),
-        Some(EXTRA_EDGES as i64 + 4),
-        Some(2 * EXTRA_EDGES as i64 + 6),
-    ] {
-        let mut history = HistoricalParents {
-            overflow: true,
-            ..Default::default()
-        };
+    for bad in [None, Some(3), Some(2052), Some(4102)] {
+        let mut history = HistoricalParents::default();
         history.require("s", leaf, 2, Placement::Folder);
-        let mut scans = 0;
-        let mut outcome = Ok(());
-        while history.pending() != 0 && outcome.is_ok() {
-            assert!(history.prepare_scan());
-            scans += 1;
-            assert!(scans <= 12, "spool was replayed once per revision");
-            for cut in (1..=2 * EXTRA_EDGES as i64 + 10).rev() {
-                let parent = if Some(cut) == bad {
-                    leaf
-                } else if cut % 2 == 0 {
-                    a
-                } else {
-                    b
-                };
-                let mut current = edge(Some(parent), true);
-                if Some(cut) == bad {
-                    current.name = FolderName::Abilities;
-                }
-                history.record(id(folder), (cut, cut), current);
-            }
-            history.record(id(leaf), (2, 2), edge(Some(folder), true));
-            history.record(id(a), (0, 0), edge(None, true));
-            history.record(id(b), (0, 0), edge(None, true));
-            outcome = history.advance();
+        for cut in (1..=4106).rev() {
+            let parent = if Some(cut) == bad {
+                leaf
+            } else if cut % 2 == 0 {
+                a
+            } else {
+                b
+            };
+            history
+                .record(id(folder), (cut, cut), edge(Some(parent), true))
+                .unwrap();
         }
-        assert_eq!(outcome.is_ok(), bad.is_none());
+        history
+            .record(id(leaf), (2, 2), edge(Some(folder), true))
+            .unwrap();
+        history.record(id(a), (0, 0), edge(None, true)).unwrap();
+        history.record(id(b), (0, 0), edge(None, true)).unwrap();
+        assert_eq!(
+            history.verify(&Cancellation::default()).is_ok(),
+            bad.is_none()
+        );
     }
-    for (cut, valid) in [(0, false), (1, true), (2, true)] {
-        let mut history = HistoricalParents {
-            overflow: true,
-            ..Default::default()
-        };
+    let mut history = HistoricalParents::default();
+    history.record(id(a), (1, 1), edge(None, true)).unwrap();
+    history.record(id(a), (0, 0), edge(None, false)).unwrap();
+    for (cut, valid) in [(1, true), (2, true), (0, false)] {
+        let mut next = HistoricalParents::default();
         history.require("s", a, cut, Placement::Project);
-        assert!(history.prepare_scan());
-        history.record(id(a), (1, 1), edge(None, true));
-        history.record(id(a), (0, 0), edge(None, false));
-        assert_eq!(history.advance().is_ok(), valid);
+        assert_eq!(history.verify(&Cancellation::default()).is_ok(), valid);
+        next.reuse(history.verified_index());
+        history = next;
     }
+}
+
+#[test]
+fn historical_parent_windows_share_long_histories_across_depths() {
+    let cancel = Cancellation::default();
+    let mut proofs = Proofs::new();
+    let mut reads = 0;
+    let project = MAX_FOLDER_DEPTH / 2;
+    let last = MAX_KEYS_PER_PARTITION as i64;
+    // 257 folders, then 130,816 flips of the archive bit on the middle
+    // project. No leaf has its own new revision during those flips.
+    for node in project + 1..=MAX_FOLDER_DEPTH {
+        verify_path(
+            &node,
+            node as i64,
+            Placement::Folder,
+            &mut proofs,
+            &cancel,
+            |&n, cut| {
+                reads += 1;
+                let end = if n != project || cut >= last {
+                    i64::MAX
+                } else {
+                    cut.max(MAX_FOLDER_DEPTH as i64)
+                };
+                Ok((
+                    Edge {
+                        parent: n.checked_sub(1),
+                        project: n == project,
+                        name: FolderName::Ordinary,
+                    },
+                    end,
+                ))
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        reads <= MAX_KEYS_PER_PARTITION + MAX_FOLDER_DEPTH * 2,
+        "{reads} lookups"
+    );
 }
 
 #[test]

@@ -696,6 +696,22 @@ impl ProjectionEngine {
                 let folder = self
                     .resolve_view_folder(&cut, &row, &descriptor.source)
                     .await?;
+                // Resolving a stored path also discloses that the folder
+                // existed at the retained cut. A later move cannot grant
+                // access to its old name or position.
+                if let Some(entry) =
+                    query::view_authorization_folder(&descriptor.source, folder.as_ref())
+                    && let Some(pin) = &grant.project_root
+                {
+                    let recorded = cut
+                        .store
+                        .folder_by_id(&cut.cut.scope, cut.cut.projected_seq, entry)
+                        .await?
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    if recorded.project_folder_id.as_ref() != Some(pin) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                }
                 (
                     plan.fingerprint,
                     Some(PreparedView {
@@ -915,11 +931,16 @@ impl ProjectionEngine {
             .open_index_async(cut)
             .await
             .map_err(|error| if after.is_some() { stale() } else { error })?;
+        let scoped_folder =
+            folder.is_some() && !ctx.auth().can_access_space_wide(&cut.cut.scope.space_id);
         let (mut candidates, head, origins) = {
             let permit = cut.live.try_read()?;
             let entry = query::view_authorization_folder(source, folder.as_ref());
             authorize_query(&permit, ctx, &cut.root_folder_id, entry, true)?;
-            let universe = query::structural_universe(&index, permit.space(), ctx.auth())?;
+            let mut universe = query::structural_universe(&index, permit.space(), ctx.auth())?;
+            if scoped_folder {
+                query::exclude_space_service(&index, &mut universe)?;
+            }
             let candidates =
                 query::view_source_candidates(&index, source, folder.as_ref(), universe)?;
             let (candidates, permit, origins) = self
@@ -965,6 +986,10 @@ impl ProjectionEngine {
             );
             candidates.remove(*id);
             if source
+                && (!scoped_folder
+                    || location
+                        .note_project(row.note.doc_class, row.note.memory_slot.as_ref())
+                        .is_some())
                 && live
                 && row.note.lifecycle == Lifecycle::Active
                 && !location.trashed
@@ -1701,6 +1726,7 @@ impl ProjectionEngine {
 
 struct CardPlan {
     row: CardRow,
+    space_ability: bool,
     ancestors: Vec<FolderId>,
     project: Option<FolderId>,
     trashed: bool,
@@ -1755,6 +1781,10 @@ impl CardPlan {
             row.path = format!("{}.md", path.join("/"));
         }
         Ok(Self {
+            space_ability: row.doc_class == DocClass::Skill
+                && ancestors.len() == 2
+                && notarium_syntax::unicode::lookup_key(&parent_folder.slug)
+                    == notarium_syntax::ability::ABILITIES_FOLDER_SLUG,
             row,
             ancestors,
             project,
@@ -1784,6 +1814,7 @@ impl CardPlan {
             class: self.row.doc_class,
             project: self.project,
             ancestor_folders: self.ancestors,
+            space_ability: self.space_ability,
             folder_write_locked: self.write_locked,
             note: Some(self.row.note_id.clone()),
         };
@@ -1892,6 +1923,7 @@ fn recorded_facts(
         class: note.doc_class,
         project: location.note_project(note.doc_class, note.memory_slot.as_ref()),
         ancestor_folders: location.ids.clone(),
+        space_ability: location.space_ability(note.doc_class),
         folder_write_locked: location.write_locked,
         note: Some(note.note_id.clone()),
     }

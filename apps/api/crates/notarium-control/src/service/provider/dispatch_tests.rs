@@ -405,6 +405,7 @@ impl Setup {
                 class: DocClass::UserDoc,
                 project: None,
                 ancestor_folders: vec![],
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             },
@@ -1340,6 +1341,7 @@ async fn gateway(pg: bool, kind: ProviderWireKind, label: &str) {
         class: DocClass::UserDoc,
         project: Some(project.folder_id.clone()),
         ancestor_folders: vec![nested.clone(), project.folder_id.clone()],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };

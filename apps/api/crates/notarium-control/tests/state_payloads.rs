@@ -70,6 +70,7 @@ async fn payloads(pg: bool) {
                 class: DocClass::UserDoc,
                 project: None,
                 ancestor_folders: vec![],
+                space_ability: false,
                 folder_write_locked: false,
                 note: None,
             },

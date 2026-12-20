@@ -223,6 +223,7 @@ fn build(
                     fixture.corpus.clone(),
                     fixture.root_folder.clone(),
                 ],
+                space_ability: false,
                 folder_write_locked: false,
                 note: Some(note.clone()),
             },

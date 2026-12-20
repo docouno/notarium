@@ -214,6 +214,7 @@ fn facts(space: u8, class: DocClass) -> ResourceFacts {
         class,
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([3; 16])],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     }
@@ -445,6 +446,7 @@ fn project_consent_excludes_space_and_other_project_abilities() {
             class: DocClass::Skill,
             project,
             ancestor_folders: ancestors,
+            space_ability: false,
             folder_write_locked: false,
             note: Some(note_ref.note_id.clone()),
         };
@@ -1218,6 +1220,7 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
         class: DocClass::AgentMemory,
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([2; 16])],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };
@@ -1256,6 +1259,7 @@ fn provider_policy_rejection_does_not_flip_cross_space_branch_taint() {
             class: DocClass::Skill,
             project: None,
             ancestor_folders: vec![FolderId::from_bytes([2; 16])],
+            space_ability: false,
             folder_write_locked: false,
             note: Some(NoteId::from_bytes([5; 16])),
         },
@@ -1657,6 +1661,7 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
         class: DocClass::Skill,
         project: None,
         ancestor_folders: vec![],
+        space_ability: false,
         folder_write_locked: false,
         note: Some(NoteId::from_bytes([0x22; 16])),
     };
@@ -1760,6 +1765,7 @@ fn instance_space_exempts_branch_taint_and_in_app_provider_enforces_flat_grants(
         folder_id: proj_a.clone(),
     };
     let mut space_ab_skill = facts(1, DocClass::Skill);
+    space_ab_skill.space_ability = true;
     space_ab_skill.note = Some(NoteId::from_bytes([0x65; 16]));
     let mut proj_a_skill = facts(1, DocClass::Skill);
     proj_a_skill.project = Some(proj_a.clone());
@@ -2172,6 +2178,7 @@ fn keeper_read_classes_exclude_encrypted_notes() {
         class: DocClass::EncryptedNote,
         project: None,
         ancestor_folders: vec![FolderId::from_bytes([0x66; 16])],
+        space_ability: false,
         folder_write_locked: false,
         note: Some(NoteId::from_bytes([0x66; 16])),
     };
@@ -3211,6 +3218,7 @@ fn in_app_provider_revokes_management_and_enforces_shared_profile_strip() {
         class: DocClass::Skill,
         project: None,
         ancestor_folders: vec![],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };
@@ -4057,6 +4065,7 @@ fn normalize_invariants_and_external_narrowing_tiers() {
         class: DocClass::UserDoc,
         project: None,
         ancestor_folders: vec![],
+        space_ability: false,
         folder_write_locked: false,
         note: None,
     };
@@ -4903,6 +4912,7 @@ fn authorize_space_write_and_direct_write_order_and_hidden_class_invariants() {
         note: Some(NoteId::from_bytes([0xE8; 16])),
         ancestor_folders: vec![proj_other.clone()],
         class: DocClass::UserDoc,
+        space_ability: false,
         folder_write_locked: false,
     };
     let out_of_proj_archived = ResourceFacts {
@@ -4997,6 +5007,7 @@ fn authorize_space_write_and_direct_write_order_and_hidden_class_invariants() {
         note: Some(NoteId::from_bytes([0xEA; 16])),
         ancestor_folders: Vec::new(),
         class: DocClass::Profile,
+        space_ability: false,
         folder_write_locked: false,
     };
     assert_eq!(
@@ -5035,6 +5046,7 @@ fn authorize_space_write_and_direct_write_order_and_hidden_class_invariants() {
         note: Some(NoteId::from_bytes([0xEB; 16])),
         ancestor_folders: Vec::new(),
         class: DocClass::EncryptedNote,
+        space_ability: false,
         folder_write_locked: false,
     };
     let readable_unwritable = ResourceFacts {
@@ -5325,6 +5337,7 @@ fn visible_paths_keep_the_project_leaf_and_hide_every_parent_above_it() {
     );
 
     let mut skill = facts(1, DocClass::Skill);
+    skill.space_ability = true;
     skill.ancestor_folders = vec![FolderId::from_bytes([6; 16]), chain[4].clone()];
     skill.note = Some(NoteId::from_bytes([7; 16]));
     let approved = NoteRef {

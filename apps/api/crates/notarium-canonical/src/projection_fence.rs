@@ -537,6 +537,8 @@ impl LiveState {
                             class,
                             project,
                             ancestor_folders: ancestors,
+                            space_ability: class == DocClass::Skill
+                                && self.folders.get(start as usize)?.space_abilities,
                             folder_write_locked: write_locked,
                             note: note.cloned(),
                         },

@@ -349,6 +349,7 @@ fn personal_ability(fixture: &Fixture, space: &Space, tag: u8) -> AbilityRef {
                 class: DocClass::Skill,
                 project: None,
                 ancestor_folders: vec![],
+                space_ability: false,
                 folder_write_locked: false,
                 note: Some(note.note_id),
             },

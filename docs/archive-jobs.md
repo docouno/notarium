@@ -303,7 +303,7 @@ retries the recorded deletion with backoff.
   its current revision and visibility cutoff. Title and slug lookup keys
   must match the keys used by the writer. A folder's lifecycle, project slug,
   archive status and root project display name must agree with its revision.
-  Each retained note revision and each folder revision after sequence zero
+  Each retained note or thread revision and each folder revision after sequence zero
   must match its change event and become visible at the end of that command.
   A recorded parent folder must have a revision visible by the child's
   own visibility cutoff, even after a later move. For a project memory
@@ -313,8 +313,10 @@ retries the recorded deletion with backoff.
   move can change that path even when no descendant has a new revision.
   Verification splits the interval at parent changes and rejects historical
   projects under reserved folders. Siblings can share verified intervals.
-  When the PostgreSQL history cache fills, each replay collects outstanding
-  parent lookups and up to 2,048 additional changes inside those intervals.
+  The PostgreSQL verifier indexes unordered historical edges in a temporary
+  SQLite database using hashed identities, sequence numbers and structural
+  flags. It reuses that index across partitions and drops it on close.
+  Both readers share verified path intervals and depth bounds across branches.
   Folder events require the corresponding revision. A rollback with no
   document changes can use a root edit event to publish the run revision.
   The root starts as an ordinary folder at sequence zero. Personal and shared
