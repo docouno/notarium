@@ -1071,10 +1071,7 @@ impl ProviderMessage {
                     && value.entry.project.as_ref() == Some(&project.folder_id)
             }
             Self::SystemAbility(_) => true,
-            Self::Metadata(value) => {
-                let current = value.content.current();
-                current.in_project(project) && !current.exposes_project_parents()
-            }
+            Self::Metadata(value) => value.content.in_project(project),
         }
     }
 
@@ -1282,6 +1279,12 @@ impl CanonicalMetadataContent {
 
     pub fn into_current(self) -> ProviderCurrentContent {
         self.current
+    }
+
+    /// Whether this metadata payload is confined to `project` without
+    /// disclosing parent folders above `project`.
+    pub fn in_project(&self, project: &crate::model::FolderRef) -> bool {
+        self.current.in_project(project) && !self.current.exposes_project_parents()
     }
 }
 

@@ -90,7 +90,14 @@ pub(super) async fn locate_note_preflight(
     let scope = session::space(call, &note.reference.space_id)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    admit_provider_note_read(call, &scope, &note).await?;
+    let selection = admit_provider_note_read(call, &scope, &note).await?;
+    let scope = if let Some(project) = selection.as_ref().and_then(|s| s.project_only.as_ref()) {
+        scope
+            .restrict_to_project(project)
+            .map_err(|err| call.collapse_hidden(err.into()))?
+    } else {
+        scope
+    };
     Ok((scope, note))
 }
 
@@ -417,11 +424,12 @@ pub(super) async fn record_folder_origin(
     if !call.is_in_app() {
         return Ok(());
     }
+    let scope = narrowed_metadata_scope(call, scope).await?;
     let proof = call
         .registry
         .catalog
         .disclosure(
-            metadata_account(call, scope),
+            metadata_account(call, &scope),
             CatalogDisclosure::Folder(folder.clone()),
         )
         .await
@@ -436,10 +444,9 @@ pub(super) async fn record_folder_origin(
     ) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if let Some(selection) =
-        source_policy(call, scope, |project| proof.current().in_project(project))
-            .await
-            .map_err(|err| call.collapse_hidden(err))?
+    if let Some(selection) = source_policy(call, &scope, |project| proof.in_project(project))
+        .await
+        .map_err(|err| call.collapse_hidden(err))?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)
             .map_err(|err| call.collapse_hidden(err.into()))?;
@@ -527,6 +534,31 @@ pub(super) struct FolderMetadataProof {
     pub(super) revision: notarium_core::ids::RevisionId,
     pub(super) ancestor_folders: Vec<FolderId>,
     pub(super) ancestor_revisions: Vec<notarium_core::ids::RevisionId>,
+    pub(super) visible_project_pin: Option<FolderId>,
+}
+
+async fn narrowed_metadata_scope(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+) -> Result<SpaceContext, PortError> {
+    if !call.is_in_app() {
+        return Ok(scope.clone());
+    }
+    let Some(selection) = call
+        .provider_selection(scope)
+        .await
+        .map_err(|err| call.collapse_hidden(err))?
+    else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    if let Some(project) = &selection.project_only {
+        scope
+            .clone()
+            .restrict_to_project(project)
+            .map_err(|err| call.collapse_hidden(err.into()))
+    } else {
+        Ok(scope.clone())
+    }
 }
 
 async fn read_folder_disclosure(
@@ -552,7 +584,8 @@ pub(super) async fn folder_metadata_proof(
     scope: &SpaceContext,
     folder: &FolderSnapshot,
 ) -> Result<FolderMetadataProof, PortError> {
-    let proof = read_folder_disclosure(call, scope, folder, &folder.reference).await?;
+    let scope = narrowed_metadata_scope(call, scope).await?;
+    let proof = read_folder_disclosure(call, &scope, folder, &folder.reference).await?;
     let ProviderCurrentContent::Folder {
         reference,
         history,
@@ -570,12 +603,18 @@ pub(super) async fn folder_metadata_proof(
     let revision = revision.clone();
     let ancestor_folders = ancestor_folders.clone();
     let ancestor_revisions = ancestor_revisions.clone();
-    let card = admit_folder_card(call, scope, proof).await?;
+    let visible_project_pin = scope
+        .auth()
+        .spaces()
+        .get(&scope.scope().space_id)
+        .and_then(|grant| grant.project_root.clone());
+    let card = admit_folder_card(call, &scope, proof).await?;
     Ok(FolderMetadataProof {
         card,
         revision,
         ancestor_folders,
         ancestor_revisions,
+        visible_project_pin,
     })
 }
 
@@ -704,10 +743,9 @@ async fn admit_folder_card(
     scope: &SpaceContext,
     proof: notarium_core::classes::CanonicalMetadataContent,
 ) -> Result<Value, PortError> {
-    if let Some(selection) =
-        source_policy(call, scope, |project| proof.current().in_project(project))
-            .await
-            .map_err(|err| call.collapse_hidden(err))?
+    if let Some(selection) = source_policy(call, scope, |project| proof.in_project(project))
+        .await
+        .map_err(|err| call.collapse_hidden(err))?
     {
         ClassEgressFence::provider_metadata(proof.clone(), scope.auth(), &selection.policy)
             .map_err(|err| call.collapse_hidden(err.into()))?;

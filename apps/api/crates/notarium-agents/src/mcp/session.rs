@@ -738,7 +738,7 @@ fn admit_project_metadata_proof(
     let mut deferred_policy = None;
     if let Some(selection) = selection {
         if let Some(project) = &selection.project_only
-            && !proof.current().in_project(project)
+            && !proof.in_project(project)
         {
             return Ok(None);
         }

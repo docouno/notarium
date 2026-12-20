@@ -141,15 +141,11 @@ pub(super) async fn required_query_source_disclosure(
 fn parse_logged_disclosure(raw: &str) -> Option<(BTreeSet<DocClass>, Option<FolderRef>)> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     let array = value.as_array()?;
-    if array.first()?.as_u64()? != 2 {
+    if array.len() != 6 || array[0].as_u64()? != 2 {
         return None;
     }
-    let classes = serde_json::from_value(array.get(4)?.clone()).ok()?;
-    let project_only = match array.get(5) {
-        Some(value) => serde_json::from_value(value.clone()).ok()?,
-        // Entries missing the project-confinement field fail closed as unconfined.
-        None => None,
-    };
+    let classes = serde_json::from_value(array[4].clone()).ok()?;
+    let project_only = serde_json::from_value(array[5].clone()).ok()?;
     Some((classes, project_only))
 }
 

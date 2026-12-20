@@ -230,6 +230,9 @@ async fn apply_change(
     cache.insert_preloaded_row(space.id.clone(), &before);
     let source = cache.load_ancestry_tx(tx, &space.id, folder, true).await?;
     auth.can_view_folder(space, source.project.as_ref())?;
+    if before.is_project && matches!(change, FolderChange::Move(_) | FolderChange::Rename(_)) {
+        authorize_project_space_write(auth, space)?;
+    }
     let facts = source.for_folder(space, class);
     let destination = if let FolderChange::Move(m) = &change {
         let parent = m.new_parent.as_ref().unwrap_or(&live.root_folder_id);
@@ -254,9 +257,6 @@ async fn apply_change(
         None
     };
     let subtree = authorize_folder_subtree_tx(tx, live, folder, auth, true).await?;
-    if before.is_project && matches!(change, FolderChange::Move(_) | FolderChange::Rename(_)) {
-        authorize_project_space_write(auth, space)?;
-    }
     if let Some(revision) = expected
         && revision != before.head_rev_id
     {
@@ -290,7 +290,6 @@ async fn apply_change(
                 // Non-root projects only allow physical spelling updates via
                 // RenameFolder (for example case/NFC changes in a local vault);
                 // changing the folded folder key still goes through rename_project.
-                authorize_project_space_write(auth, space)?;
                 if key != after.slug_fold {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }

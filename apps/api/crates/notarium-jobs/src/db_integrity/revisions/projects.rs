@@ -416,15 +416,149 @@ impl<N: Ord + Clone> IntervalMap<N> {
     }
 }
 
+/// Height-bucketed interval union map for multi-segment walk envelopes.
+///
+/// Within each `(key, height)` bucket all intervals carry the exact same
+/// conservative height upper bound, so overlapping and adjacent intervals
+/// coalesce unconditionally into a single span. This prevents lower-height
+/// short-lived intervals (scanned first under SQLite `entity_key DESC`) from
+/// fragmenting a wider higher-height envelope into `O(M)` pieces.
+struct EnvelopeMap<N> {
+    by_key: BTreeMap<Constraints<N>, BTreeMap<usize, BTreeMap<i64, Segment>>>,
+    intervals: usize,
+    max_intervals: usize,
+}
+
+impl<N> EnvelopeMap<N> {
+    fn new(max_intervals: usize) -> Self {
+        Self {
+            by_key: BTreeMap::new(),
+            intervals: 0,
+            max_intervals: max_intervals.max(2),
+        }
+    }
+}
+
+impl<N: Ord + Clone> EnvelopeMap<N> {
+    fn covered(
+        &self,
+        key: &Constraints<N>,
+        at: i64,
+        max_height: usize,
+    ) -> Option<(usize, i64, i64)> {
+        let by_height = self.by_key.get(key)?;
+        let mut best: Option<(usize, i64, i64)> = None;
+        for (&height, ranges) in by_height.range(..=max_height) {
+            if let Some((&start, &seg)) = ranges.range(..=at).next_back()
+                && seg.end >= at
+                && best.is_none_or(|(_, _, best_end)| seg.end > best_end)
+            {
+                best = Some((height, start, seg.end));
+            }
+        }
+        best
+    }
+
+    fn evict_half(&mut self) {
+        let mut scores: Vec<(u64, u64)> = Vec::with_capacity(self.intervals);
+        for by_height in self.by_key.values() {
+            for ranges in by_height.values() {
+                for (&start, seg) in ranges {
+                    scores.push((seg.work, seg.end.abs_diff(start)));
+                }
+            }
+        }
+        if scores.is_empty() {
+            return;
+        }
+        let target = self.max_intervals / 2;
+        let mid = scores.len() / 2;
+        let (_, &mut threshold, _) = scores.select_nth_unstable(mid);
+        let above = scores.iter().filter(|&&s| s > threshold).count();
+        let mut equal_budget = target.saturating_sub(above);
+        let mut kept = 0usize;
+        self.by_key.retain(|_, by_height| {
+            by_height.retain(|_, ranges| {
+                ranges.retain(|&start, seg| {
+                    let score = (seg.work, seg.end.abs_diff(start));
+                    let keep = if score > threshold {
+                        true
+                    } else if score == threshold && equal_budget > 0 {
+                        equal_budget -= 1;
+                        true
+                    } else {
+                        false
+                    };
+                    if keep {
+                        kept += 1;
+                    }
+                    keep
+                });
+                !ranges.is_empty()
+            });
+            !by_height.is_empty()
+        });
+        self.intervals = kept;
+    }
+
+    fn remember(
+        &mut self,
+        key: Constraints<N>,
+        height: usize,
+        mut start: i64,
+        mut end: i64,
+        mut work: u64,
+    ) {
+        if start > end {
+            return;
+        }
+        if self.intervals >= self.max_intervals {
+            self.evict_half();
+        }
+        let ranges = self
+            .by_key
+            .entry(key)
+            .or_default()
+            .entry(height)
+            .or_default();
+        if let Some(next_start) = end.checked_add(1)
+            && let Some(right) = ranges.remove(&next_start)
+        {
+            self.intervals -= 1;
+            end = right.end;
+            work = work.max(right.work);
+        }
+        while let Some((&l, &seg)) = ranges.range(..=end).next_back() {
+            if seg.end.checked_add(1).is_some_and(|next| next < start) {
+                break;
+            }
+            if l <= start && seg.end >= end {
+                if work > seg.work
+                    && let Some(entry) = ranges.get_mut(&l)
+                {
+                    entry.work = work;
+                }
+                return;
+            }
+            ranges.remove(&l);
+            self.intervals -= 1;
+            start = start.min(l);
+            end = end.max(seg.end);
+            work = work.max(seg.work);
+        }
+        ranges.insert(start, Segment { end, height, work });
+        self.intervals += 1;
+    }
+}
+
 struct Proofs<N> {
     // Disjoint piecewise-constant tight intervals `[start, end] -> (height, work)`.
     // Tighter height bounds overwrite looser ones on overlapping sub-intervals,
     // and adjacent equal-height intervals coalesce.
     exact: IntervalMap<N>,
-    // Conservative upper-bound envelopes for multi-segment walks whose segments
-    // had alternating heights (e.g. `1, 2, 1, 2, ...`) and could not coalesce
-    // in `exact`. Keeps subsequent children O(1) instead of O(M).
-    envelopes: IntervalMap<N>,
+    // Conservative upper-bound envelopes bucketed by height so multi-segment
+    // walks with alternating or fragmented heights coalesce cleanly in O(1).
+    envelopes: EnvelopeMap<N>,
     // Per-node existence and `is_project` intervals for `Document`/`Project`
     // placements so note/thread checks avoid repeated folder lookups.
     nodes: BTreeMap<N, BTreeMap<i64, (i64, bool)>>,
@@ -441,7 +575,7 @@ impl<N> Proofs<N> {
     fn with_caps(exact_cap: usize, envelope_cap: usize) -> Self {
         Self {
             exact: IntervalMap::new(exact_cap),
-            envelopes: IntervalMap::new(envelope_cap),
+            envelopes: EnvelopeMap::new(envelope_cap),
             nodes: BTreeMap::new(),
             node_intervals: 0,
         }

@@ -239,7 +239,7 @@ fn indexes(postgres: bool) -> String {
         }
     };
     format!("
-    CREATE INDEX IF NOT EXISTS projected_folder_paths ON projected_folders (space_id, {path})
+    CREATE INDEX IF NOT EXISTS projected_folder_paths ON projected_folders (space_id, {path}, folder_id)
         WHERE norm_path_prefix IS NOT NULL;
     CREATE INDEX IF NOT EXISTS projected_folder_project ON projected_folders (space_id, project_folder_id, {path}, folder_id)
         WHERE norm_path_prefix IS NOT NULL AND project_folder_id IS NOT NULL;

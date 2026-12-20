@@ -875,6 +875,94 @@ fn verify_path_alternating_height_envelope_stays_linear_past_eviction_cap() {
 }
 
 #[test]
+fn verify_path_desc_scan_short_lower_height_envelopes_do_not_fragment_wide_envelopes() {
+    let cancel = Cancellation::default();
+    let mut proofs = Proofs::default();
+    let mut reads = 0usize;
+    let cycles = 300_i64;
+    let long_children = 300usize;
+    // Root = 0, P = 1 (height 1), Q = 2 (height 2). Ancestor = 3 cycles through
+    // parents 0 (h=1), 1 (h=2), 2 (h=3) on cuts [0, 3*cycles), then stays under 0.
+    // Short-lived children 1000..1000+cycles live on [3k, 3k+1] (matching SQLite's
+    // `entity_key DESC` order where newer short-lived folders are verified first),
+    // populating M envelopes of height 2 before long-lived children 10..10+K on [0, MAX]
+    // verify height 3 across the whole span.
+    let check = |proofs: &mut Proofs<usize>, reads: &mut usize, node: usize, at: i64| {
+        verify_path(&node, at, Placement::Folder, proofs, &cancel, |&id, cut| {
+            *reads += 1;
+            let (parent, start, end) = match id {
+                0 => (None, 0, i64::MAX),
+                1 => (Some(0), 0, i64::MAX),
+                2 => (Some(1), 0, i64::MAX),
+                3 => {
+                    if cut < cycles * 3 {
+                        let p = match cut % 3 {
+                            0 => 0,
+                            1 => 1,
+                            _ => 2,
+                        };
+                        (Some(p), cut, cut)
+                    } else {
+                        (Some(0), cycles * 3, i64::MAX)
+                    }
+                }
+                10..=999 => (Some(3), 0, i64::MAX),
+                1000..=1999 => {
+                    let k = (id - 1000) as i64;
+                    if cut <= k * 3 + 1 {
+                        (Some(3), k * 3, k * 3 + 1)
+                    } else {
+                        (Some(0), k * 3 + 2, i64::MAX)
+                    }
+                }
+                2000..=2500 => {
+                    let depth_idx = id - 2000;
+                    if depth_idx == 0 {
+                        (Some(3), 0, i64::MAX)
+                    } else {
+                        (Some(id - 1), 0, i64::MAX)
+                    }
+                }
+                _ => unreachable!(),
+            };
+            Ok((
+                Edge {
+                    parent,
+                    project: false,
+                    name: FolderName::Ordinary,
+                },
+                start,
+                end,
+            ))
+        })
+    };
+
+    // 1. Short-lived children first (descending ID order, like SQLite).
+    for k in 0..(cycles as usize) {
+        check(&mut proofs, &mut reads, 1000 + k, (k as i64) * 3).unwrap();
+    }
+    let after_short = reads;
+    // 2. Long-lived children second: first child walks remaining height-3 gaps
+    // and records one coalesced height-3 envelope on [0, MAX]; children 1..K
+    // must hit that envelope in O(1) each instead of O(M).
+    for j in 0..long_children {
+        check(&mut proofs, &mut reads, 10 + j, 0).unwrap();
+    }
+    let long_reads = reads - after_short;
+    assert!(
+        long_reads < (cycles as usize) * 2 + long_children + 32,
+        "height-2 short envelopes fragmented height-3 long walk: {long_reads} reads for {long_children} children"
+    );
+    // Soundness: a leaf allowing at most height 2 at ancestor 3 must still fail
+    // because cut 2 has height 3.
+    let too_deep_leaf = 2000 + (MAX_FOLDER_DEPTH - 3);
+    assert!(
+        check(&mut proofs, &mut reads, too_deep_leaf, 0).is_err(),
+        "height-3 envelope must not satisfy a height-2 depth budget"
+    );
+}
+
+#[test]
 fn historical_parents_compacts_non_structural_revisions() {
     let id = |name: &str| node_key("s", name);
     let edge = |parent: Option<&str>, project| Edge {

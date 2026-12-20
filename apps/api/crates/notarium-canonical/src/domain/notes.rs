@@ -3528,6 +3528,15 @@ fn build_move_note_intent(
                 if head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                let (current, source_anc) = authorize_note_source_tx(
+                    tx,
+                    &live_space,
+                    &auth,
+                    &head,
+                    confirmed.as_deref(),
+                    preconditions.ability_scope.as_ref(),
+                )
+                .await?;
                 let (slug, resolved) = match change {
                     MetadataChange::Move(mv) => (
                         mv.slug,
@@ -3547,30 +3556,48 @@ fn build_move_note_intent(
                     resolved,
                     super::folder_paths::ResolvedNoteDestination::Existing(_)
                 );
-                let planned = super::folder_paths::plan_note_destination_tx(
-                    tx,
-                    &live_space,
-                    &auth,
-                    &resolved,
-                    (!existing_dest).then_some(confirmed.as_deref()).flatten(),
-                    head.doc_class,
-                    false,
-                )
-                .await?;
-
-                let after_anc = authorize_note_placement_tx(
-                    tx,
-                    &live_space,
-                    &auth,
-                    &head,
+                let (planned, after_anc) = if head.memory_slot.is_some() {
+                    ensure_fixed_memory_destination_stays_tx(
+                        tx,
+                        &live_space,
+                        &auth,
+                        &head,
+                        &resolved,
+                        confirmed.is_some(),
+                    )
+                    .await?;
                     (
-                        &planned.nearest_folder,
-                        planned.missing.first().map(|(_, key)| key.as_str()),
-                    ),
-                    confirmed.as_deref(),
-                    preconditions.ability_scope.as_ref(),
-                )
-                .await?;
+                        super::folder_paths::PlannedNoteDestination::existing(
+                            head.parent_folder_id.clone(),
+                        ),
+                        source_anc,
+                    )
+                } else {
+                    let planned = super::folder_paths::plan_note_destination_tx(
+                        tx,
+                        &live_space,
+                        &auth,
+                        &resolved,
+                        (!existing_dest).then_some(confirmed.as_deref()).flatten(),
+                        head.doc_class,
+                        false,
+                    )
+                    .await?;
+                    let after_anc = authorize_note_destination_tx(
+                        tx,
+                        &live_space,
+                        &auth,
+                        &head,
+                        (&current, source_anc),
+                        (
+                            &planned.nearest_folder,
+                            planned.missing.first().map(|(_, key)| key.as_str()),
+                        ),
+                        preconditions.ability_scope.as_ref(),
+                    )
+                    .await?;
+                    (planned, after_anc)
+                };
 
                 if let Some(prec_rev) = &preconditions.revision
                     && *prec_rev != head.head_rev_id
@@ -9373,27 +9400,84 @@ enum NoteMutationAccess {
     Link(LinkTarget, bool),
 }
 
-pub(super) async fn authorize_note_placement_tx(
+async fn authorize_note_source_tx(
     tx: &mut BackendConn<'_>,
     space: &crate::SpaceRecord,
     auth: &notarium_core::auth::EngineAuthContext,
     head: &crate::domain::common::NoteHeadRow,
-    (destination, first_missing): (&notarium_core::ids::FolderId, Option<&str>),
     confirmed: Option<&ConfirmedChatStep>,
     ability_scope: Option<&AbilityScope>,
-) -> Result<crate::domain::common::FolderAncestryFacts, PortError> {
+) -> Result<
+    (
+        notarium_core::auth::ResourceFacts,
+        crate::domain::common::FolderAncestryFacts,
+    ),
+    PortError,
+> {
     let (current, ancestry) = head
         .resource_facts_tx(tx, &space.space, &space.root_folder_id, true)
         .await?;
-    let stays_in_parent = first_missing.is_none() && destination == &head.parent_folder_id;
-    if stays_in_parent || head.memory_slot.is_some() {
-        auth.authorize_direct_write(&current, &current)?;
-        check_confirmed_source(confirmed, head, &current)?;
-        check_ability_scope(&current, &ancestry, ability_scope)?;
-        if !stays_in_parent {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    auth.authorize_direct_write(&current, &current)?;
+    check_confirmed_source(confirmed, head, &current)?;
+    check_ability_scope(&current, &ancestry, ability_scope)?;
+    Ok((current, ancestry))
+}
+
+async fn ensure_fixed_memory_destination_stays_tx(
+    tx: &mut BackendConn<'_>,
+    space: &crate::SpaceRecord,
+    auth: &notarium_core::auth::EngineAuthContext,
+    head: &crate::domain::common::NoteHeadRow,
+    destination: &super::folder_paths::ResolvedNoteDestination,
+    has_confirmed_step: bool,
+) -> Result<(), PortError> {
+    let existing_dest = matches!(
+        destination,
+        super::folder_paths::ResolvedNoteDestination::Existing(_)
+    );
+    let stays = match destination {
+        super::folder_paths::ResolvedNoteDestination::Existing(parent) => {
+            parent == &head.parent_folder_id
         }
+        super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. } => {
+            match super::folder_paths::resolve_destination_preflight_tx(
+                tx,
+                space,
+                auth,
+                destination,
+            )
+            .await
+            {
+                Ok((nearest, None)) => nearest == head.parent_folder_id,
+                Ok((_, Some(_))) | Err(PortError::Domain(_)) => false,
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    if !stays || (!existing_dest && has_confirmed_step) {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    Ok(())
+}
+
+async fn authorize_note_destination_tx(
+    tx: &mut BackendConn<'_>,
+    space: &crate::SpaceRecord,
+    auth: &notarium_core::auth::EngineAuthContext,
+    head: &crate::domain::common::NoteHeadRow,
+    (current, ancestry): (
+        &notarium_core::auth::ResourceFacts,
+        crate::domain::common::FolderAncestryFacts,
+    ),
+    (destination, first_missing): (&notarium_core::ids::FolderId, Option<&str>),
+    ability_scope: Option<&AbilityScope>,
+) -> Result<crate::domain::common::FolderAncestryFacts, PortError> {
+    let stays_in_parent = first_missing.is_none() && destination == &head.parent_folder_id;
+    if stays_in_parent {
         return Ok(ancestry);
+    }
+    if head.memory_slot.is_some() {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     let (after, after_ancestry) = placement_facts_tx(
         tx,
@@ -9405,9 +9489,7 @@ pub(super) async fn authorize_note_placement_tx(
         Some(head.note_id.clone()),
     )
     .await?;
-    auth.authorize_direct_write(&current, &after)?;
-    check_confirmed_source(confirmed, head, &current)?;
-    check_ability_scope(&current, &ancestry, ability_scope)?;
+    auth.authorize_direct_write(current, &after)?;
     if first_missing.is_none() {
         check_ability_scope(&after, &after_ancestry, ability_scope)?;
     }
@@ -9433,28 +9515,61 @@ async fn read_active_note_for_mutation_tx(
     if head.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (destination, first_missing) = match access {
-        NoteMutationAccess::Move(parent) => (
-            parent
-                .clone()
-                .unwrap_or_else(|| srec.root_folder_id.clone()),
-            None,
-        ),
-        NoteMutationAccess::MoveAt(dest) => {
-            super::folder_paths::resolve_destination_preflight_tx(tx, &srec, auth, dest).await?
-        }
-        _ => (head.parent_folder_id.clone(), None),
-    };
-    let ancestry = authorize_note_placement_tx(
+    let (current, source_anc) = authorize_note_source_tx(
         tx,
         &srec,
         auth,
         &head,
-        (&destination, first_missing.as_deref()),
         confirmed,
         prec.ability_scope.as_ref(),
     )
     .await?;
+    let ancestry = match access {
+        NoteMutationAccess::Move(parent) => {
+            let dest = parent
+                .clone()
+                .unwrap_or_else(|| srec.root_folder_id.clone());
+            authorize_note_destination_tx(
+                tx,
+                &srec,
+                auth,
+                &head,
+                (&current, source_anc),
+                (&dest, None),
+                prec.ability_scope.as_ref(),
+            )
+            .await?
+        }
+        NoteMutationAccess::MoveAt(dest) => {
+            if head.memory_slot.is_some() {
+                ensure_fixed_memory_destination_stays_tx(
+                    tx,
+                    &srec,
+                    auth,
+                    &head,
+                    dest,
+                    confirmed.is_some(),
+                )
+                .await?;
+                source_anc
+            } else {
+                let (destination, first_missing) =
+                    super::folder_paths::resolve_destination_preflight_tx(tx, &srec, auth, dest)
+                        .await?;
+                authorize_note_destination_tx(
+                    tx,
+                    &srec,
+                    auth,
+                    &head,
+                    (&current, source_anc),
+                    (&destination, first_missing.as_deref()),
+                    prec.ability_scope.as_ref(),
+                )
+                .await?
+            }
+        }
+        _ => source_anc,
+    };
     if let NoteMutationAccess::Link(target, has_target_title) = access {
         authorize_link_target_tx(
             tx,

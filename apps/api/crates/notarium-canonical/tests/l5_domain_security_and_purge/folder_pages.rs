@@ -987,10 +987,155 @@ async fn check_atomic_note_placement_and_folder_revisions(
         .await
         .expect("rename_project");
     let proj_snap = store
-        .resolve_folder_path(ctx, Some(proj_id), String::new())
+        .resolve_folder_path(ctx.clone(), Some(proj_id), String::new())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(renamed_proj.value.folder, proj_ref);
     assert_eq!(renamed_proj.value.revision, proj_snap.revision);
+
+    // 4. Cover-only mutations without folder creation (`create_note`, `delete_note(Trash)`,
+    //    `restore_note`, `move_note`, and `mint_and_purge`) must all emit
+    //    `MutationEffect::AwaitProjection { reason: AwaitReason::Structural }`.
+    let cover_dir_a = FolderId::from_bytes([0xce; 16]);
+    let cover_dir_b = FolderId::from_bytes([0xcf; 16]);
+    for (fid, slug) in [(&cover_dir_a, "cover-eff-a"), (&cover_dir_b, "cover-eff-b")] {
+        store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch,
+                folder_id: fid.clone(),
+                parent: None,
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project: false,
+                project_slug: None,
+                actor: owner.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let cover_note_id = NoteId::from_bytes([0xce; 16]);
+    let assert_structural_effect = |label: &str, effect: &MutationEffect| {
+        assert!(
+            matches!(
+                effect,
+                MutationEffect::AwaitProjection {
+                    reason: AwaitReason::Structural
+                }
+            ),
+            "{label} must emit AwaitProjection(Structural), got {effect:?}"
+        );
+    };
+    let created_cover = store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: true,
+                    note: cover_note_id.clone(),
+                    parent: Some(cover_dir_a.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Cover A\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let eff = store
+        .resolve_receipt_effects(scope, &ReceiptSet::new([created_cover.receipt]).unwrap())
+        .await
+        .unwrap();
+    assert_structural_effect("create_note cover", &eff[0].effect);
+
+    let trashed_cover = store
+        .delete_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                DeleteNote {
+                    note: cover_note_id.clone(),
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let eff = store
+        .resolve_receipt_effects(scope, &ReceiptSet::new([trashed_cover.receipt]).unwrap())
+        .await
+        .unwrap();
+    assert_structural_effect("trash cover", &eff[0].effect);
+
+    let restored_cover = store
+        .delete_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                DeleteNote {
+                    note: cover_note_id.clone(),
+                    disposition: DeleteDisposition::Restore,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let eff = store
+        .resolve_receipt_effects(scope, &ReceiptSet::new([restored_cover.receipt]).unwrap())
+        .await
+        .unwrap();
+    assert_structural_effect("restore cover", &eff[0].effect);
+
+    let moved_cover = store
+        .move_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                MoveNote {
+                    note: cover_note_id.clone(),
+                    parent: Some(cover_dir_b.clone()),
+                    slug: "index".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let eff = store
+        .resolve_receipt_effects(scope, &ReceiptSet::new([moved_cover.receipt]).unwrap())
+        .await
+        .unwrap();
+    assert_structural_effect("move_note cover", &eff[0].effect);
+
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let minted_cover = store
+        .mint_and_purge(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                MintAndPurge {
+                    old_note: cover_note_id,
+                    expected_revision: moved_cover.value.revision.clone(),
+                    new_note: NoteId::from_bytes([0xcf; 16]),
+                    new_slug: Some("encrypted-cover".into()),
+                    encrypted_carrier: format!(
+                        "---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n"
+                    ),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let eff = store
+        .resolve_receipt_effects(scope, &ReceiptSet::new([minted_cover.receipt]).unwrap())
+        .await
+        .unwrap();
+    assert_structural_effect("mint_and_purge cover", &eff[0].effect);
 }

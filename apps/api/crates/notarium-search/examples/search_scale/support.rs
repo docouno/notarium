@@ -446,9 +446,18 @@ impl Fixture {
             )
             .into());
         }
-        if expected.is_empty() && !result.hits.is_empty() {
+        if result.degraded.is_some() {
             return Err(format!(
-                "empty pinned project {folder} returned text hits at cut {}",
+                "pinned text search degraded for {folder}: {:?}",
+                result.degraded
+            )
+            .into());
+        }
+        if expected.is_empty() != result.hits.is_empty() {
+            return Err(format!(
+                "pinned project {folder} text hit mismatch (expected_empty={}, actual_hits={}) at cut {}",
+                expected.is_empty(),
+                result.hits.len(),
                 result.cut.projected_seq.get()
             )
             .into());

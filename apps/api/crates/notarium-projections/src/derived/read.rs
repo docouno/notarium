@@ -204,7 +204,8 @@ impl DerivedStore {
             self.add_prefix_bound(&mut filter, &mut args, "norm_path_prefix", ">=", &lower);
             self.add_prefix_bound(&mut filter, &mut args, "norm_path_prefix", "<=", &upper);
         }
-        let order = if project.is_some() {
+        let sort_in_rust = project.is_some() || !path.is_empty();
+        let order = if sort_in_rust {
             ""
         } else {
             "ORDER BY folder_id"
@@ -213,7 +214,7 @@ impl DerivedStore {
             .at_cut::<FolderIdentity>(scope, cut, filter, args, order)
             .await?;
         let mut ids: Vec<FolderId> = rows.into_iter().map(|row| row.folder_id).collect();
-        if project.is_some() {
+        if sort_in_rust {
             ids.sort_unstable();
         }
         Ok(ids)
@@ -854,8 +855,7 @@ mod query_plan_tests {
             .unwrap();
         let sql = "EXPLAIN QUERY PLAN SELECT folder_id FROM projected_folders
             WHERE space_id = ? AND norm_path_prefix IS NOT NULL AND folder_id <> ?
-              AND norm_path_prefix >= ? AND norm_path_prefix < ?
-            ORDER BY folder_id";
+              AND norm_path_prefix >= ? AND norm_path_prefix < ?";
         let mut stmt = db.prepare(sql).unwrap();
         let mut rows = stmt.raw_query();
         let mut plan = Vec::new();
@@ -864,7 +864,11 @@ mod query_plan_tests {
         }
         assert!(
             plan.iter()
-                .any(|step| step.contains("projected_folder_paths")),
+                .any(|step| step.contains("COVERING INDEX projected_folder_paths")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
             "{plan:?}"
         );
 

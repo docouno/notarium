@@ -937,7 +937,7 @@ async fn lagging_cut_moved_ancestor(store: &CanonicalStore, runtime: &ProjectorR
     let project = folder(store, &owner, Some(outer.clone()), "nested-proj", true)
         .await
         .unwrap();
-    let _note = create_note(
+    let note = create_note(
         store,
         &owner,
         Some(project.clone()),
@@ -953,6 +953,31 @@ async fn lagging_cut_moved_ancestor(store: &CanonicalStore, runtime: &ProjectorR
 
     // Pause projection so published cut stays at `root -> outer -> project -> note`.
     let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+    // Edit `note` BEFORE the folder moves so a `CausalBasis::Exact` read can construct
+    // an overlay row whose recorded `location.ids` still contains `[project, outer, root]`.
+    let inside_before = "# Inside\n";
+    let inside_body = notarium_syntax::frontmatter::analyze(inside_before, DocClass::UserDoc)
+        .unwrap()
+        .carrier
+        .body;
+    let mut edit_req = mutation(
+        &owner,
+        EditNote {
+            note: note.note,
+            plan: notarium_syntax::patch::plan(
+                inside_before,
+                inside_body,
+                vec![(
+                    CarrierEditOrigin::Body,
+                    inside_body,
+                    "# Inside Updated\n".into(),
+                )],
+            )
+            .unwrap(),
+        },
+    );
+    edit_req.preconditions.revision = Some(note.revision);
+    let edited = store.edit_note(owner.clone(), edit_req).await.unwrap();
     // Move `project` directly under root, then move empty `outer` inside `project` (`root/project/outer`).
     store
         .move_folder(
@@ -982,7 +1007,8 @@ async fn lagging_cut_moved_ancestor(store: &CanonicalStore, runtime: &ProjectorR
         .unwrap();
 
     // Querying empty folder `outer` on the lagging cut must NOT return `note`
-    // (which was only under `outer` when `outer` was a hidden ancestor above `project`).
+    // (which was only under `outer` when `outer` was a hidden ancestor above `project`),
+    // under either `CausalBasis::Await` or `CausalBasis::Exact` with the pre-move edit overlay.
     let listed = reader
         .list_notes(
             pat.clone(),
@@ -995,6 +1021,19 @@ async fn lagging_cut_moved_ancestor(store: &CanonicalStore, runtime: &ProjectorR
         .unwrap();
     assert_eq!(listed.total, 0);
     assert!(listed.children.items.is_empty());
+
+    let exact_listed = reader
+        .list_notes(
+            pat.clone(),
+            ReadRequest::Open {
+                query: listing(&outer),
+                causal: CausalBasis::Exact(ReceiptSet::new(vec![edited.receipt]).unwrap()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_listed.total, 0);
+    assert!(exact_listed.children.items.is_empty());
 
     let graph_nodes = lens(&engine, &pat, &outer).await;
     assert!(graph_nodes.is_empty());

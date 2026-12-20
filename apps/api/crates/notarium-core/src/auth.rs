@@ -2191,9 +2191,6 @@ impl EngineAuthContext {
     /// operations.
     pub fn authorize_space_owner(&self, space: &Space) -> DomainResult<()> {
         self.authorize_human_management()?;
-        if self.is_instance_space(&space.id) || space.kind == SpaceKind::Instance {
-            return Err(DomainError::AccessDenied);
-        }
         let grant = self
             .spaces
             .get(&space.id)
@@ -2201,11 +2198,14 @@ impl EngineAuthContext {
         if grant.project_root.is_some() {
             return Err(DomainError::ResourceNotFound);
         }
-        if space.lifecycle != SpaceLifecycle::Active {
-            return Err(DomainError::SpaceReadOnly);
+        if self.is_instance_space(&space.id) || space.kind == SpaceKind::Instance {
+            return Err(DomainError::AccessDenied);
         }
         if grant.role != SpaceRole::Owner {
             return Err(DomainError::AccessDenied);
+        }
+        if space.lifecycle != SpaceLifecycle::Active {
+            return Err(DomainError::SpaceReadOnly);
         }
         Ok(())
     }

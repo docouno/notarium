@@ -1317,20 +1317,24 @@ impl ProjectionEngine {
         } else {
             None
         };
-        if query.folder.is_some()
-            && !pinned_recorded_folder_matches_cut(
+        let folder_matches_cut = query.folder.is_none()
+            || pinned_recorded_folder_matches_cut(
                 cut,
                 ctx,
                 head,
                 recorded_entry.as_ref(),
                 !query.lifecycle.includes(Lifecycle::Trashed),
-            )
-        {
+            );
+        if !folder_matches_cut {
             candidates.clear();
         }
-        let entry_folder = recorded_entry.filter(|folder| {
-            folder.lifecycle == Lifecycle::Active && folder.norm_path_prefix.is_some()
-        });
+        let entry_folder = if folder_matches_cut {
+            recorded_entry.filter(|folder| {
+                folder.lifecycle == Lifecycle::Active && folder.norm_path_prefix.is_some()
+            })
+        } else {
+            None
+        };
         if project_listing {
             query::exclude_service_and_covers(&index, &mut candidates)?;
         }
@@ -1390,7 +1394,8 @@ impl ProjectionEngine {
                     && location.note_partition(row.note.doc_class, row.note.memory_slot.as_ref())
                         != NotePartition::SpaceService
             });
-            if live
+            if folder_matches_cut
+                && live
                 && listed
                 && recorded_visible(&permit, ctx, &row.note, location)
                 && origins
@@ -3777,12 +3782,7 @@ impl StructuralReadPort for ProjectionEngine {
                             return taint.finish(Ok(vec![false; notes.len()]));
                         };
                         for note in notes[results.len()..].iter().take(VISIBILITY_BATCH) {
-                            match permit.classify_prepared_placement(
-                                ctx,
-                                note,
-                                true,
-                                verified_placement,
-                            )? {
+                            match verified_placement.classify(note)? {
                                 LiveNoteStatus::ActiveVisible(facts) => {
                                     taint.stage(ctx.auth().check_read(&facts)?);
                                     results.push(true);

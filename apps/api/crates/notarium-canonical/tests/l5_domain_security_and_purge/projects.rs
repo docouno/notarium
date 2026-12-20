@@ -1717,4 +1717,225 @@ async fn cut_and_fingerprint_regressions(
             .iter()
             .all(|item| item.reference.folder_id != external.folder_id)
     );
+
+    // Error-order non-oracle on project root: a project-pinned UserDoc-only actor
+    // must receive `ResourceNotFound` (not `SpaceReadOnly`) even when the project
+    // contains a hidden non-UserDoc note (`EncryptedNote`) or locked subfolder.
+    const ARMOR: &str = include_str!("../../../notarium-syntax/tests/fixtures/age-v1.asc");
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(189),
+                    parent: Some(nested.folder_id.clone()),
+                    slug: "secret-in-nested".into(),
+                    class: DocClass::EncryptedNote,
+                    carrier: format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n"),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let userdoc_only_nested = {
+        let mut grants = ctx.auth().spaces().clone();
+        let grant = grants.get_mut(&scope.space_id).unwrap();
+        grant.role = SpaceRole::Editor;
+        grant.read_classes = [DocClass::UserDoc].into();
+        grant.write_classes = [DocClass::UserDoc].into();
+        grant.project_root = Some(nested.folder_id.clone());
+        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([189; 16]),
+            grants,
+            false,
+        ));
+        SpaceContext::new(auth, scope.clone(), ctx.budget.clone()).unwrap()
+    };
+    let nested_rev_now = get(store, ctx, &nested.folder_id).await.revision;
+    assert_eq!(
+        store
+            .authorize_folder_subtree_write(
+                userdoc_only_nested.clone(),
+                nested.folder_id.clone(),
+                FolderWriteCheck::Live(nested_rev_now.clone()),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "project-pinned subtree check must reject project root before scanning hidden classes"
+    );
+    assert_eq!(
+        store
+            .rename_folder(
+                userdoc_only_nested.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    nested_rev_now,
+                    RenameFolder {
+                        folder: nested.folder_id.clone(),
+                        name: "Inner".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "project-pinned rename_folder must reject project root before scanning hidden classes"
+    );
+    assert_eq!(
+        store
+            .move_folder(
+                userdoc_only_nested.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    MoveFolder {
+                        folder: nested.folder_id.clone(),
+                        new_parent: Some(nested.folder_id.clone()),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "project-pinned move_folder must reject project root before scanning hidden classes"
+    );
+
+    // `move_note_to` must authorize the source note BEFORE planning the destination
+    // so a hidden active note (encrypted or in another project) never discloses existence
+    // via destination validation (`InvalidPathComponent`) or folder write locks (`SpaceReadOnly`).
+    let locked_child = store
+        .create_folder(folder(ctx, 190, Some(&nested.folder_id), "locked-sub"))
+        .await
+        .unwrap()
+        .0;
+    store
+        .set_folder_write_lock(ctx.clone(), locked_child.folder_id.clone(), true)
+        .await
+        .unwrap();
+    for suffix in [".notarium", "new-under-locked"] {
+        let base = if suffix == ".notarium" {
+            Some(nested.folder_id.clone())
+        } else {
+            Some(locked_child.folder_id.clone())
+        };
+        assert_eq!(
+            store
+                .move_note_to(
+                    userdoc_only_nested.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        notarium_core::ports::MoveNoteTo {
+                            note: sample_note_id(189),
+                            destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                                base,
+                                suffix: suffix.into(),
+                            },
+                            slug: "probe".into(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::ResourceNotFound),
+            "move_note_to on hidden active note must fail ResourceNotFound before destination planning ({suffix})"
+        );
+    }
+
+    // Multi-batch `project_aliases` pagination (> PROJECT_BATCH = 32 aliases sharing one slug):
+    // 32 trashed projects + 1 active project on page 2 resolves unambiguously;
+    // restoring a second active project on page 1 makes the alias ambiguous (`ResourceNotFound`).
+    let mut alias_folders = Vec::new();
+    for i in 0u8..33 {
+        let (fref, frev, _) = store
+            .create_folder(folder(
+                ctx,
+                200 + i,
+                Some(&sibling.folder_id),
+                &format!("batch-alias-{i:02}"),
+            ))
+            .await
+            .unwrap();
+        let marked = store
+            .mark_project(
+                ctx.clone(),
+                mark(ctx, &fref.folder_id, frev, "shared-alias-slug"),
+            )
+            .await
+            .unwrap();
+        let renamed = store
+            .rename_project(
+                ctx.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    marked.value.revision,
+                    RenameProject {
+                        folder: fref.folder_id.clone(),
+                        project_slug: Some(format!("batch-renamed-{i:02}")),
+                        display_name: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        alias_folders.push((fref, renamed.value.revision));
+    }
+    // Sort by folder_id so indices 0..32 occupy page 1 and index 32 lands on page 2.
+    alias_folders.sort_by(|(a, _), (b, _)| a.folder_id.as_str().cmp(b.folder_id.as_str()));
+    let active_epoch = store
+        .read_space(&scope.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let mut trashed_rev_0 = None;
+    for (idx, (fref, rev)) in alias_folders[..32].iter().enumerate() {
+        let (trashed_rev, _) = store
+            .set_folder_lifecycle(
+                scope,
+                active_epoch,
+                &fref.folder_id,
+                rev,
+                Lifecycle::Trashed,
+                owner,
+                None,
+            )
+            .await
+            .unwrap();
+        if idx == 0 {
+            trashed_rev_0 = Some(trashed_rev);
+        }
+    }
+    let resolved_page2 = store
+        .project_by_slug(ctx.clone(), "shared-alias-slug".into())
+        .await
+        .expect("page-2 live project alias must resolve across PROJECT_BATCH boundary");
+    assert_eq!(resolved_page2.folder, alias_folders[32].0);
+    // Restore one page-1 project so page 1 and page 2 each contain an active holder -> ambiguous.
+    store
+        .set_folder_lifecycle(
+            scope,
+            active_epoch,
+            &alias_folders[0].0.folder_id,
+            &trashed_rev_0.unwrap(),
+            Lifecycle::Active,
+            owner,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .project_by_slug(ctx.clone(), "shared-alias-slug".into())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "ambiguous project alias spanning page 1 and page 2 must fail ResourceNotFound"
+    );
 }

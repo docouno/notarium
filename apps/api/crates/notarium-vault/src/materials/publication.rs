@@ -562,14 +562,23 @@ impl ReservedMaterials {
             // If an ancestor folder was case-renamed on disk (e.g. `team -> Team`),
             // the published file already lives at `path` with the exact same file
             // stamp while the old spelling is gone. Adopt that record before
-            // `observe_record` or `update_record` flags either spelling as a conflict.
+            // `observe_record` or `update_record` flags either spelling as a conflict,
+            // and complete an interrupted adoption idempotently if a crash occurred
+            // between saving the new record and clearing the old spelling.
             let desired_target = Target::Ability(note.clone(), path.clone());
-            let desired_free = self
-                .records
-                .get(&desired_target)
-                .is_none_or(|record| record.current.is_none() && record.pending.is_none());
+            let desired_key = watcher_key(&path);
+            let desired_free = self.records.get(&desired_target).is_none_or(|record| {
+                record.current.is_none()
+                    && record.pending.is_none()
+                    && (record.conflict.is_none() || record.external_change())
+            });
+            let desired_adopted = self.records.get(&desired_target).and_then(|record| {
+                (record.pending.is_none()
+                    && (record.conflict.is_none() || record.external_change()))
+                .then(|| record.current.clone())
+                .flatten()
+            });
             if desired_free {
-                let desired_key = watcher_key(&path);
                 let mut adopted_from = None;
                 for target in &stale {
                     let Some(prior) = self.records.get(target) else {
@@ -615,6 +624,36 @@ impl ReservedMaterials {
                 }
                 if let Some(old_target) = adopted_from {
                     stale.retain(|target| target != &old_target);
+                }
+            } else if let Some(existing_published) = desired_adopted {
+                let mut cleared_targets = Vec::new();
+                for target in &stale {
+                    let Some(prior) = self.records.get(target) else {
+                        continue;
+                    };
+                    if prior.pending.is_some()
+                        || (prior.conflict.is_some() && !prior.external_change())
+                        || prior.current.as_ref() != Some(&existing_published)
+                        || watcher_key(target.path()) != desired_key
+                    {
+                        continue;
+                    }
+                    let old_absent = match vault.entry_kind_exact(target.path()) {
+                        Ok(None) => true,
+                        Ok(Some(_)) => false,
+                        Err(error) if path_error(&error) => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if old_absent {
+                        let mut cleared = self.record(target);
+                        cleared.current = None;
+                        cleared.conflict = None;
+                        self.save(cleared)?;
+                        cleared_targets.push(target.clone());
+                    }
+                }
+                if !cleared_targets.is_empty() {
+                    stale.retain(|target| !cleared_targets.contains(target));
                 }
             }
             for target in &stale {
@@ -992,6 +1031,13 @@ impl ReservedMaterials {
             return self.save(record);
         }
         let path = target.path().to_owned();
+        if desired.is_none() && vault.entry_kind_exact(&path)?.is_none() {
+            if record.current.take().is_some() || record.conflict.is_some() {
+                record.conflict = None;
+                self.save(record)?;
+            }
+            return Ok(());
+        }
         let missing = vault.entry_kind(&path)?.is_none();
         if missing
             && record.can_replace_missing()
@@ -1001,9 +1047,7 @@ impl ReservedMaterials {
             record.current = None;
         }
         let expected = record.current.as_ref().map(|published| &published.stamp);
-        if desired.is_none()
-            && (missing || (expected.is_none() && vault.entry_kind_exact(&path)?.is_none()))
-        {
+        if desired.is_none() && missing {
             if record.current.take().is_some() || record.conflict.is_some() {
                 record.conflict = None;
                 self.save(record)?;
@@ -1011,7 +1055,11 @@ impl ReservedMaterials {
             return Ok(());
         }
         if !vault.matches_stamp(&path, expected)? {
-            record.flag(ReservedConflictKind::ExternalChange);
+            if record.conflict.as_ref().map(|c| c.kind)
+                != Some(ReservedConflictKind::PublicationUncertain)
+            {
+                record.flag(ReservedConflictKind::ExternalChange);
+            }
             self.path_error_targets.remove(target);
             return self.save(record);
         }
@@ -5116,6 +5164,98 @@ mod tests {
             }),
             "upfront disposal revalidation must prevent silent drop after GitBusy abort: {:?}",
             final_state.conflicts().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn interrupted_case_rename_adoption_completes_idempotently_and_preserves_uncertain() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let root = vault.path_for_watcher();
+        let note = NoteId::from_bytes([88; 16]);
+        let revision = RevisionId::from_bytes([89; 16]);
+        let bytes = b"---\nname: helper\n---\nBody\n".to_vec();
+        let old_path = PathBuf::from("team/.abilities/helper.md");
+        let new_path = PathBuf::from("Team/.abilities/helper.md");
+
+        // Publish at new spelling first, then simulate crash between
+        // `save(adopted)` and `save(cleared)` by restoring the duplicate stale
+        // spelling in the journal with the identical `Published` stamp.
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        state
+            .update_ability(
+                vault,
+                &note,
+                Some((new_path.clone(), revision.clone(), bytes.clone())),
+            )
+            .unwrap();
+        let published = state
+            .records
+            .get(&Target::Ability(note.clone(), new_path.clone()))
+            .and_then(|rec| rec.current.clone())
+            .expect("published record");
+
+        let mut stale_rec = state.record(&Target::Ability(note.clone(), old_path.clone()));
+        stale_rec.current = Some(published);
+        state.save(stale_rec).unwrap();
+        drop(state);
+
+        let mut reopened = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        reopened
+            .update_ability(
+                vault,
+                &note,
+                Some((new_path.clone(), revision.clone(), bytes.clone())),
+            )
+            .unwrap();
+        assert!(
+            reopened.conflicts().next().is_none(),
+            "interrupted adoption must complete idempotently without conflicts: {:?}",
+            reopened.conflicts().collect::<Vec<_>>()
+        );
+        assert!(
+            reopened
+                .records
+                .get(&Target::Ability(note.clone(), old_path.clone()))
+                .is_none_or(|rec| rec.current.is_none()),
+            "duplicate stale spelling must be cleared on restart"
+        );
+        assert!(root.join(&new_path).is_file());
+
+        // Second check: `PublicationUncertain` on `desired_target` must NOT be
+        // silently overwritten by adoption from a stale case spelling.
+        let note2 = NoteId::from_bytes([90; 16]);
+        let old2 = PathBuf::from("proj/.abilities/guard.md");
+        let new2 = PathBuf::from("Proj/.abilities/guard.md");
+        reopened
+            .update_ability(
+                vault,
+                &note2,
+                Some((old2.clone(), revision.clone(), bytes.clone())),
+            )
+            .unwrap();
+        fs::rename(root.join("proj"), root.join("Proj")).unwrap();
+        let mut desired_uncertain = reopened.record(&Target::Ability(note2.clone(), new2.clone()));
+        desired_uncertain.current = None;
+        desired_uncertain.pending = None;
+        desired_uncertain.flag(ReservedConflictKind::PublicationUncertain);
+        reopened.save(desired_uncertain).unwrap();
+
+        reopened
+            .update_ability(vault, &note2, Some((new2.clone(), revision, bytes)))
+            .unwrap();
+        let rec2 = reopened
+            .records
+            .get(&Target::Ability(note2, new2))
+            .expect("desired record with PublicationUncertain");
+        assert!(
+            rec2.current.is_none(),
+            "adoption must not adopt onto a target holding PublicationUncertain"
+        );
+        assert_eq!(
+            rec2.conflict.as_ref().map(|c| c.kind),
+            Some(ReservedConflictKind::PublicationUncertain),
+            "adoption must never overwrite PublicationUncertain"
         );
     }
 }

@@ -501,6 +501,12 @@ impl ControlCatalogPort for CanonicalStore {
                     }
                     ctx.auth()
                         .can_view_folder(&space.space, anc.project.as_ref())?;
+                    if anc.project.as_ref() == Some(&folder) {
+                        crate::domain::folders::authorize_project_space_write(
+                            ctx.auth(),
+                            &space.space,
+                        )?;
+                    }
                     let class =
                         crate::domain::folders::folder_mutation_class(ctx.auth(), &space.space.id)?;
                     let facts = anc.for_folder(&space.space, class);
@@ -513,12 +519,6 @@ impl ControlCatalogPort for CanonicalStore {
                         true,
                     )
                     .await?;
-                    if anc.project.as_ref() == Some(&folder) {
-                        crate::domain::folders::authorize_project_space_write(
-                            ctx.auth(),
-                            &space.space,
-                        )?;
-                    }
                     let current = anc
                         .ancestor_revisions
                         .into_iter()

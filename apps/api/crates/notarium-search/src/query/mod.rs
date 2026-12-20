@@ -356,7 +356,6 @@ impl SearchEngine {
         let mut retry = Some((notes.clone(), vectors.hits.clone()));
         loop {
             let preflight_was_enabled = admission.preflight;
-            let mut used_weak_fallback = false;
             let strict_overflow = notes.strict_len > initial_cap;
             let weak_overflow = !strict_overflow && notes.hits.len() > initial_cap;
             notes.hits.truncate(initial_cap);
@@ -364,7 +363,6 @@ impl SearchEngine {
             let pass1_vector_overflow = initial_k > initial_cap
                 && ranking::trim_vector_window(&mut vectors.hits, initial_cap);
             let floor_filled = if scoped && (notes.hits.len() > notes.strict_len || weak_overflow) {
-                used_weak_fallback = true;
                 admission.fill_fallback(self, &mut notes, floor).await?
             } else {
                 false
@@ -463,7 +461,6 @@ impl SearchEngine {
                 let wide_vector_overflow = max_probe_k > RECIPIENT_LIMIT
                     && ranking::trim_vector_window(&mut wide_vec.hits, RECIPIENT_LIMIT);
                 let floor_filled = if notes.hits.len() > notes.strict_len || weak_overflow {
-                    used_weak_fallback = true;
                     admission.fill_fallback(self, &mut notes, floor).await?
                 } else {
                     false
@@ -529,7 +526,7 @@ impl SearchEngine {
                             .and_then(Option::as_ref)
                             .map(|row| row.document.revision().clone()),
                     });
-            let (hits, notes_truncated, lost, early_overflow) = self
+            let (hits, lost, early_overflow) = self
                 .hydrate_notes(hydrate::Hydration {
                     admission,
                     text: &request.text,
@@ -540,12 +537,9 @@ impl SearchEngine {
                     delivery,
                 })
                 .await?;
-            // Skip overflow-witness verification when batch budgets already
-            // truncated the page; prefer an early recall-budget witness so
-            // `finish_hits` validates it live before reporting truncation.
-            let note_overflow = (!notes_truncated)
-                .then(|| early_overflow.or(note_overflow_candidate))
-                .flatten();
+            // Prefer an early budget/recall overflow witness so `finish_hits`
+            // validates it live before reporting truncation.
+            let note_overflow = early_overflow.or(note_overflow_candidate);
             let (mut chat_hits, chat_truncated, chat_overflow_witness) = if let Some(state) =
                 state.clone().filter(|_| {
                     recall.is_none()
@@ -614,10 +608,7 @@ impl SearchEngine {
             if delivery_lost.note_overflow
                 || (lost || delivery_lost.notes) && hits.len() < top_k
                 || (scoped && placement.folder.is_some() && delivery_lost.chats)
-                || (pinned_project
-                    && !preflight_was_enabled
-                    && used_weak_fallback
-                    && delivery_lost.head_advanced)
+                || (pinned_project && !preflight_was_enabled && delivery_lost.head_advanced)
             {
                 // Never re-embed the query or reset the deadline or graph limits.
                 (notes, vectors.hits) = retry
@@ -662,7 +653,6 @@ impl SearchEngine {
                 degraded,
                 truncated: window_truncated
                     || graph_truncated
-                    || notes_truncated
                     || chat_truncated
                     || packing_truncated,
             });

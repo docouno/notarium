@@ -43,6 +43,9 @@ pub(super) async fn lookup(
                     Box::pin(async move {
                         let space = load_space_record(tx, &ctx_direct.scope().space_id).await?;
                         ctx_direct.check_current(&space.scope)?;
+                        if !ctx_direct.auth().spaces().contains_key(&space.space.id) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
                         let current: Option<String> = db!(
                             read tx,
                             sqlx::query_scalar(

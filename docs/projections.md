@@ -261,8 +261,10 @@ note aliases scoped to that folder. If a directory segment no longer exists,
 the folder-move aliases can resolve it when each segment and the final note are
 unambiguous. Active candidates tie-break by creation time and then note ID.
 
-Derived schema 7 stores each note's sorted set of link candidates by dense
-note ID and position within the set. PostgreSQL indexes the first 256
+Derived schema 8 stores each note's sorted set of link candidates by dense
+note ID and position within the set, and indexes active project folders with
+a partial covering index (`projected_folder_project`) alongside
+`projected_folder_paths`. PostgreSQL indexes the first 256
 characters of long titles, link names and directory paths. Lookups compare
 the complete text, so names with a common prefix remain distinct. When a
 folder moves, the projector checks the full path for subtree membership.

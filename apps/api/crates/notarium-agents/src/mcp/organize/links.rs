@@ -1110,40 +1110,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     // `render_batch`, while failed batches/items emit zero stale witnesses.
     call.rollback_egress(plan_checkpoint);
     for batch in batches.into_values() {
-        let scope = match call.space(batch[0].plan.scope.clone()) {
-            Ok(scope) => scope,
-            Err(error) => {
-                match super::super::note_tools::batch_operational_error(
-                    LABEL,
-                    error,
-                    call.has_committed(),
-                ) {
-                    PortError::Domain(error)
-                        if !matches!(
-                            error,
-                            DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                        ) =>
-                    {
-                        for prepared in batch {
-                            call.abort_tentative_key(
-                                call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
-                            )
-                            .await;
-                            let index = usize::from(prepared.ordinal);
-                            results[index] = Some(json!({
-                                "index": index,
-                                "ok": false,
-                                "error": error.code(),
-                            }));
-                        }
-                        continue;
-                    }
-                    operational => return Err(operational),
-                }
-            }
-        };
-        let writer = match call.corpus_writer(scope.clone()).await {
-            Ok(writer) => writer,
+        let (scope, writer) = match async {
+            let scope = call.space(batch[0].plan.scope.clone())?;
+            let writer = call.corpus_writer(scope.clone()).await?;
+            Ok::<_, PortError>((scope, writer))
+        }
+        .await
+        {
+            Ok(pair) => pair,
             Err(error) => {
                 match super::super::note_tools::batch_operational_error(
                     LABEL,
@@ -1204,13 +1178,23 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         Ok(committed)
                     }
                     Ok(None) => Err(DomainError::ResourceNotFound),
-                    Err(PortError::Domain(error)) => Err(error),
                     Err(error) => {
-                        return Err(super::super::note_tools::batch_operational_error(
+                        match super::super::note_tools::batch_operational_error(
                             LABEL,
                             error,
                             call.has_committed(),
-                        ));
+                        ) {
+                            PortError::Domain(error)
+                                if !matches!(
+                                    error,
+                                    DomainError::AuthenticationFailed
+                                        | DomainError::RateLimited { .. }
+                                ) =>
+                            {
+                                Err(error)
+                            }
+                            operational => return Err(operational),
+                        }
                     }
                 };
                 outcomes[pos] = Some(replayed);

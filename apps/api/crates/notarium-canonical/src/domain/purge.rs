@@ -26,7 +26,9 @@ use crate::{
         BlobOwnerKind, BlobReferenceClaim, RetirementReason, activate_and_bind_blob_ref_tx,
         initiate_digest_retirement_tx, release_owner_blob_refs_tx,
     },
-    changes::{ChangedNoteSummaryV1, EffectBodyV1, build_effect_payload_draft},
+    changes::{
+        ChangedNoteSummaryV1, EffectBodyV1, StoredAwaitReasonV1, build_effect_payload_draft,
+    },
     codec::{
         NoteRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload, doc_class_to_db,
         encode_timestamp_parts, internal_not_committed, new_prefixed_hex_id, new_revision_id,
@@ -1205,11 +1207,13 @@ pub(crate) async fn mint_and_purge_impl(
                 let payload_id = format!("eff:{cmd_id}");
                 let range = notarium_core::ports::CommandSeqRange::new(purge_seq, visibility_seq)?;
                 // Effect payload references ONLY `new_note`, never `old_note`!
-                let cp = build_effect_payload_draft(
-                    payload_id,
-                    scope.clone(),
-                    range,
-                    "mint_and_purge",
+                // Clearing a folder cover mutates folder metadata, so readers must
+                // wait for the structural projection cut instead of applying a note overlay.
+                let effect_body = if !cover_events.is_empty() {
+                    EffectBodyV1::AwaitProjection {
+                        reason: StoredAwaitReasonV1::Structural,
+                    }
+                } else {
                     EffectBodyV1::Notes {
                         notes: vec![ChangedNoteSummaryV1 {
                             note_id: input.new_note.clone(),
@@ -1219,7 +1223,14 @@ pub(crate) async fn mint_and_purge_impl(
                             doc_class: DocClass::EncryptedNote,
                             changed_fields: Default::default(),
                         }],
-                    },
+                    }
+                };
+                let cp = build_effect_payload_draft(
+                    payload_id,
+                    scope.clone(),
+                    range,
+                    "mint_and_purge",
+                    effect_body,
                     vec![input.new_note.clone()],
                 )?;
 

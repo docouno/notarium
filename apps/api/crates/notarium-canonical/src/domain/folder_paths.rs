@@ -453,63 +453,35 @@ impl CanonicalStore {
                             // exact project subtree (excluding Space R/.abilities and
                             // external projects moved underneath after `from`).
                             let is_root = folder == space.root_folder_id;
+                            let own_sql = if tx.is_postgres() {
+                                OWN_FOLDER_CUT_CHANGED_PG
+                            } else {
+                                OWN_FOLDER_CUT_CHANGED_SQLITE
+                            };
                             let own_rows: Vec<(Option<String>, Option<i64>, Option<i64>)> =
-                                match tx {
-                                    BackendConn::Sqlite(conn) => {
-                                        sqlx::query_as(OWN_FOLDER_CUT_CHANGED_SQLITE)
-                                            .bind(scope.space_id.as_str())
-                                            .bind(scope.incarnation.as_bytes().as_slice())
-                                            .bind(from_i64)
-                                            .bind(folder.as_str())
-                                            .bind(is_root)
-                                            .bind(ABILITIES_FOLDER_SLUG)
-                                            .fetch_all(&mut **conn)
-                                            .await
-                                    }
-                                    BackendConn::Postgres(conn) => {
-                                        sqlx::query_as(OWN_FOLDER_CUT_CHANGED_PG)
-                                            .bind(scope.space_id.as_str())
-                                            .bind(scope.incarnation.as_bytes().as_slice())
-                                            .bind(from_i64)
-                                            .bind(folder.as_str())
-                                            .bind(is_root)
-                                            .bind(ABILITIES_FOLDER_SLUG)
-                                            .fetch_all(&mut **conn)
-                                            .await
-                                    }
-                                }
+                                on_backend!(tx, |conn| sqlx::query_as(own_sql)
+                                    .bind(scope.space_id.as_str())
+                                    .bind(scope.incarnation.as_bytes().as_slice())
+                                    .bind(from_i64)
+                                    .bind(folder.as_str())
+                                    .bind(is_root)
+                                    .bind(ABILITIES_FOLDER_SLUG)
+                                    .fetch_all(&mut **conn)
+                                    .await)
                                 .map_err(|error| {
                                     crate::runtime::pg_read_error("project_folder_cut_own", error)
                                 })?;
-                            for (candidate_raw, mark_seq_raw, min_alias_seq_raw) in own_rows {
-                                let Some(candidate_raw) = candidate_raw else {
-                                    return Err(stale().into());
-                                };
-                                let mark_seq = mark_seq_raw
-                                    .and_then(|seq| u64::try_from(seq).ok())
-                                    .and_then(|seq| SpaceSeq::new(seq).ok())
-                                    .ok_or_else(stale)?;
-                                if min_alias_seq_raw
-                                    .and_then(|seq| u64::try_from(seq).ok())
-                                    .is_some_and(|alias_seq| alias_seq < mark_seq.get())
-                                {
-                                    return Err(stale().into());
-                                }
-                                let candidate = FolderId::parse(&candidate_raw)?;
-                                if marked_project_was_in_subtree_tx(
-                                    tx,
-                                    &scope,
-                                    &folder,
-                                    ancestry.project.as_ref(),
-                                    &candidate,
-                                    from,
-                                    mark_seq,
-                                )
-                                .await?
-                                {
-                                    return Err(stale().into());
-                                }
-                            }
+                            check_pinned_cut_rows_tx(
+                                tx,
+                                &scope,
+                                from,
+                                own_rows,
+                                PinnedCutProbe::Subtree {
+                                    root: &folder,
+                                    expected_project: ancestry.project.as_ref(),
+                                },
+                            )
+                            .await?;
                         }
 
                         // Step 2: Check cover edits only when the caller can read UserDoc covers.
@@ -655,60 +627,33 @@ async fn children_tx(
                 return Err(DomainError::validation(ValidationReason::CursorStale).into());
             }
         } else {
-            let rows: Vec<(Option<String>, Option<i64>, Option<i64>)> = match tx {
-                BackendConn::Sqlite(conn) => {
-                    sqlx::query_as(CHILD_FOLDERS_CUT_PINNED_SQLITE)
-                        .bind(scope.space_id.as_str())
-                        .bind(base.as_str())
-                        .bind(cut_i64)
-                        .bind(include_space_abilities)
-                        .bind(ABILITIES_FOLDER_SLUG)
-                        .bind(scope.incarnation.as_bytes().as_slice())
-                        .fetch_all(&mut **conn)
-                        .await
-                }
-                BackendConn::Postgres(conn) => {
-                    sqlx::query_as(CHILD_FOLDERS_CUT_PINNED_PG)
-                        .bind(scope.space_id.as_str())
-                        .bind(base.as_str())
-                        .bind(cut_i64)
-                        .bind(include_space_abilities)
-                        .bind(ABILITIES_FOLDER_SLUG)
-                        .bind(scope.incarnation.as_bytes().as_slice())
-                        .fetch_all(&mut **conn)
-                        .await
-                }
-            }
-            .map_err(|err| crate::runtime::pg_read_error("list_child_folders_cut", err))?;
-            for (candidate_raw, mark_seq_raw, min_alias_seq_raw) in rows {
-                let Some(candidate_raw) = candidate_raw else {
-                    return Err(DomainError::validation(ValidationReason::CursorStale).into());
-                };
-                let mark_seq = mark_seq_raw
-                    .and_then(|seq| u64::try_from(seq).ok())
-                    .and_then(|seq| SpaceSeq::new(seq).ok())
-                    .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
-                if min_alias_seq_raw
-                    .and_then(|seq| u64::try_from(seq).ok())
-                    .is_some_and(|alias_seq| alias_seq < mark_seq.get())
-                {
-                    return Err(DomainError::validation(ValidationReason::CursorStale).into());
-                }
-                let candidate = FolderId::parse(&candidate_raw)?;
-                if marked_project_was_child_tx(
-                    tx,
-                    scope,
+            let child_sql = if tx.is_postgres() {
+                CHILD_FOLDERS_CUT_PINNED_PG
+            } else {
+                CHILD_FOLDERS_CUT_PINNED_SQLITE
+            };
+            let rows: Vec<(Option<String>, Option<i64>, Option<i64>)> =
+                on_backend!(tx, |conn| sqlx::query_as(child_sql)
+                    .bind(scope.space_id.as_str())
+                    .bind(base.as_str())
+                    .bind(cut_i64)
+                    .bind(include_space_abilities)
+                    .bind(ABILITIES_FOLDER_SLUG)
+                    .bind(scope.incarnation.as_bytes().as_slice())
+                    .fetch_all(&mut **conn)
+                    .await)
+                .map_err(|err| crate::runtime::pg_read_error("list_child_folders_cut", err))?;
+            check_pinned_cut_rows_tx(
+                tx,
+                scope,
+                cut_seq,
+                rows,
+                PinnedCutProbe::Child {
                     base,
                     include_space_abilities,
-                    &candidate,
-                    cut_seq,
-                    mark_seq,
-                )
-                .await?
-                {
-                    return Err(DomainError::validation(ValidationReason::CursorStale).into());
-                }
-            }
+                },
+            )
+            .await?;
         }
     }
     let sql_sqlite = "SELECT folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
@@ -1689,6 +1634,17 @@ pub(super) struct PlannedNoteDestination {
     create_project_abilities: bool,
 }
 
+impl PlannedNoteDestination {
+    pub(super) fn existing(folder: FolderId) -> Self {
+        Self {
+            nearest_folder: folder,
+            missing: Vec::new(),
+            confirmation: None,
+            create_project_abilities: false,
+        }
+    }
+}
+
 pub(super) async fn resolve_destination_preflight_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
@@ -2138,7 +2094,10 @@ const OWN_FOLDER_CUT_CHANGED_PG: &str = "WITH RECURSIVE own(folder_id) AS MATERI
     ) m
     WHERE m.mark_seq IS NOT NULL";
 
-const CHILD_FOLDERS_CUT_PINNED_SQLITE: &str = "SELECT CAST(NULL AS TEXT) AS folder_id,
+macro_rules! child_folders_cut_pinned_sql {
+    ($join:literal) => {
+        concat!(
+            "SELECT CAST(NULL AS TEXT) AS folder_id,
            CAST(NULL AS BIGINT) AS mark_seq,
            CAST(NULL AS BIGINT) AS min_alias_seq
     FROM (
@@ -2147,8 +2106,9 @@ const CHILD_FOLDERS_CUT_PINNED_SQLITE: &str = "SELECT CAST(NULL AS TEXT) AS fold
           AND ($4 OR f.slug_fold<>$5)
           AND f.is_project=0
         UNION ALL
-        SELECT 1 FROM folder_aliases a
-        CROSS JOIN folder_heads f
+        SELECT 1 FROM folder_aliases a ",
+            $join,
+            " folder_heads f
           ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
         WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
           AND ($4 OR a.old_slug_fold<>$5)
@@ -2160,10 +2120,12 @@ const CHILD_FOLDERS_CUT_PINNED_SQLITE: &str = "SELECT CAST(NULL AS TEXT) AS fold
     FROM (
         SELECT u.folder_id,
                (SELECT MIN(l.space_seq)
-                FROM revisions r
-                CROSS JOIN change_log l
-                  ON l.space_id=r.space_id AND l.space_seq=r.space_seq
-                CROSS JOIN change_commands c
+                FROM revisions r ",
+            $join,
+            " change_log l
+                  ON l.space_id=r.space_id AND l.space_seq=r.space_seq ",
+            $join,
+            " change_commands c
                   ON c.space_id=l.space_id
                  AND c.history_incarnation=l.history_incarnation
                  AND c.command_id=l.command_id
@@ -2179,8 +2141,9 @@ const CHILD_FOLDERS_CUT_PINNED_SQLITE: &str = "SELECT CAST(NULL AS TEXT) AS fold
               AND f.is_project=1
             UNION ALL
             SELECT a.target_folder_id, a.created_seq
-            FROM folder_aliases a
-            CROSS JOIN folder_heads f
+            FROM folder_aliases a ",
+            $join,
+            " folder_heads f
               ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
             WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
               AND ($4 OR a.old_slug_fold<>$5)
@@ -2188,183 +2151,115 @@ const CHILD_FOLDERS_CUT_PINNED_SQLITE: &str = "SELECT CAST(NULL AS TEXT) AS fold
         ) u
         GROUP BY u.folder_id
     ) m
-    WHERE m.mark_seq IS NOT NULL";
-
-const CHILD_FOLDERS_CUT_PINNED_PG: &str = "SELECT CAST(NULL AS TEXT) AS folder_id,
-           CAST(NULL AS BIGINT) AS mark_seq,
-           CAST(NULL AS BIGINT) AS min_alias_seq
-    FROM (
-        SELECT 1 FROM folder_heads f
-        WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
-          AND ($4 OR f.slug_fold<>$5)
-          AND f.is_project=0
-        UNION ALL
-        SELECT 1 FROM folder_aliases a
-        JOIN folder_heads f
-          ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
-        WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
-          AND ($4 OR a.old_slug_fold<>$5)
-          AND f.is_project=0
-        LIMIT 1
-    ) direct
-    UNION ALL
-    SELECT m.folder_id, m.mark_seq, m.min_alias_seq
-    FROM (
-        SELECT u.folder_id,
-               (SELECT MIN(l.space_seq)
-                FROM revisions r
-                JOIN change_log l
-                  ON l.space_id=r.space_id AND l.space_seq=r.space_seq
-                JOIN change_commands c
-                  ON c.space_id=l.space_id
-                 AND c.history_incarnation=l.history_incarnation
-                 AND c.command_id=l.command_id
-                WHERE r.space_id=$1 AND r.entity_type='folder' AND r.entity_key=u.folder_id
-                  AND r.history_incarnation=$6 AND r.visibility_seq>$3 AND r.space_seq>$3
-                  AND c.command_kind='mark_project') AS mark_seq,
-               MIN(u.alias_seq) AS min_alias_seq
-        FROM (
-            SELECT f.folder_id, CAST(NULL AS BIGINT) AS alias_seq
-            FROM folder_heads f
-            WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
-              AND ($4 OR f.slug_fold<>$5)
-              AND f.is_project=1
-            UNION ALL
-            SELECT a.target_folder_id, a.created_seq
-            FROM folder_aliases a
-            JOIN folder_heads f
-              ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
-            WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
-              AND ($4 OR a.old_slug_fold<>$5)
-              AND f.is_project=1
-        ) u
-        GROUP BY u.folder_id
-    ) m
-    WHERE m.mark_seq IS NOT NULL";
-
-async fn was_non_project_in_subtree_at_seq_tx(
-    tx: &mut BackendConn<'_>,
-    scope: &notarium_core::model::HistoryScope,
-    subtree_root: &FolderId,
-    expected_project: Option<&FolderId>,
-    candidate: &FolderId,
-    seq: SpaceSeq,
-) -> Result<bool, PortError> {
-    let Some(rev) =
-        read_immutable_revision_tx(tx, scope, "folder", candidate.as_str(), seq).await?
-    else {
-        return Ok(false);
+    WHERE m.mark_seq IS NOT NULL"
+        )
     };
-    let row = AncestryRow::from_revision(rev)?;
-    if row.is_project || row.lifecycle == Lifecycle::Purged {
-        return Ok(false);
-    }
-    let mut at_cut = FolderAncestryCache::at_cut(scope, seq);
-    at_cut.insert_preloaded_row(scope.space_id.clone(), row);
-    match at_cut
-        .load_ancestry_tx(tx, &scope.space_id, candidate, false)
-        .await
-    {
-        Ok(anc) => Ok(anc.project.as_ref() == expected_project
-            && !anc.space_service
-            && anc.ancestors.iter().any(|id| id == subtree_root)),
-        Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(false),
-        Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-            if diagnostic.reason == ValidationReason::CursorStale =>
-        {
-            Ok(false)
+}
+
+const CHILD_FOLDERS_CUT_PINNED_SQLITE: &str = child_folders_cut_pinned_sql!("CROSS JOIN");
+const CHILD_FOLDERS_CUT_PINNED_PG: &str = child_folders_cut_pinned_sql!("JOIN");
+
+#[derive(Clone, Copy)]
+enum PinnedCutProbe<'a> {
+    Subtree {
+        root: &'a FolderId,
+        expected_project: Option<&'a FolderId>,
+    },
+    Child {
+        base: &'a FolderId,
+        include_space_abilities: bool,
+    },
+}
+
+impl PinnedCutProbe<'_> {
+    async fn matches_at_seq_tx(
+        self,
+        tx: &mut BackendConn<'_>,
+        scope: &notarium_core::model::HistoryScope,
+        candidate: &FolderId,
+        seq: SpaceSeq,
+    ) -> Result<bool, PortError> {
+        let Some(rev) =
+            read_immutable_revision_tx(tx, scope, "folder", candidate.as_str(), seq).await?
+        else {
+            return Ok(false);
+        };
+        let row = AncestryRow::from_revision(rev)?;
+        if row.is_project || row.lifecycle == Lifecycle::Purged {
+            return Ok(false);
         }
-        Err(err) => Err(err),
+        match self {
+            Self::Subtree {
+                root,
+                expected_project,
+            } => {
+                let mut at_cut = FolderAncestryCache::at_cut(scope, seq);
+                at_cut.insert_preloaded_row(scope.space_id.clone(), row);
+                match at_cut
+                    .load_ancestry_tx(tx, &scope.space_id, candidate, false)
+                    .await
+                {
+                    Ok(anc) => Ok(anc.project.as_ref() == expected_project
+                        && !anc.space_service
+                        && anc.ancestors.iter().any(|id| id == root)),
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(false),
+                    Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                        if diagnostic.reason == ValidationReason::CursorStale =>
+                    {
+                        Ok(false)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Self::Child {
+                base,
+                include_space_abilities,
+            } => Ok(row.parent_folder_id.as_ref() == Some(base)
+                && (include_space_abilities || row.slug_fold != ABILITIES_FOLDER_SLUG)),
+        }
     }
 }
 
-async fn marked_project_was_in_subtree_tx(
+async fn check_pinned_cut_rows_tx(
     tx: &mut BackendConn<'_>,
     scope: &notarium_core::model::HistoryScope,
-    subtree_root: &FolderId,
-    expected_project: Option<&FolderId>,
-    candidate: &FolderId,
     cut_seq: SpaceSeq,
-    mark_seq: SpaceSeq,
-) -> Result<bool, PortError> {
-    if was_non_project_in_subtree_at_seq_tx(
-        tx,
-        scope,
-        subtree_root,
-        expected_project,
-        candidate,
-        cut_seq,
-    )
-    .await?
-    {
-        return Ok(true);
+    rows: Vec<(Option<String>, Option<i64>, Option<i64>)>,
+    probe: PinnedCutProbe<'_>,
+) -> Result<(), PortError> {
+    let stale = || DomainError::validation(ValidationReason::CursorStale);
+    for (candidate_raw, mark_seq_raw, min_alias_seq_raw) in rows {
+        let Some(candidate_raw) = candidate_raw else {
+            return Err(stale().into());
+        };
+        let mark_seq = mark_seq_raw
+            .and_then(|seq| u64::try_from(seq).ok())
+            .and_then(|seq| SpaceSeq::new(seq).ok())
+            .ok_or_else(stale)?;
+        if min_alias_seq_raw
+            .and_then(|seq| u64::try_from(seq).ok())
+            .is_some_and(|alias_seq| alias_seq < mark_seq.get())
+        {
+            return Err(stale().into());
+        }
+        let candidate = FolderId::parse(&candidate_raw)?;
+        if probe
+            .matches_at_seq_tx(tx, scope, &candidate, cut_seq)
+            .await?
+        {
+            return Err(stale().into());
+        }
+        if let Ok(before_mark) = SpaceSeq::new(mark_seq.get().saturating_sub(1))
+            && before_mark > SpaceSeq::ZERO
+            && before_mark != cut_seq
+            && probe
+                .matches_at_seq_tx(tx, scope, &candidate, before_mark)
+                .await?
+        {
+            return Err(stale().into());
+        }
     }
-    if let Ok(before_mark) = SpaceSeq::new(mark_seq.get().saturating_sub(1))
-        && before_mark > SpaceSeq::ZERO
-        && before_mark != cut_seq
-    {
-        return was_non_project_in_subtree_at_seq_tx(
-            tx,
-            scope,
-            subtree_root,
-            expected_project,
-            candidate,
-            before_mark,
-        )
-        .await;
-    }
-    Ok(false)
-}
-
-async fn was_non_project_child_at_seq_tx(
-    tx: &mut BackendConn<'_>,
-    scope: &notarium_core::model::HistoryScope,
-    base: &FolderId,
-    include_space_abilities: bool,
-    candidate: &FolderId,
-    seq: SpaceSeq,
-) -> Result<bool, PortError> {
-    let Some(rev) =
-        read_immutable_revision_tx(tx, scope, "folder", candidate.as_str(), seq).await?
-    else {
-        return Ok(false);
-    };
-    let row = AncestryRow::from_revision(rev)?;
-    Ok(!row.is_project
-        && row.lifecycle != Lifecycle::Purged
-        && row.parent_folder_id.as_ref() == Some(base)
-        && (include_space_abilities || row.slug_fold != ABILITIES_FOLDER_SLUG))
-}
-
-async fn marked_project_was_child_tx(
-    tx: &mut BackendConn<'_>,
-    scope: &notarium_core::model::HistoryScope,
-    base: &FolderId,
-    include_space_abilities: bool,
-    candidate: &FolderId,
-    cut_seq: SpaceSeq,
-    mark_seq: SpaceSeq,
-) -> Result<bool, PortError> {
-    if was_non_project_child_at_seq_tx(tx, scope, base, include_space_abilities, candidate, cut_seq)
-        .await?
-    {
-        return Ok(true);
-    }
-    if let Ok(before_mark) = SpaceSeq::new(mark_seq.get().saturating_sub(1))
-        && before_mark > SpaceSeq::ZERO
-        && before_mark != cut_seq
-    {
-        return was_non_project_child_at_seq_tx(
-            tx,
-            scope,
-            base,
-            include_space_abilities,
-            candidate,
-            before_mark,
-        )
-        .await;
-    }
-    Ok(false)
+    Ok(())
 }
 
 #[tokio::test]

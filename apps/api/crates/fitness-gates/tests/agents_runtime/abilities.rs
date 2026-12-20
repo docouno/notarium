@@ -832,7 +832,38 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
     )
     .await
     .unwrap();
-    // Bare NoteId resolves Instance role cleanly without a second summary lookup.
+    // Bare NoteId resolves Instance role cleanly on a fresh episode without a second summary lookup.
+    let bare_ep = EpisodeId::from_bytes([193; 16]);
+    fixture
+        .control
+        .start_or_resume_episode(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &admin_refreshed, 41).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: bare_ep.clone(),
+                        name: None,
+                    },
+                    project_hint: None,
+                    active_role: None,
+                    expected_project_hint: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let bare_run = admin_refreshed
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([193; 16]),
+            shared.history.space_id.clone(),
+            ChatAudience::Shared,
+            admin_refreshed.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(bare_ep.clone());
+    let bare_ctx = SpaceContext::new(bare_run, shared.history.clone(), budget()).unwrap();
     let bare_inst_role_id = match AbilityIdentity::parse_mute_key(&inst_role_ref).unwrap() {
         AbilityIdentity::Note { note } => note.note_id.to_string(),
         other => panic!("expected note identity, got {other:?}"),
@@ -840,17 +871,29 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
     notarium_agents::mcp::bind_chat_role_for_test(
         &local.registry,
         admin_refreshed.clone(),
-        shared_ctx.clone(),
+        bare_ctx.clone(),
         &selection,
-        &shared_ep,
+        &bare_ep,
         &bare_inst_role_id,
         None,
-        &AgentRunId::from_bytes([191; 16]),
+        &AgentRunId::from_bytes([193; 16]),
     )
     .await
     .unwrap();
-    // Out-of-scope Skill (wrong kind AND foreign Space) must fail ResourceNotFound
-    // before validate_summary can disclose its kind or health.
+    let bare_loaded =
+        runtime_abilities::interactive(&local.registry, &bare_ctx, &selection, &bare_ep)
+            .await
+            .unwrap();
+    assert!(
+        matches!(
+            bare_loaded.parts.as_slice(),
+            [ProviderMessage::Document(_), ProviderMessage::Document(_)]
+        ),
+        "bare NoteId must bind and persist the Instance role on a fresh episode"
+    );
+    // Out-of-scope Skill that IS readable via `ability_summary` under a Personal-audience run
+    // (which retains `personal_space_id` in `spaces()`) must still fail `ResourceNotFound`
+    // at the scope check BEFORE `validate_summary` can return `SourceMismatch`.
     let personal_space_id = admin_refreshed
         .auth()
         .spaces()
@@ -876,10 +919,36 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
     .await
     .unwrap();
     let foreign_skill_ref = foreign_skill.structured_content["ref"].as_str().unwrap();
+    let foreign_skill_identity = AbilityIdentity::parse_mute_key(foreign_skill_ref).unwrap();
+    let personal_run = admin_refreshed
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([192; 16]),
+            shared.history.space_id.clone(),
+            ChatAudience::Personal,
+            admin_refreshed.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(shared_ep.clone());
+    let personal_ctx =
+        SpaceContext::new(personal_run.clone(), shared.history.clone(), budget()).unwrap();
+    let readable_summary = local
+        .registry
+        .catalog()
+        .ability_summary(
+            AccountContext::new(personal_run, budget()),
+            foreign_skill_identity,
+        )
+        .await
+        .expect("foreign personal skill must be readable by Personal-audience run");
+    assert_eq!(
+        readable_summary.kind,
+        notarium_core::classes::AbilityKind::Skill
+    );
     let out_of_scope_err = notarium_agents::mcp::bind_chat_role_for_test(
         &local.registry,
         admin_refreshed.clone(),
-        shared_ctx.clone(),
+        personal_ctx,
         &selection,
         &shared_ep,
         foreign_skill_ref,
@@ -893,7 +962,7 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
             out_of_scope_err,
             PortError::Domain(DomainError::ResourceNotFound)
         ),
-        "out-of-scope ability in bind_chat_role must fail ResourceNotFound before validate_summary, got {out_of_scope_err:?}"
+        "readable out-of-scope Skill in bind_chat_role must fail ResourceNotFound before validate_summary, got {out_of_scope_err:?}"
     );
     let loaded =
         runtime_abilities::interactive(&local.registry, &shared_ctx, &selection, &shared_ep)

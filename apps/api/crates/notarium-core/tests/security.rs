@@ -5495,6 +5495,11 @@ fn authorize_space_owner_enforces_human_owner_active_and_non_instance() {
         kind: SpaceKind::Shared,
         lifecycle: SpaceLifecycle::Active,
     };
+    let missing_instance_space = Space {
+        id: SpaceId::from_bytes([98; 16]),
+        kind: SpaceKind::Instance,
+        lifecycle: SpaceLifecycle::Active,
+    };
 
     let owner = human(SpaceRole::Owner, true);
     owner.authorize_space_owner(&active_shared).unwrap();
@@ -5510,6 +5515,18 @@ fn authorize_space_owner_enforces_human_owner_active_and_non_instance() {
     assert_eq!(
         owner.authorize_space_owner(&missing_space),
         Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        owner.authorize_space_owner(&missing_instance_space),
+        Err(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        human(SpaceRole::Editor, true).authorize_space_owner(&archived),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        human(SpaceRole::Viewer, true).authorize_space_owner(&archived),
+        Err(DomainError::AccessDenied)
     );
 
     let instance_marked = EngineAuthContext::for_human(
@@ -5559,5 +5576,84 @@ fn authorize_space_owner_enforces_human_owner_active_and_non_instance() {
     assert_eq!(
         tainted.authorize_space_owner(&active_shared),
         Err(DomainError::CrossSpaceTainted)
+    );
+}
+
+#[test]
+fn canonical_metadata_content_in_project_rejects_exposed_parent_ancestors() {
+    let space = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let root = FolderId::from_bytes([10; 16]);
+    let secret_parent = FolderId::from_bytes([11; 16]);
+    let project_id = FolderId::from_bytes([12; 16]);
+    let sub = FolderId::from_bytes([13; 16]);
+    let project = FolderRef {
+        space_id: space.id.clone(),
+        folder_id: project_id.clone(),
+    };
+    let history = HistoryScope {
+        space_id: space.id.clone(),
+        incarnation: HistoryIncarnation::from_bytes([2; 16]),
+    };
+
+    let exposed = CanonicalMetadataContent::from_canonical(
+        ProviderCurrentContent::Folder {
+            reference: FolderRef {
+                space_id: space.id.clone(),
+                folder_id: sub.clone(),
+            },
+            history: history.clone(),
+            revision: RevisionId::from_bytes([3; 16]),
+            digest: ContentDigest::from_bytes([7; 32]),
+            lifecycle: Lifecycle::Active,
+            project: Some(project_id.clone()),
+            ancestor_folders: vec![sub.clone(), project_id.clone(), secret_parent, root],
+            ancestor_revisions: vec![
+                RevisionId::from_bytes([3; 16]),
+                RevisionId::from_bytes([4; 16]),
+                RevisionId::from_bytes([5; 16]),
+                RevisionId::from_bytes([6; 16]),
+            ],
+            space: space.clone(),
+        },
+        r#"{"path":"secret/alpha/sub"}"#.into(),
+    )
+    .unwrap();
+    assert!(
+        exposed.current().in_project(&project),
+        "raw placement still lies inside project"
+    );
+    assert!(
+        !exposed.in_project(&project),
+        "metadata payload exposing ancestors above project must fail CanonicalMetadataContent::in_project"
+    );
+
+    let confined = CanonicalMetadataContent::from_canonical(
+        ProviderCurrentContent::Folder {
+            reference: FolderRef {
+                space_id: space.id.clone(),
+                folder_id: sub.clone(),
+            },
+            history,
+            revision: RevisionId::from_bytes([3; 16]),
+            digest: ContentDigest::from_bytes([7; 32]),
+            lifecycle: Lifecycle::Active,
+            project: Some(project_id.clone()),
+            ancestor_folders: vec![sub, project_id],
+            ancestor_revisions: vec![
+                RevisionId::from_bytes([3; 16]),
+                RevisionId::from_bytes([4; 16]),
+            ],
+            space,
+        },
+        r#"{"path":"alpha/sub"}"#.into(),
+    )
+    .unwrap();
+    assert!(
+        confined.in_project(&project),
+        "project-confined folder metadata must pass CanonicalMetadataContent::in_project"
     );
 }

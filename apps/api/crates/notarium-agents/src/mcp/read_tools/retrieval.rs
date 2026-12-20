@@ -176,9 +176,9 @@ pub(super) async fn retrieve(
     let err_checkpoint = call.egress_checkpoint();
     let target = resolved.target;
     let outcome: Result<Value, PortError> = async {
+        let mut delivery_scope: Option<SpaceContext> = None;
         if let Some(target) = target.as_ref() {
             let mut scope = call.space(target.scope.clone())?;
-            let raw_scope = scope.clone();
             let foreign_space = call.is_in_app()
                 && !scope.auth().is_instance_space(&target.scope.space_id)
                 && scope
@@ -227,9 +227,9 @@ pub(super) async fn retrieve(
                             // Targeting a consented foreign project observes that Space even
                             // when class intersection leaves no searchable classes or zero hits.
                             call.auth.taint().mark_external_read();
-                            observed_foreign_space = Some(raw_scope.scope().space_id.clone());
+                            observed_foreign_space = Some(scope.scope().space_id.clone());
                             if let Some(proj) = &effective_project {
-                                corpus::record_folder_origin(call, &raw_scope, proj).await?;
+                                corpus::record_folder_origin(call, &scope, proj).await?;
                             }
                         }
                         source_classes = narrowed.allowed_classes;
@@ -239,6 +239,7 @@ pub(super) async fn retrieve(
                     run_query = false;
                 }
             }
+            delivery_scope = Some(scope.clone());
             // Profiles remain Space-wide even when stored inside a project.
             if effective_project.is_some() {
                 effective_classes.remove(&DocClass::Profile);
@@ -249,7 +250,7 @@ pub(super) async fn retrieve(
                     // observes foreign Skill presence/absence even on zero hits.
                     observed_foreign_skill_space = true;
                     call.witness_foreign_space_error(
-                        &raw_scope.scope().space_id,
+                        &scope.scope().space_id,
                         super::super::ForeignSpaceWitnessKind::Skill,
                     )?;
                 }
@@ -397,6 +398,10 @@ pub(super) async fn retrieve(
         let mut best = None;
 
         if let Some(target) = target.as_ref() {
+            let narrowed_scope = match delivery_scope {
+                Some(scope) => scope,
+                None => call.space(target.scope.clone())?,
+            };
             if recall {
                 struct RecalledNote {
                     hit: notarium_core::ports::SearchHit,
@@ -411,7 +416,7 @@ pub(super) async fn retrieve(
                 // taking each note's best eligible chunk first.
                 let mut recalled: Vec<RecalledNote> = Vec::new();
                 for hit in candidates {
-                    let scope = call.space(target.scope.clone())?;
+                    let scope = narrowed_scope.clone();
                     let metadata = hit.card.document.provenance();
                     let reference = metadata.reference();
                     let key = (reference.space_id.clone(), reference.note_id.clone());
@@ -597,7 +602,7 @@ pub(super) async fn retrieve(
                 }
             } else {
                 for hit in candidates {
-                    let scope = call.space(target.scope.clone())?;
+                    let scope = narrowed_scope.clone();
                     let metadata = hit.card.document.provenance();
                     let reference = metadata.reference();
                     let key = (reference.space_id.clone(), reference.note_id.clone());

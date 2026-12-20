@@ -114,8 +114,8 @@ pub use peers::{
 pub use projection_fence::FenceCensusFixture;
 pub use projection_fence::{
     FenceMemoryUsage, LiveDenseLookup, LiveLifecycleFence, LiveNoteStatus, LiveReadPermit,
-    LiveSpaceHandle, ProjectionErasures, ProjectionOwnerIdentity, ProjectionOwnerWitness,
-    ProjectionRedactedEntry, StoppedProjectionOwner,
+    LiveSpaceHandle, PreparedPlacementFilter, ProjectionErasures, ProjectionOwnerIdentity,
+    ProjectionOwnerWitness, ProjectionRedactedEntry, StoppedProjectionOwner,
 };
 #[cfg(feature = "test-support")]
 pub use projection_read::{PROJECTION_RANKS_BATCH_PG_SQL, PROJECTION_RANKS_BATCH_SQLITE_SQL};

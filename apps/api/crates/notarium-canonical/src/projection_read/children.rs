@@ -18,7 +18,7 @@ macro_rules! candidate_probe {
 const SQLITE_HISTORICAL_CHILDREN: &str = candidate_probe!(
     "SELECT value FROM json_each($3)",
     "INDEXED BY idx_folder_heads_parent_lifecycle",
-    "INDEXED BY idx_folder_aliases_lookup"
+    "INDEXED BY idx_folder_aliases_parent_seq"
 );
 const PG_HISTORICAL_CHILDREN: &str = candidate_probe!(
     "SELECT jsonb_array_elements_text(CAST($3 AS JSONB))",

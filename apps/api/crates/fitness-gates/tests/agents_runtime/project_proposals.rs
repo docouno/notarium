@@ -1315,6 +1315,140 @@ async fn folder_receipts(
     .structured_content;
     assert_eq!(owner_replay["versionToken"], owner_spelling["versionToken"]);
 
+    // No-op `move_folder` on a non-root project must also require space-wide authority
+    // on both live plan and idempotent replay (never leaking parent path or bypassing
+    // destination re-authorization).
+    let noop_project_move = call(
+        fixture,
+        owner,
+        180,
+        "move_folder",
+        json!({"project": slug, "folder": "other", "toFolder": ""}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(noop_project_move["outcome"], "unchanged");
+    let pinned_project_move_replay = call(
+        fixture,
+        &other,
+        180,
+        "move_folder",
+        json!({"project": slug, "folder": "other", "toFolder": ""}),
+    )
+    .await;
+    assert!(
+        matches!(
+            pinned_project_move_replay,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project-pinned replay of no-op move_folder on project must fail ResourceNotFound, got {:?}",
+        pinned_project_move_replay.err()
+    );
+    // Settled no-op `move_folder(A/sub -> A)` must re-authorize destination `A` on replay
+    // even after `sub` is later moved inside `other` and the caller is pinned to `other`.
+    let outside_dir = fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: ctx.scope().clone(),
+            active_epoch: fixture
+                .canonical
+                .read_space(&ctx.scope().space_id)
+                .await
+                .unwrap()
+                .active_epoch,
+            folder_id: FolderId::from_bytes([181; 16]),
+            parent: None,
+            slug: "outside-parent".into(),
+            display_name: "outside-parent".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap()
+        .0;
+    let moved_child = fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: ctx.scope().clone(),
+            active_epoch: fixture
+                .canonical
+                .read_space(&ctx.scope().space_id)
+                .await
+                .unwrap()
+                .active_epoch,
+            folder_id: FolderId::from_bytes([182; 16]),
+            parent: Some(outside_dir.folder_id.clone()),
+            slug: "traveling-child".into(),
+            display_name: "traveling-child".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap()
+        .0;
+    let settled_noop = call(
+        fixture,
+        owner,
+        181,
+        "move_folder",
+        json!({
+            "project": slug,
+            "folder": "outside-parent/traveling-child",
+            "toFolder": "outside-parent"
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(settled_noop["outcome"], "unchanged");
+    let owner_space =
+        SpaceContext::new(owner.auth().clone(), ctx.scope().clone(), budget()).unwrap();
+    fixture
+        .canonical
+        .move_folder(
+            owner_space,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: ctx.scope().clone(),
+                    actor: owner.auth().principal().clone(),
+                    key: CommandKey::from_bytes([182; 16]),
+                    hash: ContentDigest::from_bytes([182; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: MoveFolder {
+                    folder: moved_child.folder_id,
+                    new_parent: Some(tree.other.folder_id.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let pinned_noop_replay = call(
+        fixture,
+        &other,
+        181,
+        "move_folder",
+        json!({
+            "project": slug,
+            "folder": "outside-parent/traveling-child",
+            "toFolder": "outside-parent"
+        }),
+    )
+    .await;
+    assert!(
+        matches!(
+            pinned_noop_replay,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "replaying settled no-op move_folder when original destination parent is outside pinned project must fail ResourceNotFound, got {:?}",
+        pinned_noop_replay.err()
+    );
+
     // Oversized or malformed displayName fails validation before lookup (no existence oracle).
     let oversized_err = call(
         fixture,
