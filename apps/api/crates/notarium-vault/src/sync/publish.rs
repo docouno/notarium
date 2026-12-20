@@ -335,6 +335,32 @@ impl Worker<'_> {
                                     && action.expected.as_ref() == Some(&observed.stamp)
                         )
                 });
+                let old_blocked = old_path != target
+                    && (self
+                        .journal
+                        .conflicts_for_key(&old_path)
+                        .any(|issue| super::disk::is_blocking_conflict(issue.reason))
+                        || self
+                            .journal
+                            .intents_for_key(&old_path)
+                            .chain(self.journal.retiring_intents_for_key(&old_path))
+                            .any(|intent| {
+                                !matches!(
+                                    &intent.action,
+                                    Action::Publish(action)
+                                        if action.desired.note == *id
+                                            && (intent.target == target
+                                                || intent.target == old_path)
+                                )
+                            }));
+                if old_blocked {
+                    self.waiting_for_path
+                        .entry(old.path.key.clone())
+                        .or_default()
+                        .publication
+                        .insert(id.clone());
+                    return Ok(());
+                }
                 if self.unresolved_moves.foreign_target(&old_path, id)
                     || self.journal.conflicts_for_key(&old_path).any(|issue| {
                         issue.reason == ConflictReason::NameCollision
@@ -714,7 +740,7 @@ impl Worker<'_> {
                 // A replacement may have reached disk before SQL. Keep its
                 // proof until apply_conversion durably takes over the stamp.
                 if same_file(&handoff.observation.file, &stamp) {
-                    self.finish_publication_as(intent, captured, Some(conversion_owner))?;
+                    self.finish_publication_inner(intent, captured, Some(conversion_owner), false)?;
                 }
                 return Ok(false);
             }
@@ -1115,7 +1141,7 @@ impl Worker<'_> {
         {
             self.retry_paths.insert(claims.previous.clone());
         }
-        self.finish_abandoned_intent(intent)?;
+        self.finish_intent(intent, false)?;
         // The destination may have received its only notification while
         // the name was reserved, even when the source disappeared later.
         self.retry_paths.insert(intent.target.clone());
@@ -1136,6 +1162,16 @@ impl Worker<'_> {
         captured: Option<CapturedFile>,
         owner_override: Option<CaptureOwner>,
     ) -> Result<(), VaultError> {
+        self.finish_publication_inner(intent, captured, owner_override, true)
+    }
+
+    fn finish_publication_inner(
+        &mut self,
+        intent: Intent,
+        captured: Option<CapturedFile>,
+        owner_override: Option<CaptureOwner>,
+        mut clear_quarantine: bool,
+    ) -> Result<(), VaultError> {
         let Action::Publish(action) = &intent.action else {
             unreachable!("publication requires a publication intent");
         };
@@ -1155,9 +1191,14 @@ impl Worker<'_> {
             None
         };
         if let Some(captured) = captured {
-            self.clean_captured(intent.id, &intent.target, captured, owner)?;
+            let cleaned = self.clean_captured(intent.id, &intent.target, captured, owner)?;
+            clear_quarantine &= cleaned;
         }
-        self.finish_intent(&intent)?;
+        clear_quarantine &= !self
+            .journal
+            .captures_at(&intent.target)
+            .any(|capture| capture.unlocated || !capture.parked);
+        self.finish_intent(&intent, clear_quarantine)?;
         if let Some(retirement) = retirement {
             self.finish_withdrawal(&retirement)?;
         }
@@ -1265,8 +1306,13 @@ impl Worker<'_> {
         let Action::Withdraw { owner, .. } = &intent.action else {
             unreachable!("withdrawal requires a withdrawal intent");
         };
-        self.clean_captured(intent.id, &intent.target, captured, owner.clone())?;
-        self.finish_intent(intent)
+        let cleaned = self.clean_captured(intent.id, &intent.target, captured, owner.clone())?;
+        let clear_quarantine = cleaned
+            && matches!(self.vault.entry_kind_exact(&intent.target), Ok(None))
+            && vault_path(&intent.target).is_ok_and(|path| {
+                !self.has_unresolved_purge_at(&path.key, &intent.target, Some(intent.id))
+            });
+        self.finish_intent(intent, clear_quarantine)
     }
 
     fn revoke_retired_slot(&mut self, intent: &Intent) -> Result<(), VaultError> {
@@ -1307,15 +1353,7 @@ impl Worker<'_> {
         Ok(())
     }
 
-    pub(super) fn finish_intent(&mut self, intent: &Intent) -> Result<(), VaultError> {
-        self.finish_intent_inner(intent, true)
-    }
-
-    fn finish_abandoned_intent(&mut self, intent: &Intent) -> Result<(), VaultError> {
-        self.finish_intent_inner(intent, false)
-    }
-
-    fn finish_intent_inner(
+    pub(super) fn finish_intent(
         &mut self,
         intent: &Intent,
         clear_quarantine: bool,
@@ -1324,27 +1362,33 @@ impl Worker<'_> {
             .journal
             .intents_at(&intent.target)
             .all(|other| other.id == intent.id);
-        let preserve_quarantine = !clear_quarantine
+        let own_slot = publication::slot(intent)?;
+        let preserve_conflict = !clear_quarantine
             && self
                 .journal
                 .conflicts()
                 .get(intent.target.to_string_lossy().as_ref())
-                .is_some_and(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity);
-        let target_quarantined = !clear_quarantine
-            && self
-                .journal
-                .conflicts_for_key(&intent.target)
-                .any(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity);
+                .is_some_and(|issue| {
+                    issue.reason == ConflictReason::ClaimedPurgedIdentity
+                        || (super::disk::is_blocking_conflict(issue.reason)
+                            && issue
+                                .preserved_path
+                                .as_ref()
+                                .is_some_and(|saved| saved.file_name() != own_slot.file_name()))
+                });
         // Preserve the last replay owner until the conflict unlink is durable.
         // A crash in the opposite order leaves a permanent publication barrier.
-        if sole_intent && !preserve_quarantine {
+        if sole_intent && !preserve_conflict {
             self.clear_conflict(&intent.target)?;
         } else {
             self.revoke_retired_slot(intent)?;
         }
         self.journal.finish_intent(intent)?;
-        if !target_quarantined
-            && !self.journal.blocks_input(&intent.target)
+        if !self.journal.blocks_input(&intent.target)
+            && !self
+                .journal
+                .conflicts_for_key(&intent.target)
+                .any(|issue| super::disk::is_blocking_conflict(issue.reason))
             && let Ok(portable) = vault_path(&intent.target)
         {
             let notes = self.release_waiters(&portable.key);
@@ -1352,12 +1396,11 @@ impl Worker<'_> {
         }
         if let Action::Publish(action) = &intent.action
             && let Some((retire_path, _)) = &action.retire
-            && (clear_quarantine
-                || !self
-                    .journal
-                    .conflicts_for_key(retire_path)
-                    .any(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity))
             && !self.journal.blocks_input(retire_path)
+            && !self
+                .journal
+                .conflicts_for_key(retire_path)
+                .any(|issue| super::disk::is_blocking_conflict(issue.reason))
             && let Ok(portable) = vault_path(retire_path)
         {
             let notes = self.release_waiters(&portable.key);
@@ -1375,7 +1418,7 @@ impl Worker<'_> {
             && matches!(self.vault.entry_kind(&slot), Ok(None))
             && matches!(self.vault.recovered_capture(&slot), Ok(None))
         {
-            self.finish_abandoned_intent(intent)?;
+            self.finish_intent(intent, false)?;
             return Ok(true);
         }
         Ok(false)
@@ -1895,7 +1938,12 @@ impl Worker<'_> {
                         &intent.action,
                         Action::Publish(action)
                             if action.purpose == PublishPurpose::Conversion
+                                && !action.abandoned
                                 && action.desired.note == next.note
+                                && action
+                                    .staged
+                                    .as_ref()
+                                    .is_some_and(|staged| same_file_content(staged, stamp))
                     )
                 })
                 && self
@@ -1973,13 +2021,23 @@ impl Worker<'_> {
     }
 
     pub(super) fn has_unresolved_purge_work(&self, handoff: &VaultHandoff) -> bool {
+        self.has_unresolved_purge_work_excluding(handoff, None)
+    }
+
+    pub(super) fn has_unresolved_purge_work_excluding(
+        &self,
+        handoff: &VaultHandoff,
+        exclude_intent: Option<ContentDigest>,
+    ) -> bool {
         let former_path = Path::new(&handoff.observation.path.relative);
         let identity = handoff.observation.file.identity;
         let note = &handoff.old_note;
-        self.journal.intents_at(former_path).next().is_some()
+        let include = |intent: &Intent| exclude_intent.is_none_or(|id| intent.id != id);
+        self.journal.intents_at(former_path).any(include)
             || self
                 .journal
                 .intents_for_note(note)
+                .filter(|intent| include(intent))
                 .any(|intent| match &intent.action {
                     Action::Publish(_) => true,
                     Action::Withdraw { owner, .. } => owner.owns_purge_note(note),
@@ -1987,6 +2045,7 @@ impl Worker<'_> {
             || self
                 .journal
                 .intents_with_identity(identity)
+                .filter(|intent| include(intent))
                 .any(|intent| match &intent.action {
                     Action::Withdraw { expected, .. } => {
                         file_identity(&expected.identity) == identity
@@ -2470,7 +2529,12 @@ impl Worker<'_> {
             &slot,
         ) {
             Ok(Placement::Applied { captured, .. }) => {
-                self.finish_publication(intent.clone(), captured)?;
+                let clear_quarantine = action.purpose == PublishPurpose::Conversion
+                    || matches!(
+                        self.vault.matches_file_metadata(&intent.target, stage),
+                        Ok(true)
+                    );
+                self.finish_publication_inner(intent.clone(), captured, None, clear_quarantine)?;
             }
             Ok(Placement::Conflict(path)) => {
                 self.conflict(&intent.target, ConflictReason::ChangedWhilePublishing, path)?

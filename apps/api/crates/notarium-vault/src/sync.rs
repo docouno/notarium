@@ -583,13 +583,15 @@ impl<'a> Worker<'a> {
         // Never downgrade a blocking conflict to a non-blocking diagnostic,
         // downgrade ClaimedPurgedIdentity to any other conflict, or drop an
         // actionable preserved capture path without explicit resolution.
-        if let Some(prior) = self.journal.conflicts().get(issue.key()) {
+        if let Some(prior) = self.journal.conflicts().get(issue.key())
+            && disk::is_blocking_conflict(prior.reason)
+        {
+            if !disk::is_blocking_conflict(issue.reason) {
+                return Ok(());
+            }
             if prior.reason == ConflictReason::ClaimedPurgedIdentity
                 && issue.reason != ConflictReason::ClaimedPurgedIdentity
             {
-                if !disk::is_blocking_conflict(issue.reason) {
-                    return Ok(());
-                }
                 let Some(next) = issue.preserved_path else {
                     return Ok(());
                 };
@@ -603,8 +605,7 @@ impl<'a> Worker<'a> {
                 issue.reason = ConflictReason::ClaimedPurgedIdentity;
                 issue.preserved_path = Some(next);
             } else if issue.reason == ConflictReason::ClaimedPurgedIdentity {
-                if disk::is_blocking_conflict(prior.reason)
-                    && let Some(saved) = &prior.preserved_path
+                if let Some(saved) = &prior.preserved_path
                     && issue
                         .preserved_path
                         .as_ref()
@@ -612,9 +613,11 @@ impl<'a> Worker<'a> {
                 {
                     issue.preserved_path = Some(saved.clone());
                 }
-            } else if issue.preserved_path.is_none()
-                && disk::is_blocking_conflict(prior.reason)
-                && (prior.preserved_path.is_some() || !disk::is_blocking_conflict(issue.reason))
+            } else if let Some(saved) = &prior.preserved_path
+                && issue
+                    .preserved_path
+                    .as_ref()
+                    .is_none_or(|next| saved.file_name() != next.file_name())
             {
                 return Ok(());
             }
@@ -687,23 +690,29 @@ impl<'a> Worker<'a> {
     fn clear_conflict(&mut self, path: &Path) -> Result<(), VaultError> {
         let name = path.to_string_lossy();
         let resolved = self.journal.clear_conflict(name.as_ref())?;
-        if !self.waiting_for_path.is_empty()
+        if resolved
+            && !self.waiting_for_path.is_empty()
             && let Ok(portable) = vault_path(path)
         {
-            let notes = self.release_waiters(&portable.key);
-            self.deferred.extend(notes);
+            if !self.journal.blocks_input(path)
+                && !self
+                    .journal
+                    .conflicts_for_key(path)
+                    .any(|issue| disk::is_blocking_conflict(issue.reason))
+            {
+                let notes = self.release_waiters(&portable.key);
+                self.deferred.extend(notes);
+            }
             // A blocked arrival can be removed or moved before its parent
             // name becomes available. Do not retain historical paths.
-            if resolved {
-                for (end, _) in portable.key.match_indices('/') {
-                    let key = format!("{}.md", &portable.key[..end]);
-                    if let Some(waiting) = self.waiting_for_path.get_mut(&key)
-                        && waiting.arrivals.remove(path)
-                        && waiting.arrivals.is_empty()
-                        && waiting.publication.is_empty()
-                    {
-                        self.waiting_for_path.remove(&key);
-                    }
+            for (end, _) in portable.key.match_indices('/') {
+                let key = format!("{}.md", &portable.key[..end]);
+                if let Some(waiting) = self.waiting_for_path.get_mut(&key)
+                    && waiting.arrivals.remove(path)
+                    && waiting.arrivals.is_empty()
+                    && waiting.publication.is_empty()
+                {
+                    self.waiting_for_path.remove(&key);
                 }
             }
         }
@@ -2766,7 +2775,7 @@ mod tests {
             .or_default()
             .publication
             .insert(b_id.clone());
-        worker.finish_intent(&retire_intent).unwrap();
+        worker.finish_intent(&retire_intent, true).unwrap();
         assert!(!worker.waiting_for_path.contains_key("old.md"));
         assert!(worker.deferred.contains(&b_id));
 
@@ -3457,7 +3466,7 @@ mod tests {
         let saved = fs::read(&record).unwrap();
         fs::remove_file(&record).unwrap();
         fs::create_dir(&record).unwrap();
-        assert!(worker.finish_intent(&intent).is_err());
+        assert!(worker.finish_intent(&intent, true).is_err());
         assert!(worker.journal.intent(intent.id).is_some());
         fs::remove_dir(&record).unwrap();
         fs::write(record, saved).unwrap();
@@ -3510,7 +3519,6 @@ mod tests {
         env.runtime.shutdown().await.unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn finish_import_genuine_replay_reuses_active_note_without_duplicate() {
         let env = TestEnv::open().await;
@@ -3547,7 +3555,6 @@ mod tests {
         env.runtime.shutdown().await.unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_open_revalidates_reserved_disposals_before_git_wait() {
         use std::os::unix::fs::DirBuilderExt;
@@ -3628,7 +3635,6 @@ mod tests {
         env.runtime.shutdown().await.unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn claimed_purged_identity_survives_conflict_writes_abandon_resume_and_missing_purge_work()
      {
@@ -3930,7 +3936,6 @@ mod tests {
         env.runtime.shutdown().await.unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unsafe_path_in_finish_edit_and_import_marks_inventory_incomplete() {
         use std::os::unix::fs::symlink;
@@ -4037,6 +4042,357 @@ mod tests {
                 .get("import-unsafe.md")
                 .map(|issue| issue.reason),
             Some(ConflictReason::UnsafePath)
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_conflicts_clear_conflict_rename_and_withdrawal_preserve_quarantine() {
+        use crate::journal::{CaptureOwner, DesiredFile};
+
+        let env = TestEnv::open().await;
+        let note_a = env.create("old", 245, "# Old\n").await;
+        let waiter = env.create("waiter", 246, "# Waiter\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+
+        let copy = PathBuf::from("note.conflict-rev.md");
+        let slot_a = PathBuf::from(".notarium-slot-a.tmp");
+        let slot_b = PathBuf::from(".notarium-slot-b.tmp");
+
+        // 1. Copy-keyed non-blocking conflicts and foreign blocking slots must never
+        //    downgrade or overwrite an existing blocking conflict / preserved_path.
+        worker
+            .conflict(
+                &copy,
+                ConflictReason::ChangedWhilePublishing,
+                Some(slot_a.clone()),
+            )
+            .unwrap();
+        for non_blocking in [
+            ConflictReason::NameCollision,
+            ConflictReason::CiphertextConflict,
+        ] {
+            worker
+                .conflict(Path::new("note.md"), non_blocking, Some(copy.clone()))
+                .unwrap();
+            assert_eq!(
+                worker.journal.conflicts()["note.conflict-rev.md"],
+                DiskConflict {
+                    path: "note.conflict-rev.md".into(),
+                    reason: ConflictReason::ChangedWhilePublishing,
+                    preserved_path: Some(slot_a.clone()),
+                },
+                "copy-keyed {non_blocking:?} must not downgrade ChangedWhilePublishing"
+            );
+        }
+        worker
+            .conflict(&copy, ConflictReason::UnresolvedPublication, Some(slot_b))
+            .unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["note.conflict-rev.md"],
+            DiskConflict {
+                path: "note.conflict-rev.md".into(),
+                reason: ConflictReason::ChangedWhilePublishing,
+                preserved_path: Some(slot_a.clone()),
+            },
+            "a foreign slot must not overwrite an existing blocking preserved_path"
+        );
+        worker
+            .conflict(
+                &copy,
+                ConflictReason::UnresolvedPublication,
+                Some(slot_a.clone()),
+            )
+            .unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["note.conflict-rev.md"].reason,
+            ConflictReason::UnresolvedPublication,
+            "same-slot blocking update should still be allowed"
+        );
+        worker.clear_conflict(&copy).unwrap();
+
+        // 2. clear_conflict + finish_abandoned_intent must not wake waiting_for_path
+        //    while a case-alias holds a blocking quarantine conflict.
+        let alias_upper = Path::new("Shared.md");
+        let alias_lower = Path::new("shared.md");
+        worker
+            .conflict(alias_upper, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        worker
+            .conflict(alias_lower, ConflictReason::NameCollision, None)
+            .unwrap();
+        let current_a = env
+            .store
+            .read_vault_note(&test_context(&env.scope), &note_a)
+            .await
+            .unwrap()
+            .unwrap();
+        let alias_intent = crate::publication::plan(
+            &mut worker.journal,
+            alias_lower.to_owned(),
+            None,
+            DesiredFile {
+                note: note_a.clone(),
+                revision: RevisionId::from_bytes([0x88; 16]),
+                carrier_digest: current_a.carrier_digest,
+                disk_digest: ContentDigest::from_bytes([0x89; 32]),
+                conversion_path: None,
+            },
+            PublishPurpose::Note,
+            None,
+        )
+        .unwrap();
+        worker
+            .waiting_for_path
+            .entry("shared.md".into())
+            .or_default()
+            .publication
+            .insert(waiter.clone());
+        worker.deferred.clear();
+        worker.recover_publications(&[]).await.unwrap();
+        assert!(worker.journal.intent(alias_intent.id).is_none());
+        assert_eq!(
+            worker.journal.conflicts()["Shared.md"].reason,
+            ConflictReason::ClaimedPurgedIdentity
+        );
+        assert!(
+            !worker.deferred.contains(&waiter),
+            "abandoning intent on case-alias of quarantined path must not wake waiters"
+        );
+        assert!(
+            worker
+                .waiting_for_path
+                .get("shared.md")
+                .is_some_and(|w| w.publication.contains(&waiter)),
+            "waiter must remain parked while case-alias quarantine stands"
+        );
+        worker.clear_conflict(alias_upper).unwrap();
+
+        // 3. materialize_inner on SQL rename (old_path != target) must not touch old_path
+        //    or clear its ClaimedPurgedIdentity + preserved_path.
+        let old_path = Path::new("old.md");
+        let old_stamp = worker.read_disk(old_path).unwrap().unwrap().stamp;
+        worker
+            .conflict(
+                old_path,
+                ConflictReason::ClaimedPurgedIdentity,
+                Some(slot_a.clone()),
+            )
+            .unwrap();
+        env.store
+            .rename_note(
+                test_context(&env.scope),
+                Mutation {
+                    identity: test_identity(&env.scope, 247),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note_a.clone(),
+                        slug: "renamed".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        worker.materialize(&note_a).await.unwrap();
+        assert!(env.root.join(old_path).exists());
+        assert!(!env.root.join("renamed.md").exists());
+        assert_eq!(
+            worker.journal.conflicts()["old.md"],
+            DiskConflict {
+                path: "old.md".into(),
+                reason: ConflictReason::ClaimedPurgedIdentity,
+                preserved_path: Some(slot_a),
+            },
+            "SQL rename materialize must respect blocking quarantine on old_path"
+        );
+        assert!(
+            worker
+                .waiting_for_path
+                .get("old.md")
+                .is_some_and(|w| w.publication.contains(&note_a)),
+            "renamed note must wait on blocked old_path"
+        );
+        worker.clear_conflict(old_path).unwrap();
+
+        // 4a. complete_withdrawal leaving an unlocated capture must preserve ClaimedPurgedIdentity.
+        let gone_path = Path::new("gone.md");
+        worker
+            .conflict(gone_path, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        let gone_withdraw = worker
+            .journal
+            .plan_intent(
+                gone_path.to_owned(),
+                Action::Withdraw {
+                    expected: old_stamp.clone(),
+                    owner: CaptureOwner::Note(note_a.clone()),
+                },
+            )
+            .unwrap();
+        worker.recover_withdrawal(&gone_withdraw).await.unwrap();
+        assert!(worker.journal.intent(gone_withdraw.id).is_none());
+        assert!(
+            worker.journal.captures().contains_key(&gone_withdraw.id),
+            "missing withdrawal slot must archive an unlocated capture"
+        );
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("gone.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "complete_withdrawal with unlocated capture must preserve ClaimedPurgedIdentity"
+        );
+
+        // 4b. complete_withdrawal disposing an old slot while a quarantined file occupies target
+        //     must preserve ClaimedPurgedIdentity and not wake waiting notes.
+        let occupied = Path::new("occupied.md");
+        fs::write(env.root.join(occupied), "# Quarantined file at target\n").unwrap();
+        let w2 = worker
+            .journal
+            .plan_intent(
+                occupied.to_owned(),
+                Action::Withdraw {
+                    expected: old_stamp.clone(),
+                    owner: CaptureOwner::Note(note_a),
+                },
+            )
+            .unwrap();
+        let w2_slot = crate::publication::slot(&w2).unwrap();
+        let slot_stamp = worker
+            .vault
+            .stage(occupied, &w2_slot, b"# Stale slot content\n")
+            .unwrap();
+        let mut w2_updated = w2;
+        if let Action::Withdraw { expected, .. } = &mut w2_updated.action {
+            *expected = slot_stamp;
+        }
+        worker.journal.save_intent(&w2_updated).unwrap();
+        worker
+            .conflict(occupied, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        worker
+            .waiting_for_path
+            .entry("occupied.md".into())
+            .or_default()
+            .publication
+            .insert(waiter.clone());
+        worker.deferred.clear();
+        worker.recover_withdrawal(&w2_updated).await.unwrap();
+        assert!(worker.journal.intent(w2_updated.id).is_none());
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("occupied.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "complete_withdrawal must preserve ClaimedPurgedIdentity while a file occupies target"
+        );
+        assert!(
+            !worker.deferred.contains(&waiter),
+            "complete_withdrawal with quarantined target file must not wake waiters"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn filter_handoffs_quarantines_unmatched_encrypted_file_on_conversion_path() {
+        use crate::journal::DesiredFile;
+        use notarium_core::ports::MintAndPurge;
+
+        const ARMOR: &str = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+
+        let env = TestEnv::open().await;
+        let plain = env.create("plain", 250, "# Plain\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+
+        let ctx = test_context(&env.scope);
+        let plain_head = env
+            .store
+            .vault_note_head(&ctx, &plain)
+            .await
+            .unwrap()
+            .unwrap();
+        let successor = NoteId::from_bytes([251; 16]);
+        let cipher = format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n");
+        let minted = env
+            .store
+            .mint_and_purge(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 251),
+                    preconditions: Preconditions::default(),
+                    input: MintAndPurge {
+                        old_note: plain,
+                        expected_revision: plain_head.revision,
+                        new_note: successor.clone(),
+                        new_slug: None,
+                        encrypted_carrier: cipher.clone(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let target = Path::new("plain.md");
+        let slot = PathBuf::from(".notarium-conv-slot.tmp");
+        let fake_enc =
+            crate::carrier::materialize(&cipher, DocClass::EncryptedNote, &successor).unwrap();
+        // Replace plain.md with a fresh inode carrying successor's ID, while the
+        // conversion intent has staged: None (not the installed stage).
+        fs::remove_file(env.root.join(target)).unwrap();
+        fs::write(env.root.join(target), &fake_enc).unwrap();
+
+        let _conv_intent = crate::publication::plan(
+            &mut worker.journal,
+            target.to_owned(),
+            None,
+            DesiredFile {
+                note: successor,
+                revision: minted.value.new_note.revision,
+                carrier_digest: notarium_syntax::content_digest(&cipher),
+                disk_digest: crate::paths::digest(fake_enc.as_bytes()),
+                conversion_path: Some(target.to_owned()),
+            },
+            PublishPurpose::Conversion,
+            None,
+        )
+        .unwrap();
+        worker
+            .conflict(
+                target,
+                ConflictReason::ChangedWhilePublishing,
+                Some(slot.clone()),
+            )
+            .unwrap();
+        let handoffs = HandoffTracker::load(&env.store, &ctx, &worker.binding)
+            .await
+            .unwrap();
+        worker.handoffs.index = disk::index_handoffs(&handoffs);
+
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([target.to_owned()]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["plain.md"],
+            DiskConflict {
+                path: "plain.md".into(),
+                reason: ConflictReason::ClaimedPurgedIdentity,
+                preserved_path: Some(slot),
+            },
+            "unmatched encrypted file on an unstaged conversion intent must upgrade to ClaimedPurgedIdentity while preserving slot"
         );
         drop(worker);
         env.runtime.shutdown().await.unwrap();
