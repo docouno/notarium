@@ -24,7 +24,7 @@ use notarium_syntax::{
     },
     unicode::PortableFilename,
 };
-use projects::{FolderTree, SlotColumns, check_folder_revision, check_memory_revision};
+use projects::{FolderTree, SlotColumns, check_folder_revision, check_note_revision};
 
 fn invalid_history() -> PortError {
     invalid(ValidationReason::InvalidArchive)
@@ -746,14 +746,12 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 if row.get::<_, bool>(24).map_err(sql_error)? != note.memory_slot.is_some() {
                     return Err(invalid_history());
                 }
-                if note.memory_slot.is_some() {
-                    check_memory_revision(
-                        note,
-                        text(8)?,
-                        note.parent_folder_id.as_str() == text(11)?,
-                        SpaceIdentity::canonical(text(22)?, text(23)?)?,
-                    )?;
-                }
+                check_note_revision(
+                    note,
+                    text(8)?,
+                    note.parent_folder_id.as_str() == text(11)?,
+                    SpaceIdentity::canonical(text(22)?, text(23)?)?,
+                )?;
                 let digest: Option<Vec<u8>> = row.get(9).map_err(sql_error)?;
                 if note_size(&value, digest.as_deref())?
                     != row.get::<_, Option<i64>>(10).map_err(sql_error)?
@@ -1700,6 +1698,9 @@ impl Partition<'_> {
                 }
             }
             let has_parent = !r.is_null(const { col("revisions", "parent_rev_id") })?;
+            if kind == "note" && space_seq == 0 {
+                return Err(invalid_history());
+            }
             let seq = sequence_key(space, space_seq);
             if space_seq > 0 && self.includes(&seq) {
                 if matches!(kind, "note" | "folder") {

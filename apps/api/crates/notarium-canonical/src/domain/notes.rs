@@ -5118,8 +5118,15 @@ fn link_identity(
         hash.update(part.as_bytes());
         hash.update(&[0]);
     }
+    let mut preconditions = item.preconditions.clone();
+    if ctx.confirmed_chat_step().is_some() {
+        // The approved envelope binds the expected revision. The CAS for this
+        // write can instead be a previous step's receipt, which the caller
+        // may no longer be allowed to see on replay. Keep it on the write.
+        preconditions.revision = None;
+    }
     derive_command_identity_spec(ctx, &item.identity, "link", hash.finalize().as_bytes())
-        .with_preconditions(&item.preconditions)
+        .with_preconditions(&preconditions)
         .with_confirmed_chat_step(ctx, "link")
         .for_link(ctx.auth(), &item.input.source, &item.input.target)
 }

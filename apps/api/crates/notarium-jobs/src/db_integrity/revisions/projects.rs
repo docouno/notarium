@@ -26,12 +26,15 @@ pub(super) fn check_folder_revision(
     Ok(())
 }
 
-pub(super) fn check_memory_revision(
+pub(super) fn check_note_revision(
     note: &NoteRevisionMetadata,
     space: &str,
     parent_is_root: bool,
     identity: SpaceIdentity,
 ) -> Result<(), PortError> {
+    if note.is_root_child != parent_is_root {
+        return Err(invalid_history());
+    }
     let Some(slot) = &note.memory_slot else {
         return Ok(());
     };
@@ -47,7 +50,6 @@ pub(super) fn check_memory_revision(
         }
     };
     if !valid_target
-        || note.is_root_child != parent_is_root
         || note.doc_class != DocClass::AgentMemory
         || note.lifecycle == Lifecycle::Purged
         || notarium_canonical::fixed_note_id(&slot.target, &slot.category)
@@ -314,9 +316,9 @@ impl FolderTree {
                     has_parent_rev,
                 )
             }
-            RevisionMetadataPayload::Note(n) if n.memory_slot.is_some() => {
+            RevisionMetadataPayload::Note(n) => {
                 let info = self.space(space)?;
-                check_memory_revision(
+                check_note_revision(
                     n,
                     space,
                     node_key(space, n.parent_folder_id.as_str()) == info.root,

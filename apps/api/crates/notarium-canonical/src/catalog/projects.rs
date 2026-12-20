@@ -127,11 +127,13 @@ async fn live_project_ancestry_tx(
 
 // Existence, aliases and provider headers must fit one snapshot. Walk
 // parent keys in the database, without transporting paths or descriptions.
-// Share direct parent edges and up to 4096 more (one disclosure page)
-// across candidates. Completing long disjoint paths by point lookup keeps the
-// temporary table bounded. The limit never truncates the results. Each
-// unresolved parent supplies its depth only if it can reach the root.
-// Descend through the shared edges to propagate that proof to candidates.
+// Collapse sibling branches at the first edge, then walk 15 at a time
+// (one edge plus 17 hops covers the 256-level bound). UNION shares the
+// rest of the walk when paths meet, without materializing every edge of
+// long independent paths.
+// The inner walk returns the next folder ID, an empty string after reaching
+// the root, or SQL NULL for a broken/hidden path. Folder IDs are nonempty.
+// Follow the resulting edges from the root to select reachable candidates.
 // As in FolderChain, only the Space-level .abilities interrupts inheritance.
 macro_rules! live_projects {
     ($from:literal, $tail:literal) => {
@@ -140,39 +142,33 @@ macro_rules! live_projects {
             AND f.lifecycle_state='active' AND f.is_project=1
         ), parents AS MATERIALIZED (
             SELECT DISTINCT parent_folder_id AS id FROM candidates WHERE parent_folder_id IS NOT NULL
-        ), paths(id,parent) AS MATERIALIZED (
-            WITH RECURSIVE walk(id,parent) AS NOT MATERIALIZED (
-                SELECT p.folder_id,p.parent_folder_id FROM parents c CROSS JOIN folder_heads p
-                WHERE p.space_id=$1 AND p.folder_id=c.id AND p.lifecycle_state='active'
-                  AND (p.parent_folder_id IS NULL OR p.parent_folder_id<>$3 OR p.slug_fold<>$4)
-                UNION
-                SELECT p.folder_id,p.parent_folder_id FROM walk w CROSS JOIN folder_heads p
-                WHERE p.space_id=$1 AND p.folder_id=w.parent AND p.lifecycle_state='active'
-                  AND (p.parent_folder_id IS NULL OR p.parent_folder_id<>$3 OR p.slug_fold<>$4)
-            )
-            SELECT id,parent FROM walk LIMIT (4096 + (SELECT count(*) FROM parents))
-        ), boundary(id) AS (
-            SELECT id FROM parents UNION SELECT parent FROM paths EXCEPT SELECT id FROM paths
-        ), lengths AS MATERIALIZED (
-            SELECT c.id, (
-                WITH RECURSIVE ancestors(parent,depth) AS (
-                    SELECT c.id,0
+        ), edges(id,parent) AS MATERIALIZED (
+            SELECT p.folder_id,COALESCE(p.parent_folder_id,'') FROM parents c CROSS JOIN folder_heads p
+            WHERE p.space_id=$1 AND p.folder_id=c.id AND p.lifecycle_state='active'
+              AND (p.parent_folder_id IS NULL OR p.parent_folder_id<>$3 OR p.slug_fold<>$4)
+        ), hops(id,parent) AS MATERIALIZED (
+            SELECT CAST(NULL AS TEXT),parent FROM edges
+            UNION
+            SELECT h.parent,(
+                WITH RECURSIVE path(id,n) AS (
+                    SELECT h.parent,0
                     UNION ALL
-                    SELECT p.parent_folder_id,a.depth+1 FROM ancestors a CROSS JOIN folder_heads p
-                    WHERE p.space_id=$1 AND p.folder_id=a.parent AND p.lifecycle_state='active'
+                    SELECT COALESCE(p.parent_folder_id,''), a.n+1 FROM path a CROSS JOIN folder_heads p
+                    WHERE p.space_id=$1 AND p.folder_id=a.id AND p.lifecycle_state='active'
                       AND (p.parent_folder_id IS NULL OR p.parent_folder_id<>$3 OR p.slug_fold<>$4)
-                      AND a.depth<$5
+                      AND a.n<15
                 )
-                SELECT depth FROM ancestors WHERE parent IS NULL
-            ) AS depth FROM boundary c WHERE c.id IS NOT NULL
+                SELECT id FROM path WHERE id='' OR n=15
+            ) FROM hops h WHERE h.parent IS NOT NULL AND h.parent<>''
         ), live(id, depth) AS (
-            SELECT id,depth FROM lengths WHERE depth IS NOT NULL
-            UNION ALL SELECT id,1 FROM paths WHERE parent IS NULL
-            UNION ALL SELECT p.id,l.depth+1 FROM live l JOIN paths p ON p.parent=l.id
-            WHERE l.depth<$5
+            SELECT CAST('' AS TEXT),1
+            UNION ALL
+            SELECT p.id,l.depth+15 FROM live l JOIN hops p ON p.parent=l.id
+            WHERE p.id IS NOT NULL AND l.depth<$5
         )
         SELECT folder_id FROM candidates
-        WHERE parent_folder_id IS NULL OR parent_folder_id IN (SELECT id FROM live) ", $tail)
+        WHERE parent_folder_id IS NULL OR parent_folder_id IN (
+            SELECT id FROM edges WHERE parent IN (SELECT id FROM live)) ", $tail)
     };
 }
 
@@ -682,13 +678,21 @@ fn shared_project_prefix_is_visited_once_per_catalog_scan() {
     )
     .unwrap();
     assert_eq!(scan(500_000), ["visible"]);
-    // The shared edge limit must not become a limit on candidates.
+    // The next three independent levels must not multiply the common prefix.
     db.execute_batch(
         "UPDATE folder_heads SET parent_folder_id='other'||(CAST(substr(folder_id,6) AS INTEGER)+5000),
              is_project=1,project_slug=slug,project_slug_fold=slug_fold
          WHERE folder_id LIKE 'other%' AND CAST(substr(folder_id,6) AS INTEGER)<=4097;
         UPDATE folder_heads SET parent_folder_id='other'||(CAST(substr(folder_id,6) AS INTEGER)+5000)
-         WHERE folder_id LIKE 'other%' AND CAST(substr(folder_id,6) AS INTEGER) BETWEEN 5001 AND 9097;",
+         WHERE folder_id LIKE 'other%' AND CAST(substr(folder_id,6) AS INTEGER) BETWEEN 5001 AND 9097;
+        UPDATE folder_heads SET parent_folder_id='p250'
+         WHERE folder_id LIKE 'other%' AND CAST(substr(folder_id,6) AS INTEGER) BETWEEN 10001 AND 14097;",
     ).unwrap();
-    assert_eq!(scan(1_500_000).len(), 4098);
+    assert_eq!(scan(6_500_000), ["visible"]);
+    db.execute(
+        "UPDATE folder_heads SET lifecycle_state='active' WHERE folder_id='p1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(scan(6_500_000).len(), 5122);
 }

@@ -298,6 +298,7 @@ pub(super) struct Hydration<'a> {
     pub selected: Vec<Candidate>,
     pub embedder: Option<Arc<Embedder>>,
     pub top_k: usize,
+    pub scoped: bool,
     pub recall_max_notes: usize,
     pub delivery: QueryDelivery<'a>,
 }
@@ -313,11 +314,15 @@ impl SearchEngine {
             mut selected,
             embedder,
             top_k,
+            scoped,
             recall_max_notes,
             delivery,
         } = task;
         let mut truncated = selected.len() > top_k;
-        selected.truncate(top_k);
+        // The ranked overflow candidate can fill a slot lost to a concurrent
+        // move. Read its body only if the hydrated prefix actually needs it.
+        let recheck = admission.recipient.filter(|_| scoped);
+        selected.truncate(top_k + usize::from(recheck.is_some()));
         let NoteAdmission {
             context,
             clock,
@@ -338,15 +343,15 @@ impl SearchEngine {
         let mut ctx = context.clone();
         let hydrate_auth = ctx.auth().clone();
         let mut cards: BTreeMap<NoteId, NoteCard> = BTreeMap::new();
-        if !projected.is_empty() {
+        for projected in projected.chunks(usize::from(notarium_core::ports::PageLimit::MAX)) {
             ctx.budget = clock.remaining()?;
             let hydrated = structural
-                .hydrate(ctx.clone(), cut.clone(), projected.clone())
+                .hydrate(ctx.clone(), cut.clone(), projected.to_vec())
                 .await?;
             if hydrated.len() != projected.len() {
                 return Err(internal("projection_search_batch"));
             }
-            for (id, card) in projected.into_iter().zip(hydrated) {
+            for (id, card) in projected.iter().cloned().zip(hydrated) {
                 let Some(card) = card else { continue };
                 if card.document.provenance().reference().note_id != id
                     || card.document.provenance().reference().space_id != cut.scope.space_id
@@ -407,8 +412,8 @@ impl SearchEngine {
         });
         let mut ordered = std::collections::VecDeque::from(ordered);
         let mut batch_limit = HYDRATE_BATCH;
-        'batches: while !ordered.is_empty() {
-            let window_len = batch_limit.min(ordered.len());
+        'batches: while !ordered.is_empty() && hits.len() < top_k {
+            let window_len = batch_limit.min(ordered.len()).min(top_k - hits.len());
             let mut projected_positions = Vec::new();
             let mut projected_ids = Vec::new();
             let mut projected_targets = Vec::new();
@@ -501,6 +506,15 @@ impl SearchEngine {
                 .recipient
                 .and_then(notarium_core::ports::SearchRecipient::max_note_tokens);
             for (card, score, chunks) in batch_hits {
+                // Preflight already admitted the selected placement. A move
+                // or edit can attach a second boundary during hydration.
+                if let Some(recipient) = recheck
+                    && card.document.provenance().has_multiple_placements()
+                    && !recipient.admit(card.document.provenance()).await?
+                {
+                    truncated = true;
+                    continue;
+                }
                 if let Some((remaining, cap, admitted)) = recall_budget.as_mut()
                     && *admitted < recall_max_notes
                 {

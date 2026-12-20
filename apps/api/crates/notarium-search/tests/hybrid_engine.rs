@@ -2805,7 +2805,12 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
             lease,
             &owner,
             vec![
-                note(&note_a, &moving_folder, "Note A", "exactauthshared"),
+                note(
+                    &note_a,
+                    &moving_folder,
+                    "Note A",
+                    "exactauthshared exactauthshared",
+                ),
                 note(&note_b, &project, "Note B", "exactauthshared"),
             ],
         )
@@ -2845,20 +2850,66 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
 
     // Keep the base tree intact while A leaves P at the edited revision.
     pages.hold(seeded.last_seq);
-    let (edited, edited_revs) = store
-        .commit_synthetic_note_batch_for_test(
-            &scope,
-            lease,
-            &owner,
-            vec![note(
-                &note_a,
-                &root_folder,
-                "Moved edit A",
-                "exactauthshared exactauthshared exactauthshared",
-            )],
-        )
+    use notarium_core::ports::{PortFuture, SearchRecipient};
+    struct InProject(FolderId);
+    impl SearchRecipient for InProject {
+        fn admit<'a>(
+            &'a self,
+            card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async move {
+                Ok(card
+                    .current_project()
+                    .is_some_and(|p| p.folder_id == self.0))
+            })
+        }
+    }
+    let mut scoped = query("exactauthshared");
+    scoped.folder = Some(project.clone());
+    scoped.top_k = PageLimit::new(1).unwrap();
+    let recipient = InProject(project.clone());
+    let first = engine
+        .search_for(owner_ctx.clone(), scoped.clone(), Some(&recipient))
         .await
         .unwrap();
+    assert_eq!(
+        first.hits[0].card.document.provenance().reference().note_id,
+        note_a
+    );
+    carriers.hold_before_hydration.store(true, Ordering::SeqCst);
+    let (raced, (edited, edited_revs)) = tokio::join!(
+        engine.search_for(owner_ctx.clone(), scoped, Some(&recipient)),
+        async {
+            tokio::time::timeout(Duration::from_secs(3), carriers.note_read_held.notified())
+                .await
+                .unwrap();
+            let (edited, edited_revs) = store
+                .commit_synthetic_note_batch_for_test(
+                    &scope,
+                    lease,
+                    &owner,
+                    vec![
+                        note(
+                            &note_a,
+                            &root_folder,
+                            "Moved edit A",
+                            "exactauthshared exactauthshared exactauthshared",
+                        ),
+                        note(&note_b, &project, "Edited B", "exactauthshared"),
+                    ],
+                )
+                .await
+                .unwrap();
+            carriers.release_notes.notify_one();
+            (edited, edited_revs)
+        }
+    );
+    let raced = raced.unwrap();
+    assert_eq!(raced.hits.len(), 1);
+    assert_eq!(
+        raced.hits[0].card.document.provenance().reference().note_id,
+        note_b
+    );
     let outside = engine
         .search(project_viewer.clone(), query("exactauthshared"))
         .await
@@ -2910,11 +2961,14 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
     let mut viewer_req = query("exactauthshared");
     viewer_req.top_k = PageLimit::new(1).unwrap();
     viewer_req.causal = CausalBasis::Exact(ReceiptSet::new([edit_receipt.clone()]).unwrap());
+    carriers.reject_overlay_batch.store(true, Ordering::SeqCst);
     let top1 = engine
         .search(project_viewer.clone(), viewer_req.clone())
         .await
         .unwrap();
+    assert!(!carriers.reject_overlay_batch.load(Ordering::SeqCst));
     assert_eq!(top1.hits.len(), 1);
+    assert_eq!(top1.hits[0].card.title, "Edited B");
     assert_eq!(
         top1.hits[0].card.document.provenance().reference().note_id,
         note_b

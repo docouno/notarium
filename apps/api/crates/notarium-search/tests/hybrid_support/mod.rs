@@ -486,6 +486,7 @@ pub struct ControlledCarriers {
     pub release_chat: Notify,
     pub hold_note_reads: AtomicBool,
     pub note_read_held: Notify,
+    pub reject_overlay_batch: AtomicBool,
     pub hold_before_hydration: AtomicBool,
     pub hold_hydrated_notes: AtomicBool,
     pub release_notes: Notify,
@@ -510,6 +511,7 @@ impl ControlledCarriers {
             release_chat: Notify::new(),
             hold_note_reads: AtomicBool::new(false),
             note_read_held: Notify::new(),
+            reject_overlay_batch: AtomicBool::new(false),
             hold_before_hydration: AtomicBool::new(false),
             hold_hydrated_notes: AtomicBool::new(false),
             release_notes: Notify::new(),
@@ -653,6 +655,14 @@ impl SearchCarrierReadPort for ControlledCarriers {
         filter_cut: SpaceSeq,
         targets: Vec<(NoteId, RevisionId)>,
     ) -> PortFuture<'_, Vec<(NoteId, Option<SearchOverlayNote>)>> {
+        if targets.len() > 1 && self.reject_overlay_batch.swap(false, Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(notarium_canonical::codec::deadline_not_committed(
+                    "overlay_deadline",
+                    "injected overlay deadline",
+                ))
+            });
+        }
         SearchCarrierReadPort::read_note_revisions_for_overlay(
             &*self.canonical,
             authority,

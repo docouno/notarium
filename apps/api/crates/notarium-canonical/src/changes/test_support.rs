@@ -1480,8 +1480,8 @@ async fn check_hidden_seed_run(
         .await
         .unwrap();
     let id = |i: u128| NoteId::from_bytes(i.to_be_bytes());
-    for start in (1..=520).step_by(100) {
-        let notes = (start..=(start + 99).min(520))
+    let notes = |start: u128, end: u128, title: &str| {
+        let notes = (start..=end)
             .map(|i| SyntheticNoteSpec {
                 note_id: id(i),
                 parent_folder: Some(if i == 1 || i == 520 {
@@ -1490,17 +1490,22 @@ async fn check_hidden_seed_run(
                     docs.folder_id.clone()
                 }),
                 slug: format!("seed-{i}"),
-                title: "seed".into(),
+                title: title.into(),
                 doc_class: DocClass::UserDoc,
                 lifecycle: Lifecycle::Active,
                 carrier: "# seed\n".into(),
                 fields: BTreeMap::new(),
             })
             .collect();
-        store
-            .commit_synthetic_note_batch_for_test(ctx.scope(), epoch, ctx.auth().principal(), notes)
-            .await
-            .unwrap();
+        store.commit_synthetic_note_batch_for_test(
+            ctx.scope(),
+            epoch,
+            ctx.auth().principal(),
+            notes,
+        )
+    };
+    for start in (1..=520).step_by(100) {
+        notes(start, (start + 99).min(520), "seed").await.unwrap();
     }
     let restricted = ctx.clone().restrict_to_project(&team).unwrap();
     let caller = super::ChangeCaller::Space(&restricted);
@@ -1526,4 +1531,47 @@ async fn check_hidden_seed_run(
     assert_eq!(last.cutoff, first.cutoff);
     assert_eq!(last.notes[0].document.reference().note_id, id(520));
     assert!(last.next.is_none());
+
+    // Nine edits during CAS require two snapshots. Unrelated writes
+    // between those snapshots must not invalidate the first eight again.
+    let space_id = ctx.scope().space_id.clone();
+    let mut placements = store
+        .with_read_tx(|tx| {
+            Box::pin(async move {
+                let space = load_space_record(tx, &space_id).await?;
+                let mut cache = super::FolderAncestryCache::default();
+                let mut pending = Vec::new();
+                for i in 2..11 {
+                    let live = cache
+                        .live_note_facts(tx, &space.space, &id(i), false)
+                        .await?
+                        .unwrap();
+                    pending.push(super::SeedPlacement {
+                        at: space.last_seq,
+                        live,
+                        requires_head: false,
+                    });
+                }
+                Ok(pending)
+            })
+        })
+        .await
+        .unwrap();
+    for (start, end, ready) in [(2, 10, false), (11, 11, true)] {
+        notes(start, end, "edited").await.unwrap();
+        let space_id = ctx.scope().space_id.clone();
+        placements = store
+            .with_read_tx(|tx| {
+                Box::pin(async move {
+                    let space = load_space_record(tx, &space_id).await?;
+                    assert_eq!(
+                        super::refresh_seed_placements(tx, &space, &mut placements).await?,
+                        ready
+                    );
+                    Ok(placements)
+                })
+            })
+            .await
+            .unwrap();
+    }
 }

@@ -500,6 +500,7 @@ impl SearchEngine {
                 selected,
                 embedder,
                 top_k: hydrate_limit,
+                scoped: request.folder.is_some(),
                 recall_max_notes: usize::from(request.top_k.get()),
                 delivery,
             })

@@ -632,6 +632,35 @@ async fn stale_assignments(
         pending.push((confirm, expected, name));
     }
 
+    // A replay can lose the right to see the first target. The later
+    // receipt still belongs to the same approved step on the same source.
+    let (mixed, _) = pending_note_action_in(
+        fixture,
+        (ctx, Some(&tree.team)),
+        &local.resource.id,
+        &local.model,
+        107,
+        "link_many",
+        json!({"links":[
+            {"from":tree.notes[1], "to":loose, "relation":"related"},
+            {"from":tree.notes[1], "toTitle":"Other caption", "relation":"related"},
+        ]}),
+    )
+    .await;
+    let restricted = || {
+        AccountContext::new(
+            owner.auth().restrict_to_project(&tree.team).unwrap(),
+            budget(),
+        )
+    };
+    let original = fixture
+        .registry
+        .apply_proposed_diff(restricted(), mixed.clone())
+        .await
+        .unwrap();
+    assert_eq!(original.result["results"][0]["ok"], true);
+    assert_eq!(original.result["results"][1]["ok"], true);
+
     let (link_batch, _) = pending_note_action(
         fixture,
         ctx,
@@ -720,6 +749,13 @@ async fn stale_assignments(
         resume.send(()).unwrap();
     });
     assert_eq!(result.unwrap_err().code(), "revision_conflict");
+    let replayed = fixture
+        .registry
+        .apply_proposed_diff(restricted(), mixed)
+        .await
+        .unwrap();
+    assert_eq!(replayed.result["results"][0]["ok"], false);
+    assert_eq!(replayed.result["results"][1], original.result["results"][1]);
     let live = metadata(loose).await.unwrap().metadata;
     assert_eq!(live.revision(), before.revision());
     assert_eq!(live.current_project().as_ref(), Some(&tree.loose));

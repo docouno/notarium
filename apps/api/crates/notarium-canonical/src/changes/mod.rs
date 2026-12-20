@@ -1473,7 +1473,11 @@ impl CanonicalStore {
                     let (facts, lifecycle) = *original;
                     doc.bind_original(facts, lifecycle)?;
                 }
-                placements.push((pending.current, pending.access.deferred_origin.is_some()));
+                placements.push(SeedPlacement {
+                    at: pending.current.0,
+                    live: pending.current.1,
+                    requires_head: pending.access.deferred_origin.is_some(),
+                });
                 hydrated_notes.push(NoteSnapshot {
                     current_ability_scope: None,
                     document: doc,
@@ -1485,127 +1489,132 @@ impl CanonicalStore {
                 });
             }
 
-            let cutoff = pinned_cutoff.clone();
-            budget.remaining = deadline.remaining(&budget)?;
-            self.with_read_tx_budget(Some(&budget), |tx| {
-                Box::pin(async move {
-                    let space = load_space_record(tx, &cutoff.scope.space_id).await?;
-                    space.scope.check(&cutoff.scope)?;
-                    if space_auth.is_some()
-                        && space.space.lifecycle != notarium_core::auth::SpaceLifecycle::Active
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    if has_post_cutoff_purge_of_prior_note_tx(
-                        tx,
-                        &cutoff.scope,
-                        cutoff.after,
-                        space.last_seq,
-                    )
-                    .await?
-                    {
-                        return Err(DomainError::validation(ValidationReason::CursorStale).into());
-                    }
-                    let mut current = crate::domain::common::FolderAncestryCache::default();
-                    let mut extra_taint = notarium_core::auth::PendingTaint::CLEAN;
-                    for (note, ((at, checked), requires_head)) in
-                        hydrated_notes.iter_mut().zip(placements)
-                    {
-                        // Reuse a checked placement only while the Space and its
-                        // canonical sequence are unchanged across the CAS read.
-                        let live = if at == space.last_seq && checked.facts.space == space.space {
-                            checked
-                        } else {
-                            current
-                                .live_note_facts(
-                                    tx,
-                                    &space.space,
-                                    &note.document.reference().note_id,
-                                    false,
-                                )
-                                .await?
-                                .ok_or_else(|| {
-                                    DomainError::validation(ValidationReason::CursorStale)
-                                })?
-                        };
-                        // A head can become historical while its bytes are read outside SQL.
-                        if requires_head && note.document.revision() != &live.revision {
-                            return Err(
-                                DomainError::validation(ValidationReason::CursorStale).into()
-                            );
-                        }
-                        if let Some(auth) = &space_auth {
-                            extra_taint.merge(auth.check_read(&live.facts)?);
-                        }
-                        note.current_ability_scope = live.ability_scope;
-                        note.document.bind_current(live.facts, live.lifecycle)?;
-                    }
-                    let mut resolved_threads = Vec::with_capacity(thread_items.len());
-                    if !thread_items.is_empty() {
-                        let thread_ids: Vec<ChatThreadId> = thread_items
-                            .iter()
-                            .map(|item| item.thread.id.clone())
-                            .collect();
-                        let live_heads = crate::chats::load_thread_heads_batch_tx(
-                            tx,
-                            &cutoff.scope.space_id,
-                            &thread_ids,
-                        )
-                        .await?;
-                        for mut item in thread_items {
-                            if let Some(auth) = &space_auth {
-                                let live_head = live_heads
-                                    .get(&item.thread.id)
-                                    .ok_or(DomainError::ResourceNotFound)?;
-                                let live_mask = live_head.taint_mask();
-                                auth.can_view_chat_thread(
-                                    &space.space,
-                                    &live_head.thread_id,
-                                    live_head.kind,
-                                    &live_head.owner,
-                                    live_head.project_folder.as_ref(),
-                                    live_mask != 0,
-                                )?;
-                                let effective_mask = crate::chats::merge_thread_taint_mask(
-                                    live_mask,
-                                    item.rev_explicit_mask,
-                                );
-                                item.thread.taint_mask = effective_mask;
-                                item.thread.tainted = effective_mask != 0;
-                                extra_taint.merge(auth.check_chat_thread_read_mask(
-                                    &space.space,
-                                    &item.thread.id,
-                                    item.thread.kind,
-                                    &item.thread.owner,
-                                    item.thread.project_folder.as_ref(),
-                                    effective_mask,
-                                )?);
-                            } else {
-                                let live_mask = live_heads
-                                    .get(&item.thread.id)
-                                    .map_or(0, |head| head.taint_mask());
-                                let effective_mask = crate::chats::merge_thread_taint_mask(
-                                    live_mask,
-                                    item.rev_explicit_mask,
-                                );
-                                item.thread.taint_mask = effective_mask;
-                                item.thread.tainted = effective_mask != 0;
+            let mut thread_items = thread_items;
+            let (notes, threads, extra_taint) = loop {
+                let space_auth = space_auth.clone();
+                let cutoff = pinned_cutoff.clone();
+                budget.remaining = deadline.remaining(&budget)?;
+                let delivery = self
+                    .with_read_tx_budget(Some(&budget), |tx| {
+                        Box::pin(async move {
+                            let space = load_space_record(tx, &cutoff.scope.space_id).await?;
+                            space.scope.check(&cutoff.scope)?;
+                            if space_auth.is_some()
+                                && space.space.lifecycle
+                                    != notarium_core::auth::SpaceLifecycle::Active
+                            {
+                                return Err(DomainError::ResourceNotFound.into());
                             }
-                            resolved_threads.push(item.thread);
-                        }
-                    }
-                    Ok((
-                        ChangeSeed {
-                            notes: hydrated_notes,
-                            threads: resolved_threads,
-                            cutoff: pinned_cutoff,
-                            next: next_cursor,
-                        },
-                        extra_taint,
-                    ))
-                })
-            })
-            .await
+                            if has_post_cutoff_purge_of_prior_note_tx(
+                                tx,
+                                &cutoff.scope,
+                                cutoff.after,
+                                space.last_seq,
+                            )
+                            .await?
+                            {
+                                return Err(
+                                    DomainError::validation(ValidationReason::CursorStale).into()
+                                );
+                            }
+                            if !refresh_seed_placements(tx, &space, &mut placements).await? {
+                                return Ok(Err((hydrated_notes, placements, thread_items)));
+                            }
+                            let mut extra_taint = notarium_core::auth::PendingTaint::CLEAN;
+                            for (
+                                note,
+                                SeedPlacement {
+                                    live,
+                                    requires_head,
+                                    ..
+                                },
+                            ) in hydrated_notes.iter_mut().zip(placements)
+                            {
+                                // A head can become historical while its bytes are read outside SQL.
+                                if requires_head && note.document.revision() != &live.revision {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::CursorStale,
+                                    )
+                                    .into());
+                                }
+                                if let Some(auth) = &space_auth {
+                                    extra_taint.merge(auth.check_read(&live.facts)?);
+                                }
+                                note.current_ability_scope = live.ability_scope;
+                                note.document.bind_current(live.facts, live.lifecycle)?;
+                            }
+                            let mut resolved_threads = Vec::with_capacity(thread_items.len());
+                            if !thread_items.is_empty() {
+                                let thread_ids: Vec<ChatThreadId> = thread_items
+                                    .iter()
+                                    .map(|item| item.thread.id.clone())
+                                    .collect();
+                                let live_heads = crate::chats::load_thread_heads_batch_tx(
+                                    tx,
+                                    &cutoff.scope.space_id,
+                                    &thread_ids,
+                                )
+                                .await?;
+                                for mut item in thread_items {
+                                    if let Some(auth) = &space_auth {
+                                        let live_head = live_heads
+                                            .get(&item.thread.id)
+                                            .ok_or(DomainError::ResourceNotFound)?;
+                                        let live_mask = live_head.taint_mask();
+                                        auth.can_view_chat_thread(
+                                            &space.space,
+                                            &live_head.thread_id,
+                                            live_head.kind,
+                                            &live_head.owner,
+                                            live_head.project_folder.as_ref(),
+                                            live_mask != 0,
+                                        )?;
+                                        let effective_mask = crate::chats::merge_thread_taint_mask(
+                                            live_mask,
+                                            item.rev_explicit_mask,
+                                        );
+                                        item.thread.taint_mask = effective_mask;
+                                        item.thread.tainted = effective_mask != 0;
+                                        extra_taint.merge(auth.check_chat_thread_read_mask(
+                                            &space.space,
+                                            &item.thread.id,
+                                            item.thread.kind,
+                                            &item.thread.owner,
+                                            item.thread.project_folder.as_ref(),
+                                            effective_mask,
+                                        )?);
+                                    } else {
+                                        let live_mask = live_heads
+                                            .get(&item.thread.id)
+                                            .map_or(0, |head| head.taint_mask());
+                                        let effective_mask = crate::chats::merge_thread_taint_mask(
+                                            live_mask,
+                                            item.rev_explicit_mask,
+                                        );
+                                        item.thread.taint_mask = effective_mask;
+                                        item.thread.tainted = effective_mask != 0;
+                                    }
+                                    resolved_threads.push(item.thread);
+                                }
+                            }
+                            Ok(Ok((hydrated_notes, resolved_threads, extra_taint)))
+                        })
+                    })
+                    .await?;
+                match delivery {
+                    Ok(page) => break page,
+                    Err(pending) => (hydrated_notes, placements, thread_items) = pending,
+                }
+            };
+            Ok((
+                ChangeSeed {
+                    notes,
+                    threads,
+                    cutoff: pinned_cutoff,
+                    next: next_cursor,
+                },
+                extra_taint,
+            ))
         }
         .await;
         match post_res {
@@ -1665,6 +1674,85 @@ async fn load_folder_cuts_tx(
         .await
         .map_err(|err| crate::runtime::pg_read_error("pg_read_folder_cuts", err)),
     }
+}
+
+const SEED_PATHS_PER_READ: usize = 8;
+
+struct SeedPlacement {
+    at: SpaceSeq,
+    live: LiveNoteFacts,
+    requires_head: bool,
+}
+
+// A concurrent edit can invalidate placement proofs while we read CAS.
+// Recheck only affected notes in bounded snapshots. A busy Space must
+// still make progress when other notes keep changing between snapshots.
+async fn refresh_seed_placements(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    placements: &mut [SeedPlacement],
+) -> Result<bool, PortError> {
+    let head = space.last_seq;
+    let Some(oldest) = placements.iter().map(|p| p.at).min() else {
+        return Ok(true);
+    };
+    // Bound the journal span independently of the duration of the CAS
+    // reads. Anything older is recomputed without relying on the log.
+    let after = oldest.get().max(head.get().saturating_sub(1024));
+    let mut changed = HashMap::new();
+    if after < head.get() {
+        let rows: Vec<(String, i64)> = crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as(
+            "SELECT entity_id, space_seq FROM change_log
+             WHERE space_id=$1 AND history_incarnation=$2 AND space_seq>$3
+               AND entity_type IN ('note','folder') ORDER BY space_seq"
+        )
+        .bind(space.space.id.as_str())
+        .bind(space.scope.incarnation.as_bytes().as_slice())
+        .bind(after as i64)
+        .fetch_all(&mut **conn)
+        .await)
+        .map_err(|err| {
+            if tx.is_postgres() {
+                crate::runtime::pg_read_error("pg_seed_changes", err)
+            } else {
+                internal_not_committed("sqlite_seed_changes", err.to_string())
+            }
+        })?;
+        changed.extend(rows);
+    }
+    let mut current = FolderAncestryCache::default();
+    let mut refreshed = 0;
+    for SeedPlacement { at, live, .. } in placements {
+        if *at == head && live.facts.space == space.space {
+            continue;
+        }
+        let note = live
+            .facts
+            .note
+            .as_ref()
+            .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
+        let modified = |id: &str| changed.get(id).is_some_and(|seq| *seq > at.get() as i64);
+        if live.facts.space != space.space
+            || at.get() < after
+            || modified(note.as_str())
+            || live
+                .facts
+                .ancestor_folders
+                .iter()
+                .any(|id| modified(id.as_str()))
+        {
+            if refreshed == SEED_PATHS_PER_READ {
+                return Ok(false);
+            }
+            *live = current
+                .live_note_facts(tx, &space.space, note, false)
+                .await?
+                .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?;
+            refreshed += 1;
+        }
+        *at = head;
+    }
+    Ok(true)
 }
 
 // Only authorized rows can produce a public cursor. The private position
@@ -1742,7 +1830,7 @@ impl SeedScan {
             let mut parents = BTreeMap::new();
             let mut revisions = 0;
             for key in &candidates {
-                if revisions == 8 {
+                if revisions == SEED_PATHS_PER_READ {
                     return Ok(false);
                 }
                 let parent = FolderId::parse(&key.parent_folder_id)?;
@@ -1752,7 +1840,7 @@ impl SeedScan {
                     match parents.entry((parent.clone(), class, key.project_memory)) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::btree_map::Entry::Vacant(entry) => {
-                            if count == 8 {
+                            if count == SEED_PATHS_PER_READ {
                                 return Ok(false);
                             }
                             let ancestry = visibility

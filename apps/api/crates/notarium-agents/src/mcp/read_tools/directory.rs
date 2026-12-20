@@ -583,16 +583,16 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     if child.reference.folder_id <= prev_cursor.after {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
-                    match corpus::folder_metadata(call, &scope, child).await {
-                        Ok(_) => {
-                            admitted_after = Some(prev_cursor);
-                            break;
-                        }
-                        Err(error) if corpus::hidden(&error) => {
-                            prev_cursor.after = child.reference.folder_id.clone();
-                        }
-                        Err(error) => return Err(error),
+                    // Use the same live proof as the page itself. Losing an
+                    // admitted child invalidates the cursor, even on lookahead.
+                    if !corpus::folder_metadata_batch(call, &scope, std::slice::from_ref(child))
+                        .await?
+                        .is_empty()
+                    {
+                        admitted_after = Some(prev_cursor);
+                        break;
                     }
+                    prev_cursor.after = child.reference.folder_id.clone();
                 }
                 if admitted_after.is_none() && peek.next.is_some() {
                     return Err(invalid(ValidationReason::BudgetExceeded));

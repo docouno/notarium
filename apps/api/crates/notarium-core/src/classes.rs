@@ -331,6 +331,10 @@ impl ClassifiedMetadata {
                 .iter()
                 .all(|required| self.facts.iter().any(|known| known == required))
     }
+    /// The selected revision has a distinct current or write-time boundary.
+    pub fn has_multiple_placements(&self) -> bool {
+        self.facts.additional().next().is_some()
+    }
     pub fn current_class(&self) -> DocClass {
         self.facts.current().class
     }

@@ -271,7 +271,7 @@ fn memory_revision_checks_identity_even_when_the_head_agrees() {
     let root = FolderId::from_bytes([3; 16]);
     let identity = SpaceIdentity::canonical("personal", owner.as_str()).unwrap();
     let valid = |note: &NoteRevisionMetadata, identity| {
-        check_memory_revision(
+        check_note_revision(
             note,
             space.as_str(),
             note.parent_folder_id == root,
@@ -323,9 +323,15 @@ fn memory_revision_checks_identity_even_when_the_head_agrees() {
         } else {
             let other = SpaceId::from_bytes([6; 16]);
             assert!(
-                check_memory_revision(&note, other.as_str(), true, SpaceIdentity::Shared).is_err()
+                check_note_revision(&note, other.as_str(), true, SpaceIdentity::Shared).is_err()
             );
         }
+        let mut plain = note.clone();
+        plain.memory_slot = None;
+        plain.doc_class = DocClass::UserDoc;
+        assert!(valid(&plain, identity));
+        plain.is_root_child = false;
+        assert!(!valid(&plain, identity));
         let mut edited = note.clone();
         edited.parent_folder_id = FolderId::from_bytes([4; 16]);
         edited.is_root_child = false;

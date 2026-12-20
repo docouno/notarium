@@ -158,20 +158,34 @@ impl SearchEngine {
             .iter()
             .map(|(note, _)| (note.clone(), None))
             .collect();
-        let mut context = ctx.clone();
-        context.budget = clock.remaining()?;
-        overlay.extend(
-            self.services
+        let mut remaining = targets.as_slice();
+        let mut limit = 8;
+        while !remaining.is_empty() {
+            let (batch, rest) = remaining.split_at(remaining.len().min(limit));
+            let mut context = ctx.clone();
+            context.budget = clock.remaining()?;
+            match self
+                .services
                 .deps
                 .carriers
                 .read_note_revisions_for_overlay(
                     self.services.authority.clone(),
                     context,
                     base,
-                    targets,
+                    batch.to_vec(),
                 )
-                .await?,
-        );
+                .await
+            {
+                // A historical path may require many revision lookups.
+                // Retry only the unfinished suffix within the caller's clock.
+                Err(PortError::DeadlineExceeded(_)) if batch.len() > 1 => {
+                    limit = 1;
+                    continue;
+                }
+                rows => overlay.extend(rows?),
+            }
+            remaining = rest;
+        }
         Ok(Some(overlay))
     }
 

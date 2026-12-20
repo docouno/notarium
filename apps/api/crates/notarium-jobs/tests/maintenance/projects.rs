@@ -427,14 +427,19 @@ async fn reject_root_revisions(
 
     // Delaying a revision to the next command preserves the current
     // head and the order of states, but changes historical ownership.
-    for (revision, later) in [(marked, renamed), (previous_memory, current_memory)] {
+    for (revision, later, zero) in [
+        (marked, renamed, false),
+        (previous_memory, current_memory, false),
+        // Only the initial root may have a zero placement sequence.
+        (previous_memory, current_memory, true),
+    ] {
         let delayed = match target {
             RestoreTarget::Local { .. } => {
                 change_sqlite_archive(path, scratch, "canonical", |db| {
-                    let sql = "UPDATE revisions SET visibility_seq=(SELECT space_seq FROM revisions WHERE rev_id=?2)
-                       WHERE rev_id=?1";
+                    let sql = "UPDATE revisions SET visibility_seq=(SELECT space_seq FROM revisions WHERE rev_id=?2),
+                         space_seq=CASE WHEN ?3 THEN 0 ELSE space_seq END WHERE rev_id=?1";
                     assert_eq!(
-                        db.execute(sql, [revision.as_str(), later.as_str()])
+                        db.execute(sql, (revision.as_str(), later.as_str(), zero))
                             .unwrap(),
                         1
                     );
@@ -450,6 +455,9 @@ async fn reject_root_revisions(
                 };
                 let original = at(revision);
                 let delayed = at(later);
+                if zero {
+                    rows[original][col("space_seq")] = Int(0);
+                }
                 rows[original][col("visibility_seq")] = rows[delayed][col("space_seq")].clone();
             }),
         };
