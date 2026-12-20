@@ -1,0 +1,327 @@
+.board-root {
+  min-inline-size: 0;
+  inline-size: 100%;
+  --board-heading-height: 42px;
+  color: var(--fg-primary);
+  font-family: var(--font-family-base);
+  container: board / inline-size;
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+}
+.board-strip {
+  --slot-height: 0px;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(min(100%, 220px), 1fr);
+  align-items: stretch;
+  gap: var(--space-12);
+}
+/* The document owns vertical scrolling, including the space below short stacks. */
+.board-strip[data-overflow] {
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scroll-snap-type: inline proximity;
+}
+.board-column {
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  scroll-snap-align: start;
+  overflow: clip;
+  overflow-wrap: anywhere;
+  border-radius: calc(var(--surface-s-radius) + 4px);
+  background: color-mix(in srgb, var(--bg-canvas), var(--fg-primary) 2%);
+  border: 1px solid color-mix(in srgb, var(--fg-primary) 6%, transparent);
+  transition:
+    background-color 100ms,
+    border-color 100ms;
+}
+.board-strip[data-moving] {
+  scroll-snap-type: none;
+}
+.board-strip[data-moving],
+.board-strip[data-moving] * {
+  cursor: grabbing;
+  user-select: none;
+}
+.board-column[data-drop-target] {
+  background: color-mix(in srgb, var(--bg-canvas), var(--fg-primary) 6%);
+  border-color: color-mix(in srgb, var(--fg-primary) 29%, transparent);
+}
+.board-heading {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  min-block-size: var(--board-heading-height);
+  margin: 0;
+  padding: var(--space-8) var(--space-12);
+  color: var(--fg-primary);
+  font-size: var(--text-size-body-xs);
+  line-height: var(--text-size-body-s-lh);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.board-strip:not([data-overflow]) .board-heading {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: inherit;
+}
+.board-strip:not([data-overflow]) :is(.board-card, .board-card a, .board-card button) {
+  scroll-margin-block-start: calc(var(--board-heading-height) + var(--space-12));
+}
+.board-heading > svg {
+  flex: none;
+}
+.board-strip:focus-visible,
+.board-heading:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+  border-radius: var(--surface-s-radius);
+}
+.board-count {
+  color: var(--fg-muted);
+  font-size: var(--text-size-caption-l);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.board-nav {
+  display: grid;
+  grid-template-columns: minmax(0, 15rem) max-content max-content;
+  justify-content: start;
+  gap: var(--space-4);
+  align-items: center;
+  margin-block-end: var(--space-8);
+}
+.board-nav:dir(rtl) > button {
+  transform: scaleX(-1);
+}
+
+.board-empty {
+  padding: var(--space-12);
+  color: var(--fg-muted);
+  font-size: var(--text-size-body-xs);
+  line-height: var(--text-size-body-xs-lh);
+}
+.board-stack {
+  min-inline-size: 0;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 7px 7px;
+}
+.board-stack .board-card,
+.board-preview > .board-card {
+  position: relative;
+  flex: none;
+  padding: 10px 11px;
+  gap: 8px;
+  background: color-mix(in srgb, var(--bg-surface), var(--fg-primary) 1%);
+  border-color: color-mix(in srgb, var(--fg-primary) 9%, transparent);
+  border-radius: calc(var(--surface-s-radius) - 2px);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
+  transition:
+    background-color 100ms,
+    border-color 100ms;
+}
+.board-card-title {
+  color: var(--fg-primary);
+  font: inherit;
+  font-size: var(--text-size-body-s);
+  line-height: 1.4;
+  font-weight: 550;
+  text-wrap: pretty;
+  letter-spacing: -0.012em;
+  text-align: start;
+  background: none;
+  padding: 0;
+  border: none;
+  overflow-wrap: anywhere;
+  min-inline-size: 0;
+}
+.board-card-title a {
+  color: inherit;
+  text-decoration: none;
+}
+button.board-card-title,
+.board-card-title a {
+  cursor: pointer;
+}
+.board-card button.board-card-title::after,
+.board-card-title a::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: var(--surface-s-radius);
+}
+.board-card[data-board-card] {
+  user-select: none;
+  touch-action: manipulation;
+}
+.board-card[data-board-card] .board-card-title a::after,
+.board-card[data-board-card] button.board-card-title::after {
+  cursor: grab;
+}
+.board-strip[data-moving] .board-card[data-board-card] .board-card-title a::after,
+.board-strip[data-moving] .board-card[data-board-card] button.board-card-title::after {
+  cursor: grabbing;
+}
+.board-card[data-board-card]:has(.board-card-title a) {
+  cursor: grab;
+}
+.board-stack .board-card[data-dragging] {
+  opacity: 0.35;
+}
+.board-card .board-card-title:focus-visible,
+.board-card .board-card-title a:focus-visible {
+  outline: none;
+}
+.board-card:has(.board-card-title:focus-visible, .board-card-title a:focus-visible) {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+/* Reserve the action's actual hit area, including larger touch controls. */
+.board-card:has(.board-card-actions) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+.board-context + .board-card-title,
+.board-footer {
+  grid-column: 1 / -1;
+}
+.board-card-actions {
+  position: relative;
+  grid-area: 1 / 2;
+  align-self: start;
+  display: flex;
+  margin-block: -5px;
+  margin-inline-end: -6px;
+  color: var(--fg-muted);
+}
+.board-card-actions > button {
+  color: inherit;
+}
+.board-context,
+.board-footer {
+  display: flex;
+  min-inline-size: 0;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  font-size: var(--text-size-caption-l);
+  line-height: var(--text-size-caption-l-lh);
+  color: var(--fg-muted);
+}
+.board-footer {
+  gap: var(--space-4) var(--space-12);
+  min-block-size: 20px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .board-strip:not([data-moving]) .board-card:hover {
+    background: color-mix(in srgb, var(--bg-surface), var(--fg-primary) 4%);
+    border-color: color-mix(in srgb, var(--fg-primary) 18%, transparent);
+  }
+  .board-card-actions {
+    transition: opacity 100ms;
+  }
+  .board-card:not(:hover, :focus-within, :has([aria-expanded='true'])) .board-card-actions,
+  .board-strip[data-moving] .board-card-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+/* The floating copy uses the same content, width and type as the source. */
+.board-preview {
+  position: fixed;
+  inset: 0 auto auto 0;
+  pointer-events: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  overflow: visible;
+}
+.board-preview > .board-card {
+  inline-size: 100%;
+  block-size: 100%;
+  transform-origin: top left;
+  border-color: color-mix(in srgb, var(--fg-primary) 24%, transparent);
+  box-shadow:
+    0 2px 6px rgb(0 0 0 / 12%),
+    0 12px 30px rgb(0 0 0 / 19%);
+}
+.board-placement {
+  position: absolute;
+  display: flex;
+  gap: var(--space-8);
+  box-sizing: border-box;
+  inline-size: max-content;
+  max-inline-size: min(100%, 100vw - 12px);
+  white-space: nowrap;
+  padding: var(--space-4) var(--space-8);
+  background: var(--bg-surface-raised);
+  color: var(--fg-primary);
+  font-size: var(--text-size-caption-l);
+  border: 1px solid color-mix(in srgb, var(--fg-primary) 18%, transparent);
+  border-radius: var(--surface-s-radius);
+}
+.board-placement > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.board-preview * {
+  pointer-events: none;
+}
+.board-preview .board-card-actions {
+  visibility: hidden;
+}
+.board-strip[data-moving] {
+  overflow-anchor: none;
+}
+.board-strip[data-order='manual'] .board-card[data-dragging],
+.board-stack[data-slot] .board-empty {
+  display: none;
+}
+.board-stack[data-slot]::before {
+  content: '';
+  box-sizing: border-box;
+  flex: 0 0 var(--slot-height);
+  border-radius: calc(var(--surface-s-radius) - 2px);
+  border: 1px dashed color-mix(in srgb, var(--fg-primary) 32%, transparent);
+  background: color-mix(in srgb, var(--fg-primary) 5%, transparent);
+}
+.board-stack[data-slot='end']::before {
+  order: 1;
+}
+.board-stack[data-slot='before'] > .board-card:has(~ [data-insert-before]) {
+  order: -1;
+}
+@media (forced-colors: active) {
+  .board-column[data-drop-target] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .board-stack[data-slot]::before {
+    border-color: Highlight;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .board-column,
+  .board-stack .board-card,
+  .board-card-actions {
+    transition: none;
+  }
+}
+@container board (max-width: 500px) {
+  .board-strip {
+    grid-auto-columns: minmax(min(88%, 310px), 1fr);
+    overflow-x: auto;
+    scroll-snap-type: inline mandatory;
+  }
+}

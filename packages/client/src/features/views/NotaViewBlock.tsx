@@ -1,5 +1,16 @@
-import { useMemo, useState, type ReactElement } from 'react';
+import { useLocation } from 'react-router';
+import { ArrowDownWideNarrow, ListOrdered, SlidersHorizontal } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
+  Button,
+  Menu,
+  MenuTrigger,
+  MenuCheckboxItem,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuContent,
+  MenuGroup,
+  MenuLabel,
   Alert,
   AlertDescription,
   Badge,
@@ -106,14 +117,49 @@ export function NotaViewBlock({
   const { t } = useI18n();
 
   const parsed = useMemo(() => parseNotaBlock(raw), [raw]);
-  const resetKey = `${space}:${currentNoteId ?? ''}:${raw}`;
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  const directBoard = params.get('view') === 'board';
+  const requested =
+    directBoard && parsed.ok ? parsed.views.findIndex((view) => view.type === 'board') : -1;
+  const initialTab = String(Math.max(0, requested));
+  const resetKey = JSON.stringify([space, currentNoteId, raw, initialTab, params.get('order')]);
+  const [hiddenFields, setHiddenFields] = useState<ReadonlySet<string>>(new Set());
+  const [orders, setOrders] = useState<
+    ReadonlyMap<number, { manual: boolean; ids: readonly string[] }>
+  >(new Map());
+  const [showType, setShowType] = useState(true);
+  const [showFolder, setShowFolder] = useState(false);
+  const [showTags, setShowTags] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (requested < 0 || presentation !== 'inline') {
+      return;
+    }
+    const task = requestAnimationFrame(() => {
+      const block = root.current;
+      if (!block) {
+        return;
+      }
+      const page = block.closest('main');
+      const room = page
+        ? page.clientHeight - parseFloat(getComputedStyle(page).scrollPaddingTop)
+        : 0;
+      block.scrollIntoView?.({
+        block: block.offsetHeight >= room ? 'start' : 'center',
+        inline: 'nearest',
+      });
+    });
+    return () => cancelAnimationFrame(task);
+  }, [presentation, requested, resetKey]);
   const [trackedResetKey, setTrackedResetKey] = useState(resetKey);
-  const [activeTab, setActiveTab] = useState<string>('0');
+  const [activeTab, setActiveTab] = useState<string>(initialTab);
 
   if (trackedResetKey !== resetKey) {
     setTrackedResetKey(resetKey);
-    if (activeTab !== '0') {
-      setActiveTab('0');
+    setOrders(new Map());
+    if (activeTab !== initialTab) {
+      setActiveTab(initialTab);
     }
   }
 
@@ -152,16 +198,116 @@ export function NotaViewBlock({
     Number(activeTab) >= 0 && Number(activeTab) < parsed.views.length ? Number(activeTab) : 0;
   const safeTab = String(activeIdx);
 
+  const current = parsed.views[activeIdx]!;
+  const available = new Set([
+    ...current.fields,
+    ...declaredFields.filter((f) => f.card).map((f) => f.key),
+  ]);
+  available.delete(current.groupBy ?? 'status');
+  const order = orders.get(activeIdx) ?? { manual: params.get('order') === 'manual', ids: [] };
+  const setOrder = (next: typeof order) =>
+    setOrders((previous) => new Map(previous).set(activeIdx, next));
+  const orderLabel = order.manual ? t('views.orderManual') : t('views.orderModified');
+  const controls = current.type === 'board' && (
+    <>
+      {!readOnly && (
+        <Menu size="s">
+          <MenuTrigger asChild>
+            <Button
+              size="s"
+              variant="ghost"
+              tone="neutral"
+              aria-label={t('views.orderLabel') + ' · ' + orderLabel}
+              title={orderLabel}
+              data-testid="board-order"
+              iconLeft={order.manual ? ListOrdered : ArrowDownWideNarrow}
+            >
+              {orderLabel}
+            </Button>
+          </MenuTrigger>
+          <MenuContent align="end">
+            <MenuLabel>{t('views.orderLabel')}</MenuLabel>
+            <MenuRadioGroup
+              value={order.manual ? 'manual' : 'sorted'}
+              onValueChange={(mode) => setOrder({ ...order, manual: mode === 'manual' })}
+            >
+              <MenuRadioItem value="sorted" data-testid="board-order-sorted">
+                {t('views.orderModified')}
+              </MenuRadioItem>
+              <MenuRadioItem value="manual" data-testid="board-order-manual">
+                {t('views.orderManual')}
+              </MenuRadioItem>
+            </MenuRadioGroup>
+          </MenuContent>
+        </Menu>
+      )}
+      <Menu size="s">
+        <MenuTrigger asChild>
+          <Button
+            variant="ghost"
+            tone="neutral"
+            size="s"
+            iconLeft={SlidersHorizontal}
+            data-testid="board-options"
+          >
+            {t('feed.controls.options')}
+          </Button>
+        </MenuTrigger>
+        <MenuContent align="end">
+          <MenuGroup>
+            <MenuLabel>{t('feed.controls.viewLabel')}</MenuLabel>
+            {[...available].map((key) => (
+              <MenuCheckboxItem
+                key={key}
+                checked={!hiddenFields.has(key)}
+                onCheckedChange={(checked) => {
+                  setHiddenFields((prev) => {
+                    const next = new Set(prev);
+                    if (checked) {
+                      next.delete(key);
+                    } else {
+                      next.add(key);
+                    }
+                    return next;
+                  });
+                }}
+              >
+                {declaredFields.find((f) => f.key === key)?.label ?? key}
+              </MenuCheckboxItem>
+            ))}
+            <MenuCheckboxItem checked={showType} onCheckedChange={setShowType}>
+              {t('reader.inspector.metaType')}
+            </MenuCheckboxItem>
+            <MenuCheckboxItem checked={showFolder} onCheckedChange={setShowFolder}>
+              {t('views.colFolder')}
+            </MenuCheckboxItem>
+            <MenuCheckboxItem checked={showTags} onCheckedChange={setShowTags}>
+              {t('views.colTags')}
+            </MenuCheckboxItem>
+          </MenuGroup>
+        </MenuContent>
+      </Menu>
+    </>
+  );
+
   const renderView = (index: number): ReactElement => {
     const spec = parsed.views[index]!;
     if (spec.type === 'board') {
       return (
         <NotaBoardView
+          presentation={presentation}
           key={`${resetKey}:${index}`}
           notes={corpus}
           groupBy={spec.groupBy ?? 'status'}
           fields={spec.fields}
           declaredFields={declaredFields}
+          manual={!readOnly && order.manual}
+          orderIds={order.ids}
+          onOrder={(ids) => setOrder({ manual: order.manual, ids })}
+          showType={showType}
+          showFolder={showFolder}
+          showTags={showTags}
+          hiddenFields={hiddenFields}
           readOnly={readOnly}
         />
       );
@@ -186,15 +332,17 @@ export function NotaViewBlock({
   if (parsed.views.length === 1) {
     return (
       <div
+        ref={root}
         className={styles.viewRoot}
         data-presentation={presentation}
         data-testid="nota-view-block"
       >
-        <div className={styles.viewHeaderBar}>
+        <div className={styles.viewHeaderBar} data-board-options={controls ? 'true' : undefined}>
           <Text as="span" size="body-s" weight="semibold">
             {parsed.views[0]!.name}
           </Text>
           <div className={styles.viewHeaderMeta}>
+            {controls}
             {readOnly && (
               <Badge size="s" status="neutral">
                 {t('views.draftBadge')}
@@ -211,9 +359,14 @@ export function NotaViewBlock({
   }
 
   return (
-    <div className={styles.viewRoot} data-presentation={presentation} data-testid="nota-view-block">
+    <div
+      ref={root}
+      className={styles.viewRoot}
+      data-presentation={presentation}
+      data-testid="nota-view-block"
+    >
       <Tabs size="s" value={safeTab} onValueChange={setActiveTab}>
-        <div className={styles.viewHeaderBar}>
+        <div className={styles.viewHeaderBar} data-board-options={controls ? 'true' : undefined}>
           <TabsList aria-label={t('views.tabsAria')}>
             {parsed.views.map((view, idx) => (
               <TabsTrigger
@@ -227,6 +380,7 @@ export function NotaViewBlock({
           </TabsList>
 
           <div className={styles.viewHeaderMeta}>
+            {controls}
             {readOnly && (
               <Badge size="s" status="neutral">
                 {t('views.draftBadge')}
@@ -239,7 +393,11 @@ export function NotaViewBlock({
         </div>
 
         {parsed.views.map((view, idx) => (
-          <TabsPanel key={`${view.name}-${idx}`} value={String(idx)}>
+          <TabsPanel
+            key={`${view.name}-${idx}`}
+            value={String(idx)}
+            tabIndex={presentation === 'inline' && view.type === 'board' ? -1 : 0}
+          >
             {idx === activeIdx ? renderView(idx) : null}
           </TabsPanel>
         ))}

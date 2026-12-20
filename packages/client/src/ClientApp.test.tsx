@@ -709,6 +709,36 @@ it('renders Declarative Views (nota) in full-width workspace mode with live card
   expect(screen.getByTestId('nota-table-view')).toBeDefined();
 });
 
+it('keeps column controls in the workspace and lets an embedded board scroll directly', () => {
+  function overflowBoard() {
+    const board = screen.getByTestId('nota-board-view');
+    const strip = board.querySelector<HTMLElement>('.board-strip')!;
+    // jsdom does not lay out the columns. Simulate the same overflow in both views.
+    Object.defineProperties(strip, {
+      clientWidth: { value: 680 },
+      scrollWidth: { value: 916 },
+    });
+    vi.spyOn(strip.children[1]!, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(232, 0, 220, 100),
+    );
+    fireEvent.scroll(strip);
+    return { board, strip };
+  }
+
+  const workspace = renderApp(['/n/n-release-checklist/v1-0-release-readiness-checklist']);
+  expect(overflowBoard().board.querySelector('.board-nav')).not.toBeNull();
+  workspace.unmount();
+
+  renderApp(['/n/n-arch-index/architecture']);
+  fireEvent.click(screen.getByTestId('nota-tab-board-1'));
+  const { board, strip } = overflowBoard();
+  expect(board.querySelector('.board-nav')).toBeNull();
+  expect(board.closest<HTMLElement>('[role="tabpanel"]')?.tabIndex).toBe(-1);
+  expect(strip.tabIndex).toBe(0);
+  expect(screen.getByTestId('board-order')).toBeDefined();
+  expect(screen.getByTestId('board-options')).toBeDefined();
+});
+
 it('edits notes via @notarium/package-editor with Preview, kebab menu, dirty-draft guard on +, and revision save', async () => {
   renderApp(['/n/n-canon-cas/canonical-storage-and-zstd-cas-layout']);
 
