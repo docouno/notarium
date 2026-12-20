@@ -738,3 +738,271 @@ async fn disk_case_rename_reconciles_coupled_and_decoupled_nested_projects() {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disk_project_case_rename_adopts_published_project_abilities_without_conflict() {
+    let fixture = Fixture::open().await;
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let project = FolderId::from_bytes([130; 16]);
+    let abilities = FolderId::from_bytes([131; 16]);
+    fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: project.clone(),
+            parent: None,
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: true,
+            project_slug: Some("team".into()),
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: abilities.clone(),
+            parent: Some(project.clone()),
+            slug: ".abilities".into(),
+            display_name: ".abilities".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let note = NoteId::from_bytes([132; 16]);
+    let skill = NoteId::from_bytes([133; 16]);
+    fixture
+        .store
+        .create_note(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 132),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: note.clone(),
+                    parent: Some(project.clone()),
+                    slug: "guide".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Guide\n\nBody.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .store
+        .create_note(
+            human_context(&fixture.scope, true),
+            Mutation {
+                identity: identity(&fixture.scope, 133),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: skill.clone(),
+                    parent: Some(abilities),
+                    slug: "helper".into(),
+                    class: DocClass::Skill,
+                    carrier:
+                        "---\nclass: skill\nkind: skill\nname: helper\n---\nHelp instructions.\n"
+                            .into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let start_vault = || async {
+        VaultSupervisor::start(
+            fixture.roots.clone(),
+            fixture.store.clone(),
+            VaultConfig {
+                context: human_context(&fixture.scope, true),
+                owned_abilities: vec![skill.clone()],
+                live_collaboration: None,
+                replace_binding: false,
+            },
+        )
+        .await
+        .unwrap()
+    };
+
+    let worker = start_vault().await;
+    let mut status = worker.status();
+    let old_note = fixture.root.join("team/guide.md");
+    let old_skill = fixture.root.join("team/.abilities/helper.md");
+    ready(&mut status, |state| {
+        state.conflicts.is_empty()
+            && disk_id(&old_note) == Some(note.clone())
+            && old_skill.is_file()
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let before_seq = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    fs::rename(fixture.root.join("team"), fixture.root.join("Team")).unwrap();
+
+    let worker = start_vault().await;
+    let mut status = worker.status();
+    let new_note = fixture.root.join("Team/guide.md");
+    let new_skill = fixture.root.join("Team/.abilities/helper.md");
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.is_empty()
+                && state.cursor > before_seq
+                && disk_id(&new_note) == Some(note.clone())
+                && new_skill.is_file()
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "disk case-rename with published .abilities wedged: {:?}",
+            status.borrow()
+        )
+    });
+    assert!(!old_skill.exists());
+    assert!(
+        fs::read_to_string(&new_skill)
+            .unwrap()
+            .contains("Help instructions.")
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_cover_successor_moves_off_index_and_cannot_create_empty_folder_at_index() {
+    use notarium_vault::ConflictReason;
+
+    let fixture = Fixture::open().await;
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let folder = FolderId::from_bytes([145; 16]);
+    fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: folder.clone(),
+            parent: None,
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let cover = NoteId::from_bytes([146; 16]);
+    fixture
+        .store
+        .create_note(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 146),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: true,
+                    note: cover.clone(),
+                    parent: Some(folder),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Team Cover\n\nPlain.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let cover_path = fixture.root.join("team/index.md");
+    ready(&mut status, |_| disk_id(&cover_path) == Some(cover.clone())).await;
+
+    let mut req = local_conversion_request(&fixture, &cover).await;
+    req.input.new_slug = Some("secret".into());
+    let encrypted_id = req.input.new_note.clone();
+    worker.mint_and_purge(req).await.unwrap();
+    // Wait until the encrypted successor is published on disk (it initially stays at `team/index.md`
+    // or is published as `team/secret.md`; if published at `team/secret.md`, move on disk to test
+    // canonical-head checking rather than disk-filename guessing).
+    ready(&mut status, |state| {
+        state.conflicts.is_empty()
+            && (disk_id(&cover_path) == Some(encrypted_id.clone())
+                || disk_id(&fixture.root.join("team/secret.md")) == Some(encrypted_id.clone()))
+    })
+    .await;
+    let current_path = if cover_path.is_file() {
+        cover_path.clone()
+    } else {
+        fixture.root.join("team/secret.md")
+    };
+    // Moving a non-cover encrypted note to `fresh-dir/index.md` must conflict UnsafePath
+    // BEFORE creating `fresh-dir` in canonical storage.
+    fs::create_dir(fixture.root.join("fresh-dir")).unwrap();
+    let bad_target = fixture.root.join("fresh-dir/index.md");
+    fs::rename(&current_path, &bad_target).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.iter().any(|issue| {
+                issue.path == "fresh-dir/index.md" && issue.reason == ConflictReason::UnsafePath
+            })
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("expected UnsafePath conflict: {:?}", status.borrow()));
+    assert!(
+        fixture
+            .store
+            .resolve_folder_path(context(&fixture.scope), None, "fresh-dir".into())
+            .await
+            .unwrap()
+            .is_none(),
+        "rejected move to fresh-dir/index.md must not create fresh-dir in canonical"
+    );
+
+    // Moving the encrypted cover successor to `team/renamed-secret.md` must succeed cleanly.
+    let good_target = fixture.root.join("team/renamed-secret.md");
+    fs::rename(&bad_target, &good_target).unwrap();
+    fs::remove_dir(fixture.root.join("fresh-dir")).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| {
+            state.conflicts.is_empty() && disk_id(&good_target) == Some(encrypted_id.clone())
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "encrypted cover successor failed to move off index.md: {:?}",
+            status.borrow()
+        )
+    });
+    assert_observed(&fixture, &encrypted_id, "team/renamed-secret.md").await;
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

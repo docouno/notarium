@@ -1242,7 +1242,7 @@ async fn folder_receipts(
     assert_eq!(authorized["versionToken"], original["versionToken"]);
     assert!(authorized.get("path").is_none());
 
-    // IMPL-162: display-only MCP `rename_project` works without `slug` and preserves `project_slug`.
+    // Display-only MCP `rename_project` works without `slug` and preserves `project_slug`.
     let display_only = call(
         fixture,
         owner,
@@ -1257,7 +1257,65 @@ async fn folder_receipts(
     assert_eq!(display_only["handle"], format!("{slug}/team"));
     assert_eq!(display_only["displayName"], "Team Display");
 
-    // IMPL-186: oversized or malformed displayName fails validation before lookup (no existence oracle).
+    // Spelling-only `rename_folder` on a non-root project rejects key-changing names
+    // for Space-wide callers and requires space-wide authority on idempotent replay.
+    let owner_key_change = call(
+        fixture,
+        owner,
+        177,
+        "rename_folder",
+        json!({"project": format!("{slug}/other"), "folder": "Other", "name": "different-key"}),
+    )
+    .await;
+    assert!(
+        matches!(
+            owner_key_change,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "key-changing rename_folder on project must fail InvalidState, got {:?}",
+        owner_key_change.err()
+    );
+    let owner_spelling = call(
+        fixture,
+        owner,
+        178,
+        "rename_folder",
+        json!({"project": format!("{slug}/other"), "folder": "Other", "name": "other"}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(owner_spelling["outcome"], "applied");
+    let pinned_replay = call(
+        fixture,
+        &other,
+        178,
+        "rename_folder",
+        json!({"project": format!("{slug}/other"), "folder": "Other", "name": "other"}),
+    )
+    .await;
+    assert!(
+        matches!(
+            pinned_replay,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "project-pinned replay of rename_folder on project must fail ResourceNotFound, got {:?}",
+        pinned_replay.err()
+    );
+    let owner_replay = call(
+        fixture,
+        owner,
+        178,
+        "rename_folder",
+        json!({"project": format!("{slug}/other"), "folder": "Other", "name": "other"}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(owner_replay["versionToken"], owner_spelling["versionToken"]);
+
+    // Oversized or malformed displayName fails validation before lookup (no existence oracle).
     let oversized_err = call(
         fixture,
         owner,
@@ -1296,7 +1354,7 @@ async fn folder_receipts(
         control_err.err()
     );
 
-    // IMPL-165: root-project-scoped rename_folder/move_folder cannot reach Space-level R/.abilities.
+    // Root-project-scoped rename_folder/move_folder cannot reach Space-level R/.abilities.
     let space_rec = fixture
         .canonical
         .read_space(&tree.root.space_id)
@@ -1482,7 +1540,7 @@ async fn memory_targets(
         .await
         .unwrap();
     assert_eq!(applied.result["noteId"], root_slot["noteId"]);
-    for (tag, destination) in [(160, "Child"), (164, "")] {
+    for (tag, destination) in [(160, "Child"), (164, ""), (179, "does-not-exist-anywhere")] {
         let result = super::proposal_note_cases::try_pending_note_action_in(
             fixture,
             (ctx, None),
@@ -1497,7 +1555,7 @@ async fn memory_targets(
             matches!(result, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) if diagnostic.reason == ValidationReason::InvalidState)
         );
     }
-    // IMPL-189: direct MCP `move_note` on fixed memory must reject with InvalidState too.
+    // Direct MCP `move_note` on fixed memory must reject with InvalidState too.
     let direct_move = call(
         fixture,
         owner,

@@ -1440,7 +1440,7 @@ fn build_create_note_core_intent(
                 let cmd_id = new_prefixed_hex_id("cmd_")?;
                 let payload_id = format!("eff:{cmd_id}");
                 let range = notarium_core::ports::CommandSeqRange::new(first_seq, visibility_seq)?;
-                let body = if created_folders {
+                let body = if created_folders || cover_event.is_some() {
                     EffectBodyV1::AwaitProjection {
                         reason: StoredAwaitReasonV1::Structural,
                     }
@@ -2995,11 +2995,11 @@ fn build_trash_or_restore_intent(
                 let cmd_id = new_prefixed_hex_id("cmd_")?;
                 let payload_id = format!("eff:{cmd_id}");
                 let range = notarium_core::ports::CommandSeqRange::new(seq, visibility_seq)?;
-                let cp = build_effect_payload_draft(
-                    payload_id,
-                    scope_cl.clone(),
-                    range,
-                    cmd_kind,
+                let body = if cover_event.is_some() {
+                    EffectBodyV1::AwaitProjection {
+                        reason: StoredAwaitReasonV1::Structural,
+                    }
+                } else {
                     EffectBodyV1::Notes {
                         notes: vec![ChangedNoteSummaryV1 {
                             note_id: note_id.clone(),
@@ -3009,7 +3009,14 @@ fn build_trash_or_restore_intent(
                             doc_class: head.doc_class,
                             changed_fields: BTreeMap::new(),
                         }],
-                    },
+                    }
+                };
+                let cp = build_effect_payload_draft(
+                    payload_id,
+                    scope_cl.clone(),
+                    range,
+                    cmd_kind,
+                    body,
                     vec![note_id.clone()],
                 )?;
 
@@ -3916,7 +3923,7 @@ fn build_move_note_intent(
                 let cmd_id = new_prefixed_hex_id("cmd_")?;
                 let payload_id = format!("eff:{cmd_id}");
                 let range = notarium_core::ports::CommandSeqRange::new(first_seq, visibility_seq)?;
-                let body = if created_folders {
+                let body = if created_folders || !cover_events.is_empty() {
                     EffectBodyV1::AwaitProjection {
                         reason: StoredAwaitReasonV1::Structural,
                     }

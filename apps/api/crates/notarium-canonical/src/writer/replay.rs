@@ -732,6 +732,9 @@ async fn authorize_folder_tx(
     auth.authorize_direct_write(&facts, &facts)?;
     if subtree {
         crate::domain::folders::authorize_folder_subtree_tx(tx, srec, folder, auth, true).await?;
+        if ancestry.project.as_ref() == Some(folder) {
+            crate::domain::folders::authorize_project_space_write(auth, &srec.space)?;
+        }
     }
     Ok(())
 }

@@ -257,24 +257,192 @@ struct Segment {
     work: u64,
 }
 
+struct IntervalMap<N> {
+    by_key: BTreeMap<Constraints<N>, BTreeMap<i64, Segment>>,
+    intervals: usize,
+    max_intervals: usize,
+}
+
+impl<N> IntervalMap<N> {
+    fn new(max_intervals: usize) -> Self {
+        Self {
+            by_key: BTreeMap::new(),
+            intervals: 0,
+            max_intervals: max_intervals.max(2),
+        }
+    }
+}
+
+impl<N: Ord + Clone> IntervalMap<N> {
+    fn covered(&self, key: &Constraints<N>, at: i64, height: usize) -> Option<(usize, i64, i64)> {
+        let ranges = self.by_key.get(key)?;
+        let (&start, &seg) = ranges.range(..=at).next_back()?;
+        (seg.end >= at && seg.height <= height).then_some((seg.height, start, seg.end))
+    }
+
+    fn insert_disjoint(
+        ranges: &mut BTreeMap<i64, Segment>,
+        intervals: &mut usize,
+        mut l: i64,
+        mut r: i64,
+        height: usize,
+        mut work: u64,
+    ) {
+        if let Some((&left_l, &left_seg)) = ranges.range(..l).next_back()
+            && left_seg.end.checked_add(1) == Some(l)
+            && left_seg.height == height
+        {
+            ranges.remove(&left_l);
+            *intervals -= 1;
+            l = left_l;
+            work = work.saturating_add(left_seg.work);
+        }
+        if let Some(next_start) = r.checked_add(1)
+            && let Some(&right_seg) = ranges.get(&next_start)
+            && right_seg.height == height
+        {
+            ranges.remove(&next_start);
+            *intervals -= 1;
+            r = right_seg.end;
+            work = work.saturating_add(right_seg.work);
+        }
+        ranges.insert(
+            l,
+            Segment {
+                end: r,
+                height,
+                work,
+            },
+        );
+        *intervals += 1;
+    }
+
+    fn evict_half(&mut self) {
+        let mut scores: Vec<(u64, u64)> = Vec::with_capacity(self.intervals);
+        for ranges in self.by_key.values() {
+            for (&start, seg) in ranges {
+                scores.push((seg.work, seg.end.abs_diff(start)));
+            }
+        }
+        if scores.is_empty() {
+            return;
+        }
+        let target = self.max_intervals / 2;
+        let mid = scores.len() / 2;
+        let (_, &mut threshold, _) = scores.select_nth_unstable(mid);
+        let above = scores.iter().filter(|&&s| s > threshold).count();
+        let mut equal_budget = target.saturating_sub(above);
+        let mut kept = 0usize;
+        self.by_key.retain(|_, ranges| {
+            ranges.retain(|&start, seg| {
+                let score = (seg.work, seg.end.abs_diff(start));
+                let keep = if score > threshold {
+                    true
+                } else if score == threshold && equal_budget > 0 {
+                    equal_budget -= 1;
+                    true
+                } else {
+                    false
+                };
+                if keep {
+                    kept += 1;
+                }
+                keep
+            });
+            !ranges.is_empty()
+        });
+        self.intervals = kept;
+    }
+
+    fn remember(&mut self, key: Constraints<N>, height: usize, start: i64, end: i64, work: u64) {
+        if start > end {
+            return;
+        }
+        if self.intervals >= self.max_intervals {
+            self.evict_half();
+        }
+        let ranges = self.by_key.entry(key).or_default();
+        let mut overlaps = Vec::new();
+        if let Some((&l, &seg)) = ranges.range(..=start).next_back()
+            && seg.end >= start
+        {
+            overlaps.push((l, seg));
+        }
+        for (&l, &seg) in ranges.range((
+            std::ops::Bound::Excluded(start),
+            std::ops::Bound::Included(end),
+        )) {
+            overlaps.push((l, seg));
+        }
+        if overlaps.is_empty() {
+            Self::insert_disjoint(ranges, &mut self.intervals, start, end, height, work);
+            return;
+        }
+        let mut cur = Some(start);
+        let mut to_insert = Vec::new();
+        for (l, seg) in overlaps {
+            let Some(c) = cur else {
+                break;
+            };
+            if l > c {
+                to_insert.push((c, l - 1, height, work));
+            }
+            let ov_l = c.max(l);
+            let ov_r = end.min(seg.end);
+            if seg.height > height {
+                ranges.remove(&l);
+                self.intervals -= 1;
+                if l < ov_l {
+                    to_insert.push((l, ov_l - 1, seg.height, seg.work));
+                }
+                to_insert.push((ov_l, ov_r, height, work));
+                if seg.end > ov_r {
+                    to_insert.push((ov_r + 1, seg.end, seg.height, seg.work));
+                }
+            } else if seg.height == height
+                && work > seg.work
+                && let Some(entry) = ranges.get_mut(&l)
+            {
+                entry.work = work;
+            }
+            cur = ov_r.checked_add(1).filter(|&next| next <= end);
+        }
+        if let Some(c) = cur {
+            to_insert.push((c, end, height, work));
+        }
+        for (l, r, h, w) in to_insert {
+            Self::insert_disjoint(ranges, &mut self.intervals, l, r, h, w);
+        }
+    }
+}
+
 struct Proofs<N> {
-    // Disjoint piecewise-constant intervals `[start, end] -> (height, work)`.
+    // Disjoint piecewise-constant tight intervals `[start, end] -> (height, work)`.
     // Tighter height bounds overwrite looser ones on overlapping sub-intervals,
     // and adjacent equal-height intervals coalesce.
-    by_key: BTreeMap<Constraints<N>, BTreeMap<i64, Segment>>,
+    exact: IntervalMap<N>,
+    // Conservative upper-bound envelopes for multi-segment walks whose segments
+    // had alternating heights (e.g. `1, 2, 1, 2, ...`) and could not coalesce
+    // in `exact`. Keeps subsequent children O(1) instead of O(M).
+    envelopes: IntervalMap<N>,
     // Per-node existence and `is_project` intervals for `Document`/`Project`
     // placements so note/thread checks avoid repeated folder lookups.
     nodes: BTreeMap<N, BTreeMap<i64, (i64, bool)>>,
-    intervals: usize,
     node_intervals: usize,
 }
 
 impl<N> Default for Proofs<N> {
     fn default() -> Self {
+        Self::with_caps(MAX_KEYS_PER_PARTITION, MAX_KEYS_PER_PARTITION / 4)
+    }
+}
+
+impl<N> Proofs<N> {
+    fn with_caps(exact_cap: usize, envelope_cap: usize) -> Self {
         Self {
-            by_key: BTreeMap::new(),
+            exact: IntervalMap::new(exact_cap),
+            envelopes: IntervalMap::new(envelope_cap),
             nodes: BTreeMap::new(),
-            intervals: 0,
             node_intervals: 0,
         }
     }
@@ -363,144 +531,27 @@ impl<N: Ord + Clone> Proofs<N> {
     }
 
     fn covered(&self, key: &Constraints<N>, at: i64, height: usize) -> Option<(usize, i64, i64)> {
-        let ranges = self.by_key.get(key)?;
-        let (&start, &seg) = ranges.range(..=at).next_back()?;
-        (seg.end >= at && seg.height <= height).then_some((seg.height, start, seg.end))
-    }
-
-    fn insert_disjoint(
-        ranges: &mut BTreeMap<i64, Segment>,
-        intervals: &mut usize,
-        mut l: i64,
-        mut r: i64,
-        height: usize,
-        mut work: u64,
-    ) {
-        if let Some((&left_l, &left_seg)) = ranges.range(..l).next_back()
-            && left_seg.end.checked_add(1) == Some(l)
-            && left_seg.height == height
-        {
-            ranges.remove(&left_l);
-            *intervals -= 1;
-            l = left_l;
-            work = work.saturating_add(left_seg.work);
+        let exact = self.exact.covered(key, at, height);
+        let env = self.envelopes.covered(key, at, height);
+        match (exact, env) {
+            (Some(a), Some(b)) => Some(if b.2 > a.2 { b } else { a }),
+            (a, b) => a.or(b),
         }
-        if let Some(next_start) = r.checked_add(1)
-            && let Some(&right_seg) = ranges.get(&next_start)
-            && right_seg.height == height
-        {
-            ranges.remove(&next_start);
-            *intervals -= 1;
-            r = right_seg.end;
-            work = work.saturating_add(right_seg.work);
-        }
-        ranges.insert(
-            l,
-            Segment {
-                end: r,
-                height,
-                work,
-            },
-        );
-        *intervals += 1;
-    }
-
-    fn evict_half_proofs(&mut self) {
-        let mut scores: Vec<(u64, u64)> = Vec::with_capacity(self.intervals);
-        for ranges in self.by_key.values() {
-            for (&start, seg) in ranges {
-                scores.push((seg.work, seg.end.abs_diff(start)));
-            }
-        }
-        if scores.is_empty() {
-            return;
-        }
-        let target = MAX_KEYS_PER_PARTITION / 2;
-        let mid = scores.len() / 2;
-        let (_, &mut threshold, _) = scores.select_nth_unstable(mid);
-        let above = scores.iter().filter(|&&s| s > threshold).count();
-        let mut equal_budget = target.saturating_sub(above);
-        let mut kept = 0usize;
-        self.by_key.retain(|_, ranges| {
-            ranges.retain(|&start, seg| {
-                let score = (seg.work, seg.end.abs_diff(start));
-                let keep = if score > threshold {
-                    true
-                } else if score == threshold && equal_budget > 0 {
-                    equal_budget -= 1;
-                    true
-                } else {
-                    false
-                };
-                if keep {
-                    kept += 1;
-                }
-                keep
-            });
-            !ranges.is_empty()
-        });
-        self.intervals = kept;
     }
 
     fn remember(&mut self, key: Constraints<N>, height: usize, start: i64, end: i64, work: u64) {
-        if start > end {
-            return;
-        }
-        if self.intervals >= MAX_KEYS_PER_PARTITION {
-            self.evict_half_proofs();
-        }
-        let ranges = self.by_key.entry(key).or_default();
-        let mut overlaps = Vec::new();
-        if let Some((&l, &seg)) = ranges.range(..=start).next_back()
-            && seg.end >= start
-        {
-            overlaps.push((l, seg));
-        }
-        for (&l, &seg) in ranges.range((
-            std::ops::Bound::Excluded(start),
-            std::ops::Bound::Included(end),
-        )) {
-            overlaps.push((l, seg));
-        }
-        if overlaps.is_empty() {
-            Self::insert_disjoint(ranges, &mut self.intervals, start, end, height, work);
-            return;
-        }
-        let mut cur = Some(start);
-        let mut to_insert = Vec::new();
-        for (l, seg) in overlaps {
-            let Some(c) = cur else {
-                break;
-            };
-            if l > c {
-                to_insert.push((c, l - 1, height, work));
-            }
-            let ov_l = c.max(l);
-            let ov_r = end.min(seg.end);
-            if seg.height > height {
-                ranges.remove(&l);
-                self.intervals -= 1;
-                if l < ov_l {
-                    to_insert.push((l, ov_l - 1, seg.height, seg.work));
-                }
-                to_insert.push((ov_l, ov_r, height, work));
-                if seg.end > ov_r {
-                    to_insert.push((ov_r + 1, seg.end, seg.height, seg.work));
-                }
-            } else if seg.height == height
-                && work > seg.work
-                && let Some(entry) = ranges.get_mut(&l)
-            {
-                entry.work = work;
-            }
-            cur = ov_r.checked_add(1).filter(|&next| next <= end);
-        }
-        if let Some(c) = cur {
-            to_insert.push((c, end, height, work));
-        }
-        for (l, r, h, w) in to_insert {
-            Self::insert_disjoint(ranges, &mut self.intervals, l, r, h, w);
-        }
+        self.exact.remember(key, height, start, end, work);
+    }
+
+    fn remember_envelope(
+        &mut self,
+        key: Constraints<N>,
+        height: usize,
+        start: i64,
+        end: i64,
+        work: u64,
+    ) {
+        self.envelopes.remember(key, height, start, end, work);
     }
 }
 
@@ -513,6 +564,7 @@ struct HistoricalWalk<N> {
     first_from: Option<i64>,
     height: usize,
     work: u64,
+    segments: usize,
 }
 
 impl<N> HistoricalWalk<N> {
@@ -530,6 +582,7 @@ impl<N> HistoricalWalk<N> {
             first_from: None,
             height: 0,
             work: 0,
+            segments: 0,
         })
     }
 }
@@ -607,17 +660,20 @@ fn verify_path<N: Ord + Clone>(
             current.first_from.get_or_insert(seg_from);
             current.height = current.height.max(seg_height);
             current.work = current.work.saturating_add(seg_work);
+            current.segments += 1;
             if seg_to < current.through {
                 current.cut = seg_to + 1;
                 break;
             }
             let done = stack.pop().expect("verified ancestor");
+            let done_from = done.first_from.expect("at least one segment");
+            if done.segments > 1 {
+                cache.remember_envelope(done.key, done.height, done_from, seg_to, done.work);
+            }
             let Some(child) = stack.last_mut() else {
                 return Ok(());
             };
-            seg_from = child
-                .edge_start
-                .max(done.first_from.expect("at least one segment"));
+            seg_from = child.edge_start.max(done_from);
             seg_to = seg_to.min(child.edge_end);
             seg_height = done.height + 1;
             seg_work = done.work.saturating_add(1);

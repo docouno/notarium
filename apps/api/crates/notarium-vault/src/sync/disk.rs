@@ -1833,16 +1833,27 @@ impl Worker<'_> {
             Err(error) => return Err(error),
         }
         // Reject moves into or out of the reserved folder-cover stem (`index`)
-        // before creating any new destination folders in canonical storage.
-        let old_is_cover = Path::new(&old.path.relative)
+        // using canonical cover metadata before creating any destination folders.
+        let old_disk_index = Path::new(&old.path.relative)
             .file_stem()
             .and_then(|stem| stem.to_str())
             .is_some_and(notarium_syntax::ability::is_folder_cover_slug);
         let new_stem = relative.file_stem().and_then(|stem| stem.to_str());
-        if (!old_is_cover && new_stem.is_some_and(notarium_syntax::ability::is_folder_cover_slug))
-            || (old_is_cover && new_stem != Some(notarium_syntax::ability::FOLDER_COVER_SLUG))
-        {
-            return self.conflict(&relative, ConflictReason::UnsafePath, None);
+        let new_is_index = new_stem.is_some_and(notarium_syntax::ability::is_folder_cover_slug);
+        if old_disk_index || new_is_index {
+            let Some(head) = self
+                .store
+                .vault_note_head(&self.config.context, &old.note)
+                .await?
+            else {
+                return self.conflict(&relative, ConflictReason::ClaimedPurgedIdentity, None);
+            };
+            let canonical_is_index = notarium_syntax::ability::is_folder_cover_slug(&head.slug);
+            if (head.folder_page && new_stem != Some(notarium_syntax::ability::FOLDER_COVER_SLUG))
+                || (!head.folder_page && new_is_index && !canonical_is_index)
+            {
+                return self.conflict(&relative, ConflictReason::UnsafePath, None);
+            }
         }
         let Some((parent, slug)) = self.destination(&relative).await? else {
             return Ok(());

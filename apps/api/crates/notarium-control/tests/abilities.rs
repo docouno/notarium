@@ -555,6 +555,7 @@ async fn instance_space_and_ability_mutes(pg: bool) {
                         folder_write_locked: false,
                         note: Some(nref.note_id.clone()),
                     },
+                    fixed_memory: false,
                 },
             );
         }

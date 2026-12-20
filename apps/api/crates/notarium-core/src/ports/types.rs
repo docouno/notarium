@@ -1436,8 +1436,8 @@ impl ConfirmedEffectKind {
     pub fn allows_canonical_command(self, kind: &str) -> bool {
         matches!(
             (self, kind),
-            (Self::CreateNote, "create_note" | "ensure_folder_path")
-                | (Self::MoveNote, "move_note" | "ensure_folder_path")
+            (Self::CreateNote, "create_note")
+                | (Self::MoveNote, "move_note")
                 | (Self::EditNote, "edit_note")
                 | (Self::RenameNote, "rename_note")
                 | (Self::TrashNote, "trash_note")

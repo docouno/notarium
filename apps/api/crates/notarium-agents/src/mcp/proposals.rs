@@ -159,6 +159,9 @@ async fn admit_proposal_targets(
             note_tools::authorize_proposal_note_class(owner_note.facts.class)?;
             note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
             if call.tool == ToolName::MoveNote {
+                if owner_note.fixed_memory {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
                 note_tools::preflight_move(
                     call,
                     planning,

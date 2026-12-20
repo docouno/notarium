@@ -2183,7 +2183,9 @@ impl RawAncestryRow {
 }
 
 impl AncestryRow {
-    fn from_revision(rev: crate::runtime::StoredRevisionRecord) -> Result<Self, PortError> {
+    pub(crate) fn from_revision(
+        rev: crate::runtime::StoredRevisionRecord,
+    ) -> Result<Self, PortError> {
         Self::from_metadata(rev.revision_id, rev.visibility_seq, rev.metadata)
     }
 

@@ -19,6 +19,7 @@ pub struct CatalogNote {
     pub reference: NoteRef,
     pub lifecycle: Lifecycle,
     pub facts: ResourceFacts,
+    pub fixed_memory: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrashedFolderAncestry {

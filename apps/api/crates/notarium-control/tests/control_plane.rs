@@ -228,6 +228,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 folder_write_locked: false,
                 note: None,
             },
+            fixed_memory: false,
         },
     );
 
@@ -259,6 +260,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 folder_write_locked: false,
                 note: None,
             },
+            fixed_memory: false,
         },
     );
 
@@ -343,6 +345,7 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
                 folder_write_locked: false,
                 note: Some(ability_note.note_id),
             },
+            fixed_memory: false,
         },
     );
 

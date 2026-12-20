@@ -1660,11 +1660,44 @@ async fn list_with_project(
     outcome
 }
 
+pub(super) enum ExplicitAbility {
+    Key(AbilityIdentity),
+    Loaded(Box<AbilitySummary>),
+}
+
+impl ExplicitAbility {
+    fn identity(&self) -> &AbilityIdentity {
+        match self {
+            Self::Key(identity) => identity,
+            Self::Loaded(summary) => &summary.reference.identity,
+        }
+    }
+
+    fn into_identity(self) -> AbilityIdentity {
+        match self {
+            Self::Key(identity) => identity,
+            Self::Loaded(summary) => summary.reference.identity,
+        }
+    }
+
+    pub(super) async fn into_summary(
+        self,
+        call: &ToolCallContext<'_>,
+    ) -> Result<AbilitySummary, PortError> {
+        match self {
+            Self::Loaded(summary) => Ok(*summary),
+            Self::Key(identity) => call.ability_summary(identity).await,
+        }
+    }
+}
+
 pub(super) async fn parse_explicit_identity(
     call: &ToolCallContext<'_>,
     raw: &str,
 ) -> Result<Option<AbilityIdentity>, PortError> {
-    parse_explicit_identity_scoped(call, raw, None, None, true).await
+    Ok(parse_explicit_identity_scoped(call, raw, None, None, true)
+        .await?
+        .map(ExplicitAbility::into_identity))
 }
 
 // Filter project membership before picking a Space. A matching ID in an
@@ -1676,7 +1709,7 @@ async fn scoped_note_identity(
     primary: &SpaceId,
     instance: Option<&SpaceId>,
     project_allowed: impl Fn(&FolderId) -> bool,
-) -> Result<Option<(AbilityIdentity, AbilitySummary)>, PortError> {
+) -> Result<Option<AbilitySummary>, PortError> {
     for space_id in std::iter::once(primary).chain(instance.filter(|id| *id != primary)) {
         let identity = AbilityIdentity::Note {
             note: NoteRef {
@@ -1686,7 +1719,7 @@ async fn scoped_note_identity(
         };
         match registry
             .catalog
-            .ability_summary(account.clone(), identity.clone())
+            .ability_summary(account.clone(), identity)
             .await
         {
             Ok(summary)
@@ -1699,7 +1732,7 @@ async fn scoped_note_identity(
                     AbilityScope::System => false,
                 } =>
             {
-                return Ok(Some((identity, summary)));
+                return Ok(Some(summary));
             }
             Ok(_) => {}
             Err(err) if corpus::hidden(&err) => {}
@@ -1709,16 +1742,16 @@ async fn scoped_note_identity(
     Ok(None)
 }
 
-async fn parse_explicit_identity_scoped(
+pub(super) async fn parse_explicit_identity_scoped(
     call: &ToolCallContext<'_>,
     raw: &str,
     scoped_space: Option<&SpaceId>,
     project: Option<&FolderRef>,
     allow_any_project: bool,
-) -> Result<Option<AbilityIdentity>, PortError> {
+) -> Result<Option<ExplicitAbility>, PortError> {
     let trimmed = raw.trim();
     if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
-        return Ok(Some(identity));
+        return Ok(Some(ExplicitAbility::Key(identity)));
     }
     if let Ok(note_id) = NoteId::parse_v1(trimmed) {
         // Under InAppProvider, bare NoteId lookup stays strictly within
@@ -1738,9 +1771,9 @@ async fn parse_explicit_identity_scoped(
                 |id| allow_any_project || project.is_some_and(|p| &p.folder_id == id),
             )
             .await?
-            .map(|(identity, _)| identity));
+            .map(|summary| ExplicitAbility::Loaded(Box::new(summary))));
         }
-        let mut matched: Option<AbilityIdentity> = None;
+        let mut matched: Option<AbilitySummary> = None;
         for (space_id, grant) in call.auth.spaces() {
             if !grant.read_classes.contains(&DocClass::Skill) {
                 continue;
@@ -1754,7 +1787,7 @@ async fn parse_explicit_identity_scoped(
             match call
                 .registry
                 .catalog
-                .ability_summary(call.account(), identity.clone())
+                .ability_summary(call.account(), identity)
                 .await
             {
                 Ok(summary)
@@ -1766,7 +1799,7 @@ async fn parse_explicit_identity_scoped(
                         AbilityScope::System => false,
                     } =>
                 {
-                    if matched.replace(identity).is_some() {
+                    if matched.replace(summary).is_some() {
                         return Err(invalid(ValidationReason::ScopeMismatch));
                     }
                 }
@@ -1775,7 +1808,7 @@ async fn parse_explicit_identity_scoped(
                 Err(err) => return Err(err),
             }
         }
-        return Ok(matched);
+        return Ok(matched.map(|summary| ExplicitAbility::Loaded(Box::new(summary))));
     }
     Ok(None)
 }
@@ -1830,7 +1863,7 @@ async fn resolve_ability(
         .or_else(|| target_scope.project.as_ref().map(|p| &p.space_id));
 
     let allow_any_project = allow_muted && target_scope.project.is_none();
-    if let Some(identity) = parse_explicit_identity_scoped(
+    if let Some(explicit) = parse_explicit_identity_scoped(
         call,
         selector,
         scoped_space,
@@ -1839,7 +1872,7 @@ async fn resolve_ability(
     )
     .await?
     {
-        if !external && let AbilityIdentity::Note { note } = &identity {
+        if !external && let AbilityIdentity::Note { note } = explicit.identity() {
             if is_foreign_non_instance(call, &note.space_id) {
                 let matching_proj = target_scope
                     .project
@@ -1889,12 +1922,12 @@ async fn resolve_ability(
                 }
             }
         }
-        if matches!(identity, AbilityIdentity::System { .. })
+        if matches!(explicit.identity(), AbilityIdentity::System { .. })
             && !in_app_allows_system_abilities(call)
         {
             return Err(invalid(ValidationReason::ClassEgressForbidden));
         }
-        let summary = call.ability_summary(identity).await?;
+        let summary = explicit.into_summary(call).await?;
         let muted = mutes.is_muted(&summary.reference);
         if muted && !allow_muted {
             return Err(DomainError::ResourceNotFound.into());
@@ -3542,7 +3575,6 @@ pub async fn bind_chat_role(
             },
         )
         .await?
-        .map(|(_, summary)| summary)
     } else {
         None
     };
@@ -3602,7 +3634,6 @@ pub async fn bind_chat_role(
             .collect();
         unique_best_precedence(matching)?.ok_or(DomainError::ResourceNotFound)?
     };
-    validate_summary(&ability, AbilityKind::Role)?;
     match &ability.reference.scope {
         AbilityScope::System | AbilityScope::Instance => {}
         AbilityScope::Space(space) if space == &primary.scope().space_id => {}
@@ -3610,6 +3641,7 @@ pub async fn bind_chat_role(
             if folder.space_id == primary.scope().space_id && project == Some(folder) => {}
         _ => return Err(DomainError::ResourceNotFound.into()),
     }
+    validate_summary(&ability, AbilityKind::Role)?;
     super::runtime_abilities::preflight_role(registry, &primary, selection, &ability).await?;
     let episode = registry
         .control

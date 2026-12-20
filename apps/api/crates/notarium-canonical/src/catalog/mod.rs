@@ -197,6 +197,7 @@ async fn note_metadata_with_digest(
             reference,
             lifecycle: row.lifecycle,
             facts,
+            fixed_memory: row.memory_slot.is_some(),
         },
         row.content_digest,
     ))
@@ -512,6 +513,12 @@ impl ControlCatalogPort for CanonicalStore {
                         true,
                     )
                     .await?;
+                    if anc.project.as_ref() == Some(&folder) {
+                        crate::domain::folders::authorize_project_space_write(
+                            ctx.auth(),
+                            &space.space,
+                        )?;
+                    }
                     let current = anc
                         .ancestor_revisions
                         .into_iter()

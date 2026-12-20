@@ -37,6 +37,7 @@ pub(super) struct DeliveryLoss {
     pub notes: bool,
     pub note_overflow: bool,
     pub chats: bool,
+    pub head_advanced: bool,
 }
 
 pub(super) struct OverflowNote {
@@ -348,7 +349,7 @@ impl SearchEngine {
     pub(super) async fn hydrate_notes(
         &self,
         task: Hydration<'_>,
-    ) -> Result<(Vec<SearchHit>, bool, bool), PortError> {
+    ) -> Result<(Vec<SearchHit>, bool, bool, Option<OverflowNote>), PortError> {
         let Hydration {
             admission,
             text,
@@ -361,6 +362,7 @@ impl SearchEngine {
         // Overflow truncation (`selected.len() > top_k`) is decided only after
         // `finish_hits` validates the `note_overflow` witness against live state.
         let mut truncated = false;
+        let mut early_overflow = None;
         let recheck = admission.recipient;
         selected.truncate(top_k);
         let NoteAdmission {
@@ -373,7 +375,7 @@ impl SearchEngine {
         } = admission;
         let structural = &self.services.deps.structural;
         if selected.is_empty() {
-            return Ok((Vec::new(), truncated, lost_admission));
+            return Ok((Vec::new(), truncated, lost_admission, None));
         }
 
         let projected: Vec<_> = selected
@@ -430,7 +432,7 @@ impl SearchEngine {
             ordered.push((candidate, card));
         }
         if ordered.is_empty() {
-            return Ok((Vec::new(), truncated, lost));
+            return Ok((Vec::new(), truncated, lost, None));
         }
 
         // Hydrate projected notes in bounded batches (backed by bounded
@@ -551,12 +553,13 @@ impl SearchEngine {
             for (card, score, chunks) in batch_hits {
                 // Preflight already admitted the selected placement. A move
                 // or edit can attach a second boundary during hydration.
+                // Do not set `truncated` on rejection: rejecting an inadmissible
+                // note must never act as an existence oracle.
                 if let Some(recipient) = recheck
                     && card.document.provenance().has_multiple_placements()
                     && !recipient.admit(card.document.provenance()).await?
                 {
                     lost = true;
-                    truncated = true;
                     continue;
                 }
                 if let Some((remaining, cap, admitted)) = recall_budget.as_mut()
@@ -611,12 +614,24 @@ impl SearchEngine {
                         })
                     })
                 {
-                    truncated = true;
+                    // Route the next unhydrated candidate through `finish_hits`
+                    // as a live overflow witness instead of asserting truncation
+                    // without checking whether it is still live and admitted.
+                    if let Some((extra, _)) = ordered.front() {
+                        early_overflow = Some(OverflowNote {
+                            note: extra.note.clone(),
+                            cut: cut.projected_seq,
+                            overlay: overlay
+                                .get(&extra.note)
+                                .and_then(Option::as_ref)
+                                .map(|row| row.document.revision().clone()),
+                        });
+                    }
                     break 'batches;
                 }
             }
         }
-        Ok((hits, truncated, lost))
+        Ok((hits, truncated, lost, early_overflow))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -782,6 +797,7 @@ impl SearchEngine {
             chats: keys
                 .iter()
                 .any(|key| !chat_admission.entries.contains_key(key)),
+            head_advanced: visibility_head != initial_head,
         };
         let note_overflow_truncated = flags.get(hits.len()) == Some(&true);
         let mut visible: Vec<_> = hits

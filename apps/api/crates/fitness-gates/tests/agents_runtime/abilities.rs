@@ -832,6 +832,69 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
     )
     .await
     .unwrap();
+    // Bare NoteId resolves Instance role cleanly without a second summary lookup.
+    let bare_inst_role_id = match AbilityIdentity::parse_mute_key(&inst_role_ref).unwrap() {
+        AbilityIdentity::Note { note } => note.note_id.to_string(),
+        other => panic!("expected note identity, got {other:?}"),
+    };
+    notarium_agents::mcp::bind_chat_role_for_test(
+        &local.registry,
+        admin_refreshed.clone(),
+        shared_ctx.clone(),
+        &selection,
+        &shared_ep,
+        &bare_inst_role_id,
+        None,
+        &AgentRunId::from_bytes([191; 16]),
+    )
+    .await
+    .unwrap();
+    // Out-of-scope Skill (wrong kind AND foreign Space) must fail ResourceNotFound
+    // before validate_summary can disclose its kind or health.
+    let personal_space_id = admin_refreshed
+        .auth()
+        .spaces()
+        .keys()
+        .find(|sid| {
+            *sid != &shared.history.space_id && !admin_refreshed.auth().is_instance_space(sid)
+        })
+        .expect("admin has personal space")
+        .clone();
+    let foreign_skill = call(
+        &fixture,
+        &admin_refreshed,
+        192,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "personal-only-skill",
+            "description": "Personal skill",
+            "instructions": "Personal skill instructions.",
+            "scope": { "kind": "space", "space": personal_space_id.as_str() }
+        }),
+    )
+    .await
+    .unwrap();
+    let foreign_skill_ref = foreign_skill.structured_content["ref"].as_str().unwrap();
+    let out_of_scope_err = notarium_agents::mcp::bind_chat_role_for_test(
+        &local.registry,
+        admin_refreshed.clone(),
+        shared_ctx.clone(),
+        &selection,
+        &shared_ep,
+        foreign_skill_ref,
+        None,
+        &AgentRunId::from_bytes([192; 16]),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            out_of_scope_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "out-of-scope ability in bind_chat_role must fail ResourceNotFound before validate_summary, got {out_of_scope_err:?}"
+    );
     let loaded =
         runtime_abilities::interactive(&local.registry, &shared_ctx, &selection, &shared_ep)
             .await

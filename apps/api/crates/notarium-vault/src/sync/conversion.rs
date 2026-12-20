@@ -89,6 +89,9 @@ impl Worker<'_> {
             return Err(DomainError::validation(ValidationReason::InvalidRange).into());
         }
         self.binding.scope.check(&request.identity.scope)?;
+        if request.input.old_note == request.input.new_note {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
         if let Some(slug) = &request.input.new_slug {
             notarium_syntax::unicode::PortableFilename::note_slug(slug)?;
             if notarium_syntax::ability::is_folder_cover_slug(slug) {
@@ -113,6 +116,16 @@ impl Worker<'_> {
             .is_some_and(|item| !item.same_request(&request))
         {
             return Err(DomainError::IdempotencyKeyReused.into());
+        }
+        if saved.is_none()
+            && request.input.new_slug.is_none()
+            && let Some(head) = self
+                .store
+                .vault_note_head(&self.config.context, &request.input.old_note)
+                .await?
+            && (head.folder_page || notarium_syntax::ability::is_folder_cover_slug(&head.slug))
+        {
+            return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
         }
         // During checkout only a committed receipt may be read. Leave
         // even an interrupted preparation untouched until the lock clears.

@@ -23,14 +23,22 @@ pub(super) async fn lookup(
     address: Address,
 ) -> Result<ProjectInfo, PortError> {
     let deadline = CommandDeadline::start(&ctx.budget, "lookup_project");
-    let alias_key = match &address {
+    enum FirstPage {
+        Resolved(ProjectInfo),
+        Continue {
+            key: String,
+            seed: ProjectSet,
+            after: String,
+        },
+    }
+    let resolved = match &address {
         Address::Slug(slug) => {
             let key = project_slug_key(slug)?;
             let mut budget = ctx.budget.clone();
             budget.remaining = deadline.remaining(&budget)?;
             let ctx_direct = ctx.clone();
             let key_direct = key.clone();
-            let hit = store
+            let page = store
                 .with_read_tx_budget(Some(&budget), move |tx| {
                     Box::pin(async move {
                         let space = load_space_record(tx, &ctx_direct.scope().space_id).await?;
@@ -46,50 +54,102 @@ pub(super) async fn lookup(
                             space.space.id.as_str(),
                             key_direct.as_str()
                         )?;
-                        let Some(id) = current else {
-                            return Ok(None);
+                        if let Some(id) = current {
+                            let reference = FolderRef {
+                                space_id: space.space.id.clone(),
+                                folder_id: FolderId::parse(&id)?,
+                            };
+                            let (row, ancestry) = live_folder(
+                                tx,
+                                ctx_direct.auth(),
+                                &space,
+                                &reference,
+                                &mut FolderAncestryCache::default(),
+                            )
+                            .await?;
+                            return Ok(FirstPage::Resolved(project_info(
+                                ctx_direct.auth(),
+                                &space,
+                                &row,
+                                &ancestry,
+                            )?));
+                        }
+                        if space.space.lifecycle != SpaceLifecycle::Active
+                            || space.space.kind == SpaceKind::Instance
+                        {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        let keys: Vec<String> = db!(
+                            read tx,
+                            sqlx::query_scalar(
+                                "SELECT DISTINCT target_folder_id FROM project_aliases
+                                 WHERE space_id=$1 AND old_project_slug_fold=$2
+                                 ORDER BY target_folder_id LIMIT $3"
+                            ),
+                            fetch_all,
+                            space.space.id.as_str(),
+                            key_direct.as_str(),
+                            PROJECT_BATCH as i64
+                        )?;
+                        let Some(last) = keys.last().cloned() else {
+                            return Err(DomainError::ResourceNotFound.into());
                         };
-                        let reference = FolderRef {
-                            space_id: space.space.id.clone(),
-                            folder_id: FolderId::parse(&id)?,
-                        };
-                        let (row, ancestry) = live_folder(
-                            tx,
-                            ctx_direct.auth(),
-                            &space,
-                            &reference,
-                            &mut FolderAncestryCache::default(),
-                        )
-                        .await?;
-                        Ok(Some(project_info(
-                            ctx_direct.auth(),
-                            &space,
-                            &row,
-                            &ancestry,
-                        )?))
+                        let visible = reachable_project_ids_tx(tx, &space, &keys).await?;
+                        if visible.len() > 1 {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        if keys.len() < PROJECT_BATCH {
+                            let [id] = visible.as_slice() else {
+                                return Err(DomainError::ResourceNotFound.into());
+                            };
+                            let reference = FolderRef {
+                                space_id: space.space.id.clone(),
+                                folder_id: id.clone(),
+                            };
+                            let (row, ancestry) = live_folder(
+                                tx,
+                                ctx_direct.auth(),
+                                &space,
+                                &reference,
+                                &mut FolderAncestryCache::default(),
+                            )
+                            .await?;
+                            return Ok(FirstPage::Resolved(project_info(
+                                ctx_direct.auth(),
+                                &space,
+                                &row,
+                                &ancestry,
+                            )?));
+                        }
+                        Ok(FirstPage::Continue {
+                            key: key_direct,
+                            seed: ProjectSet {
+                                space: space.space,
+                                scope: space.scope,
+                                through: space.last_seq,
+                                ids: visible,
+                            },
+                            after: last,
+                        })
                     })
                 })
                 .await?;
-            if let Some(info) = hit {
-                return Ok(info);
+            match page {
+                FirstPage::Resolved(info) => return Ok(info),
+                FirstPage::Continue { key, seed, after } => Some(
+                    collect_from(
+                        store,
+                        AccountContext::new(ctx.auth().clone(), ctx.budget.clone()),
+                        ctx.scope().space_id.clone(),
+                        Selection::Slug(key, ctx.scope().clone()),
+                        deadline,
+                        Some((seed, after)),
+                    )
+                    .await?,
+                ),
             }
-            Some(key)
         }
         Address::Folder(_) | Address::Root => None,
-    };
-    let resolved = if let Some(key) = alias_key {
-        Some(
-            collect(
-                store,
-                AccountContext::new(ctx.auth().clone(), ctx.budget.clone()),
-                ctx.scope().space_id.clone(),
-                Selection::Slug(key, ctx.scope().clone()),
-                deadline,
-            )
-            .await?,
-        )
-    } else {
-        None
     };
     let mut budget = ctx.budget.clone();
     budget.remaining = deadline.remaining(&budget)?;
@@ -309,15 +369,52 @@ const ACTIVE_IDS_PG: &str = "SELECT folder_id FROM folder_heads
     WHERE space_id=$1 AND folder_id COLLATE \"C\">$2 AND lifecycle_state='active' AND is_project=1 AND project_archived=0
     ORDER BY folder_id COLLATE \"C\" LIMIT $3";
 
+async fn reachable_project_ids_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    keys: &[String],
+) -> Result<Vec<FolderId>, PortError> {
+    let sql = if tx.is_postgres() {
+        live_projects!("SELECT json_array_elements_text($2::json)")
+    } else {
+        live_projects!("SELECT value FROM json_each($2)")
+    };
+    let encoded = serde_json::to_string(keys)
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
+    let rows: Vec<ProjectEdge> = db!(
+        read tx, sqlx::query_as(sql), fetch_all,
+        space.space.id.as_str(), &encoded,
+        space.root_folder_id.as_str(), ABILITIES_FOLDER_SLUG
+    )?;
+    reachable_projects(&rows, space.root_folder_id.as_str())
+        .into_iter()
+        .map(FolderId::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Into::into)
+}
+
 pub(super) async fn collect(
+    store: &CanonicalStore,
+    ctx: AccountContext,
+    space_id: SpaceId,
+    selection: Selection,
+    deadline: CommandDeadline,
+) -> Result<ProjectSet, PortError> {
+    collect_from(store, ctx, space_id, selection, deadline, None).await
+}
+
+async fn collect_from(
     store: &CanonicalStore,
     ctx: AccountContext,
     space_id: SpaceId,
     mut selection: Selection,
     deadline: CommandDeadline,
+    initial: Option<(ProjectSet, String)>,
 ) -> Result<ProjectSet, PortError> {
-    let mut after = String::new();
-    let mut opened: Option<ProjectSet> = None;
+    let (mut opened, mut after) = match initial {
+        Some((seed, cursor)) => (Some(seed), cursor),
+        None => (None, String::new()),
+    };
     loop {
         let mut budget = ctx.budget.clone();
         budget.remaining = deadline.remaining(&budget)?;
@@ -386,20 +483,6 @@ pub(super) async fn collect(
                                 space_id.as_str(), &after, PROJECT_BATCH as i64)?
                         }
                         Selection::Slug(key, _) => {
-                            if after.is_empty() {
-                                // A hidden current holder must never redirect to a former holder.
-                                let current: Option<String> = db!(
-                                    read tx, sqlx::query_scalar(
-                                        "SELECT folder_id FROM folder_heads
-                                         WHERE space_id=$1 AND project_slug_fold=$2
-                                           AND lifecycle_state='active' AND is_project=1"),
-                                    fetch_optional, space_id.as_str(), key.as_str()
-                                )?;
-                                if let Some(id) = current {
-                                    found.ids.push(FolderId::parse(&id)?);
-                                    return Ok((found, selection, after, true));
-                                }
-                            }
                             db!(
                                 read tx, sqlx::query_scalar(
                                     "SELECT DISTINCT target_folder_id FROM project_aliases
@@ -412,20 +495,7 @@ pub(super) async fn collect(
                     let Some(last) = keys.last() else {
                         return Ok((found, selection, after, true));
                     };
-                    let sql = if tx.is_postgres() {
-                        live_projects!("SELECT json_array_elements_text($2::json)")
-                    } else {
-                        live_projects!("SELECT value FROM json_each($2)")
-                    };
-                    let encoded = serde_json::to_string(&keys)
-                        .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
-                    let rows: Vec<ProjectEdge> = db!(
-                        read tx, sqlx::query_as(sql), fetch_all,
-                        space_id.as_str(), &encoded,
-                        space.root_folder_id.as_str(), ABILITIES_FOLDER_SLUG
-                    )?;
-                    for raw in reachable_projects(&rows, space.root_folder_id.as_str()) {
-                        let id = FolderId::parse(raw)?;
+                    for id in reachable_project_ids_tx(tx, &space, &keys).await? {
                         // Slug uniqueness is Space-wide, including archived projects.
                         if !matches!(selection, Selection::Keys(_))
                             || auth.can_view_folder(&space.space, Some(&id)).is_ok()

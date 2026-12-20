@@ -13,7 +13,7 @@ use super::{
     sql::{Kind, SqlColumn, SqlRecord, SqlTransaction, SqlValue, value},
 };
 
-pub(super) const SCHEMA_VERSION: i64 = 7;
+pub(super) const SCHEMA_VERSION: i64 = 8;
 const MMAP_VERSION: i64 = crate::mmap::FORMAT_VERSION as i64;
 
 pub(super) async fn initialize(
@@ -241,6 +241,8 @@ fn indexes(postgres: bool) -> String {
     format!("
     CREATE INDEX IF NOT EXISTS projected_folder_paths ON projected_folders (space_id, {path})
         WHERE norm_path_prefix IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS projected_folder_project ON projected_folders (space_id, project_folder_id, {path}, folder_id)
+        WHERE norm_path_prefix IS NOT NULL AND project_folder_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS projected_folder_cover ON projected_folders (space_id, cover_note_id)
         WHERE cover_note_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS projected_folder_alias_target ON projected_folder_aliases (space_id, target_folder_id);

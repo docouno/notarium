@@ -99,6 +99,7 @@ struct VaultNoteMetadata {
     parent: FolderId,
     folder_path: String,
     slug: String,
+    folder_page: bool,
     digest: ContentDigest,
 }
 
@@ -114,7 +115,7 @@ async fn load_active_note_tx(
     ctx: &SpaceContext,
     note: &NoteId,
     kind: VaultRead,
-) -> Result<Option<(NoteHeadRow, String, PendingTaint)>, PortError> {
+) -> Result<Option<(NoteHeadRow, String, bool, PendingTaint)>, PortError> {
     let Some(head) = load_note_head_row_opt_tx(tx, &space.scope.space_id, note).await? else {
         return Ok(None);
     };
@@ -153,7 +154,8 @@ async fn load_active_note_tx(
     if matches!(kind, VaultRead::Ability) && ancestry.ability_scope(&space.space).is_none() {
         return Ok(None);
     }
-    Ok(Some((head, ancestry.folder_path, taint)))
+    let folder_page = ancestry.cover_note.as_ref() == Some(note);
+    Ok(Some((head, ancestry.folder_path, folder_page, taint)))
 }
 
 async fn load_note_metadata_tx(
@@ -164,7 +166,8 @@ async fn load_note_metadata_tx(
 ) -> Result<Option<VaultNoteMetadata>, PortError> {
     let space = load_space_record(tx, &ctx.scope().space_id).await?;
     check_actor(ctx.auth(), ctx.scope(), &space)?;
-    let Some((head, folder_path, taint)) = load_active_note_tx(tx, &space, ctx, note, kind).await?
+    let Some((head, folder_path, folder_page, taint)) =
+        load_active_note_tx(tx, &space, ctx, note, kind).await?
     else {
         return Ok(None);
     };
@@ -181,6 +184,7 @@ async fn load_note_metadata_tx(
         class: head.doc_class,
         folder_path,
         slug: head.slug,
+        folder_page,
         digest,
     }))
 }
@@ -191,7 +195,7 @@ pub(super) async fn require_vault_publication_tx(
     ctx: &SpaceContext,
     observation: &VaultObservation,
 ) -> Result<(), PortError> {
-    let Some((head, _, _)) =
+    let Some((head, _, _, _)) =
         load_active_note_tx(tx, space, ctx, &observation.note, VaultRead::Document).await?
     else {
         return Err(DomainError::ResourceNotFound.into());
@@ -296,6 +300,8 @@ impl CanonicalStore {
                 Ok(meta.map(|m| VaultNoteHead {
                     class: m.class,
                     revision: m.note.revision,
+                    slug: m.slug,
+                    folder_page: m.folder_page,
                 }))
             })
         })

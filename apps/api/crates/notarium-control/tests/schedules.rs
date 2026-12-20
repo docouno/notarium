@@ -1053,6 +1053,7 @@ async fn role_placement_scope_and_run_inspection_access(pg: bool) {
                         folder_write_locked: false,
                         note: Some(note.note_id),
                     },
+                    fixed_memory: false,
                 },
             );
             reference

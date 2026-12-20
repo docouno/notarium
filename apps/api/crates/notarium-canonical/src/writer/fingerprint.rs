@@ -371,17 +371,75 @@ mod tests {
             .unwrap()
             .with_confirmed_note_projects(
                 ConfirmedProject::Project(project_a.clone()),
-                Some(ConfirmedProject::Project(project_b)),
+                Some(ConfirmedProject::Project(project_b.clone())),
             )
             .unwrap();
         let ctx_link_b = base_ctx
+            .clone()
             .with_confirmed_chat_step(make_witness(ConfirmedEffectKind::Link), &identity)
             .unwrap()
             .with_confirmed_note_projects(
-                ConfirmedProject::Project(project_a),
+                ConfirmedProject::Project(project_a.clone()),
                 Some(ConfirmedProject::Unassigned),
             )
             .unwrap();
-        assert_ne!(hash_for(&ctx_link_a, "link"), hash_for(&ctx_link_b, "link"));
+        let ctx_link_unassigned_source = base_ctx
+            .clone()
+            .with_confirmed_chat_step(make_witness(ConfirmedEffectKind::Link), &identity)
+            .unwrap()
+            .with_confirmed_note_projects(
+                ConfirmedProject::Unassigned,
+                Some(ConfirmedProject::Project(project_b.clone())),
+            )
+            .unwrap();
+        let h_link_a = hash_for(&ctx_link_a, "link");
+        let h_link_b = hash_for(&ctx_link_b, "link");
+        let h_link_src = hash_for(&ctx_link_unassigned_source, "link");
+        assert_ne!(h_link_a, h_link_b);
+        assert_ne!(h_link_a, h_link_src);
+        assert_ne!(h_link_b, h_link_src);
+
+        let base_dest = notarium_core::ports::ConfirmedNoteDestination {
+            anchor: notarium_core::model::FolderRef {
+                space_id: space.clone(),
+                folder_id: project_a.clone(),
+            },
+            anchor_revision: RevisionId::from_bytes([19; 16]),
+            anchor_path: "alpha".into(),
+            anchor_ancestors: vec![project_a.clone()],
+            anchor_ancestor_revisions: vec![RevisionId::from_bytes([19; 16])],
+            anchor_project: Some(project_a.clone()),
+            missing_suffix: "docs".into(),
+            move_source: Some(notarium_core::ports::ConfirmedMoveSource {
+                note: NoteId::from_bytes([20; 16]),
+                revision: RevisionId::from_bytes([21; 16]),
+                project: ConfirmedProject::Project(project_a.clone()),
+            }),
+        };
+        let move_hash = |dest: notarium_core::ports::ConfirmedNoteDestination| {
+            let ctx = base_ctx
+                .clone()
+                .with_confirmed_chat_step(make_witness(ConfirmedEffectKind::MoveNote), &identity)
+                .unwrap()
+                .with_confirmed_note_destination(dest)
+                .unwrap();
+            hash_for(&ctx, "move_note")
+        };
+        let h_move_base = move_hash(base_dest.clone());
+        let mut diff_anchor_project = base_dest.clone();
+        diff_anchor_project.anchor_project = Some(project_b.clone());
+        assert_ne!(h_move_base, move_hash(diff_anchor_project));
+
+        let mut diff_suffix = base_dest.clone();
+        diff_suffix.missing_suffix = "notes".into();
+        assert_ne!(h_move_base, move_hash(diff_suffix));
+
+        let mut diff_move_source_project = base_dest;
+        diff_move_source_project
+            .move_source
+            .as_mut()
+            .unwrap()
+            .project = ConfirmedProject::Unassigned;
+        assert_ne!(h_move_base, move_hash(diff_move_source_project));
     }
 }

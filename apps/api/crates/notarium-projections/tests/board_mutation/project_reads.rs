@@ -64,6 +64,7 @@ async fn lens(
 pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime) {
     Box::pin(folder_page_during_move(store, runtime)).await;
     Box::pin(rank_and_view_revisions(store, runtime)).await;
+    Box::pin(lagging_cut_moved_ancestor(store, runtime)).await;
     Box::pin(project_listings(store, runtime)).await;
 }
 
@@ -927,4 +928,74 @@ async fn rank_and_view_revisions(store: &CanonicalStore, runtime: &ProjectorRunt
         .await
         .unwrap();
     assert_eq!(fresh.view_revision, changed.value.revision);
+}
+
+async fn lagging_cut_moved_ancestor(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+    let (scope, owner) = open_space(store).await;
+    // Tree at cut: root -> outer (ordinary) -> project (nested project) -> note.
+    let outer = folder(store, &owner, None, "outer", false).await.unwrap();
+    let project = folder(store, &owner, Some(outer.clone()), "nested-proj", true)
+        .await
+        .unwrap();
+    let _note = create_note(
+        store,
+        &owner,
+        Some(project.clone()),
+        "inside-proj",
+        "# Inside\n".into(),
+    )
+    .await;
+    sync(store, runtime, &scope).await;
+
+    let engine = runtime.engine();
+    let reader = engine.note_reads();
+    let pat = project_pat(&owner, &project);
+
+    // Pause projection so published cut stays at `root -> outer -> project -> note`.
+    let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
+    // Move `project` directly under root, then move empty `outer` inside `project` (`root/project/outer`).
+    store
+        .move_folder(
+            owner.clone(),
+            mutation(
+                &owner,
+                MoveFolder {
+                    folder: project.clone(),
+                    new_parent: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .move_folder(
+            owner.clone(),
+            mutation(
+                &owner,
+                MoveFolder {
+                    folder: outer.clone(),
+                    new_parent: Some(project.clone()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Querying empty folder `outer` on the lagging cut must NOT return `note`
+    // (which was only under `outer` when `outer` was a hidden ancestor above `project`).
+    let listed = reader
+        .list_notes(
+            pat.clone(),
+            ReadRequest::Open {
+                query: listing(&outer),
+                causal: causal(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.total, 0);
+    assert!(listed.children.items.is_empty());
+
+    let graph_nodes = lens(&engine, &pat, &outer).await;
+    assert!(graph_nodes.is_empty());
 }

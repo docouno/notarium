@@ -232,24 +232,26 @@ impl FolderCatalog {
             }
         }
         let mut refreshed = 0usize;
-        let mut visited = std::collections::HashSet::with_capacity(affected.len());
+        // Maps each refreshed folder to `(depth_from_root, in_space_abilities)`.
+        let mut visited: std::collections::HashMap<FolderId, (usize, bool)> =
+            std::collections::HashMap::with_capacity(affected.len());
         while let Some(id) = queue.pop_front() {
-            if !visited.insert(id.clone()) {
+            if visited.contains_key(&id) {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
             // Compute the root of each affected component via `location()` once,
             // then derive every descendant directly from its refreshed parent.
-            let (display_path, norm_path, project_id, depth_ok) = {
+            let (display_path, norm_path, project_id, depth, in_space_abilities) = {
                 let row = self.rows.get(&id).ok_or(DomainError::ResourceNotFound)?;
-                let parent_refreshed = row
+                let parent_state = row
                     .parent_folder_id
                     .as_ref()
-                    .is_some_and(|parent| visited.contains(parent));
-                if parent_refreshed {
-                    let parent_id = row
-                        .parent_folder_id
-                        .as_ref()
-                        .expect("parent_refreshed implies Some(parent)");
+                    .and_then(|parent| visited.get(parent).copied().map(|st| (parent, st)));
+                if let Some((parent_id, (parent_depth, parent_space_abilities))) = parent_state {
+                    let depth = parent_depth + 1;
+                    if depth > MAX_FOLDER_DEPTH {
+                        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                    }
                     let parent = self
                         .rows
                         .get(parent_id)
@@ -271,39 +273,29 @@ impl FolderCatalog {
                     });
                     // Only the direct `.abilities` child of the physical root
                     // breaks project inheritance as SpaceService.
-                    let is_root_space_abilities =
-                        parent.parent_folder_id.is_none() && row.slug_fold == ABILITIES_FOLDER_SLUG;
-                    let parent_is_space_abilities = parent.parent_folder_id.is_some()
-                        && parent.project_folder_id.is_none()
-                        && parent
-                            .norm_path_prefix
-                            .as_deref()
-                            .or(Some(parent.display_path_prefix.as_str()))
-                            .is_some_and(|path| {
-                                path.split('/').next().is_some_and(|first| {
-                                    notarium_syntax::unicode::lookup_key(first)
-                                        == ABILITIES_FOLDER_SLUG
-                                })
-                            });
-                    let project = if is_root_space_abilities || parent_is_space_abilities {
+                    let in_space_abilities = parent_space_abilities
+                        || (parent.parent_folder_id.is_none()
+                            && row.slug_fold == ABILITIES_FOLDER_SLUG);
+                    let project = if in_space_abilities {
                         None
                     } else if row.is_project {
                         Some(id.clone())
                     } else {
                         parent.project_folder_id.clone()
                     };
-                    (display, norm, project, true)
+                    (display, norm, project, depth, in_space_abilities)
                 } else {
                     let location = self.location(&id)?;
                     (
                         location.display_path,
                         (!location.trashed).then_some(location.norm_path),
                         location.project,
-                        true,
+                        location.ids.len().saturating_sub(1),
+                        location.partition == NotePartition::SpaceService,
                     )
                 }
             };
-            let _ = depth_ok;
+            visited.insert(id.clone(), (depth, in_space_abilities));
             let row = self
                 .rows
                 .get_mut(&id)
@@ -744,5 +736,33 @@ mod tests {
         }
         let target = FolderId::from_bytes(1u128.to_be_bytes());
         assert!(cyc_catalog.location(&target).is_err());
+
+        // Descendant exceeding MAX_FOLDER_DEPTH under a valid root must fail refresh_subtree.
+        let mut deep_catalog = FolderCatalog::default();
+        let deep_root = FolderId::from_bytes(100u128.to_be_bytes());
+        deep_catalog.rows.insert(
+            deep_root.clone(),
+            folder_row(deep_root.clone(), None, 0, "root", true),
+        );
+        let mut prev = deep_root.clone();
+        for depth in 1..=(MAX_FOLDER_DEPTH + 1) {
+            let id = FolderId::from_bytes((100 + depth as u128).to_be_bytes());
+            deep_catalog.rows.insert(
+                id.clone(),
+                folder_row(
+                    id.clone(),
+                    Some(prev),
+                    depth as u32,
+                    &format!("d{depth}"),
+                    false,
+                ),
+            );
+            prev = id;
+        }
+        assert!(
+            deep_catalog
+                .refresh_subtree(std::slice::from_ref(&deep_root))
+                .is_err()
+        );
     }
 }

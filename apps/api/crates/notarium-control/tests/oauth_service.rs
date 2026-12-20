@@ -353,6 +353,7 @@ fn personal_ability(fixture: &Fixture, space: &Space, tag: u8) -> AbilityRef {
                 folder_write_locked: false,
                 note: Some(note.note_id),
             },
+            fixed_memory: false,
         },
     );
     reference

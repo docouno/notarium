@@ -1110,80 +1110,8 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     // `render_batch`, while failed batches/items emit zero stale witnesses.
     call.rollback_egress(plan_checkpoint);
     for batch in batches.into_values() {
-        let prepared_batch = async {
-            let scope = call.space(batch[0].plan.scope.clone())?;
-            let writer = call.corpus_writer(scope.clone()).await?;
-            let mut outcomes: Vec<Option<Result<Committed<NoteRevision>, DomainError>>> =
-                vec![None; batch.len()];
-            let mut live_positions = Vec::new();
-            let mut mutations = Vec::new();
-            for (pos, prepared) in batch.iter().enumerate() {
-                scope.scope().check(&prepared.plan.scope)?;
-                let identity =
-                    call.command_identity(&prepared.plan.scope, "link", prepared.ordinal);
-                if let Some(digest) = prepared.proof {
-                    let replayed = match call
-                        .registry
-                        .engine
-                        .replay_note_write(
-                            writer.clone(),
-                            prepared.plan.proof_mutation(
-                                identity,
-                                digest,
-                                prepared.plan.expected_revision.clone(),
-                            ),
-                        )
-                        .await
-                    {
-                        Ok(Some(committed)) => Ok(committed),
-                        Ok(None) => Err(DomainError::ResourceNotFound),
-                        Err(PortError::Domain(error)) => Err(error),
-                        Err(error) => return Err(error),
-                    };
-                    outcomes[pos] = Some(replayed);
-                } else {
-                    live_positions.push(pos);
-                    mutations.push(prepared.plan.mutation(identity));
-                }
-            }
-            let mut committed_high_watermark = notarium_core::ids::SpaceSeq::ZERO;
-            if !mutations.is_empty() {
-                let response = call
-                    .registry
-                    .engine
-                    .link_many(writer, LinkBatch { items: mutations })
-                    .await?;
-                committed_high_watermark =
-                    committed_high_watermark.max(response.committed_high_watermark);
-                if response.items.len() != live_positions.len() {
-                    return Ok((scope, response));
-                }
-                for (pos, item) in live_positions.into_iter().zip(response.items) {
-                    outcomes[pos] = Some(item);
-                }
-            }
-            let items = outcomes
-                .into_iter()
-                .map(|item| item.ok_or_else(|| invalid(ValidationReason::SourceMismatch)))
-                .collect::<Result<Vec<_>, _>>()?;
-            if let Some(max_seq) = items
-                .iter()
-                .filter_map(|item| item.as_ref().ok().map(|committed| committed.receipt.seq()))
-                .max()
-            {
-                committed_high_watermark = committed_high_watermark.max(max_seq);
-            }
-            Ok::<_, PortError>((
-                scope,
-                notarium_core::ports::BatchResult {
-                    items,
-                    committed_high_watermark,
-                },
-            ))
-        }
-        .await;
-        let (scope, response) = match prepared_batch {
-            Ok(pair) => pair,
+        let scope = match call.space(batch[0].plan.scope.clone()) {
+            Ok(scope) => scope,
             Err(error) => {
                 match super::super::note_tools::batch_operational_error(
                     LABEL,
@@ -1214,33 +1142,150 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         };
-        if response.items.len() != batch.len() {
-            for (prepared, outcome) in batch.iter().zip(&response.items) {
-                let route_key = call.command_key(&format!("link-route-{}", prepared.ordinal), 0);
-                match outcome {
-                    Ok(_) => call.mark_batch_item_committed(&route_key),
-                    Err(error)
-                        if crate::mcp::should_abort_tentative_plans(&PortError::Domain(
-                            error.clone(),
-                        )) =>
+        let writer = match call.corpus_writer(scope.clone()).await {
+            Ok(writer) => writer,
+            Err(error) => {
+                match super::super::note_tools::batch_operational_error(
+                    LABEL,
+                    error,
+                    call.has_committed(),
+                ) {
+                    PortError::Domain(error)
+                        if !matches!(
+                            error,
+                            DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                        ) =>
                     {
-                        call.abort_tentative_key(route_key).await;
+                        for prepared in batch {
+                            call.abort_tentative_key(
+                                call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
+                            )
+                            .await;
+                            let index = usize::from(prepared.ordinal);
+                            results[index] = Some(json!({
+                                "index": index,
+                                "ok": false,
+                                "error": error.code(),
+                            }));
+                        }
+                        continue;
                     }
-                    Err(_) => {}
+                    operational => return Err(operational),
                 }
             }
-            let err = invalid(ValidationReason::SourceMismatch);
-            return Err(if call.has_committed() {
-                super::super::note_tools::post_commit_error(LABEL, err)
+        };
+        let mut outcomes: Vec<Option<Result<Committed<NoteRevision>, DomainError>>> =
+            vec![None; batch.len()];
+        let mut live_positions = Vec::new();
+        let mut mutations = Vec::new();
+        for (pos, prepared) in batch.iter().enumerate() {
+            if let Err(error) = scope.scope().check(&prepared.plan.scope) {
+                outcomes[pos] = Some(Err(error));
+                continue;
+            }
+            let identity = call.command_identity(&prepared.plan.scope, "link", prepared.ordinal);
+            if let Some(digest) = prepared.proof {
+                let route_key = call.command_key(&format!("link-route-{}", prepared.ordinal), 0);
+                let replayed = match call
+                    .registry
+                    .engine
+                    .replay_note_write(
+                        writer.clone(),
+                        prepared.plan.proof_mutation(
+                            identity,
+                            digest,
+                            prepared.plan.expected_revision.clone(),
+                        ),
+                    )
+                    .await
+                {
+                    Ok(Some(committed)) => {
+                        call.mark_batch_item_committed(&route_key);
+                        Ok(committed)
+                    }
+                    Ok(None) => Err(DomainError::ResourceNotFound),
+                    Err(PortError::Domain(error)) => Err(error),
+                    Err(error) => {
+                        return Err(super::super::note_tools::batch_operational_error(
+                            LABEL,
+                            error,
+                            call.has_committed(),
+                        ));
+                    }
+                };
+                outcomes[pos] = Some(replayed);
             } else {
-                err
-            });
+                live_positions.push(pos);
+                mutations.push(prepared.plan.mutation(identity));
+            }
         }
+        if !mutations.is_empty() {
+            match call
+                .registry
+                .engine
+                .link_many(writer, LinkBatch { items: mutations })
+                .await
+            {
+                Ok(response) => {
+                    if response.items.len() != live_positions.len() {
+                        for (&pos, outcome) in live_positions.iter().zip(&response.items) {
+                            let route_key =
+                                call.command_key(&format!("link-route-{}", batch[pos].ordinal), 0);
+                            match outcome {
+                                Ok(_) => call.mark_batch_item_committed(&route_key),
+                                Err(error)
+                                    if crate::mcp::should_abort_tentative_plans(
+                                        &PortError::Domain(error.clone()),
+                                    ) =>
+                                {
+                                    call.abort_tentative_key(route_key).await;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        let err = invalid(ValidationReason::SourceMismatch);
+                        return Err(if call.has_committed() {
+                            super::super::note_tools::post_commit_error(LABEL, err)
+                        } else {
+                            err
+                        });
+                    }
+                    for (pos, item) in live_positions.into_iter().zip(response.items) {
+                        outcomes[pos] = Some(item);
+                    }
+                }
+                Err(error) => {
+                    match super::super::note_tools::batch_operational_error(
+                        LABEL,
+                        error,
+                        call.has_committed(),
+                    ) {
+                        PortError::Domain(error)
+                            if !matches!(
+                                error,
+                                DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                            ) =>
+                        {
+                            // Preserve outcomes of any proof-replayed items in the same
+                            // Space batch; only mark the unexecuted live items failed.
+                            for pos in live_positions {
+                                outcomes[pos] = Some(Err(error.clone()));
+                            }
+                        }
+                        operational => return Err(operational),
+                    }
+                }
+            }
+        }
+        let items = outcomes
+            .into_iter()
+            .map(|item| item.ok_or_else(|| invalid(ValidationReason::SourceMismatch)))
+            .collect::<Result<Vec<_>, _>>()?;
         // Finalize every item's tentative dedup state before performing
         // response-rendering reads so a deadline/error while rendering one
         // committed item cannot strand another failed item's tentative route.
         let mut committed_items = Vec::with_capacity(batch.len());
-        for (prepared, outcome) in batch.into_iter().zip(response.items) {
+        for (prepared, outcome) in batch.into_iter().zip(items) {
             let route_key = call.command_key(&format!("link-route-{}", prepared.ordinal), 0);
             let index = usize::from(prepared.ordinal);
             match outcome {

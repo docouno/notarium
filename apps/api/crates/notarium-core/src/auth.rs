@@ -2186,16 +2186,23 @@ impl EngineAuthContext {
         }
         Ok(())
     }
-    /// Require an interactive Space owner without project-pinning for
-    /// irreversible Space-level project lifecycle operations.
-    pub fn authorize_space_owner(&self, space: &SpaceId) -> DomainResult<()> {
+    /// Require an interactive, non-Instance Space owner on an active Space
+    /// without project-pinning for irreversible Space-level project lifecycle
+    /// operations.
+    pub fn authorize_space_owner(&self, space: &Space) -> DomainResult<()> {
         self.authorize_human_management()?;
+        if self.is_instance_space(&space.id) || space.kind == SpaceKind::Instance {
+            return Err(DomainError::AccessDenied);
+        }
         let grant = self
             .spaces
-            .get(space)
+            .get(&space.id)
             .ok_or(DomainError::ResourceNotFound)?;
         if grant.project_root.is_some() {
             return Err(DomainError::ResourceNotFound);
+        }
+        if space.lifecycle != SpaceLifecycle::Active {
+            return Err(DomainError::SpaceReadOnly);
         }
         if grant.role != SpaceRole::Owner {
             return Err(DomainError::AccessDenied);

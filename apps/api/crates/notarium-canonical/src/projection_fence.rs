@@ -1270,6 +1270,48 @@ impl LiveReadPermit {
         active_ancestors_only: bool,
         placement: NotePlacementFilter<'_>,
     ) -> Result<LiveNoteStatus, PortError> {
+        let Some(verified) =
+            self.prepare_placement_filter(ctx, placement, active_ancestors_only)?
+        else {
+            return Ok(LiveNoteStatus::PurgedOrAbsent);
+        };
+        self.classify_prepared_placement(ctx, note, active_ancestors_only, verified)
+    }
+
+    pub fn prepare_placement_filter<'a>(
+        &self,
+        ctx: &SpaceContext,
+        placement: NotePlacementFilter<'a>,
+        active_ancestors_only: bool,
+    ) -> Result<Option<VerifiedPlacementFilter<'a>>, PortError> {
+        let state = self.state();
+        state.record.scope.check(ctx.scope())?;
+        if state.record.space.lifecycle != SpaceLifecycle::Active {
+            return Ok(None);
+        }
+        if let Some(id) = placement.folder
+            && !ctx.auth().can_access_space_wide(&state.record.space.id)
+            && self
+                .active_folder_facts(id, active_ancestors_only)
+                .is_none_or(|filter| {
+                    ctx.auth()
+                        .can_view_folder(&state.record.space, filter.project.as_ref())
+                        .is_err()
+                })
+        {
+            return Ok(None);
+        }
+        Ok(Some(VerifiedPlacementFilter(placement)))
+    }
+
+    pub fn classify_prepared_placement(
+        &self,
+        ctx: &SpaceContext,
+        note: &NoteId,
+        active_ancestors_only: bool,
+        placement: VerifiedPlacementFilter<'_>,
+    ) -> Result<LiveNoteStatus, PortError> {
+        let placement = placement.0;
         let state = self.state();
         state.record.scope.check(ctx.scope())?;
         if state.record.space.lifecycle != SpaceLifecycle::Active {
@@ -1288,17 +1330,9 @@ impl LiveReadPermit {
                 && (placement.exclude_space_service
                     || placement.folder.is_some()
                         && !ctx.auth().can_access_space_wide(&state.record.space.id))
-            || placement.folder.is_some_and(|id| {
-                !facts.ancestor_folders.contains(id)
-                    || (!ctx.auth().can_access_space_wide(&state.record.space.id)
-                        && self
-                            .active_folder_facts(id, active_ancestors_only)
-                            .is_none_or(|filter| {
-                                ctx.auth()
-                                    .can_view_folder(&state.record.space, filter.project.as_ref())
-                                    .is_err()
-                            }))
-            })
+            || placement
+                .folder
+                .is_some_and(|id| !facts.ancestor_folders.contains(id))
         {
             return Ok(LiveNoteStatus::PurgedOrAbsent);
         }
@@ -1323,6 +1357,11 @@ impl LiveReadPermit {
         })
     }
 }
+
+/// Placement filter whose optional folder boundary was authorized once against
+/// the currently held live visibility permit.
+#[derive(Clone, Copy)]
+pub struct VerifiedPlacementFilter<'a>(NotePlacementFilter<'a>);
 
 /// Lock ordering is ordered per-Space gates, then storage. Topology is never
 /// held across `.await`. An ambiguous SQL result invalidates acquired states.

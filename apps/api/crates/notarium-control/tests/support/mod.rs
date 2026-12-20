@@ -736,6 +736,7 @@ impl ControlCatalogPort for Catalog {
                     reference: reference.clone(),
                     lifecycle: Lifecycle::Active,
                     facts,
+                    fixed_memory: false,
                 });
             Ok(ResolvedMemoryTarget {
                 target,

@@ -74,6 +74,7 @@ async fn payloads(pg: bool) {
                 folder_write_locked: false,
                 note: None,
             },
+            fixed_memory: false,
         },
     );
     let call_id_str = RequestId::from_bytes([20; 16]).to_string();

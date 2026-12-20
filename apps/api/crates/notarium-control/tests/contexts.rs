@@ -66,6 +66,7 @@ fn note_with_id(
                 folder_write_locked: false,
                 note: None,
             },
+            fixed_memory: false,
         },
     );
     reference

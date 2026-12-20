@@ -2297,6 +2297,109 @@ async fn local_conversion_request(fixture: &Fixture, old: &NoteId) -> Mutation<M
 }
 
 #[cfg(target_os = "linux")]
+fn assert_no_staged_mints(private_dir: &Path) {
+    let mut staged_mints = Vec::new();
+    let mut scan = vec![private_dir.to_path_buf()];
+    while let Some(dir) = scan.pop() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    scan.push(p);
+                } else if p
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext == "mint" || ext == "mint-carrier")
+                {
+                    staged_mints.push(p);
+                }
+            }
+        }
+    }
+    assert!(
+        staged_mints.is_empty(),
+        "rejected mint_and_purge must not stage .mint files in private journal: {staged_mints:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folder_cover_conversion_rejects_omitted_slug_before_staging() {
+    let fixture = Fixture::open().await;
+    let supervisor = fixture.start().await;
+    let mut state = supervisor.status();
+    let cover_folder = FolderId::from_bytes([141; 16]);
+    let cover_note = NoteId::from_bytes([142; 16]);
+    let space_rec = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space_rec.active_epoch,
+            folder_id: cover_folder.clone(),
+            parent: None,
+            slug: "cover-dir".into(),
+            display_name: "cover-dir".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .store
+        .create_note(
+            context(&fixture.scope),
+            Mutation {
+                identity: identity(&fixture.scope, 143),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: true,
+                    note: cover_note.clone(),
+                    parent: Some(cover_folder),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Cover\n\nCover body.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let cover_target = fixture.root.join("cover-dir/index.md");
+    ready(&mut state, |_| {
+        disk_id(&cover_target) == Some(cover_note.clone())
+    })
+    .await;
+    let mut cover_none_slug = local_conversion_request(&fixture, &cover_note).await;
+    cover_none_slug.identity = identity(&fixture.scope, 144);
+    cover_none_slug.input.new_note = NoteId::from_bytes([144; 16]);
+    cover_none_slug.input.new_slug = None;
+    let Err(err) = supervisor.mint_and_purge(cover_none_slug).await else {
+        panic!("expected InvalidPathComponent rejection for folder cover with omitted slug");
+    };
+    assert!(
+        matches!(
+            err,
+            notarium_vault::sync::VaultError::Domain(ref domain)
+                if *domain
+                    == notarium_core::DomainError::validation(
+                        notarium_core::error::ValidationReason::InvalidPathComponent
+                    )
+        ),
+        "expected InvalidPathComponent, got {err:?}"
+    );
+    assert_eq!(disk_id(&cover_target), Some(cover_note));
+    assert_no_staged_mints(&fixture.base.join("private"));
+    supervisor.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
 async fn replay_local_conversion(restore_plaintext: bool) {
     let fixture = Fixture::open().await;
     let old = fixture.create("checked-name", 41).await;
@@ -2317,12 +2420,11 @@ async fn replay_local_conversion(restore_plaintext: bool) {
     let mut bad_cover_slug = request.clone();
     bad_cover_slug.input.new_slug = Some("INDEX".into());
     assert!(supervisor.mint_and_purge(bad_cover_slug).await.is_err());
-    assert_eq!(disk_id(&target), Some(old.clone()));
-    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
-    assert!(
-        !fixture.root.join(".notarium").exists(),
-        "rejected mint_and_purge must not stage a .mint journal"
-    );
+    let mut same_note = request.clone();
+    same_note.input.new_note = old.clone();
+    assert!(supervisor.mint_and_purge(same_note).await.is_err());
+    assert_eq!(disk_id(&target), Some(old));
+    assert_no_staged_mints(&fixture.base.join("private"));
     let editor = fs::OpenOptions::new().write(true).open(&target).unwrap();
     let result = supervisor.mint_and_purge(request.clone()).await.unwrap();
     assert_eq!(result.publication, ConversionPublication::CleanupPending);

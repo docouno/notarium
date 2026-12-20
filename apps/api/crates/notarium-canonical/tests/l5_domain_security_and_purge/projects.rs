@@ -1434,7 +1434,7 @@ async fn cut_and_fingerprint_regressions(
         .unwrap();
     let cut_seq = store.read_space(&scope.space_id).await.unwrap().last_seq;
 
-    // IMPL-163: foreign project-pinned caller gets ResourceNotFound (not CursorStale/Ok).
+    // Foreign project-pinned caller gets ResourceNotFound (not CursorStale/Ok).
     let sibling_pin = pinned(ctx, &sibling.folder_id);
     assert_eq!(
         store
@@ -1444,7 +1444,7 @@ async fn cut_and_fingerprint_regressions(
         PortError::Domain(DomainError::ResourceNotFound)
     );
 
-    // IMPL-163 & IMPL-164: renaming an unrelated sibling or hidden parent above nested project
+    // Renaming an unrelated sibling or hidden parent above nested project
     // must NOT invalidate a nested-project-pinned caller's cut or child-folder listing.
     store
         .rename_folder(
@@ -1499,7 +1499,7 @@ async fn cut_and_fingerprint_regressions(
         .expect("hidden ancestor rename must not stale pinned list_child_folders(at_seq)");
     assert!(nested_children.items.is_empty());
 
-    // IMPL-164: editing Space-level R/.abilities must not stale ChildFolderContent::Project on root.
+    // Editing Space-level R/.abilities must not stale ChildFolderContent::Project on root.
     let root_cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
     store
         .set_folder_write_lock(ctx.clone(), space_abilities.folder_id.clone(), true)
@@ -1524,7 +1524,7 @@ async fn cut_and_fingerprint_regressions(
             .all(|f| f.reference.folder_id != space_abilities.folder_id)
     );
 
-    // IMPL-163: clearing cover after cut_seq must return CursorStale even when through < last_seq.
+    // Clearing cover after cut_seq must return CursorStale even when through < last_seq.
     let trashed_cover = store
         .delete_note(
             ctx.clone(),
@@ -1549,7 +1549,7 @@ async fn cut_and_fingerprint_regressions(
                 CreateNote {
                     folder_page: false,
                     note: sample_note_id(185),
-                    parent: Some(sibling.folder_id),
+                    parent: Some(sibling.folder_id.clone()),
                     slug: "after-cover-trash".into(),
                     class: DocClass::UserDoc,
                     carrier: "# Later\n".into(),
@@ -1560,11 +1560,161 @@ async fn cut_and_fingerprint_regressions(
         .unwrap();
     let after_trash = store
         .check_project_folder_cut(
-            nested_pin,
+            nested_pin.clone(),
             nested.folder_id.clone(),
             cut_seq,
             trashed_cover.receipt.seq(),
         )
         .await;
     assert_validation_err(&after_trash, ValidationReason::CursorStale);
+
+    // Project-pinned actor must not bypass space-wide write checks on a non-root
+    // project via authorize_folder_subtree_write, stale-revision RenameFolder, or replay.
+    let nested_rev = get(store, ctx, &nested.folder_id).await.revision;
+    assert_eq!(
+        store
+            .authorize_folder_subtree_write(
+                nested_pin.clone(),
+                nested.folder_id.clone(),
+                FolderWriteCheck::Live(nested_rev.clone()),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    let spelling_rename = next_mutation_rev(
+        scope,
+        owner,
+        nested_rev,
+        RenameFolder {
+            folder: nested.folder_id.clone(),
+            name: "Inner".into(),
+        },
+    );
+    store
+        .rename_folder(ctx.clone(), spelling_rename.clone())
+        .await
+        .expect("space-wide spelling-only RenameFolder on non-root project succeeds");
+    assert_eq!(
+        store
+            .rename_folder(nested_pin.clone(), spelling_rename)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "project-pinned replay of RenameFolder on non-root project must fail ResourceNotFound"
+    );
+    let stale_rename = next_mutation_rev(
+        scope,
+        owner,
+        RevisionId::from_bytes([0xee; 16]),
+        RenameFolder {
+            folder: nested.folder_id.clone(),
+            name: "INNER".into(),
+        },
+    );
+    assert_eq!(
+        store
+            .rename_folder(nested_pin.clone(), stale_rename)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "project-pinned RenameFolder on non-root project must check authority before expected revision"
+    );
+
+    // Hidden-folder non-oracle: when own subtree changes AFTER `through`, check_project_folder_cut
+    // must report CursorStale even when NO folder event occurred in (from, through].
+    let from_oracle = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    // Advance `through` with an unrelated note edit (no folder events in (from_oracle, through_oracle]).
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(186),
+                    parent: Some(sibling.folder_id.clone()),
+                    slug: "note-only-between".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Note only\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let through_oracle = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    // Mutate a folder inside `nested` AFTER `through_oracle`.
+    store
+        .create_folder(folder(ctx, 187, Some(&nested.folder_id), "after-through"))
+        .await
+        .unwrap();
+    assert_validation_err(
+        &store
+            .check_project_folder_cut(
+                nested_pin.clone(),
+                nested.folder_id.clone(),
+                from_oracle,
+                through_oracle,
+            )
+            .await,
+        ValidationReason::CursorStale,
+    );
+
+    // External folder marked project after `cut_ext` and moved under `nested` must NOT
+    // invalidate a `nested`-pinned caller's cut or child-folder listing.
+    let (external, ext_rev, _) = store
+        .create_folder(folder(ctx, 188, Some(&sibling.folder_id), "external-leaf"))
+        .await
+        .unwrap();
+    let cut_ext = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    store
+        .mark_project(
+            ctx.clone(),
+            mark(ctx, &external.folder_id, ext_rev, "external-proj"),
+        )
+        .await
+        .unwrap();
+    store
+        .move_folder(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                MoveFolder {
+                    folder: external.folder_id.clone(),
+                    new_parent: Some(nested.folder_id.clone()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let through_ext = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    store
+        .check_project_folder_cut(
+            nested_pin.clone(),
+            nested.folder_id.clone(),
+            cut_ext,
+            through_ext,
+        )
+        .await
+        .expect("external mark_project + move under nested must not stale nested cut");
+    let after_ext_children = store
+        .list_child_folders(
+            nested_pin,
+            ChildFoldersRequest::Open {
+                at_seq: Some(cut_ext),
+                folder: Some(nested.folder_id.clone()),
+                content: ChildFolderContent::Project,
+                limit: PageLimit::new(20).unwrap(),
+            },
+        )
+        .await
+        .expect("external mark_project + move under nested must not stale list_child_folders");
+    assert!(
+        after_ext_children
+            .items
+            .iter()
+            .all(|item| item.reference.folder_id != external.folder_id)
+    );
 }

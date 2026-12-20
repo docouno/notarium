@@ -115,7 +115,7 @@ tools! {
     RenameNote("rename_note", "Change the title of a note.", Mutation, true),
     MoveFolder("move_folder", "Move a folder within its Space.", Mutation, true),
     RenameFolder("rename_folder", "Rename a workspace folder.", Mutation, true),
-    RenameProject("rename_project", "Change a project's slug and optional display name.", Mutation, true),
+    RenameProject("rename_project", "Change a project's slug, display name, or both.", Mutation, true),
 }
 
 #[derive(Clone, Debug, Serialize)]

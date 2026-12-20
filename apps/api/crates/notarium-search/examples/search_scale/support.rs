@@ -93,6 +93,8 @@ pub struct ProjectChecks {
     pub destination_hits: usize,
     pub pinned_queries: usize,
     pub pinned_query_ms: Vec<f64>,
+    pub pinned_text_hits: usize,
+    pub pinned_text_query_ms: Vec<f64>,
 }
 
 fn folder_query(folder: &FolderId, text: &str) -> SearchQuery {
@@ -352,6 +354,8 @@ impl Fixture {
         let mut destination_hits = 0;
         let mut pinned_queries = 0;
         let mut pinned_query_ms = Vec::new();
+        let mut pinned_text_hits = 0;
+        let mut pinned_text_query_ms = Vec::new();
         for (index, (step, pins)) in checks.into_iter().enumerate() {
             let seq = self
                 .apply_transition(&context, step, index as u8 + 1)
@@ -364,6 +368,13 @@ impl Fixture {
                     .await?;
                 pinned_query_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
                 pinned_queries += 1;
+
+                let text_started = std::time::Instant::now();
+                let hits = self
+                    .verify_pin_text(&engine, &context, project, expected)
+                    .await?;
+                pinned_text_query_ms.push(text_started.elapsed().as_secs_f64() * 1_000.0);
+                pinned_text_hits += hits;
             }
             if let MoveCorpusTo(parent) = step {
                 // A Space-wide folder search still includes nested projects.
@@ -406,7 +417,53 @@ impl Fixture {
             destination_hits,
             pinned_queries,
             pinned_query_ms,
+            pinned_text_hits,
+            pinned_text_query_ms,
         })
+    }
+
+    async fn verify_pin_text(
+        &self,
+        engine: &SearchEngine,
+        ctx: &SpaceContext,
+        folder: &FolderId,
+        expected: &[NoteId],
+    ) -> Result<usize, Box<dyn Error>> {
+        let project = FolderRef {
+            space_id: ctx.scope().space_id.clone(),
+            folder_id: folder.clone(),
+        };
+        let result = engine
+            .search(
+                ctx.clone().restrict_to_project(&project)?,
+                folder_query(folder, "facet0000"),
+            )
+            .await?;
+        if result.cut.projected_seq != self.projection.cut().projected_seq {
+            return Err(format!(
+                "stale pinned text search cut for {folder}: {}",
+                result.cut.projected_seq.get()
+            )
+            .into());
+        }
+        if expected.is_empty() && !result.hits.is_empty() {
+            return Err(format!(
+                "empty pinned project {folder} returned text hits at cut {}",
+                result.cut.projected_seq.get()
+            )
+            .into());
+        }
+        for hit in &result.hits {
+            let meta = hit.card.document.provenance();
+            if !meta.in_project(&project) {
+                return Err(format!(
+                    "pinned text search leaked note {} outside project {folder}",
+                    meta.reference().note_id
+                )
+                .into());
+            }
+        }
+        Ok(result.hits.len())
     }
 
     async fn verify_pin(

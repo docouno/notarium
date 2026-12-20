@@ -96,6 +96,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .as_ref()
         .and_then(|mem| mem.rss_anon_kib)
         .is_none_or(|kib| kib <= REOPEN_ANON_RSS_LIMIT_KIB);
+    let pinned_text_latency = Latency(projects.pinned_text_query_ms);
     let ok = metrics.lexical.p95() < 40.0
         && metrics.broad_lexical_latency.p95() < 40.0
         && metrics.hybrid.p95() < 95.0
@@ -108,6 +109,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         && metrics.broad_lexical_lookups < count as usize
         && projects.tantivy_docs_written == 0
         && projects.destination_hits > 0
+        && projects.pinned_text_hits > 0
+        && pinned_text_latency.p95() < 95.0
         && foreground == 16
         && peak_bytes < DISK_LIMIT
         && reopen_rss_ok;
@@ -160,6 +163,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "post_move_destination_hits": projects.destination_hits,
             "exact_project_queries": projects.pinned_queries,
             "exact_project_query_ms": Latency(projects.pinned_query_ms).report(),
+            "exact_project_text_hits": projects.pinned_text_hits,
+            "exact_project_text_query_ms": pinned_text_latency.report(),
         },
         "lane_2_chunks_before_lane_0": foreground,
         "embedding_queue_depths_on_release": queued_on_release,

@@ -1105,17 +1105,22 @@ impl Room {
             *validated_frame = true;
             return Ok(true);
         }
-        match self.revalidate().await {
-            Ok(()) => {
-                *validated_frame = true;
-                Ok(true)
-            }
-            Err(error) if mutations::is_fatal_room_metadata_error(&error) => Err(error),
+        let before_gen = self.store.sqlite_auth_commit_generation();
+        let facts = match self.refresh_metadata(&self.budget()).await {
+            Ok(facts) => facts,
+            Err(error) if mutations::is_fatal_room_metadata_error(&error) => return Err(error),
             Err(_) => {
                 self.last_validated_auth_gen = None;
-                Ok(false)
+                return Ok(false);
             }
-        }
+        };
+        // Propagate every post-eviction checkpoint or reconcile failure (including
+        // CommitEffect::Unknown) so the room closes rather than staying dirty.
+        self.reconcile_peers(&facts).await?;
+        let after_gen = self.store.sqlite_auth_commit_generation();
+        self.last_validated_auth_gen = (before_gen == after_gen).then_some(after_gen).flatten();
+        *validated_frame = true;
+        Ok(true)
     }
 
     async fn reconcile_peers(
@@ -1210,8 +1215,11 @@ impl Room {
             let role = peer.role;
             match message {
                 InboundMessage::SyncStep1(state) => {
-                    self.flush_batch(batch).await?;
-                    bytes = 0;
+                    if !batch.is_empty() {
+                        self.flush_batch(batch).await?;
+                        bytes = 0;
+                        *validated_frame = false;
+                    }
                     let Ok(state) = state.decode_known(|client| self.twin.has_client(client))
                     else {
                         return self
@@ -1233,11 +1241,13 @@ impl Room {
                     }
                 }
                 InboundMessage::SyncStep2(update) | InboundMessage::Update(update) => {
-                    if batch.len() >= WAL_GROUP_SIZE
-                        || bytes.saturating_add(update.len() * 2) > WAL_GROUP_BYTES
+                    if !batch.is_empty()
+                        && (batch.len() >= WAL_GROUP_SIZE
+                            || bytes.saturating_add(update.len() * 2) > WAL_GROUP_BYTES)
                     {
                         self.flush_batch(batch).await?;
                         bytes = 0;
+                        *validated_frame = false;
                     }
                     if let Some(staged) = self.stage(id, update, batch).await? {
                         if batch.is_empty() {
@@ -1248,6 +1258,7 @@ impl Room {
                     } else if batch.is_empty() {
                         bytes = 0;
                     }
+                    *validated_frame = false;
                 }
                 InboundMessage::Awareness(update) => {
                     let Ok(update) = update.decode() else {
@@ -1267,12 +1278,18 @@ impl Room {
                     }
                     // A placement commit may precede the room notification.
                     // Settle earlier writes before reaping a revoked sender.
-                    self.flush_batch(batch).await?;
-                    bytes = 0;
+                    if !batch.is_empty() {
+                        self.flush_batch(batch).await?;
+                        bytes = 0;
+                        *validated_frame = false;
+                    }
                     if !self.revalidate_for_presence(validated_frame).await? {
                         continue;
                     }
-                    if !self.peers.contains_key(&id) {
+                    let Some(peer) = self.peers.get(&id) else {
+                        break;
+                    };
+                    if peer.outbound.guard.check().is_err() {
                         break;
                     }
                     if let Some(update) = self.presence.apply(id, update) {

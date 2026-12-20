@@ -1307,16 +1307,30 @@ impl ProjectionEngine {
                     .is_some_and(|facts| facts.project.as_ref() == Some(&entry));
             (candidates, permit.head(), entry, project_listing, origins)
         };
-        let entry_folder = if query.lifecycle.includes(Lifecycle::Active) || query.recursive {
+        let recorded_entry = if query.lifecycle.includes(Lifecycle::Active)
+            || query.recursive
+            || (query.folder.is_some() && cut.cut.projected_seq != head)
+        {
             cut.store
                 .folder_by_id(ctx.scope(), cut.cut.projected_seq, &entry)
                 .await?
-                .filter(|folder| {
-                    folder.lifecycle == Lifecycle::Active && folder.norm_path_prefix.is_some()
-                })
         } else {
             None
         };
+        if query.folder.is_some()
+            && !pinned_recorded_folder_matches_cut(
+                cut,
+                ctx,
+                head,
+                recorded_entry.as_ref(),
+                !query.lifecycle.includes(Lifecycle::Trashed),
+            )
+        {
+            candidates.clear();
+        }
+        let entry_folder = recorded_entry.filter(|folder| {
+            folder.lifecycle == Lifecycle::Active && folder.norm_path_prefix.is_some()
+        });
         if project_listing {
             query::exclude_service_and_covers(&index, &mut candidates)?;
         }
@@ -2032,6 +2046,71 @@ fn can_view_query_entry(
     ctx.auth()
         .can_view_folder(permit.space(), facts.project.as_ref())?;
     Ok(entry)
+}
+
+/// On a lagging cut, a folder that is currently inside a pinned project may
+/// have belonged to a different project (or been an ancestor above the pinned
+/// project) at `cut.cut.projected_seq`. Only admit its projected posting list
+/// when its recorded cut state already belonged to the pinned project.
+pub(super) fn pinned_recorded_folder_matches_cut(
+    cut: &PublishedCut,
+    ctx: &SpaceContext,
+    head: SpaceSeq,
+    recorded: Option<&crate::derived::ProjectedFolder>,
+    active_only: bool,
+) -> bool {
+    if cut.cut.projected_seq == head {
+        return true;
+    }
+    let Some(pin) = ctx
+        .auth()
+        .spaces()
+        .get(&cut.cut.scope.space_id)
+        .and_then(|grant| grant.project_root.as_ref())
+    else {
+        return true;
+    };
+    let Some(recorded) = recorded else {
+        return false;
+    };
+    if recorded.project_folder_id.as_ref() != Some(pin) {
+        return false;
+    }
+    if active_only && recorded.norm_path_prefix.is_none() {
+        return false;
+    }
+    true
+}
+
+pub(super) async fn pinned_folder_matches_cut(
+    cut: &PublishedCut,
+    ctx: &SpaceContext,
+    head: SpaceSeq,
+    folder: &FolderId,
+    active_only: bool,
+) -> Result<bool, PortError> {
+    if cut.cut.projected_seq == head {
+        return Ok(true);
+    }
+    let has_pin = ctx
+        .auth()
+        .spaces()
+        .get(&cut.cut.scope.space_id)
+        .is_some_and(|grant| grant.project_root.is_some());
+    if !has_pin {
+        return Ok(true);
+    }
+    let recorded = cut
+        .store
+        .folder_by_id(&cut.cut.scope, cut.cut.projected_seq, folder)
+        .await?;
+    Ok(pinned_recorded_folder_matches_cut(
+        cut,
+        ctx,
+        head,
+        recorded.as_ref(),
+        active_only,
+    ))
 }
 
 fn check_space_entry(
@@ -3692,8 +3771,18 @@ impl StructuralReadPort for ProjectionEngine {
                             checked_head = Some(permit.head());
                         }
                         taint.stage(boundary);
+                        let Some(verified_placement) =
+                            permit.prepare_placement_filter(ctx, placement, true)?
+                        else {
+                            return taint.finish(Ok(vec![false; notes.len()]));
+                        };
                         for note in notes[results.len()..].iter().take(VISIBILITY_BATCH) {
-                            match permit.classify_placement(ctx, note, true, placement)? {
+                            match permit.classify_prepared_placement(
+                                ctx,
+                                note,
+                                true,
+                                verified_placement,
+                            )? {
                                 LiveNoteStatus::ActiveVisible(facts) => {
                                     taint.stage(ctx.auth().check_read(&facts)?);
                                     results.push(true);

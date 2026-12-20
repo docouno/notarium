@@ -235,11 +235,20 @@ impl ProjectionEngine {
                 origins,
             )
         };
-        let lens = match (lens, lens_tags_need_exact) {
-            (Some(scope_bm), Some(req_tags)) => {
-                Some(exact_tag_filter(&cut, &scope_bm, &req_tags).await?)
+        let lens = if let GraphTier::Lens {
+            project: Some(project),
+            ..
+        } = &query.tier
+            && !super::read::pinned_folder_matches_cut(&cut, ctx, head, project, true).await?
+        {
+            Some(Bitmap::new())
+        } else {
+            match (lens, lens_tags_need_exact) {
+                (Some(scope_bm), Some(req_tags)) => {
+                    Some(exact_tag_filter(&cut, &scope_bm, &req_tags).await?)
+                }
+                (lens, _) => lens,
             }
-            (lens, _) => lens,
         };
         let matched = exact_filter(
             &index,

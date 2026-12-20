@@ -537,7 +537,7 @@ impl ReservedMaterials {
     ) -> Result<(), MaterialError> {
         // A rename changes the reserved path even if the body and revision
         // stay the same. Withdraw only previously witnessed, unchanged files.
-        let stale: Vec<_> = self
+        let mut stale: Vec<_> = self
             .records
             .range(Target::Ability(note.clone(), PathBuf::new())..)
             .map(|(target, _)| target)
@@ -558,6 +558,66 @@ impl ReservedMaterials {
                 {
                     self.flag_path_error(target, error)?;
                 }
+            }
+            // If an ancestor folder was case-renamed on disk (e.g. `team -> Team`),
+            // the published file already lives at `path` with the exact same file
+            // stamp while the old spelling is gone. Adopt that record before
+            // `observe_record` or `update_record` flags either spelling as a conflict.
+            let desired_target = Target::Ability(note.clone(), path.clone());
+            let desired_free = self
+                .records
+                .get(&desired_target)
+                .is_none_or(|record| record.current.is_none() && record.pending.is_none());
+            if desired_free {
+                let desired_key = watcher_key(&path);
+                let mut adopted_from = None;
+                for target in &stale {
+                    let Some(prior) = self.records.get(target) else {
+                        continue;
+                    };
+                    if prior.pending.is_some()
+                        || (prior.conflict.is_some() && !prior.external_change())
+                    {
+                        continue;
+                    }
+                    let Some(published) = prior.current.clone() else {
+                        continue;
+                    };
+                    if watcher_key(target.path()) != desired_key {
+                        continue;
+                    }
+                    let old_absent = match vault.entry_kind_exact(target.path()) {
+                        Ok(None) => true,
+                        Ok(Some(_)) => false,
+                        Err(error) if path_error(&error) => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if !old_absent {
+                        continue;
+                    }
+                    let new_matches = match vault.matches_stamp(&path, Some(&published.stamp)) {
+                        Ok(matched) => matched,
+                        Err(error) if path_error(&error) => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if new_matches {
+                        let mut adopted = self.record(&desired_target);
+                        adopted.current = Some(published);
+                        adopted.conflict = None;
+                        self.save(adopted)?;
+                        let mut cleared = self.record(target);
+                        cleared.current = None;
+                        cleared.conflict = None;
+                        self.save(cleared)?;
+                        adopted_from = Some(target.clone());
+                        break;
+                    }
+                }
+                if let Some(old_target) = adopted_from {
+                    stale.retain(|target| target != &old_target);
+                }
+            }
+            for target in &stale {
                 if self
                     .records
                     .get(target)

@@ -796,7 +796,82 @@ fn proofs_eviction_preserves_high_work_ancestor_proofs() {
         Some((128, 0, i64::MAX)),
         "cost-weighted eviction must retain high-work ancestor proof"
     );
-    assert!(proofs.intervals <= MAX_KEYS_PER_PARTITION);
+    assert!(proofs.exact.intervals <= MAX_KEYS_PER_PARTITION);
+}
+
+#[test]
+fn verify_path_alternating_height_envelope_stays_linear_past_eviction_cap() {
+    let cancel = Cancellation::default();
+    let cap = 64usize;
+    let mut proofs = Proofs::with_caps(cap, cap / 4);
+    let mut reads = 0usize;
+    let moves = 200_i64;
+    let children = 100usize;
+    // Root = 0, Mid = 1 (parent 0), Ancestor = 2 alternates between parent 0 (height 1)
+    // and parent 1 (height 2) on every cut in [0, moves), then stays at parent 0.
+    // Because adjacent segments alternate height 1/2, `exact` cannot coalesce them and
+    // exceeds `cap = 64`; the multi-segment `envelopes` map must absorb the whole
+    // span so children 1..K complete in O(1) each.
+    let check = |proofs: &mut Proofs<usize>, reads: &mut usize, node: usize, at: i64| {
+        verify_path(&node, at, Placement::Folder, proofs, &cancel, |&id, cut| {
+            *reads += 1;
+            let (parent, start, end) = match id {
+                0 => (None, 0, i64::MAX),
+                1 => (Some(0), 0, i64::MAX),
+                2 => {
+                    if cut < moves {
+                        let p = if cut % 2 == 0 { 0 } else { 1 };
+                        (Some(p), cut, cut)
+                    } else {
+                        (Some(0), moves, i64::MAX)
+                    }
+                }
+                10..=109 => (Some(2), 0, i64::MAX),
+                // Deep chain of length MAX_FOLDER_DEPTH - 2 rooted at node 2:
+                // leaf sits at depth MAX_FOLDER_DEPTH - 1 from node 2, so node 2
+                // may have height at most 1 (height 2 at odd cuts must FAIL!).
+                200..=500 => {
+                    let depth_idx = id - 200;
+                    if depth_idx == 0 {
+                        (Some(2), 0, i64::MAX)
+                    } else {
+                        (Some(id - 1), 0, i64::MAX)
+                    }
+                }
+                _ => unreachable!(),
+            };
+            Ok((
+                Edge {
+                    parent,
+                    project: false,
+                    name: FolderName::Ordinary,
+                },
+                start,
+                end,
+            ))
+        })
+    };
+    for i in 0..children {
+        check(&mut proofs, &mut reads, 10 + i, 0).unwrap();
+    }
+    // First child walks all `moves` + 1 segments of node 2 (~204 reads); each of the
+    // remaining 99 children does 1 leaf read + 1 envelope hit (0 ancestor reads).
+    assert!(
+        reads < (moves as usize) + children + 32,
+        "alternating-height ancestor rewalked past envelope: {reads} lookups"
+    );
+    assert!(
+        proofs.envelopes.intervals >= 1 && proofs.envelopes.intervals <= cap / 4,
+        "expected compact bounded envelope map, got {}",
+        proofs.envelopes.intervals
+    );
+    // Soundness check: a leaf whose remaining depth budget at node 2 is 1 (height 2 exceeds
+    // MAX_FOLDER_DEPTH) must NOT falsely pass via the height-2 envelope.
+    let too_deep_leaf = 200 + (MAX_FOLDER_DEPTH - 2);
+    assert!(
+        check(&mut proofs, &mut reads, too_deep_leaf, 0).is_err(),
+        "height-2 envelope must not hide a depth violation for a tight-budget descendant"
+    );
 }
 
 #[test]

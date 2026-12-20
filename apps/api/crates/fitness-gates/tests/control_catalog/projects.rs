@@ -887,7 +887,7 @@ pub(super) async fn display_names(
         );
     }
 
-    // IMPL-166: following an inner project cursor after losing access to that Space must
+    // Following an inner project cursor after losing access to that Space must
     // fail with CursorStale rather than silently resetting inner=None and jumping Spaces.
     let first_page = control
         .list_projects(
@@ -915,4 +915,162 @@ pub(super) async fn display_names(
         stale_err,
         PortError::Domain(DomainError::validation(ValidationReason::CursorStale))
     );
+
+    // Preserving `cursor.scope == scope` while a Shared Space becomes hidden (Archived)
+    // between pages must fail `CursorStale` when `inner` is `Some(_)`, and skip the
+    // hidden Space cleanly when `inner` is `None`.
+    let owner = ctx.auth().principal().clone();
+    let s_a = SpaceId::from_bytes([0xfd; 16]);
+    let s_b = SpaceId::from_bytes([0xfe; 16]);
+    let s_c = SpaceId::from_bytes([0xff; 16]);
+    for (idx, (sid, name)) in [
+        (s_a.clone(), "Cursor Hidden A"),
+        (s_b.clone(), "Cursor Hidden B"),
+        (s_c.clone(), "Cursor Hidden C"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let current_acc = AccountContext::new(
+            control
+                .trusted_none(
+                    PerimeterAttestation::attest_checked()
+                        .with_human_management()
+                        .with_ability_write(),
+                    budget(),
+                )
+                .await
+                .unwrap(),
+            budget(),
+        );
+        let rev = control
+            .account(current_acc.clone(), owner.clone())
+            .await
+            .unwrap()
+            .revision;
+        control
+            .create_space(
+                current_acc,
+                AccountMutation {
+                    identity: support::command(&owner, &owner, 245 + idx as u8, rev),
+                    input: CreateSpace {
+                        id: sid,
+                        kind: SpaceKind::Shared,
+                        name: name.into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let rec_a = store.read_space(&s_a).await.unwrap();
+    let rec_b = store.read_space(&s_b).await.unwrap();
+    let rec_c = store.read_space(&s_c).await.unwrap();
+    store
+        .create_folder(folder(&rec_a, 241, &rec_a.root_folder_id, "PA", Some("pa")))
+        .await
+        .unwrap();
+    store
+        .create_folder(folder(
+            &rec_b,
+            242,
+            &rec_b.root_folder_id,
+            "PB1",
+            Some("pb1"),
+        ))
+        .await
+        .unwrap();
+    store
+        .create_folder(folder(
+            &rec_b,
+            243,
+            &rec_b.root_folder_id,
+            "PB2",
+            Some("pb2"),
+        ))
+        .await
+        .unwrap();
+    let (pc_ref, _, _) = store
+        .create_folder(folder(&rec_c, 244, &rec_c.root_folder_id, "PC", Some("pc")))
+        .await
+        .unwrap();
+
+    let three_spaces_auth = control
+        .trusted_none(
+            PerimeterAttestation::attest_checked()
+                .with_human_management()
+                .with_ability_write(),
+            budget(),
+        )
+        .await
+        .unwrap()
+        .restrict_to_spaces(&std::collections::BTreeSet::from([
+            s_a.clone(),
+            s_b.clone(),
+            s_c.clone(),
+        ]));
+    let three_acc = || AccountContext::new(three_spaces_auth.clone(), budget());
+
+    let p1 = control
+        .list_projects(
+            three_acc(),
+            ProjectVisibility::IncludeArchived,
+            ControlPageRequest::new(1, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1.items.len(), 1);
+    assert_eq!(p1.items[0].folder.space_id, s_a);
+    let cursor_b_none = p1
+        .continuation
+        .expect("finishing space A must emit cursor to space B with inner=None");
+    let p2 = control
+        .list_projects(
+            three_acc(),
+            ProjectVisibility::IncludeArchived,
+            ControlPageRequest::new(1, Some(cursor_b_none.clone())).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p2.items.len(), 1);
+    assert_eq!(p2.items[0].folder.space_id, s_b);
+    let cursor_b_inner = p2
+        .continuation
+        .expect("mid-way through space B must emit cursor with inner=Some");
+
+    // Archive space B in canonical while keeping `three_spaces_auth` (and `cursor.scope`) identical.
+    store
+        .change_lifecycle(
+            budget(),
+            support::command(&owner, &owner, 249, ControlRevision::new(1).unwrap()),
+            rec_b.scope.clone(),
+            SpaceLifecycle::Archived,
+        )
+        .await
+        .unwrap();
+
+    // `inner: Some(_)` against a hidden Space with matching `cursor.scope` must return CursorStale.
+    stale(
+        control
+            .list_projects(
+                three_acc(),
+                ProjectVisibility::IncludeArchived,
+                ControlPageRequest::new(1, Some(cursor_b_inner)).unwrap(),
+            )
+            .await,
+    );
+
+    // `inner: None` against a hidden Space with matching `cursor.scope` must skip space B cleanly
+    // and deliver space C's project.
+    let p3 = control
+        .list_projects(
+            three_acc(),
+            ProjectVisibility::IncludeArchived,
+            ControlPageRequest::new(10, Some(cursor_b_none)).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p3.items.len(), 1);
+    assert_eq!(p3.items[0].folder, pc_ref);
+    assert!(p3.continuation.is_none());
 }

@@ -1936,6 +1936,7 @@ async fn interactive_management_and_account_guards(pg: bool) {
                 folder_write_locked: false,
                 note: Some(ability_note.note_id),
             },
+            fixed_memory: false,
         },
     );
 

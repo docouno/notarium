@@ -259,10 +259,10 @@ async fn resolve_role_skill_refs(
     };
     for raw in raw_skills {
         let trimmed = raw.trim();
-        let summary = if let Some(identity) =
+        let summary = if let Some(explicit) =
             super::parse_explicit_identity_scoped(call, trimmed, space, project, false).await?
         {
-            call.ability_summary(identity).await?
+            explicit.into_summary(call).await?
         } else {
             let wanted = normalize_ability_name(trimmed)?;
             let candidates = match slug_pool.as_ref() {

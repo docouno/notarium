@@ -47,6 +47,7 @@ struct FolderRoute {
     scope: HistoryScope,
     folder: FolderId,
     revision: RevisionId,
+    is_project: bool,
     operation: FolderOperation,
     ancestor_revisions: Vec<(FolderId, RevisionId)>,
 }
@@ -120,6 +121,7 @@ impl FolderRoute {
             scope: source.history,
             folder: source.reference.folder_id,
             revision: source.revision,
+            is_project: source.project_meta.is_some(),
             operation,
             ancestor_revisions,
         })
@@ -473,10 +475,10 @@ async fn plan(
             let source_leaf = source.path.rsplit('/').next().unwrap_or("");
             let key_changed = lookup_key(source_leaf) != lookup_key(&args.name);
             if source.project_meta.is_some() {
+                authorize_space_wide_rename_project(call, &address.scope).await?;
                 if key_changed {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
-                authorize_space_wide_rename_project(call, &address.scope).await?;
             }
             call.registry
                 .catalog
@@ -632,22 +634,48 @@ pub(super) async fn handle(
         .journal_plan("folder-route", || async { plan(call, &parsed).await })
         .await?;
     let scope = call.space(route.scope.clone())?;
-    if name == ToolName::RenameProject {
+    let target_is_project = route.is_project;
+    if name == ToolName::RenameProject || (name == ToolName::RenameFolder && target_is_project) {
         authorize_space_wide_rename_project(call, &scope).await?;
     }
     let in_app = matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
     );
-    if in_app {
+    if in_app || (name == ToolName::RenameFolder && !target_is_project) {
         match snapshot_by_id(call, &scope, &route.folder).await {
-            Ok(source) => admit_folder_snapshot(call, &scope, &source).await?,
+            Ok(source) => {
+                if source.project_meta.is_some() && name == ToolName::RenameFolder {
+                    authorize_space_wide_rename_project(call, &scope).await?;
+                }
+                if in_app {
+                    admit_folder_snapshot(call, &scope, &source).await?;
+                }
+            }
             Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {
-                admit_trashed_replay_folder(call, &scope, &route.folder).await?;
+                if in_app {
+                    admit_trashed_replay_folder(call, &scope, &route.folder).await?;
+                }
+                if name == ToolName::RenameFolder && !target_is_project {
+                    let live = call
+                        .registry
+                        .catalog
+                        .trashed_folder_ancestry(
+                            call.account(),
+                            FolderRef {
+                                space_id: scope.scope().space_id.clone(),
+                                folder_id: route.folder.clone(),
+                            },
+                        )
+                        .await?;
+                    if live.project.as_ref() == Some(&route.folder) {
+                        authorize_space_wide_rename_project(call, &scope).await?;
+                    }
+                }
             }
             Err(error) => return Err(error),
         }
-        if let FolderOperation::Move { parent, .. } = &route.operation {
+        if in_app && let FolderOperation::Move { parent, .. } = &route.operation {
             match snapshot_by_id(call, &scope, parent).await {
                 Ok(live_dest) => admit_folder_snapshot(call, &scope, &live_dest).await?,
                 Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {

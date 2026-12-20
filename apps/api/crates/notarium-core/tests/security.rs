@@ -5467,3 +5467,97 @@ fn only_search_indexing_can_export_canonical_ancestor_ids() {
         resource.ancestor_folders
     );
 }
+
+#[test]
+fn authorize_space_owner_enforces_human_owner_active_and_non_instance() {
+    let active_shared = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let active_personal = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Personal,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let archived = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Archived,
+    };
+    let instance_space = Space {
+        id: SpaceId::from_bytes([1; 16]),
+        kind: SpaceKind::Instance,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let missing_space = Space {
+        id: SpaceId::from_bytes([99; 16]),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+
+    let owner = human(SpaceRole::Owner, true);
+    owner.authorize_space_owner(&active_shared).unwrap();
+    owner.authorize_space_owner(&active_personal).unwrap();
+    assert_eq!(
+        owner.authorize_space_owner(&archived),
+        Err(DomainError::SpaceReadOnly)
+    );
+    assert_eq!(
+        owner.authorize_space_owner(&instance_space),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        owner.authorize_space_owner(&missing_space),
+        Err(DomainError::ResourceNotFound)
+    );
+
+    let instance_marked = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            PrincipalId::from_bytes([1; 16]),
+            GrantId::from_bytes([1; 16]),
+            grants(SpaceRole::Owner),
+            true,
+        )
+        .with_human_management(true)
+        .with_instance_space(Some(active_shared.id.clone())),
+    );
+    assert_eq!(
+        instance_marked.authorize_space_owner(&active_shared),
+        Err(DomainError::AccessDenied)
+    );
+
+    let project = FolderRef {
+        space_id: active_shared.id.clone(),
+        folder_id: FolderId::from_bytes([7; 16]),
+    };
+    let pinned = owner.restrict_to_project(&project).unwrap();
+    assert_eq!(
+        pinned.authorize_space_owner(&active_shared),
+        Err(DomainError::ResourceNotFound)
+    );
+
+    assert_eq!(
+        human(SpaceRole::Editor, true).authorize_space_owner(&active_shared),
+        Err(DomainError::AccessDenied)
+    );
+    assert_eq!(
+        human(SpaceRole::Viewer, true).authorize_space_owner(&active_shared),
+        Err(DomainError::AccessDenied)
+    );
+
+    let pat = human(SpaceRole::Owner, true)
+        .for_pat(grants(SpaceRole::Owner))
+        .unwrap();
+    assert_eq!(
+        pat.authorize_space_owner(&active_shared),
+        Err(DomainError::AccessDenied)
+    );
+
+    let tainted = human(SpaceRole::Owner, true);
+    tainted.taint().mark_external_read();
+    assert_eq!(
+        tainted.authorize_space_owner(&active_shared),
+        Err(DomainError::CrossSpaceTainted)
+    );
+}

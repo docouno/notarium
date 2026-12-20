@@ -193,7 +193,7 @@ pub(crate) fn authorize_project_management(
 ) -> Result<(), PortError> {
     auth.authorize_human_management()?;
     authorize_project_space_write(auth, space)?;
-    auth.authorize_space_owner(&space.id)?;
+    auth.authorize_space_owner(space)?;
     Ok(())
 }
 
@@ -254,6 +254,9 @@ async fn apply_change(
         None
     };
     let subtree = authorize_folder_subtree_tx(tx, live, folder, auth, true).await?;
+    if before.is_project && matches!(change, FolderChange::Move(_) | FolderChange::Rename(_)) {
+        authorize_project_space_write(auth, space)?;
+    }
     if let Some(revision) = expected
         && revision != before.head_rev_id
     {
@@ -287,10 +290,10 @@ async fn apply_change(
                 // Non-root projects only allow physical spelling updates via
                 // RenameFolder (for example case/NFC changes in a local vault);
                 // changing the folded folder key still goes through rename_project.
+                authorize_project_space_write(auth, space)?;
                 if key != after.slug_fold {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
-                authorize_project_space_write(auth, space)?;
                 if after.project_slug_fold.as_deref() == Some(after.slug_fold.as_str())
                     && after.project_slug.as_deref() == Some(before.slug.as_str())
                 {

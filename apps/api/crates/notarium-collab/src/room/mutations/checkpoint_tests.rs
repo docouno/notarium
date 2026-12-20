@@ -400,5 +400,133 @@ async fn check_checkpoint(store: &CanonicalStore) {
             room.close(&owner.budget).await.unwrap();
         }
     }
+
+    // Post-checkpoint lease loss during refresh_metadata must surface Unavailable(NotCommitted)
+    // and populate `fatal` so the room tears down instead of serving stale authority.
+    {
+        let folder = FolderId::from_bytes(storage::random_bytes_16());
+        let note = NoteId::from_bytes(storage::random_bytes_16());
+        store
+            .create_folder(CreateFolderSpec {
+                scope: scope.clone(),
+                active_epoch: epoch,
+                folder_id: folder.clone(),
+                parent: Some(team.clone()),
+                slug: "lease-loss-post-checkpoint".into(),
+                display_name: "Lease Loss".into(),
+                is_project: false,
+                project_slug: None,
+                actor: owner.auth().principal().clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let seed = "---\nstatus: todo\n---\nLease body.\n";
+        let created = store
+            .create_note(
+                owner.clone(),
+                mutation(
+                    &owner,
+                    CreateNote {
+                        folder_page: false,
+                        note: note.clone(),
+                        parent: Some(folder),
+                        slug: "note".into(),
+                        class: DocClass::UserDoc,
+                        carrier: seed.into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .value;
+        let (carrier, body) =
+            RoomCarrierState::from_carrier(created.revision.clone(), digest(seed), seed).unwrap();
+        let twin = TwinDoc::seed(body).unwrap();
+        let opened = store
+            .open_collab_session(
+                &owner.budget,
+                OpenCollabSession {
+                    scope: scope.clone(),
+                    note: note.clone(),
+                    owner_id: hub.0.owner.to_string(),
+                    expected_carrier_rev: created.revision.clone(),
+                    expected_lease: Some(LeaseEpoch::ZERO),
+                    expected_lineage: None,
+                    initial_yrs_snapshot: Some(twin.live_snapshot()),
+                    allow_fenced_recovery: false,
+                },
+            )
+            .await
+            .unwrap();
+        let (slug, _) = tokio::sync::watch::channel("note".into());
+        let mut room = Room {
+            store: store.clone(),
+            config: CollabConfig::default(),
+            hub: Arc::downgrade(&hub.0),
+            lease: Arc::new(RoomLease {
+                scope: scope.clone(),
+                note: note.clone(),
+                epoch: opened.lease_epoch,
+                lineage: opened.lineage_epoch,
+                owner: hub.0.owner.clone(),
+            }),
+            slug,
+            last_self_seq: Default::default(),
+            last_validated_auth_gen: None,
+            policy_eviction_requested: Default::default(),
+            policy_eviction_settled: Default::default(),
+            policy_evicted_scopes: Default::default(),
+            twin,
+            carrier,
+            last_seq: 0,
+            updates_since_checkpoint: 0,
+            first_dirty: None,
+            last_dirty: None,
+            empty_since: None,
+            peers: Default::default(),
+            presence: Default::default(),
+        };
+        // Close the old session and let a competing owner acquire the next lease epoch
+        // before post-checkpoint `refresh_metadata` runs on the stale `room`.
+        room.close(&owner.budget).await.unwrap();
+        store
+            .open_collab_session(
+                &owner.budget,
+                OpenCollabSession {
+                    scope: scope.clone(),
+                    note: note.clone(),
+                    owner_id: "competing-owner".into(),
+                    expected_carrier_rev: created.revision,
+                    expected_lease: None,
+                    expected_lineage: None,
+                    initial_yrs_snapshot: Some(room.twin.live_snapshot()),
+                    allow_fenced_recovery: false,
+                },
+            )
+            .await
+            .unwrap();
+        let mut fatal = None;
+        let err = room
+            .checkpoint_result(&owner, Instant::now(), &mut fatal, Ok(()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PortError::Unavailable(ref failure)
+                    if failure.effect() == CommitEffect::NotCommitted
+            ),
+            "expected Unavailable(NotCommitted) on post-checkpoint lease loss, got {err:?}"
+        );
+        assert!(
+            matches!(
+                fatal,
+                Some(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::InvalidAuthority
+            ),
+            "expected fatal InvalidAuthority on post-checkpoint lease loss, got {fatal:?}"
+        );
+    }
     hub.shutdown(&owner.budget).await.unwrap();
 }
