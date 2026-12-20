@@ -6701,3 +6701,135 @@ async fn claimed_purged_identity_preserves_slot_and_reason_with_active_intent() 
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoned_intent_on_quarantined_path_preserves_quarantine_and_blocks_waiting_note() {
+    use notarium_vault::filesystem::VaultDir;
+
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let note_a = fixture.create("shared", 240).await;
+    let target = Path::new("shared.md");
+    let file = fixture.root.join(target);
+
+    let worker = fixture.start().await;
+    ready(&mut worker.status(), |_| {
+        disk_id(&file) == Some(note_a.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let obs = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .remove_vault_observation(ctx.clone(), &binding, obs)
+        .await
+        .unwrap();
+    let old_head = fixture
+        .store
+        .read_vault_note(&ctx, &note_a)
+        .await
+        .unwrap()
+        .unwrap();
+    // Move note_a to another slug and create note_b competing for "shared.md".
+    fixture
+        .store
+        .rename_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 241),
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::RenameNote {
+                    plan: None,
+                    note: note_a.clone(),
+                    slug: "moved-a".into(),
+                    title: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let note_b = fixture.create("shared", 242).await;
+
+    // Seed a quarantined file at shared.md together with an unapplied superseded intent
+    // for note_a whose slot is no longer present.
+    let quarantined_body = "# Quarantined plaintext that must stay protected\n";
+    fs::write(&file, quarantined_body).unwrap();
+    let op = ContentDigest::from_bytes([0x7a; 32]);
+    let slot = VaultDir::operation_slot(target, &op.to_hex()).unwrap();
+    let journal_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", binding.scope.space_id))
+        .join(binding.generation.to_hex());
+    fs::create_dir_all(&journal_dir).unwrap();
+    let intent = serde_json::json!({
+        "scope": binding.scope,
+        "generation": binding.generation,
+        "id": op,
+        "target": target,
+        "disposing": false,
+        "action": { "Publish": {
+            "desired": {
+                "note": note_a,
+                "revision": old_head.note.revision,
+                "carrier_digest": old_head.carrier_digest,
+                "disk_digest": ContentDigest::from_bytes([0x7b; 32]),
+            },
+            "purpose": "Note",
+            "expected": null,
+            "staged": null,
+            "retire": null,
+            "abandoned": false,
+        }}
+    });
+    let conflict = serde_json::json!({
+        "path": "shared.md",
+        "reason": "ClaimedPurgedIdentity",
+        "preserved_path": slot,
+    });
+    let intent_file = journal_dir.join(format!("{}.intent", op.to_hex()));
+    fs::write(&intent_file, serde_json::to_vec(&intent).unwrap()).unwrap();
+    fs::write(
+        journal_dir.join(format!("{}.conflict", blake3::hash(b"shared.md").to_hex())),
+        serde_json::to_vec(&conflict).unwrap(),
+    )
+    .unwrap();
+
+    let worker = fixture.start().await;
+    let state = ready(&mut worker.status(), |_| true).await;
+    assert!(
+        !intent_file.exists(),
+        "superseded unapplied intent for moved note_a must be abandoned"
+    );
+    let issue = state
+        .conflicts
+        .iter()
+        .find(|issue| issue.path == "shared.md")
+        .expect("ClaimedPurgedIdentity must survive abandoning an unapplied intent");
+    assert_eq!(issue.reason, ConflictReason::ClaimedPurgedIdentity);
+    assert_eq!(
+        issue.preserved_path, None,
+        "abandoning intent must revoke its own stale slot while preserving quarantine: {state:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        quarantined_body,
+        "competing note_b must not overwrite the quarantined file"
+    );
+    assert_ne!(
+        disk_id(&file),
+        Some(note_b),
+        "note_b must remain blocked from publishing onto quarantined shared.md"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

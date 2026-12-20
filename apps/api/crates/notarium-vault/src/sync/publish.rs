@@ -1115,7 +1115,7 @@ impl Worker<'_> {
         {
             self.retry_paths.insert(claims.previous.clone());
         }
-        self.finish_intent(intent)?;
+        self.finish_abandoned_intent(intent)?;
         // The destination may have received its only notification while
         // the name was reserved, even when the source disappeared later.
         self.retry_paths.insert(intent.target.clone());
@@ -1308,19 +1308,43 @@ impl Worker<'_> {
     }
 
     pub(super) fn finish_intent(&mut self, intent: &Intent) -> Result<(), VaultError> {
-        // Preserve the last replay owner until the conflict unlink is durable.
-        // A crash in the opposite order leaves a permanent publication barrier.
-        if self
+        self.finish_intent_inner(intent, true)
+    }
+
+    fn finish_abandoned_intent(&mut self, intent: &Intent) -> Result<(), VaultError> {
+        self.finish_intent_inner(intent, false)
+    }
+
+    fn finish_intent_inner(
+        &mut self,
+        intent: &Intent,
+        clear_quarantine: bool,
+    ) -> Result<(), VaultError> {
+        let sole_intent = self
             .journal
             .intents_at(&intent.target)
-            .all(|other| other.id == intent.id)
-        {
+            .all(|other| other.id == intent.id);
+        let preserve_quarantine = !clear_quarantine
+            && self
+                .journal
+                .conflicts()
+                .get(intent.target.to_string_lossy().as_ref())
+                .is_some_and(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity);
+        let target_quarantined = !clear_quarantine
+            && self
+                .journal
+                .conflicts_for_key(&intent.target)
+                .any(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity);
+        // Preserve the last replay owner until the conflict unlink is durable.
+        // A crash in the opposite order leaves a permanent publication barrier.
+        if sole_intent && !preserve_quarantine {
             self.clear_conflict(&intent.target)?;
         } else {
             self.revoke_retired_slot(intent)?;
         }
         self.journal.finish_intent(intent)?;
-        if !self.journal.blocks_input(&intent.target)
+        if !target_quarantined
+            && !self.journal.blocks_input(&intent.target)
             && let Ok(portable) = vault_path(&intent.target)
         {
             let notes = self.release_waiters(&portable.key);
@@ -1328,6 +1352,11 @@ impl Worker<'_> {
         }
         if let Action::Publish(action) = &intent.action
             && let Some((retire_path, _)) = &action.retire
+            && (clear_quarantine
+                || !self
+                    .journal
+                    .conflicts_for_key(retire_path)
+                    .any(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity))
             && !self.journal.blocks_input(retire_path)
             && let Ok(portable) = vault_path(retire_path)
         {
@@ -1346,7 +1375,7 @@ impl Worker<'_> {
             && matches!(self.vault.entry_kind(&slot), Ok(None))
             && matches!(self.vault.recovered_capture(&slot), Ok(None))
         {
-            self.finish_intent(intent)?;
+            self.finish_abandoned_intent(intent)?;
             return Ok(true);
         }
         Ok(false)
@@ -1857,6 +1886,26 @@ impl Worker<'_> {
                 if !self.withdraw(path, stamp, &handoff.old_note)? {
                     self.inventory_incomplete = true;
                 }
+            } else if let Some(next) = &handoff.new_note
+                && carrier.asserted_id.as_ref() == Some(&next.note)
+                && carrier.class == DocClass::EncryptedNote
+                && file_identity(&stamp.identity) != handoff.observation.file.identity
+                && self.journal.intents_at(path).any(|intent| {
+                    matches!(
+                        &intent.action,
+                        Action::Publish(action)
+                            if action.purpose == PublishPurpose::Conversion
+                                && action.desired.note == next.note
+                    )
+                })
+                && self
+                    .journal
+                    .conflicts()
+                    .get(path.to_string_lossy().as_ref())
+                    .is_some_and(|issue| super::disk::is_blocking_conflict(issue.reason))
+            {
+                // The installed encrypted successor is waiting on its own
+                // conversion intent's displaced-slot conflict; keep that reason.
             } else {
                 if handoff.new_note.is_none() {
                     self.inventory_incomplete = true;

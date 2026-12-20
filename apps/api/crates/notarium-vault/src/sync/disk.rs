@@ -994,7 +994,9 @@ impl Worker<'_> {
                                     ConflictReason::ClaimedPurgedIdentity
                                         | ConflictReason::ChangedWhilePublishing
                                 ) && issue.preserved_path.is_none()
-                                    && self.journal.intents_at(&relative).next().is_none()
+                                    && !self.journal.blocks_input(&relative)
+                                    && (issue.reason != ConflictReason::ClaimedPurgedIdentity
+                                        || !self.has_unresolved_purge_at(&path.key, &relative))
                             },
                         ) {
                             self.clear_conflict(&relative)?;
@@ -1220,14 +1222,22 @@ impl Worker<'_> {
                 && let Some(old) = binding.as_ref()
                 && same_file(&old.file, &observed.stamp)
             {
-                // Restoring the published bytes is not a competing edit
-                // if the canonical head advanced during quarantine.
-                unchanged_bindings.push(DeferredResume {
-                    key: path.key,
-                    relative,
-                    note: old.note.clone(),
-                    clear_quarantine: true,
-                });
+                if self.blocks_ordinary_input(&relative, true) {
+                    self.waiting_for_path
+                        .entry(path.key)
+                        .or_default()
+                        .arrivals
+                        .insert(relative);
+                } else {
+                    // Restoring the published bytes is not a competing edit
+                    // if the canonical head advanced during quarantine.
+                    unchanged_bindings.push(DeferredResume {
+                        key: path.key,
+                        relative,
+                        note: old.note.clone(),
+                        clear_quarantine: true,
+                    });
+                }
                 continue;
             }
             // move_source has proved that the old name is absent.
@@ -1306,8 +1316,9 @@ impl Worker<'_> {
                 continue;
             }
             if resume.clear_quarantine {
-                self.clear_conflict(&resume.relative)?;
-                self.materialize(&resume.note).await?;
+                if self.clear_quarantine(&resume.relative)? {
+                    self.materialize(&resume.note).await?;
+                }
             } else if self.clear_disk_conflict(&resume.relative)?
                 || self.journal.has_pending_copy(&resume.note)
             {
@@ -1342,7 +1353,7 @@ impl Worker<'_> {
                 batch_bytes = 0;
             }
             if candidate.clear_quarantine {
-                self.clear_conflict(&candidate.relative)?;
+                self.clear_quarantine(&candidate.relative)?;
             }
             if let Some(write) = self.prepare_candidate(candidate, loss).await? {
                 let size = write.byte_size();
@@ -1401,6 +1412,40 @@ impl Worker<'_> {
         Ok(resolved)
     }
 
+    fn clear_quarantine(&mut self, relative: &Path) -> Result<bool, VaultError> {
+        let resolved = self
+            .journal
+            .conflicts()
+            .get(relative.to_string_lossy().as_ref())
+            .is_some_and(|issue| {
+                issue.reason == ConflictReason::ClaimedPurgedIdentity
+                    && issue.preserved_path.is_none()
+            })
+            && !self.journal.blocks_input(relative);
+        if resolved {
+            self.clear_conflict(relative)?;
+        }
+        Ok(resolved)
+    }
+
+    fn has_unresolved_purge_at(&self, key: &str, relative: &Path) -> bool {
+        self.journal
+            .captures_at(relative)
+            .any(|capture| capture.unlocated || !capture.parked)
+            || self
+                .handoffs
+                .index
+                .get(&Witness::Path(key.to_owned()))
+                .is_some_and(|claims| {
+                    claims.purge
+                        && (claims.ambiguous
+                            || claims
+                                .first
+                                .as_deref()
+                                .is_some_and(|handoff| self.has_unresolved_purge_work(handoff)))
+                })
+    }
+
     pub(super) fn blocks_ordinary_input(
         &self,
         relative: &Path,
@@ -1414,6 +1459,7 @@ impl Worker<'_> {
             if allow_own_quarantine
                 && issue.reason == ConflictReason::ClaimedPurgedIdentity
                 && issue.path == exact.as_ref()
+                && issue.preserved_path.is_none()
             {
                 return false;
             }
@@ -2220,6 +2266,7 @@ impl Worker<'_> {
                 let observed = match self.read_disk(&edit.relative) {
                     Ok(observed) => observed,
                     Err(error) if path_error(&error) => {
+                        self.inventory_incomplete = true;
                         return self.conflict(&edit.relative, ConflictReason::UnsafePath, None);
                     }
                     Err(error) => return Err(error.into()),
@@ -2313,6 +2360,7 @@ impl Worker<'_> {
                                 Ok(Some(observed)) if observed.stamp == candidate.stamp => observed,
                                 Ok(Some(_) | None) => return Ok(()),
                                 Err(error) if path_error(&error) => {
+                                    self.inventory_incomplete = true;
                                     return self.conflict(
                                         &candidate.relative,
                                         ConflictReason::UnsafePath,
@@ -2660,7 +2708,7 @@ impl Worker<'_> {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) async fn run_genuine_import_replay(
         &mut self,
         relative: &Path,
@@ -2700,6 +2748,53 @@ impl Worker<'_> {
         let note = first.value.note.clone();
         self.finish_import((candidate, Ok(replayed))).await?;
         Ok(note)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) async fn run_finish_edit_unsafe_path(
+        &mut self,
+        relative: &Path,
+        old: VaultObservation,
+        stamp: FileStamp,
+    ) -> Result<(), VaultError> {
+        let edit = Edit {
+            base_bytes: 0,
+            relative: relative.to_owned(),
+            old,
+            stamp,
+            claimed: None,
+            observed_digest: ContentDigest::from_bytes([0xee; 32]),
+            matches_projection: false,
+        };
+        self.finish_edit((
+            edit,
+            Err(PortError::Domain(DomainError::RevisionConflict {
+                current: RevisionId::from_bytes([0xef; 16]),
+                lineage: None,
+            })),
+        ))
+        .await
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) async fn run_finish_import_unsafe_path(
+        &mut self,
+        relative: &Path,
+        stamp: FileStamp,
+        carrier: NoteCarrier,
+        replayed: Committed<NoteRevision>,
+    ) -> Result<(), VaultError> {
+        let candidate = Candidate {
+            relative: relative.to_owned(),
+            path: vault_path(relative)?,
+            stamp,
+            carrier,
+            displaced_owners: BTreeSet::new(),
+            binding: None,
+            source: None,
+            clear_quarantine: false,
+        };
+        self.finish_import((candidate, Ok(replayed))).await
     }
 }
 

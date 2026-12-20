@@ -54,25 +54,16 @@ use super::{
 pub fn system_data_path() -> io::Result<PathBuf> {
     let mut next = null_mut();
     // SAFETY: The constant GUID and out pointer are valid. A null token selects
-    // the current user. The returned buffer is freed by CoTaskMemFree.
+    // the current user. The returned buffer is freed by CoTaskMemFree on drop.
     let result = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, null_mut(), &mut next) };
-    if result < 0 || next.is_null() {
-        if !next.is_null() {
-            // SAFETY: SHGetKnownFolderPath requires freeing any returned buffer even on failure.
-            unsafe {
-                CoTaskMemFree(next.cast());
-            }
-        }
+    let guard = CoTaskMem(next);
+    if result < 0 || guard.0.is_null() {
         return Err(io::Error::other(
             "could not resolve the LocalAppData known folder",
         ));
     }
     // SAFETY: A successful call returned a valid, terminated UTF-16 string.
-    let directory = unsafe { os_string_from_pcwstr(next) };
-    // SAFETY: The successful known-folder call allocated the buffer.
-    unsafe {
-        CoTaskMemFree(next.cast());
-    }
+    let directory = unsafe { os_string_from_pcwstr(guard.0) };
     Ok(PathBuf::from(directory).join("Notarium"))
 }
 
@@ -713,6 +704,20 @@ fn cap_file(handle: HANDLE) -> io::Result<File> {
     Ok(File::from_std(unsafe {
         std::fs::File::from_raw_handle(handle)
     }))
+}
+
+#[derive(Debug)]
+struct CoTaskMem(*mut u16);
+
+impl Drop for CoTaskMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: SHGetKnownFolderPath requires freeing any returned buffer with CoTaskMemFree.
+            unsafe {
+                CoTaskMemFree(self.0.cast());
+            }
+        }
+    }
 }
 
 #[derive(Debug)]

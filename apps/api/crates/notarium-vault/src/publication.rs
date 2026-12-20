@@ -162,7 +162,7 @@ pub(crate) fn recover_stage_stamp(
     }
 }
 
-pub(crate) fn has_stage_conflict(journal: &Journal, intent: &Intent) -> io::Result<bool> {
+fn has_stage_conflict(journal: &Journal, intent: &Intent) -> io::Result<bool> {
     let stage = slot(intent)?;
     Ok(journal
         .conflicts()

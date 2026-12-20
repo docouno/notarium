@@ -575,21 +575,50 @@ impl<'a> Worker<'a> {
         reason: ConflictReason,
         preserved_path: Option<PathBuf>,
     ) -> Result<(), VaultError> {
-        let path = path.to_string_lossy().into_owned();
-        // Never downgrade a blocking conflict to a non-blocking diagnostic or
-        // drop an actionable preserved capture path without explicit resolution.
-        if preserved_path.is_none()
-            && let Some(prior) = self.journal.conflicts().get(&path)
-            && disk::is_blocking_conflict(prior.reason)
-            && (prior.preserved_path.is_some() || !disk::is_blocking_conflict(reason))
-        {
-            return Ok(());
-        }
-        let issue = DiskConflict {
-            path,
+        let mut issue = DiskConflict {
+            path: path.to_string_lossy().into_owned(),
             reason,
             preserved_path,
         };
+        // Never downgrade a blocking conflict to a non-blocking diagnostic,
+        // downgrade ClaimedPurgedIdentity to any other conflict, or drop an
+        // actionable preserved capture path without explicit resolution.
+        if let Some(prior) = self.journal.conflicts().get(issue.key()) {
+            if prior.reason == ConflictReason::ClaimedPurgedIdentity
+                && issue.reason != ConflictReason::ClaimedPurgedIdentity
+            {
+                if !disk::is_blocking_conflict(issue.reason) {
+                    return Ok(());
+                }
+                let Some(next) = issue.preserved_path else {
+                    return Ok(());
+                };
+                if prior
+                    .preserved_path
+                    .as_ref()
+                    .is_some_and(|saved| saved.file_name() != next.file_name())
+                {
+                    return Ok(());
+                }
+                issue.reason = ConflictReason::ClaimedPurgedIdentity;
+                issue.preserved_path = Some(next);
+            } else if issue.reason == ConflictReason::ClaimedPurgedIdentity {
+                if disk::is_blocking_conflict(prior.reason)
+                    && let Some(saved) = &prior.preserved_path
+                    && issue
+                        .preserved_path
+                        .as_ref()
+                        .is_none_or(|next| saved.file_name() != next.file_name())
+                {
+                    issue.preserved_path = Some(saved.clone());
+                }
+            } else if issue.preserved_path.is_none()
+                && disk::is_blocking_conflict(prior.reason)
+                && (prior.preserved_path.is_some() || !disk::is_blocking_conflict(issue.reason))
+            {
+                return Ok(());
+            }
+        }
         self.journal.set_conflict(issue)?;
         Ok(())
     }
@@ -3594,6 +3623,420 @@ mod tests {
         assert!(
             worker.reserved.conflicts().any(|issue| issue.path == slot),
             "revoked reserved material disposal must surface RetainedCapture when parked file disappears"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claimed_purged_identity_survives_conflict_writes_abandon_resume_and_missing_purge_work()
+     {
+        use crate::journal::{ArchivedCapture, CaptureOwner, DesiredFile};
+
+        let env = TestEnv::open().await;
+        let note = env.create("fenced", 230, "# Fenced\n").await;
+        let waiter = env.create("waiter", 231, "# Waiter\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+
+        let target = Path::new("fenced.md");
+        let slot_a = PathBuf::from(".notarium-slot-a.tmp");
+        let slot_b = PathBuf::from(".notarium-slot-b.tmp");
+        let copy = PathBuf::from("fenced (conflict).md");
+
+        // 1. Worker::conflict centrally preserves ClaimedPurgedIdentity and upgrades into it
+        //    without dropping an existing blocking preserved_path.
+        worker
+            .conflict(target, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        worker
+            .conflict(target, ConflictReason::UnresolvedPublication, None)
+            .unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["fenced.md"],
+            DiskConflict {
+                path: "fenced.md".into(),
+                reason: ConflictReason::ClaimedPurgedIdentity,
+                preserved_path: None,
+            }
+        );
+        worker
+            .conflict(
+                target,
+                ConflictReason::UnresolvedPublication,
+                Some(slot_a.clone()),
+            )
+            .unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["fenced.md"],
+            DiskConflict {
+                path: "fenced.md".into(),
+                reason: ConflictReason::ClaimedPurgedIdentity,
+                preserved_path: Some(slot_a.clone()),
+            }
+        );
+        worker
+            .conflict(
+                target,
+                ConflictReason::ChangedWhilePublishing,
+                Some(slot_b.clone()),
+            )
+            .unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["fenced.md"].preserved_path,
+            Some(slot_a.clone()),
+            "another slot must not overwrite an existing preserved_path on ClaimedPurgedIdentity"
+        );
+        worker
+            .conflict(target, ConflictReason::NameCollision, Some(copy.clone()))
+            .unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["fenced.md"].reason,
+            ConflictReason::ClaimedPurgedIdentity
+        );
+        worker.clear_conflict(&copy).unwrap();
+        worker.clear_conflict(target).unwrap();
+
+        worker
+            .conflict(
+                target,
+                ConflictReason::ChangedWhilePublishing,
+                Some(slot_a.clone()),
+            )
+            .unwrap();
+        worker
+            .conflict(target, ConflictReason::ClaimedPurgedIdentity, None)
+            .unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["fenced.md"],
+            DiskConflict {
+                path: "fenced.md".into(),
+                reason: ConflictReason::ClaimedPurgedIdentity,
+                preserved_path: Some(slot_a.clone()),
+            },
+            "upgrading to ClaimedPurgedIdentity must preserve an existing blocking slot"
+        );
+
+        // 2. blocks_ordinary_input and admit_paths resume_quarantined_owner must not clear
+        //    ClaimedPurgedIdentity while preserved_path is present.
+        assert!(
+            worker.blocks_ordinary_input(target, true),
+            "allow_own_quarantine must not bypass ClaimedPurgedIdentity with preserved_path"
+        );
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([target.to_owned()]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker.journal.conflicts()["fenced.md"],
+            DiskConflict {
+                path: "fenced.md".into(),
+                reason: ConflictReason::ClaimedPurgedIdentity,
+                preserved_path: Some(slot_a.clone()),
+            },
+            "resume_quarantined_owner must not wipe ClaimedPurgedIdentity with preserved_path"
+        );
+
+        // 3. Abandoning/cancelling unapplied intents must keep ClaimedPurgedIdentity and not wake waiters.
+        let obs = env
+            .store
+            .vault_observation_for(&test_context(&env.scope), &worker.binding, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let disk_stamp = worker.read_disk(target).unwrap().unwrap().stamp;
+        let withdraw_intent = worker
+            .journal
+            .plan_intent(
+                target.to_owned(),
+                Action::Withdraw {
+                    expected: disk_stamp.clone(),
+                    owner: CaptureOwner::Note(note.clone()),
+                },
+            )
+            .unwrap();
+        worker
+            .waiting_for_path
+            .entry("fenced.md".into())
+            .or_default()
+            .publication
+            .insert(waiter.clone());
+        worker.deferred.clear();
+        worker.recover_withdrawal(&withdraw_intent).await.unwrap();
+        assert!(
+            worker.journal.intent(withdraw_intent.id).is_none(),
+            "unapplied withdrawal for active owner should cancel"
+        );
+        assert_eq!(
+            worker.journal.conflicts()["fenced.md"],
+            DiskConflict {
+                path: "fenced.md".into(),
+                reason: ConflictReason::ClaimedPurgedIdentity,
+                preserved_path: Some(slot_a.clone()),
+            },
+            "cancelling unapplied withdrawal must keep ClaimedPurgedIdentity and foreign preserved_path"
+        );
+        assert!(
+            !worker.deferred.contains(&waiter),
+            "cancelling unapplied withdrawal on quarantined path must not wake waiting notes"
+        );
+
+        let current = env
+            .store
+            .read_vault_note(&test_context(&env.scope), &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let pub_intent = crate::publication::plan(
+            &mut worker.journal,
+            target.to_owned(),
+            None,
+            DesiredFile {
+                note: note.clone(),
+                revision: RevisionId::from_bytes([0x99; 16]),
+                carrier_digest: current.carrier_digest,
+                disk_digest: disk_stamp.digest,
+                conversion_path: None,
+            },
+            PublishPurpose::Note,
+            None,
+        )
+        .unwrap();
+        let pub_slot = crate::publication::slot(&pub_intent).unwrap();
+        worker.clear_conflict(target).unwrap();
+        worker
+            .conflict(
+                target,
+                ConflictReason::ClaimedPurgedIdentity,
+                Some(pub_slot.clone()),
+            )
+            .unwrap();
+        worker.deferred.clear();
+        worker.recover_publications(&[]).await.unwrap();
+        assert!(
+            worker.journal.intent(pub_intent.id).is_none(),
+            "superseded unapplied publish intent should abandon"
+        );
+        assert_eq!(
+            worker.journal.conflicts()["fenced.md"],
+            DiskConflict {
+                path: "fenced.md".into(),
+                reason: ConflictReason::ClaimedPurgedIdentity,
+                preserved_path: None,
+            },
+            "abandoning unapplied publish must revoke its own slot while keeping ClaimedPurgedIdentity"
+        );
+        assert!(
+            !worker.deferred.contains(&waiter),
+            "abandoning unapplied publish on quarantined path must not wake waiting notes"
+        );
+
+        // 4. Missing-target admit_paths must not clear ClaimedPurgedIdentity while a retiring
+        //    intent or unlocated capture blocks/tracks purge work on that path.
+        env.store
+            .remove_vault_observation(test_context(&env.scope), &worker.binding, obs)
+            .await
+            .unwrap();
+        worker.release_binding("fenced.md");
+        fs::remove_file(env.root.join(target)).unwrap();
+
+        let retiring_intent = crate::publication::plan(
+            &mut worker.journal,
+            PathBuf::from("renamed.md"),
+            None,
+            DesiredFile {
+                note: note.clone(),
+                revision: current.note.revision.clone(),
+                carrier_digest: current.carrier_digest,
+                disk_digest: disk_stamp.digest,
+                conversion_path: None,
+            },
+            PublishPurpose::Note,
+            Some((target.to_owned(), disk_stamp.clone())),
+        )
+        .unwrap();
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([target.to_owned()]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("fenced.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "Missing admit_paths must respect blocks_input (retiring_keys)"
+        );
+        worker.journal.finish_intent(&retiring_intent).unwrap();
+
+        let capture_op = ContentDigest::from_bytes([0xab; 32]);
+        worker
+            .journal
+            .set_capture(ArchivedCapture {
+                operation: capture_op,
+                target: target.to_owned(),
+                slot: PathBuf::from(".notarium-cap.tmp"),
+                expected: disk_stamp,
+                retained_at: env
+                    .roots
+                    .data_root()
+                    .root()
+                    .join("vault-recovery")
+                    .join("missing"),
+                owner: CaptureOwner::Note(note),
+                parked: false,
+                unlocated: true,
+                disposing: false,
+            })
+            .unwrap();
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([target.to_owned()]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("fenced.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity),
+            "Missing admit_paths must preserve ClaimedPurgedIdentity while an unlocated capture remains"
+        );
+
+        worker.journal.clear_capture(capture_op).unwrap();
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([target.to_owned()]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !worker.journal.conflicts().contains_key("fenced.md"),
+            "once missing target has no blocking intents or unresolved purge work, quarantine clears"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsafe_path_in_finish_edit_and_import_marks_inventory_incomplete() {
+        use std::os::unix::fs::symlink;
+
+        let env = TestEnv::open().await;
+        let note = env.create("edit-unsafe", 235, "# Before\n").await;
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+
+        let ctx = test_context(&env.scope);
+        let obs = env
+            .store
+            .vault_observation_for(&ctx, &worker.binding, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let edit_path = Path::new("edit-unsafe.md");
+        let stamp = worker.read_disk(edit_path).unwrap().unwrap().stamp;
+        // Advance canonical head so finish_edit sees a diverged revision and re-reads disk.
+        env.store
+            .accept_external_observation(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 236),
+                    preconditions: Preconditions {
+                        revision: Some(obs.revision.clone()),
+                        ..Default::default()
+                    },
+                    input: ExternalObservation {
+                        note: note.clone(),
+                        base_revision: obs.revision.clone(),
+                        observed_digest: notarium_syntax::content_digest("# Advanced\n"),
+                        disk_identity: ContentDigest::from_bytes([236; 32]),
+                        content: ObservedContent::Carrier("# Advanced\n".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        let outside = env._temp.path().join("outside.md");
+        fs::write(&outside, "# Outside\n").unwrap();
+        fs::remove_file(env.root.join(edit_path)).unwrap();
+        symlink(&outside, env.root.join(edit_path)).unwrap();
+
+        worker.inventory_incomplete = false;
+        worker
+            .run_finish_edit_unsafe_path(edit_path, obs, stamp)
+            .await
+            .unwrap();
+        assert!(
+            worker.inventory_incomplete,
+            "UnsafePath in finish_edit must mark inventory_incomplete"
+        );
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("edit-unsafe.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::UnsafePath)
+        );
+
+        // Now exercise finish_import replay when the candidate path turns into a symlink.
+        let import_path = Path::new("import-unsafe.md");
+        fs::write(env.root.join(import_path), "# Replay target\n").unwrap();
+        let observed = worker.read_disk(import_path).unwrap().unwrap();
+        let carrier = crate::carrier::inspect("# Replay target\n").unwrap();
+        let other = env.create("other-replayed", 237, "# Other\n").await;
+        let other_head = env
+            .store
+            .vault_note_head(&ctx, &other)
+            .await
+            .unwrap()
+            .unwrap();
+        let replayed = notarium_core::ports::Committed {
+            value: notarium_core::ports::NoteRevision {
+                note: other,
+                revision: other_head.revision,
+            },
+            receipt: notarium_core::receipt::MutationReceiptToken::new(
+                env.scope.clone(),
+                SpaceSeq::new(1).unwrap(),
+            )
+            .unwrap(),
+            replayed: true,
+        };
+        fs::remove_file(env.root.join(import_path)).unwrap();
+        symlink(&outside, env.root.join(import_path)).unwrap();
+
+        worker.inventory_incomplete = false;
+        worker
+            .run_finish_import_unsafe_path(import_path, observed.stamp, carrier, replayed)
+            .await
+            .unwrap();
+        assert!(
+            worker.inventory_incomplete,
+            "UnsafePath in finish_import must mark inventory_incomplete"
+        );
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("import-unsafe.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::UnsafePath)
         );
         drop(worker);
         env.runtime.shutdown().await.unwrap();
