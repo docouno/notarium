@@ -1,7 +1,18 @@
-import { useMemo, useRef, useState, type ReactElement } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactElement,
+  type RefObject,
+} from 'react';
 import { Link, useNavigate } from 'react-router';
 import {
   Avatar,
+  Board,
+  BoardCard,
+  BoardColumn,
   Empty,
   EmptyDescription,
   EmptyMedia,
@@ -17,8 +28,9 @@ import {
   MenuSubContent,
   MenuSubTrigger,
   MenuTrigger,
+  Select,
 } from '@docouno/unica';
-import { Board, BoardCard } from '../../unica-shims/board/board.proto.js';
+import { useBoardDrag } from '@docouno/unica/dnd';
 import {
   CalendarDays,
   ChevronLeft,
@@ -81,6 +93,112 @@ interface BoardColumnModel {
   readonly label: string;
   readonly tone: FieldOptionTone;
   readonly notes: readonly NoteSummary[];
+}
+
+// Only standalone note views offer shortcuts across a wide board.
+function ColumnNavigation({
+  boardRef,
+  columns,
+}: {
+  readonly boardRef: RefObject<HTMLDivElement | null>;
+  readonly columns: readonly BoardColumnModel[];
+}): ReactElement | null {
+  const { t } = useI18n();
+  const [edges, setEdges] = useState({ previous: -1, next: -1 });
+  useEffect(() => {
+    const board = boardRef.current;
+    if (!board) {
+      return;
+    }
+    const measure = () => {
+      const first = board.children[0];
+      const second = board.children[1];
+      const scale = board.getBoundingClientRect().width / board.offsetWidth || 1;
+      const step =
+        first && second
+          ? Math.abs(second.getBoundingClientRect().left - first.getBoundingClientRect().left) /
+            scale
+          : 0;
+      const offset = Math.abs(board.scrollLeft);
+      const end = board.scrollWidth - board.clientWidth;
+      const previous = step && offset > 1 ? Math.ceil((offset - 1) / step) - 1 : -1;
+      let next = step && end - offset > 1 ? Math.floor((offset + 1) / step) + 1 : -1;
+      if (next >= 0 && next * step >= end - 1) {
+        next = columns.length - 1;
+      }
+      setEdges((old) =>
+        old.previous === previous && old.next === next ? old : { previous, next },
+      );
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(board);
+    board.addEventListener('scroll', measure);
+    return () => {
+      observer.disconnect();
+      board.removeEventListener('scroll', measure);
+    };
+  }, [boardRef, columns]);
+
+  if (edges.previous < 0 && edges.next < 0) {
+    return null;
+  }
+
+  function jump(index: number, focus = true) {
+    const board = boardRef.current;
+    const target = board?.children[index];
+    if (!board || !target) {
+      return;
+    }
+    const bounds = board.getBoundingClientRect();
+    const rect = target.getBoundingClientRect();
+    const scale = bounds.width / board.offsetWidth || 1;
+    const delta =
+      getComputedStyle(board).direction === 'rtl'
+        ? rect.right - bounds.right
+        : rect.left - bounds.left;
+    board.scrollLeft += delta / scale;
+    if (focus) {
+      target.querySelector('h3')?.focus({ preventScroll: true });
+    }
+  }
+
+  const label = t('views.jumpToColumn');
+  const last = columns.length - 1;
+  return (
+    <div className={styles.boardNavigation}>
+      <Select
+        size="s"
+        width="full"
+        aria-label={label}
+        placeholder={label + ' (' + columns.length + ')'}
+        value={null}
+        options={columns.map((col) => ({
+          value: col.key,
+          label: col.label + ' (' + col.notes.length + ')',
+        }))}
+        onValueChange={(id) => jump(columns.findIndex((col) => col.key === id))}
+      />
+      <IconButton
+        size="s"
+        variant="ghost"
+        tone="neutral"
+        aria-label={label + ' ' + (columns[edges.previous] ?? columns[0])?.label}
+        icon={ChevronLeft}
+        disabled={edges.previous < 0}
+        onClick={() => jump(edges.previous, edges.previous === 0)}
+      />
+      <IconButton
+        size="s"
+        variant="ghost"
+        tone="neutral"
+        aria-label={label + ' ' + (columns[edges.next] ?? columns[last])?.label}
+        icon={ChevronRight}
+        disabled={edges.next < 0}
+        onClick={() => jump(edges.next, edges.next === last)}
+      />
+    </div>
+  );
 }
 
 export function NotaBoardView({
@@ -238,25 +356,37 @@ export function NotaBoardView({
       } else if (orderIds.length) {
         onOrder([noteId, ...orderIds.filter((id) => id !== noteId)]);
       }
-      setLiveStatus(
-        manual
-          ? t('views.positionMoved', {
-              title: updated.title,
-              column: target.label,
-              position: index + 1,
-              count: peers.length + 1,
-            })
-          : t('views.movedToast', { column: target.label }) + ' · ' + updated.title,
-      );
       requestAnimationFrame(() => {
-        const btn = boardRootRef.current?.querySelector<HTMLElement>(
+        const board = boardRootRef.current;
+        if (!board) {
+          return;
+        }
+        const btn = board.querySelector<HTMLElement>(
           `[data-testid="nota-card-menu-${CSS.escape(noteId)}"]`,
         );
         const moved = btn?.closest<HTMLElement>('[data-testid^="nota-board-card-"]');
+        // A group change can remove the card from a filtered view.
+        setLiveStatus(
+          manual && moved
+            ? t('views.positionMoved', {
+                title: updated.title,
+                column: target.label,
+                position: index + 1,
+                count: peers.length + 1,
+              })
+            : t('views.movedToast', { column: target.label }) + ' · ' + updated.title,
+        );
         // A pointer drop must not pull the reader back to the newest item.
         if (restoreFocus) {
-          btn?.focus({ preventScroll: true });
-          moved?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+          const destination =
+            btn ??
+            board.querySelector<HTMLElement>(
+              `[data-testid="nota-board-col-${CSS.escape(target.key)}"] h3`,
+            ) ??
+            board.querySelector('h3') ??
+            board;
+          destination.focus({ preventScroll: true });
+          (moved ?? destination).scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
         }
         if (moved && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
           moved.animate(
@@ -273,6 +403,28 @@ export function NotaBoardView({
       });
     }
   };
+
+  const drag = useBoardDrag({
+    order: manual ? 'manual' : 'sorted',
+    disabled: readOnly,
+    onMove: ({ cardId, columnId, beforeId }) => {
+      const target = columns.find((col) => col.key === columnId);
+      if (target) {
+        moveNoteToColumn(cardId, target, false, beforeId);
+      }
+    },
+  });
+  const attachBoard = useCallback(
+    (node: HTMLDivElement | null) => {
+      boardRootRef.current = node;
+      const detach = drag(node);
+      return () => {
+        detach?.();
+        boardRootRef.current = null;
+      };
+    },
+    [drag],
+  );
 
   if (columns.length === 0) {
     return (
@@ -430,7 +582,8 @@ export function NotaBoardView({
     return (
       <BoardCard
         key={note.id}
-        articleProps={{ 'data-testid': 'nota-board-card-' + note.id }}
+        className={readOnly ? undefined : styles.movableCard}
+        data-testid={'nota-board-card-' + note.id}
         cardId={readOnly ? undefined : note.id}
         title={
           <Link draggable={false} to={href}>
@@ -452,41 +605,30 @@ export function NotaBoardView({
   }
 
   return (
-    <div ref={boardRootRef} className={styles.boardWrap} data-testid="nota-board-view">
+    <div className={styles.boardWrap} data-testid="nota-board-view">
       <div className={styles.srOnly} role="status" aria-live="polite" aria-atomic="true">
         {liveStatus}
       </div>
+      {presentation === 'workspace' && (
+        <ColumnNavigation boardRef={boardRootRef} columns={columns} />
+      )}
       <Board
-        label={t('views.boardSummary', { columns: columns.length, cards: notes.length })}
-        navigation={
-          presentation === 'workspace'
-            ? {
-                jump: t('views.jumpToColumn'),
-                previous: { icon: ChevronLeft },
-                next: { icon: ChevronRight },
-              }
-            : undefined
-        }
-        order={manual ? 'manual' : 'sorted'}
-        onMove={
-          readOnly
-            ? undefined
-            : (noteId, key, beforeId) => {
-                const target = columns.find((col) => col.key === key);
-                if (target) {
-                  moveNoteToColumn(noteId, target, false, beforeId);
-                }
-              }
-        }
-        columns={columns.map((col) => ({
-          id: col.key,
-          title: col.label,
-          status: col.tone,
-          marker: columnMarker(groupBy, col),
-          cards: col.notes.map((note) => cardContent(note, col)),
-          sectionProps: { 'data-testid': 'nota-board-col-' + col.key },
-        }))}
-      />
+        ref={attachBoard}
+        data-testid="nota-board-strip"
+        aria-label={t('views.boardSummary', { columns: columns.length, cards: notes.length })}
+      >
+        {columns.map((col) => (
+          <BoardColumn
+            key={col.key}
+            columnId={col.key}
+            title={col.label}
+            marker={columnMarker(groupBy, col)}
+            data-testid={'nota-board-col-' + col.key}
+          >
+            {col.notes.map((note) => cardContent(note, col))}
+          </BoardColumn>
+        ))}
+      </Board>
     </div>
   );
 }

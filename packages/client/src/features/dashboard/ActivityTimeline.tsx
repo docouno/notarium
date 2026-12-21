@@ -301,6 +301,7 @@ export function ActivityTimeline({
   group,
   onGroupChange,
   selectedDay,
+  dayTotal,
   onClearDay,
 }: {
   readonly space: string;
@@ -308,6 +309,7 @@ export function ActivityTimeline({
   readonly group: ActivityGroupMode;
   readonly onGroupChange: (next: ActivityGroupMode) => void;
   readonly selectedDay: string | null;
+  readonly dayTotal: number;
   readonly onClearDay: () => void;
 }): ReactElement {
   const port = useDataPort();
@@ -399,14 +401,18 @@ export function ActivityTimeline({
           <Empty size="s">
             <EmptyMedia icon={History} color="muted" />
             <EmptyTitle as="h3">
-              {selectedDay
-                ? t('dashboard.timeline.emptyDayTitle')
-                : t('dashboard.timeline.emptyAllTitle')}
+              {selectedDay && dayTotal > 0
+                ? t('dashboard.heatmap.changes', { count: dayTotal })
+                : selectedDay
+                  ? t('dashboard.timeline.emptyDayTitle')
+                  : t('dashboard.timeline.emptyAllTitle')}
             </EmptyTitle>
             <EmptyDescription>
-              {selectedDay
-                ? t('dashboard.timeline.emptyDayBody')
-                : t('dashboard.timeline.emptyAllBody')}
+              {selectedDay && dayTotal > 0
+                ? t('dashboard.heatmap.summaryOnlyBody')
+                : selectedDay
+                  ? t('dashboard.timeline.emptyDayBody')
+                  : t('dashboard.timeline.emptyAllBody')}
             </EmptyDescription>
             {selectedDay && (
               <EmptyActions>

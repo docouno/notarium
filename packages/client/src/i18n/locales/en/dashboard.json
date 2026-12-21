@@ -29,6 +29,13 @@
   },
   "heatmap": {
     "title": "Activity",
+    "previousDay": "Previous day",
+    "nextDay": "Next day",
+    "changes_one": "{{count}} change",
+    "changes_other": "{{count}} changes",
+    "activeDays_one": "{{count}} active day",
+    "activeDays_other": "{{count}} active days",
+    "summaryOnlyBody": "Only the daily summary is available. There are no individual records to display.",
     "gridAria": "Activity by day",
     "changesInYear_one": "{{count}} change in the last year",
     "changesInYear_other": "{{count}} changes in the last year",

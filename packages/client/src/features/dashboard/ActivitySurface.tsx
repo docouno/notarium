@@ -7,7 +7,12 @@ import styles from './Dashboard.module.css';
 export function ActivitySurface(): ReactElement {
   const { space, scopedActivity, group, setGroup } = useDashboardOutlet();
   const [selectedDayBySpace, setSelectedDayBySpace] = useState<Record<string, string | null>>({});
-  const selectedDay = selectedDayBySpace[space] ?? null;
+  const saved = selectedDayBySpace[space];
+  const selectedDay =
+    saved && saved >= scopedActivity.from && saved <= scopedActivity.to ? saved : null;
+  const selectedBucket = scopedActivity.days.find((d) => d.date === selectedDay);
+  const selectDay = (next: string | null) =>
+    setSelectedDayBySpace((current) => ({ ...current, [space]: next }));
 
   return (
     <div className={styles.surface} data-testid="dash-surface-activity">
@@ -16,25 +21,16 @@ export function ActivitySurface(): ReactElement {
         from={scopedActivity.from}
         to={scopedActivity.to}
         selectedDay={selectedDay}
-        onSelectDay={(day) =>
-          setSelectedDayBySpace((current) => ({
-            ...current,
-            [space]: current[space] === day ? null : day,
-          }))
-        }
+        onSelectDay={selectDay}
       />
       <ActivityTimeline
         space={space}
         events={scopedActivity.events}
+        dayTotal={selectedBucket?.total ?? 0}
         group={group}
         onGroupChange={setGroup}
         selectedDay={selectedDay}
-        onClearDay={() =>
-          setSelectedDayBySpace((current) => ({
-            ...current,
-            [space]: null,
-          }))
-        }
+        onClearDay={() => selectDay(null)}
       />
     </div>
   );

@@ -54,13 +54,16 @@ export function AgentsLayout({ children }: { readonly children: ReactNode }): Re
         ? parsed.sub.section
         : 'abilities';
 
+  const currentScope =
+    parsed.kind === 'agents' && parsed.sub.section === 'context' ? parsed.sub.scope : 'personal';
+  const role = activeSection === 'context' ? searchParams.get('role') : null;
   const metrics = useMemo(() => {
     void dataVersion;
     const allAbilities = port.listAbilities();
     const rolesCount = allAbilities.filter((a) => a.kind === 'role').length;
     const skillsCount = allAbilities.filter((a) => a.kind === 'skill').length;
 
-    const ctx = port.getContextScope(space, 'personal', null);
+    const ctx = port.getContextScope(space, currentScope, role);
     const sessions = port.listAgentSessions();
     const activeSessions = sessions.filter((s) => s.status === 'active').length;
 
@@ -77,7 +80,7 @@ export function AgentsLayout({ children }: { readonly children: ReactNode }): Re
       totalSessions: sessions.length,
       projects,
     };
-  }, [dataVersion, port, space]);
+  }, [currentScope, dataVersion, port, role, space]);
 
   const contextMetric =
     metrics.loadedTokens > 0

@@ -3,6 +3,7 @@
 @import '@fontsource-variable/jetbrains-mono';
 @import '@fontsource-variable/jetbrains-mono/wght-italic.css';
 @import '@docouno/unica/styles.css';
+@import '@docouno/unica/viz.css';
 @import '@notarium/package-editor/style.css';
 
 html,

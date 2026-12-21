@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from 'react';
+import { useMemo, useState, type ReactElement } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import {
   Alert,
@@ -39,6 +39,7 @@ import {
   Tooltip,
   useToast,
 } from '@docouno/unica';
+import { AllocationBar, Meter } from '@docouno/unica/viz';
 import {
   ArrowDown,
   ArrowUp,
@@ -74,6 +75,8 @@ import { AgentsLayout } from './AgentsLayout.js';
 import { PinPickerModal, type PinPickerIntent } from './PinPickerModal.js';
 import styles from './Context.module.css';
 
+const layerSeries = { role: 4, project: 1, personal: 3 } as const;
+
 const BASE_ROLE_VALUE = '__base__';
 
 function layerKeyFor(layer: ContextLayerSnapshot, scope: string): string {
@@ -97,20 +100,25 @@ function TokenMeter({
   readonly layerId: 'role' | 'project' | 'personal';
   readonly trimmed?: boolean;
 }): ReactElement {
-  const { t } = useI18n();
-  const pct = Math.min(100, Math.round((tokens / Math.max(1, budget)) * 100));
+  const { bcp47, t } = useI18n();
+  const amount = tokens.toLocaleString(bcp47);
+  const caption = t('agents.context.tokensShort', { tokens: amount });
+  const total = t('agents.context.budgetLabel', {
+    loaded: amount,
+    budget: budget.toLocaleString(bcp47),
+  });
   return (
-    <span className={styles.tokenMeter}>
-      <span className={styles.meterTrack} aria-hidden="true">
-        <span
-          className={styles.meterFill}
-          data-layer={layerId}
-          data-trimmed={trimmed ? 'true' : undefined}
-          style={{ inlineSize: `${pct}%` }}
-        />
-      </span>
-      <span className={styles.meterValue}>{t('agents.context.tokensShort', { tokens })}</span>
-    </span>
+    <Meter
+      label={t('agents.context.budgetName')}
+      locale={bcp47}
+      value={tokens}
+      max={budget}
+      series={layerSeries[layerId]}
+      caption={caption}
+      valueText={trimmed ? total + ', ' + t('agents.context.trimmedBadge') : total}
+      excluded={!!trimmed}
+      statusInRow
+    />
   );
 }
 
@@ -484,7 +492,6 @@ function MemoryRow({
 export function ContextPage({ scope }: { readonly scope: string }): ReactElement {
   const { space, dataVersion } = useWorkspace();
   const port = useDataPort();
-  const toast = useToast();
   const { t } = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -494,27 +501,6 @@ export function ContextPage({ scope }: { readonly scope: string }): ReactElement
     void dataVersion;
     return port.getContextScope(space, scope, roleLocator);
   }, [dataVersion, port, roleLocator, scope, space]);
-
-  const [trackedScopeKey, setTrackedScopeKey] = useState(`${space}:${scope}`);
-  const [selectedLayerId, setSelectedLayerId] = useState<'role' | 'project' | 'personal'>(
-    () => snapshot.layers[0]?.id ?? 'personal',
-  );
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  if (trackedScopeKey !== `${space}:${scope}`) {
-    setTrackedScopeKey(`${space}:${scope}`);
-    setSelectedLayerId(snapshot.layers[0]?.id ?? 'personal');
-  }
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [pickerIntent, setPickerIntent] = useState<PinPickerIntent>({ mode: 'pin' });
-  const [deleteSetTarget, setDeleteSetTarget] = useState<{
-    readonly layerKey: string;
-    readonly id: string;
-    readonly name: string;
-  } | null>(null);
-
-  const activeLayer = snapshot.layers.find((l) => l.id === selectedLayerId) ?? snapshot.layers[0]!;
-
-  const activeLayerKey = layerKeyFor(activeLayer, scope);
 
   const projectRoles = snapshot.availableRoles.filter((r) => r.group === 'project');
   const spaceRoles = snapshot.availableRoles.filter((r) => r.group === 'space');
@@ -533,41 +519,6 @@ export function ContextPage({ scope }: { readonly scope: string }): ReactElement
       },
       { replace: true },
     );
-    if (next && next !== BASE_ROLE_VALUE) {
-      setSelectedLayerId('role');
-    } else if (selectedLayerId === 'role') {
-      setSelectedLayerId(scope === 'personal' ? 'personal' : 'project');
-    }
-  };
-
-  const memoryTotalTokens = activeLayer.memories
-    .filter((m) => !m.muted)
-    .reduce((acc, m) => acc + m.tokens, 0);
-  const mutedMemoryCount = activeLayer.memories.filter((m) => m.muted).length;
-
-  const handleLayerTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, idx: number): void => {
-    const count = snapshot.layers.length;
-    if (count === 0) {
-      return;
-    }
-    let nextIdx = -1;
-    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-      nextIdx = (idx + 1) % count;
-    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-      nextIdx = (idx - 1 + count) % count;
-    } else if (event.key === 'Home') {
-      nextIdx = 0;
-    } else if (event.key === 'End') {
-      nextIdx = count - 1;
-    }
-    if (nextIdx >= 0) {
-      event.preventDefault();
-      const targetLayer = snapshot.layers[nextIdx];
-      if (targetLayer) {
-        setSelectedLayerId(targetLayer.id);
-        tabRefs.current[nextIdx]?.focus();
-      }
-    }
   };
 
   return (
@@ -645,276 +596,296 @@ export function ContextPage({ scope }: { readonly scope: string }): ReactElement
           }
         />
 
-        {/* Budget bar + clickable layer tabs */}
-        <div className={styles.budgetCard} data-testid="context-budget-bar">
-          <div className={styles.budgetMeta}>
-            <Text as="span" size="caption-l" weight="semibold">
-              {t('agents.context.budgetLabel', {
-                loaded: snapshot.loadedTokens.toLocaleString(),
-                budget: snapshot.budgetTokens.toLocaleString(),
-              })}
-            </Text>
-            {snapshot.trimmedTokens > 0 && (
-              <Badge size="s" status="warning">
-                {t('agents.context.trimmedLabel', {
-                  trimmed: snapshot.trimmedTokens.toLocaleString(),
+        <ContextOverview
+          key={JSON.stringify([space, scope, snapshot.effectiveRole?.id])}
+          snapshot={snapshot}
+        />
+      </div>
+    </AgentsLayout>
+  );
+}
+
+function ContextOverview({ snapshot }: { readonly snapshot: ContextScopeSnapshot }): ReactElement {
+  const { bcp47, t } = useI18n();
+  const [selected, setSelected] = useState<string[]>([]);
+  const layers = snapshot.layers.filter((layer) => !selected.length || selected.includes(layer.id));
+  return (
+    <>
+      <div className={styles.budgetCard} data-testid="context-budget-bar">
+        <AllocationBar
+          label={t('agents.context.budgetName')}
+          items={snapshot.layers.map((layer) => ({
+            id: layer.id,
+            label:
+              layer.id === 'role'
+                ? t('agents.context.roleLayer')
+                : layer.id === 'project'
+                  ? t('agents.context.projectLayer')
+                  : t('agents.nav.personal'),
+            value: layer.tokens,
+            series: layerSeries[layer.id],
+            excluded: layer.trimmedTokens,
+          }))}
+          max={snapshot.budgetTokens}
+          locale={bcp47}
+          messages={{ excluded: (amount) => t('agents.context.budgetSkipped', { amount }) }}
+          {...(snapshot.layers.length > 1
+            ? { selectionMode: 'multiple' as const, value: selected, onValueChange: setSelected }
+            : {})}
+          summary={
+            <div className={styles.budgetMeta} aria-live="polite" aria-atomic="true">
+              <div className={styles.budgetUsage}>
+                <strong>≈{snapshot.loadedTokens.toLocaleString(bcp47)}</strong>
+                {t('agents.context.budgetLimit', {
+                  budget: snapshot.budgetTokens.toLocaleString(bcp47),
                 })}
-              </Badge>
-            )}
-          </div>
+              </div>
+              <div className={styles.budgetBalance}>
+                <span>
+                  {t('agents.context.budgetFree', {
+                    free: (snapshot.budgetTokens - snapshot.loadedTokens).toLocaleString(bcp47),
+                  })}
+                </span>
+                {snapshot.trimmedTokens > 0 && (
+                  <Badge size="s" status="warning">
+                    {t('agents.context.budgetSkipped', {
+                      amount: snapshot.trimmedTokens.toLocaleString(bcp47),
+                    })}
+                  </Badge>
+                )}
+              </div>
+            </div>
+          }
+        />
+      </div>
 
-          <div className={styles.budgetTrack} aria-hidden="true">
-            {snapshot.layers.map((layer) => {
-              const pct = Math.max(
-                layer.tokens > 0 ? 3 : 0,
-                Math.min(100, (layer.tokens / Math.max(1, snapshot.budgetTokens)) * 100),
-              );
-              return (
-                <div
-                  key={layer.id}
-                  className={styles.budgetBand}
-                  data-layer={layer.id}
-                  data-active={layer.id === activeLayer.id ? 'true' : undefined}
-                  style={{ flexBasis: `${pct}%` }}
-                />
-              );
-            })}
-          </div>
+      {layers.map((layer) => (
+        <ContextLayer
+          key={layer.id}
+          layer={layer}
+          scope={snapshot.scope}
+          budget={snapshot.budgetTokens}
+        />
+      ))}
+    </>
+  );
+}
 
-          <div className={styles.layerTabs} role="tablist" aria-label={t('agents.context.title')}>
-            {snapshot.layers.map((layer, idx) => {
-              const isSelected = layer.id === activeLayer.id;
-              const label =
-                layer.id === 'role'
-                  ? t('agents.context.layerRolePrefix', { title: layer.label })
-                  : layer.id === 'personal'
-                    ? t('agents.nav.personal')
-                    : layer.label;
-              return (
-                <button
-                  key={layer.id}
-                  ref={(node) => {
-                    tabRefs.current[idx] = node;
-                  }}
-                  id={`context-tab-${layer.id}`}
-                  type="button"
-                  role="tab"
-                  tabIndex={isSelected ? 0 : -1}
-                  aria-selected={isSelected}
-                  aria-controls={`context-panel-${layer.id}`}
-                  className={styles.layerTab}
-                  data-active={isSelected ? 'true' : undefined}
-                  onClick={() => setSelectedLayerId(layer.id)}
-                  onKeyDown={(event) => handleLayerTabKeyDown(event, idx)}
-                  data-testid={`context-layer-tab-${layer.id}`}
-                >
-                  <span
-                    className={styles.layerDot}
-                    data-layer={layer.id}
-                    data-active={isSelected ? 'true' : undefined}
-                    aria-hidden="true"
-                  />
-                  <span className={styles.layerTabLabel}>{label}</span>
-                  <span className={styles.layerTabTokens}>
-                    {t('agents.context.tokensShort', { tokens: layer.tokens })}
-                  </span>
-                  {layer.trimmedTokens > 0 && (
-                    <span className={styles.layerTabTrimmed}>-{layer.trimmedTokens}</span>
-                  )}
-                </button>
-              );
-            })}
+function ContextLayer({
+  layer,
+  scope,
+  budget,
+}: {
+  readonly layer: ContextLayerSnapshot;
+  readonly scope: string;
+  readonly budget: number;
+}): ReactElement {
+  const { space } = useWorkspace();
+  const port = useDataPort();
+  const toast = useToast();
+  const { t, bcp47 } = useI18n();
+  const layerKey = layerKeyFor(layer, scope);
+  const pinsTitle =
+    layer.id === 'role'
+      ? t('agents.context.rolePins')
+      : layer.id === 'project'
+        ? t('agents.context.projectPins')
+        : t('agents.context.personalPins');
+  const memoryTitle =
+    layer.id === 'project' ? t('agents.context.projectMemory') : t('agents.context.personalMemory');
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerIntent, setPickerIntent] = useState<PinPickerIntent>({ mode: 'pin' });
+  const [deleteSetTarget, setDeleteSetTarget] = useState<{
+    readonly id: string;
+    readonly name: string;
+  } | null>(null);
+
+  const memoryTotalTokens = layer.memories
+    .filter((m) => !m.muted)
+    .reduce((acc, m) => acc + m.tokens, 0);
+  const mutedMemoryCount = layer.memories.filter((m) => m.muted).length;
+
+  return (
+    <div className={styles.layerPanel} data-testid={`context-layer-${layer.id}`}>
+      {layer.id === 'role' && layer.roleDisabled && (
+        <Alert status="warning">
+          <AlertTitle>{t('agents.context.roleDisabledTitle')}</AlertTitle>
+          <AlertDescription>{t('agents.context.roleDisabledBody')}</AlertDescription>
+        </Alert>
+      )}
+
+      {/* Pinned notes & sets */}
+      <section className={styles.block} data-testid={`context-pins-${layer.id}`}>
+        <div className={styles.blockHead}>
+          <div className={styles.blockHeadTitle}>
+            <Text as="div" size="body-s" weight="semibold">
+              {pinsTitle}
+            </Text>
+            <span className={styles.blockCount}>{layer.entries.length}</span>
           </div>
+          {layer.editable && layer.entries.length > 0 && (
+            <Tooltip label={t('agents.context.addPinAria')}>
+              <IconButton
+                size="s"
+                variant="ghost"
+                icon={Plus}
+                aria-label={`${pinsTitle} · ${t('agents.context.addPinAria')}`}
+                onClick={() => {
+                  setPickerIntent({ mode: 'pin' });
+                  setPickerOpen(true);
+                }}
+                data-testid={`context-add-pin-${layer.id}`}
+              />
+            </Tooltip>
+          )}
         </div>
 
-        <div
-          id={`context-panel-${activeLayer.id}`}
-          role="tabpanel"
-          aria-labelledby={`context-tab-${activeLayer.id}`}
-          className={styles.layerPanel}
-        >
-          {activeLayer.id === 'role' && activeLayer.roleDisabled && (
-            <Alert status="warning">
-              <AlertTitle>{t('agents.context.roleDisabledTitle')}</AlertTitle>
-              <AlertDescription>{t('agents.context.roleDisabledBody')}</AlertDescription>
-            </Alert>
-          )}
+        {layer.trimmedTokens > 0 && (
+          <Text as="p" size="caption-l" color="muted" className={styles.blockCaption}>
+            {t('agents.context.overBudgetCaption', {
+              trimmed: layer.trimmedTokens.toLocaleString(bcp47),
+            })}
+          </Text>
+        )}
 
-          {/* Pinned notes & sets */}
-          <section className={styles.block} data-testid="context-pins-block">
+        {layer.entries.length === 0 ? (
+          <Empty size="s" data-testid={`context-pins-empty-${layer.id}`}>
+            <EmptyMedia icon={Pin} color="muted" />
+            <EmptyTitle>{t('agents.context.emptyPinsTitle')}</EmptyTitle>
+            <EmptyDescription>{t('agents.context.emptyPinsBody')}</EmptyDescription>
+            {layer.editable && (
+              <EmptyActions>
+                <Button
+                  size="s"
+                  variant="secondary"
+                  iconLeft={Plus}
+                  onClick={() => {
+                    setPickerIntent({ mode: 'pin' });
+                    setPickerOpen(true);
+                  }}
+                >
+                  {t('agents.context.addPinnedNote')}
+                </Button>
+              </EmptyActions>
+            )}
+          </Empty>
+        ) : (
+          <DisclosureList branches aria-label={pinsTitle} alignActions>
+            {layer.entries.map((entry, idx) => (
+              <ContextEntryRow
+                key={entry.kind === 'pin' ? entry.pin.id : entry.set.id}
+                entry={entry}
+                index={idx}
+                total={layer.entries.length}
+                budget={budget}
+                layerId={layer.id}
+                editable={layer.editable}
+                activeSpace={space}
+                onMove={(from, to) => port.reorderContextEntry(layerKey, from, to)}
+                onUnpin={() => {
+                  const id = entry.kind === 'pin' ? entry.pin.id : entry.set.id;
+                  port.unpinFromContext(layerKey, entry.kind, id);
+                  toast.show({ title: t('agents.context.toastUnpinned'), status: 'info' });
+                }}
+                onOpenAddNotes={(setId, setName) => {
+                  setPickerIntent({ mode: 'add-to-set', setId, setName });
+                  setPickerOpen(true);
+                }}
+                onRemoveFromSet={(setId, noteId) => {
+                  port.removeNoteFromContextSet(layerKey, setId, noteId);
+                  toast.show({ title: t('agents.context.toastUnpinned'), status: 'info' });
+                }}
+                onRequestDeleteSet={(id, name) => setDeleteSetTarget({ id, name })}
+              />
+            ))}
+          </DisclosureList>
+        )}
+      </section>
+
+      {/* Memory block (only for Personal and Project layers) */}
+      {layer.id !== 'role' && (
+        <>
+          <Divider />
+          <section className={styles.block} data-testid={`context-memories-${layer.id}`}>
             <div className={styles.blockHead}>
               <div className={styles.blockHeadTitle}>
                 <Text as="div" size="body-s" weight="semibold">
-                  {t('agents.context.pinnedHeading')}
+                  {memoryTitle}
                 </Text>
-                <span className={styles.blockCount}>{activeLayer.entries.length}</span>
+                <span className={styles.blockCount}>{layer.memories.length}</span>
               </div>
-              {activeLayer.editable && activeLayer.entries.length > 0 && (
-                <Tooltip label={t('agents.context.addPinAria')}>
-                  <IconButton
-                    size="s"
-                    variant="ghost"
-                    icon={Plus}
-                    aria-label={t('agents.context.addPinAria')}
-                    onClick={() => {
-                      setPickerIntent({ mode: 'pin' });
-                      setPickerOpen(true);
-                    }}
-                    data-testid="context-add-pin"
-                  />
-                </Tooltip>
-              )}
             </div>
 
-            {activeLayer.trimmedTokens > 0 && (
-              <Text as="p" size="caption-l" color="muted" className={styles.blockCaption}>
-                {t('agents.context.overBudgetCaption', {
-                  trimmed: activeLayer.trimmedTokens.toLocaleString(),
-                })}
-              </Text>
-            )}
+            <Text as="p" size="caption-l" color="muted" className={styles.blockCaption}>
+              {layer.id === 'personal'
+                ? t('agents.context.memoryProfileCaption')
+                : `${t('agents.context.memoryProjectCaption', {
+                    count: layer.memories.length,
+                    tokens: memoryTotalTokens.toLocaleString(bcp47),
+                  })}${
+                    mutedMemoryCount > 0
+                      ? ` ${t('agents.context.memoryProjectMuted', { muted: mutedMemoryCount })}`
+                      : ''
+                  }`}
+            </Text>
 
-            {activeLayer.entries.length === 0 ? (
-              <Empty size="s" data-testid="context-pins-empty">
-                <EmptyMedia icon={Pin} color="muted" />
-                <EmptyTitle>{t('agents.context.emptyPinsTitle')}</EmptyTitle>
-                <EmptyDescription>{t('agents.context.emptyPinsBody')}</EmptyDescription>
-                {activeLayer.editable && (
-                  <EmptyActions>
-                    <Button
-                      size="s"
-                      variant="secondary"
-                      iconLeft={Plus}
-                      onClick={() => {
-                        setPickerIntent({ mode: 'pin' });
-                        setPickerOpen(true);
-                      }}
-                    >
-                      {t('agents.context.addPinnedNote')}
-                    </Button>
-                  </EmptyActions>
-                )}
-              </Empty>
+            {layer.memories.length === 0 ? (
+              <Text as="p" size="caption-l" color="subtle">
+                {t('agents.context.emptyMemory')}
+              </Text>
             ) : (
-              <DisclosureList branches aria-label={t('agents.context.pinnedHeading')} alignActions>
-                {activeLayer.entries.map((entry, idx) => (
-                  <ContextEntryRow
-                    key={entry.kind === 'pin' ? entry.pin.id : entry.set.id}
-                    entry={entry}
-                    index={idx}
-                    total={activeLayer.entries.length}
-                    budget={snapshot.budgetTokens}
-                    layerId={activeLayer.id}
-                    editable={activeLayer.editable}
-                    activeSpace={space}
-                    onMove={(from, to) => port.reorderContextEntry(activeLayerKey, from, to)}
-                    onUnpin={() => {
-                      const id = entry.kind === 'pin' ? entry.pin.id : entry.set.id;
-                      port.unpinFromContext(activeLayerKey, entry.kind, id);
-                      toast.show({ title: t('agents.context.toastUnpinned'), status: 'info' });
+              <DisclosureList aria-label={memoryTitle} alignActions>
+                {layer.memories.map((memory) => (
+                  <MemoryRow
+                    key={memory.id}
+                    memory={memory}
+                    scope={scope}
+                    budget={budget}
+                    layerId={layer.id}
+                    onToggleMuted={() => {
+                      const updated = port.toggleMemoryMuted(memory.id);
+                      if (updated) {
+                        toast.show({
+                          title: updated.muted
+                            ? t('agents.context.toastMemoryMuted')
+                            : t('agents.context.toastMemoryUnmuted'),
+                          description: updated.category,
+                          status: 'info',
+                        });
+                      }
                     }}
-                    onOpenAddNotes={(setId, setName) => {
-                      setPickerIntent({ mode: 'add-to-set', setId, setName });
-                      setPickerOpen(true);
-                    }}
-                    onRemoveFromSet={(setId, noteId) => {
-                      port.removeNoteFromContextSet(activeLayerKey, setId, noteId);
-                      toast.show({ title: t('agents.context.toastUnpinned'), status: 'info' });
-                    }}
-                    onRequestDeleteSet={(id, name) =>
-                      setDeleteSetTarget({ layerKey: activeLayerKey, id, name })
-                    }
                   />
                 ))}
               </DisclosureList>
             )}
           </section>
-
-          {/* Memory block (only for Personal and Project layers) */}
-          {activeLayer.id !== 'role' && (
-            <>
-              <Divider />
-              <section className={styles.block} data-testid="context-memory-block">
-                <div className={styles.blockHead}>
-                  <div className={styles.blockHeadTitle}>
-                    <Text as="div" size="body-s" weight="semibold">
-                      {t('agents.context.memoryHeading')}
-                    </Text>
-                    <span className={styles.blockCount}>{activeLayer.memories.length}</span>
-                  </div>
-                </div>
-
-                <Text as="p" size="caption-l" color="muted" className={styles.blockCaption}>
-                  {activeLayer.id === 'personal'
-                    ? t('agents.context.memoryProfileCaption')
-                    : `${t('agents.context.memoryProjectCaption', {
-                        count: activeLayer.memories.length,
-                        tokens: memoryTotalTokens.toLocaleString(),
-                      })}${
-                        mutedMemoryCount > 0
-                          ? ` ${t('agents.context.memoryProjectMuted', { muted: mutedMemoryCount })}`
-                          : ''
-                      }`}
-                </Text>
-
-                {activeLayer.memories.length === 0 ? (
-                  <Text as="p" size="caption-l" color="subtle">
-                    {t('agents.context.emptyMemory')}
-                  </Text>
-                ) : (
-                  <DisclosureList aria-label={t('agents.context.memoryHeading')} alignActions>
-                    {activeLayer.memories.map((memory) => (
-                      <MemoryRow
-                        key={memory.id}
-                        memory={memory}
-                        scope={scope}
-                        budget={snapshot.budgetTokens}
-                        layerId={activeLayer.id}
-                        onToggleMuted={() => {
-                          const updated = port.toggleMemoryMuted(memory.id);
-                          if (updated) {
-                            toast.show({
-                              title: updated.muted
-                                ? t('agents.context.toastMemoryMuted')
-                                : t('agents.context.toastMemoryUnmuted'),
-                              description: updated.category,
-                              status: 'info',
-                            });
-                          }
-                        }}
-                      />
-                    ))}
-                  </DisclosureList>
-                )}
-              </section>
-            </>
-          )}
-        </div>
-      </div>
-
-      <PinPickerModal
-        open={pickerOpen}
-        intent={pickerIntent}
-        onOpenChange={setPickerOpen}
-        onConfirmPin={(noteIds) => {
-          for (const id of noteIds) {
-            port.pinNoteToContext(activeLayerKey, id);
-          }
-          toast.show({ title: t('agents.context.toastPinned'), status: 'success' });
-        }}
-        onConfirmCreateSet={(name, noteIds) => {
-          port.createContextSet(activeLayerKey, name, noteIds);
-          toast.show({
-            title: t('agents.context.toastSetCreated'),
-            description: name,
-            status: 'success',
-          });
-        }}
-        onConfirmAddToSet={(setId, noteIds) => {
-          port.addNotesToContextSet(activeLayerKey, setId, noteIds);
-          toast.show({ title: t('agents.context.toastPinned'), status: 'success' });
-        }}
-      />
+        </>
+      )}
+      {pickerOpen && (
+        <PinPickerModal
+          open
+          intent={pickerIntent}
+          onOpenChange={setPickerOpen}
+          onConfirmPin={(noteIds) => {
+            for (const id of noteIds) {
+              port.pinNoteToContext(layerKey, id);
+            }
+            toast.show({ title: t('agents.context.toastPinned'), status: 'success' });
+          }}
+          onConfirmCreateSet={(name, noteIds) => {
+            port.createContextSet(layerKey, name, noteIds);
+            toast.show({
+              title: t('agents.context.toastSetCreated'),
+              description: name,
+              status: 'success',
+            });
+          }}
+          onConfirmAddToSet={(setId, noteIds) => {
+            port.addNotesToContextSet(layerKey, setId, noteIds);
+            toast.show({ title: t('agents.context.toastPinned'), status: 'success' });
+          }}
+        />
+      )}
 
       <Modal
         open={Boolean(deleteSetTarget)}
@@ -943,7 +914,7 @@ export function ContextPage({ scope }: { readonly scope: string }): ReactElement
               tone="danger"
               onClick={() => {
                 if (deleteSetTarget) {
-                  port.deleteContextSet(deleteSetTarget.layerKey, deleteSetTarget.id);
+                  port.deleteContextSet(layerKey, deleteSetTarget.id);
                   toast.show({ title: t('agents.context.toastSetDeleted'), status: 'info' });
                   setDeleteSetTarget(null);
                 }
@@ -954,7 +925,7 @@ export function ContextPage({ scope }: { readonly scope: string }): ReactElement
           </ModalFooter>
         </ModalContent>
       </Modal>
-    </AgentsLayout>
+    </div>
   );
 }
 

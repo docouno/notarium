@@ -2,8 +2,8 @@
 # Temporary for #30. Remove this step when both consumers use the public beta.
 set -eu
 umask 022
-revision=8831e551e92a90ba2011829e0f298b9cefbbbf01
-digest=9ea1dbaa005d1561de0e86f3eb99a4b06bd3e846932dedeb2da0245565fda953
+revision=528e36f62ef86fb7aa6ab1e96647956b196b43ed
+digest=f8165ad4fd0c4c4010cbf5dd42a9058240c3233996efe33956599c79d933f571
 file="packages/client/vendor/docouno-unica-0.1.0-dev.$(printf '%.12s' "$digest").tgz"
 
 verify() {

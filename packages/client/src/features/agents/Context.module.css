@@ -20,125 +20,36 @@
   border-radius: var(--surface-s-radius);
 }
 
-.budgetMeta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-8);
-  font-variant-numeric: tabular-nums;
-}
-
-.budgetTrack {
-  display: flex;
-  gap: 2px;
-  block-size: 8px;
-  border-radius: var(--radius-circular);
-  overflow: hidden;
-  background: var(--bg-surface-subtle);
-}
-
-.budgetBand {
-  --_layer-color: var(--series-4);
-  min-inline-size: 0;
-  background: color-mix(in srgb, var(--_layer-color) 36%, transparent);
-  transition: background-color 140ms ease;
-}
-
-.budgetBand[data-layer='project'] {
-  --_layer-color: var(--series-1);
-}
-
-.budgetBand[data-layer='personal'] {
-  --_layer-color: var(--series-3);
-}
-
-.budgetBand[data-active='true'] {
-  background: var(--_layer-color);
-}
-
-.layerDot {
-  --_layer-color: var(--series-4);
-  inline-size: 8px;
-  block-size: 8px;
-  border-radius: var(--radius-circular);
-  flex: none;
-  background: color-mix(in srgb, var(--_layer-color) 48%, transparent);
-  transition: background-color 140ms ease;
-}
-
-.layerDot[data-layer='project'] {
-  --_layer-color: var(--series-1);
-}
-
-.layerDot[data-layer='personal'] {
-  --_layer-color: var(--series-3);
-}
-
-.layerDot[data-active='true'] {
-  background: var(--_layer-color);
-}
-
-.layerTabs {
+.budgetMeta,
+.budgetUsage,
+.budgetBalance {
   display: flex;
   flex-wrap: wrap;
+  align-items: baseline;
   gap: var(--space-8);
-}
-
-.layerTab {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-8);
-  padding: var(--space-4) var(--space-12);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--size-s-radius);
-  background: transparent;
-  color: var(--fg-secondary);
-  font-family: var(--font-family-base);
+  color: var(--fg-muted);
   font-size: var(--text-size-caption-l);
-  cursor: pointer;
-  transition:
-    border-color 120ms ease,
-    background-color 120ms ease,
-    color 120ms ease;
+  font-variant-numeric: tabular-nums;
 }
-
-.layerTab:hover {
-  background: var(--bg-surface-subtle);
+.budgetMeta {
+  justify-content: space-between;
+}
+.budgetUsage strong {
+  font-size: var(--text-size-heading-l);
+  line-height: 1.15;
+  letter-spacing: -0.035em;
+  font-weight: 600;
   color: var(--fg-primary);
 }
-
-.layerTab:focus-visible {
-  outline: 2px solid var(--focus-ring-color);
-  outline-offset: 2px;
+.budgetBalance {
+  align-items: center;
+  color: var(--fg-secondary);
 }
-
 .layerPanel {
   display: flex;
   flex-direction: column;
   gap: var(--space-16);
 }
-
-.layerTab[data-active='true'] {
-  border-color: var(--fg-subtle);
-  background: var(--neutral-soft-bg);
-  color: var(--fg-primary);
-}
-
-.layerTabLabel {
-  font-weight: 500;
-}
-
-.layerTabTokens {
-  color: var(--fg-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.layerTabTrimmed {
-  color: var(--status-warning-soft-fg);
-  font-variant-numeric: tabular-nums;
-}
-
 .block {
   display: flex;
   flex-direction: column;
@@ -170,7 +81,7 @@
 }
 
 .mutedRow {
-  opacity: 0.72;
+  --meter-fill-opacity: 0.25;
 }
 
 .entryChips {
@@ -178,51 +89,6 @@
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-4);
-}
-
-.tokenMeter {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-8);
-  flex: none;
-  inline-size: 118px;
-}
-
-.meterTrack {
-  flex: 1;
-  display: block;
-  block-size: 4px;
-  border-radius: var(--radius-circular);
-  overflow: hidden;
-  background: var(--bg-surface-subtle);
-}
-
-.meterFill {
-  --_layer-color: var(--series-4);
-  display: block;
-  block-size: 100%;
-  border-radius: inherit;
-  background: var(--_layer-color);
-  transition: inline-size 160ms ease-out;
-}
-
-.meterFill[data-layer='project'] {
-  --_layer-color: var(--series-1);
-}
-
-.meterFill[data-layer='personal'] {
-  --_layer-color: var(--series-3);
-}
-
-.meterFill[data-trimmed='true'] {
-  background: var(--status-warning-signal);
-}
-
-.meterValue {
-  flex: none;
-  color: var(--fg-muted);
-  font-size: var(--text-size-caption-l);
-  font-variant-numeric: tabular-nums;
 }
 
 .entryBody {

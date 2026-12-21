@@ -5,11 +5,7 @@ gaps discovered while building Notarium v1 screens.
 
 ## Current shims
 
-[`board/`](./board/) holds the temporary card, column and drag preview for
-note views while [Unica Board and drag support](https://github.com/docouno/unica/issues/213)
-are pending. Once the published package supports both sorted group changes
-and manual placement, switch `NotaBoardView` to the package and remove
-`unica-shims/board/`. Field selection, grouping and persistence stay in the client.
+None.
 
 ## Rules
 

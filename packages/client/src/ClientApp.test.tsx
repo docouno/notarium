@@ -1,4 +1,4 @@
-import { cleanup, configure, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, configure, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { NotariumApp, type NotariumAppProps } from './app/NotariumApp.js';
 import { createMockDataPort } from './data/mock/createMockDataPort.js';
@@ -112,9 +112,38 @@ it('renders the Space Dashboard on frost-dark by default with zero network reque
   expect(screen.getByTestId('home-dashboard')).toBeDefined();
   expect(document.documentElement.getAttribute('data-unica-scrollbars')).toBe('auto-hide');
   expect(screen.getByTestId('dash-surface-activity')).toBeDefined();
-  expect(screen.getByTestId('activity-heatmap')).toBeDefined();
+  const year = within(screen.getByTestId('activity-heatmap'));
+  expect(year.queryByRole('radiogroup')).toBeNull();
+  const days = year.getByRole('grid', { name: 'Activity by day' }).querySelectorAll('button');
+  expect(days).toHaveLength(365);
+  expect(year.getByText('369 changes in the last year')).toBeDefined();
   expect(screen.getByTestId('activity-timeline')).toBeDefined();
+  const day = days[days.length - 1]!;
+  fireEvent.click(day);
+  expect(day.getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(screen.getByTestId('clear-day-filter'));
+  expect(day.getAttribute('aria-pressed')).toBe('false');
   expect(fetchSpy).not.toHaveBeenCalled();
+});
+
+it('keeps focus on the available day control at both ends of the activity year', () => {
+  renderApp(['/s/engineering']);
+  const year = screen.getByTestId('activity-heatmap');
+  const entry = year.querySelector('button[tabindex="0"]')!;
+  fireEvent.keyDown(entry, { key: 'End' });
+  fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' });
+  fireEvent.click(document.activeElement!);
+  const next = within(year).getByRole('button', { name: 'Next day' });
+  const previous = within(year).getByRole('button', { name: 'Previous day' });
+  next.focus();
+  fireEvent.click(next);
+  expect(document.activeElement).toBe(previous);
+  fireEvent.keyDown(entry, { key: 'Home' });
+  fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+  fireEvent.click(document.activeElement!);
+  previous.focus();
+  fireEvent.click(previous);
+  expect(document.activeElement).toBe(next);
 });
 
 it('switches between Activity, Projects, and Health surfaces and navigates into a project folder', () => {
@@ -539,21 +568,41 @@ it('renders Agents Abilities library, Explorer datasets, unhealthy attachment wa
   expect(screen.getByText('Updated storage invariants role description.')).toBeDefined();
 });
 
-it('renders Agents Context constructor (with keyboard tablist) and Activity with Sessions & Diagnostics', async () => {
+it('shows the full context, filters by layer and opens Activity with Sessions & Diagnostics', async () => {
   renderApp(['/agents/context/core-architecture?role=role-storage-architect']);
 
   expect(await screen.findByTestId('context-page-core-architecture')).toBeDefined();
   expect(screen.getByTestId('context-budget-bar')).toBeDefined();
   expect(await screen.findByTestId('context-aside')).toBeDefined();
-  const roleTab = screen.getByTestId('context-layer-tab-role');
-  const projectTab = screen.getByTestId('context-layer-tab-project');
-  expect(roleTab.getAttribute('aria-selected')).toBe('true');
-
-  // ArrowRight switches from Role tab to Project tab and updates tabpanel.
-  fireEvent.keyDown(roleTab, { key: 'ArrowRight' });
-  expect(projectTab.getAttribute('aria-selected')).toBe('true');
+  const budget = within(screen.getByTestId('context-budget-bar'));
+  const project = budget.getByRole('button', { name: /Project/ });
+  const role = budget.getByRole('button', { name: /Role/ });
+  expect(budget.queryAllByRole('button', { pressed: true })).toHaveLength(0);
+  expect(screen.getByTestId('context-layer-role')).toBeDefined();
+  expect(screen.getByTestId('context-layer-personal')).toBeDefined();
   expect(screen.getByTestId('context-set-cset-storage-invariants')).toBeDefined();
   expect(screen.getByTestId('context-memory-m-arch-cas')).toBeDefined();
+  expect(
+    within(screen.getByTestId('context-layer-project')).getAllByRole('meter').length,
+  ).toBeGreaterThan(0);
+
+  fireEvent.click(project);
+  expect(project.getAttribute('aria-pressed')).toBe('true');
+  expect(screen.queryByTestId('context-layer-role')).toBeNull();
+  expect(screen.queryByTestId('context-layer-personal')).toBeNull();
+  expect(screen.getByTestId('context-layer-project')).toBeDefined();
+  fireEvent.click(project);
+  expect(screen.getByTestId('context-layer-personal')).toBeDefined();
+  fireEvent.click(role);
+  expect(screen.queryByTestId('context-layer-project')).toBeNull();
+  fireEvent.click(project);
+  expect(budget.getAllByRole('button', { pressed: true })).toHaveLength(2);
+  expect(screen.getByTestId('context-layer-role')).toBeDefined();
+  expect(screen.getByTestId('context-layer-project')).toBeDefined();
+  expect(screen.queryByTestId('context-layer-personal')).toBeNull();
+  fireEvent.keyDown(project, { key: 'Escape' });
+  expect(budget.queryAllByRole('button', { pressed: true })).toHaveLength(0);
+  expect(screen.getByTestId('context-layer-project')).toBeDefined();
 
   // Navigate to Activity -> flat timeline, Sessions grouping, Diagnostics tab, and episode detail.
   fireEvent.click(screen.getByTestId('agents-pill-activity'));
@@ -709,10 +758,51 @@ it('renders Declarative Views (nota) in full-width workspace mode with live card
   expect(screen.getByTestId('nota-table-view')).toBeDefined();
 });
 
+it('focuses the destination when a menu move filters the card out of the board', async () => {
+  const dataPort = createMockDataPort();
+  const note = dataPort.getNote('n-release-checklist')!;
+  dataPort.saveNote({
+    ...note,
+    fields: note.fields ?? {},
+    markdown: note.markdown.replace(
+      '  scope: space',
+      '  scope: space\n  filter:\n    field: status=draft',
+    ),
+  });
+  renderApp(['/n/n-release-checklist/v1-0-release-readiness-checklist?order=manual'], { dataPort });
+  const board = within(screen.getByTestId('nota-board-view'));
+  fireEvent.click(board.getByTestId('nota-card-menu-n-ci-shards'));
+  fireEvent.click(screen.getByTestId('nota-move-n-ci-shards-to-accepted'));
+
+  expect(board.queryByTestId('nota-board-card-n-ci-shards')).toBeNull();
+  await board.findByText(/Moved to Accepted/);
+  expect(document.activeElement).toBe(
+    within(board.getByTestId('nota-board-col-accepted')).getByRole('heading'),
+  );
+  expect(board.getByRole('status').textContent).not.toContain('position');
+});
+
 it('keeps column controls in the workspace and lets an embedded board scroll directly', () => {
+  const resize = new Set<() => void>();
+  class BoardObserver {
+    constructor(private readonly callback: ResizeObserverCallback) {}
+    observe(target: Element) {
+      if (target.getAttribute('data-testid') === 'nota-board-strip') {
+        resize.add(this.notify);
+      }
+    }
+    notify = () => this.callback([], this);
+    unobserve() {
+      resize.delete(this.notify);
+    }
+    disconnect() {
+      resize.delete(this.notify);
+    }
+  }
+  vi.stubGlobal('ResizeObserver', BoardObserver);
   function overflowBoard() {
     const board = screen.getByTestId('nota-board-view');
-    const strip = board.querySelector<HTMLElement>('.board-strip')!;
+    const strip = within(board).getByTestId('nota-board-strip');
     // jsdom does not lay out the columns. Simulate the same overflow in both views.
     Object.defineProperties(strip, {
       clientWidth: { value: 680 },
@@ -721,18 +811,20 @@ it('keeps column controls in the workspace and lets an embedded board scroll dir
     vi.spyOn(strip.children[1]!, 'getBoundingClientRect').mockReturnValue(
       new DOMRect(232, 0, 220, 100),
     );
-    fireEvent.scroll(strip);
+    act(() => resize.forEach((notify) => notify()));
     return { board, strip };
   }
 
   const workspace = renderApp(['/n/n-release-checklist/v1-0-release-readiness-checklist']);
-  expect(overflowBoard().board.querySelector('.board-nav')).not.toBeNull();
+  expect(
+    within(overflowBoard().board).getByRole('button', { name: 'Jump to column' }),
+  ).toBeDefined();
   workspace.unmount();
 
   renderApp(['/n/n-arch-index/architecture']);
   fireEvent.click(screen.getByTestId('nota-tab-board-1'));
   const { board, strip } = overflowBoard();
-  expect(board.querySelector('.board-nav')).toBeNull();
+  expect(within(board).queryByRole('button', { name: 'Jump to column' })).toBeNull();
   expect(board.closest<HTMLElement>('[role="tabpanel"]')?.tabIndex).toBe(-1);
   expect(strip.tabIndex).toBe(0);
   expect(screen.getByTestId('board-order')).toBeDefined();
