@@ -2407,14 +2407,18 @@ where
     let deadline = CommandDeadline::start(budget, "read_placements");
     let mut result = BTreeMap::new();
     let mut pending = ids;
-    let mut limit = 8;
+    let mut limit = if budget.remaining >= crate::runtime::PG_READ_SNAPSHOT_LIMIT * 2 {
+        ids.len().clamp(1, 200)
+    } else {
+        8
+    };
     loop {
         let (batch, rest) = pending.split_at(pending.len().min(limit));
         let mut attempt = budget.clone();
         attempt.remaining = deadline.remaining(budget)?;
         match read(batch.to_vec(), attempt).await {
             Err(PortError::DeadlineExceeded(_)) if batch.len() > 1 => {
-                limit = 1;
+                limit = if limit > 8 { 8 } else { 1 };
                 continue;
             }
             rows => result.extend(rows?),
@@ -2638,6 +2642,31 @@ impl HistoricalFolderCache {
             .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale).into())
     }
 
+    pub(crate) async fn load_ancestry_at_cut_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        scope: &HistoryScope,
+        cutoff: SpaceSeq,
+        live: &FolderAncestryCache,
+        folder_id: &FolderId,
+        require_active_folders: bool,
+    ) -> Result<FolderAncestryFacts, PortError> {
+        let mut chain = FolderChain::default();
+        let mut current = folder_id.clone();
+        loop {
+            let row = self
+                .load_row_at_cut(tx, scope, cutoff, live, &current)
+                .await?;
+            if require_active_folders && row.lifecycle != Lifecycle::Active {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if row.is_root {
+                return chain.resolve(FolderAncestryFacts::root(row));
+            }
+            current = chain.push(row)?;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn build_resource_facts_at_cut_tx(
         &mut self,
@@ -2655,21 +2684,17 @@ impl HistoricalFolderCache {
         if scope.space_id != space.id {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
         }
-        let mut chain = FolderChain::default();
-        let mut current = parent_folder_id.clone();
-        loop {
-            let row = self
-                .load_row_at_cut(tx, scope, cutoff, live, &current)
-                .await?;
-            if require_active_folders && row.lifecycle != Lifecycle::Active {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            if row.is_root {
-                let anc = chain.resolve(FolderAncestryFacts::root(row))?;
-                return Ok(anc.for_resource(space, class, memory_slot, note));
-            }
-            current = chain.push(row)?;
-        }
+        let anc = self
+            .load_ancestry_at_cut_tx(
+                tx,
+                scope,
+                cutoff,
+                live,
+                parent_folder_id,
+                require_active_folders,
+            )
+            .await?;
+        Ok(anc.for_resource(space, class, memory_slot, note))
     }
 }
 
@@ -4732,16 +4757,29 @@ async fn receipt_and_egress_metadata_survive_large_evaluated_fields() {
 #[tokio::test]
 async fn placement_batches_resume_only_the_expired_suffix() {
     let ids: Vec<_> = (1..=11).map(|id| NoteId::from_bytes([id; 16])).collect();
-    let budget = notarium_core::ports::CallBudget {
+    let ample_budget = notarium_core::ports::CallBudget {
         request: notarium_core::ids::RequestId::from_bytes([7; 16]),
         cancellation: Default::default(),
         remaining: std::time::Duration::from_secs(3),
     };
-    let mut sizes = Vec::new();
-    let placements = read_placement_batches(&budget, &ids, |batch, attempt| {
-        assert!(attempt.remaining <= budget.remaining);
-        sizes.push(batch.len());
-        let expired = sizes.len() == 2;
+    // With ample budget, a normal batch finishes in a single transaction, and
+    // snapshot deadlines step down 11 -> 8 -> 1 resuming only the unfinished suffix.
+    let mut full_sizes = Vec::new();
+    let full = read_placement_batches(&ample_budget, &ids, |batch, attempt| {
+        assert!(attempt.remaining <= ample_budget.remaining);
+        full_sizes.push(batch.len());
+        async move { Ok(batch.into_iter().map(|id| (id, ())).collect()) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(full_sizes, [11]);
+    assert_eq!(full.into_keys().collect::<Vec<_>>(), ids);
+
+    let mut step_sizes = Vec::new();
+    let stepped = read_placement_batches(&ample_budget, &ids, |batch, attempt| {
+        assert!(attempt.remaining <= ample_budget.remaining);
+        step_sizes.push(batch.len());
+        let expired = step_sizes.len() == 1 || step_sizes.len() == 3;
         async move {
             if expired {
                 return Err(crate::codec::deadline_not_committed(
@@ -4754,8 +4792,34 @@ async fn placement_batches_resume_only_the_expired_suffix() {
     })
     .await
     .unwrap();
-    assert_eq!(sizes, [8, 3, 1, 1, 1]);
-    assert_eq!(placements.into_keys().collect::<Vec<_>>(), ids);
+    assert_eq!(step_sizes, [11, 8, 3, 1, 1, 1]);
+    assert_eq!(stepped.into_keys().collect::<Vec<_>>(), ids);
+
+    // Under a tight budget (< 2 * PG_READ_SNAPSHOT_LIMIT), start conservatively at 8.
+    let tight_budget = notarium_core::ports::CallBudget {
+        request: notarium_core::ids::RequestId::from_bytes([8; 16]),
+        cancellation: Default::default(),
+        remaining: std::time::Duration::from_millis(400),
+    };
+    let mut tight_sizes = Vec::new();
+    let tight = read_placement_batches(&tight_budget, &ids, |batch, attempt| {
+        assert!(attempt.remaining <= tight_budget.remaining);
+        tight_sizes.push(batch.len());
+        let expired = tight_sizes.len() == 2;
+        async move {
+            if expired {
+                return Err(crate::codec::deadline_not_committed(
+                    "placement",
+                    "short snapshot",
+                ));
+            }
+            Ok(batch.into_iter().map(|id| (id, ())).collect())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(tight_sizes, [8, 3, 1, 1, 1]);
+    assert_eq!(tight.into_keys().collect::<Vec<_>>(), ids);
 }
 
 #[tokio::test]

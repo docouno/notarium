@@ -33,6 +33,15 @@ use std::{
 };
 
 #[derive(Clone)]
+pub struct PreparedSearchChatHits {
+    pub hits: Vec<HydratedChatHit>,
+    pub truncated: bool,
+    pub overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
+    pub lost: bool,
+    pub byte_capped: bool,
+}
+
+#[derive(Clone)]
 pub struct HydratedChatHit {
     pub thread: ChatThreadId,
     pub entry: ThreadEntrySeq,
@@ -593,24 +602,37 @@ impl CanonicalStore {
         let mut space_boundary = ctx.auth().check_space_boundary(&record.space)?;
         let err_boundary = crate::runtime::taint::BoundaryTaint::new();
         err_boundary.stage_bits(space_boundary.bits());
-        match self
+        let page = match self
             .hydrate_chat_candidates(ctx, candidates, limit, Some(&err_boundary))
             .await
         {
-            Ok(page) => {
-                if (!page.hits.is_empty() || page.truncated) && page.taint_mask != 0 {
-                    space_boundary.merge(notarium_core::auth::PendingTaint::from_bits(
-                        page.taint_mask,
-                    ));
+            Ok(page) if page.hits.is_empty() && page.truncated => {
+                // Retry once if every kept row vanished between plan and recheck
+                // while a surviving overflow candidate remained available.
+                match self
+                    .hydrate_chat_candidates(ctx, candidates, limit, Some(&err_boundary))
+                    .await
+                {
+                    Ok(retried) => retried,
+                    Err(err) => {
+                        space_boundary.discard();
+                        return err_boundary.finish_err(ctx.auth(), err);
+                    }
                 }
-                space_boundary.commit(ctx.auth());
-                Ok((page.hits, page.truncated))
             }
+            Ok(page) => page,
             Err(err) => {
                 space_boundary.discard();
-                err_boundary.finish_err(ctx.auth(), err)
+                return err_boundary.finish_err(ctx.auth(), err);
             }
+        };
+        if (!page.hits.is_empty() || page.truncated) && page.taint_mask != 0 {
+            space_boundary.merge(notarium_core::auth::PendingTaint::from_bits(
+                page.taint_mask,
+            ));
         }
+        space_boundary.commit(ctx.auth());
+        Ok((page.hits, page.truncated))
     }
 
     /// Prepare authorized snippets for the search service. Disclosure and its
@@ -622,19 +644,18 @@ impl CanonicalStore {
         ctx: &SpaceContext,
         candidates: &[(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> Result<
-        (
-            Vec<HydratedChatHit>,
-            bool,
-            Option<(ChatThreadId, ThreadEntrySeq)>,
-        ),
-        PortError,
-    > {
+    ) -> Result<PreparedSearchChatHits, PortError> {
         authority.require(ServicePurpose::Search)?;
         let page = self
             .hydrate_chat_candidates(ctx, candidates, limit, None)
             .await?;
-        Ok((page.hits, page.truncated, page.overflow_witness))
+        Ok(PreparedSearchChatHits {
+            hits: page.hits,
+            truncated: page.truncated,
+            overflow_witness: page.overflow_witness,
+            lost: page.lost,
+            byte_capped: page.byte_capped,
+        })
     }
 
     async fn hydrate_chat_candidates(
@@ -700,6 +721,8 @@ impl CanonicalStore {
                 boundary.stage_bits(thread.taint_mask());
             }
         }
+        let kept_rows_len = kept_rows.len();
+        let had_remaining = !planned.remaining.is_empty();
         let entries_to_fetch: Vec<&Entry> = kept_rows.iter().map(|(_, row)| row).collect();
         let fetched_blobs = self
             .fetch_search_chat_blobs_refs(
@@ -746,6 +769,7 @@ impl CanonicalStore {
             )?);
         }
         let truncated = overflow_witness.is_some();
+        let lost = hits.len() < kept_rows_len || (overflow_witness.is_none() && had_remaining);
         let witness_key = overflow_witness.map(|(key, mask)| {
             taint_mask |= mask;
             key
@@ -755,6 +779,8 @@ impl CanonicalStore {
             truncated,
             overflow_witness: witness_key,
             taint_mask,
+            lost,
+            byte_capped: capped,
         })
     }
 
@@ -1124,6 +1150,8 @@ struct HydratedChatPage {
     truncated: bool,
     overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
     taint_mask: u32,
+    lost: bool,
+    byte_capped: bool,
 }
 
 struct PlannedChatHits {

@@ -2183,9 +2183,10 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         self_alias_link.err()
     );
 
-    // Idempotent `edit_ability(muted: true)` replay must survive trashing the
-    // owning project / `.abilities` directory (where `current_ability_scope`
-    // becomes `None` while `current_lifecycle() == Lifecycle::Trashed`).
+    // Idempotent `edit_ability(muted: true)` replay must survive reversible
+    // trash of the owning project / `.abilities` directory (matching
+    // `ControlService::check_mute_replay`), while canonical ability mutations
+    // require a currently active project/ability directory for replay.
     let replay_proj_id = FolderId::from_bytes([240; 16]);
     let shared_space_rec = fixture
         .canonical

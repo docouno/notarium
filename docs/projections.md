@@ -139,9 +139,10 @@ A retained project snapshot hides newly superseded entries until it is
 reopened. The journal indexes the last edit per note so each edge lookup
 can check for changes without scanning the journal.
 
-Recursive listings of a selected project and `project_note_counts` exclude
-all folder covers from the child notes. The selected folder's visible cover
-has a separate page. Its path, project and fields follow the children's cut
+`project_note_counts` excludes folder covers from active counts, while
+recursive listings of a selected project exclude only active folder covers
+from child notes and preserve trashed covers under `Trashed` and
+`ActiveAndTrashed`. The selected folder's visible cover has a separate page. Its path, project and fields follow the children's cut
 even if a more recent folder move left the cover revision unchanged.
 A dedicated cover bitmap follows confirmed cover links
 through edits, moves and recovery. The in-memory delta keeps these links

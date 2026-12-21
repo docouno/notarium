@@ -189,9 +189,11 @@ impl FolderAddress {
         {
             return Err(DomainError::SpaceReadOnly.into());
         }
-        let scope = session::space(call, &space).await?;
-        let grant = call
-            .auth
+        let scope = call
+            .narrow_project_scope(session::space(call, &space).await?)
+            .await?;
+        let grant = scope
+            .auth()
             .spaces()
             .get(&space)
             .ok_or(DomainError::ResourceNotFound)?;
@@ -476,14 +478,6 @@ async fn plan(
                 authorize_space_wide_project_folder_op(call, &address.scope).await?;
             }
             authorize_folder_direct_write(call, &address.scope, &source).await?;
-            call.registry
-                .catalog
-                .authorize_folder_subtree_write(
-                    address.scope.clone(),
-                    source.reference.folder_id.clone(),
-                    FolderWriteCheck::Live(source.revision.clone()),
-                )
-                .await?;
             let dest = address.resolve(call, &args.to_folder).await?;
             admit_folder_snapshot(call, &address.scope, &dest).await?;
             authorize_folder_direct_write(call, &address.scope, &dest).await?;
@@ -493,6 +487,14 @@ async fn plan(
             {
                 return Err(invalid(ValidationReason::InvalidState));
             }
+            call.registry
+                .catalog
+                .authorize_folder_subtree_write(
+                    address.scope.clone(),
+                    source.reference.folder_id.clone(),
+                    FolderWriteCheck::Live(source.revision.clone()),
+                )
+                .await?;
             let parent = dest.reference.folder_id.clone();
             if source.parent.as_ref() != Some(&parent) {
                 let source_leaf = source.path.rsplit('/').next().unwrap_or("");
@@ -703,7 +705,9 @@ pub(super) async fn handle(
     let (route, replayed) = call
         .journal_plan("folder-route", || async { plan(call, &parsed).await })
         .await?;
-    let scope = call.space(route.scope.clone())?;
+    let scope = call
+        .narrow_project_scope(call.space(route.scope.clone())?)
+        .await?;
     let target_is_project = route.is_project;
     let is_project_folder_op = matches!(name, ToolName::RenameFolder | ToolName::MoveFolder);
     if name == ToolName::RenameProject || (is_project_folder_op && target_is_project) {
@@ -1037,11 +1041,7 @@ async fn replay_folder_unchanged(
     };
     call.registry
         .catalog
-        .authorize_folder_subtree_write(
-            fenced,
-            folder.clone(),
-            FolderWriteCheck::Live(current.revision.clone()),
-        )
+        .authorize_folder_subtree_write(fenced, folder.clone(), FolderWriteCheck::Replay)
         .await?;
     if let Some(parent) = move_parent {
         authorize_move_parent_direct_write(call, scope, parent, true).await?;

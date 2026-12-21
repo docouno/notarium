@@ -391,8 +391,15 @@ impl CommandIdentitySpec {
             // without treating the old target assignment as a fresh write.
             for note in targets.keys() {
                 taint_bits |= take_pending_bits(
-                    authorize_resource(tx, &srec, auth, &ReplayResource::Read(note.clone()), None)
-                        .await?,
+                    authorize_resource(
+                        tx,
+                        &srec,
+                        auth,
+                        &ReplayResource::Read(note.clone()),
+                        None,
+                        true,
+                    )
+                    .await?,
                 );
             }
         }
@@ -582,7 +589,15 @@ impl CommandIdentitySpec {
                 }
                 for target in targets {
                     taint_bits |= take_pending_bits(
-                        authorize_resource(tx, &srec, auth, target, self.ability_scope()).await?,
+                        authorize_resource(
+                            tx,
+                            &srec,
+                            auth,
+                            target,
+                            self.ability_scope(),
+                            hash_matches,
+                        )
+                        .await?,
                     );
                 }
             }
@@ -593,7 +608,15 @@ impl CommandIdentitySpec {
                 }
                 for target in targets {
                     taint_bits |= take_pending_bits(
-                        authorize_resource(tx, &srec, auth, target, self.ability_scope()).await?,
+                        authorize_resource(
+                            tx,
+                            &srec,
+                            auth,
+                            target,
+                            self.ability_scope(),
+                            hash_matches,
+                        )
+                        .await?,
                     );
                 }
             }
@@ -707,13 +730,7 @@ impl CommandIdentitySpec {
                 }
                 _ => continue,
             };
-            let (facts, ancestry) =
-                build_resource_facts_tx(tx, &srec.space, parent, class, slot.as_ref(), None, false)
-                    .await?;
-            if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            auth.authorize_direct_write(&facts, &facts)?;
+            authorize_destination_tx(tx, &srec, auth, Some(parent), class, slot.as_ref()).await?;
         }
         Ok(())
     }
@@ -738,6 +755,7 @@ async fn authorize_folder_tx(
     subtree: bool,
     require_active: bool,
 ) -> Result<(), PortError> {
+    let class = folder_mutation_class(auth, &srec.space.id)?;
     let ancestry = load_folder_ancestry_tx(tx, &srec.space.id, folder, require_active).await?;
     if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
         return Err(DomainError::ResourceNotFound.into());
@@ -746,7 +764,7 @@ async fn authorize_folder_tx(
     if subtree && ancestry.project.as_ref() == Some(folder) {
         crate::domain::folders::authorize_project_space_write(auth, &srec.space)?;
     }
-    let facts = ancestry.for_folder(&srec.space, folder_mutation_class(auth, &srec.space.id)?);
+    let facts = ancestry.for_folder(&srec.space, class);
     auth.authorize_direct_write(&facts, &facts)?;
     if subtree {
         crate::domain::folders::authorize_folder_subtree_tx(tx, srec, folder, auth, true).await?;
@@ -761,7 +779,13 @@ async fn authorize_destination_tx(
     parent: Option<&FolderId>,
     class: DocClass,
     memory_slot: Option<&notarium_core::ports::MemorySlotBinding>,
-) -> Result<(), PortError> {
+) -> Result<
+    (
+        notarium_core::auth::ResourceFacts,
+        crate::domain::common::FolderAncestryFacts,
+    ),
+    PortError,
+> {
     let (facts, ancestry) = build_resource_facts_tx(
         tx,
         &srec.space,
@@ -776,7 +800,7 @@ async fn authorize_destination_tx(
         return Err(DomainError::ResourceNotFound.into());
     }
     auth.authorize_direct_write(&facts, &facts)?;
-    Ok(())
+    Ok((facts, ancestry))
 }
 
 async fn authorize_resource(
@@ -785,9 +809,11 @@ async fn authorize_resource(
     auth: &EngineAuthContext,
     target: &ReplayResource,
     ability_scope: Option<&AbilityScope>,
+    hash_matches: bool,
 ) -> Result<notarium_core::auth::PendingTaint, PortError> {
     let note = match target {
         ReplayResource::SpaceWideWrite => {
+            folder_mutation_class(auth, &srec.space.id)?;
             crate::domain::folders::authorize_project_space_write(auth, &srec.space)?;
             return Ok(notarium_core::auth::PendingTaint::CLEAN);
         }
@@ -819,6 +845,14 @@ async fn authorize_resource(
                 crate::domain::board::authorized_view_head(tx, &srec.space, auth, note).await?;
             return Ok(taint);
         }
+        ReplayResource::Create(_, parent, class) if !hash_matches => {
+            // Do not probe `revision_purge_fences` / `note_heads` with a caller-supplied
+            // `NoteId` when the receipt hash does not match; authorize only the destination.
+            let (facts, ancestry) =
+                authorize_destination_tx(tx, srec, auth, parent.as_ref(), *class, None).await?;
+            crate::catalog::abilities::check_ability_scope(&facts, &ancestry, ability_scope)?;
+            return Ok(notarium_core::auth::PendingTaint::CLEAN);
+        }
         ReplayResource::Read(note)
         | ReplayResource::Write(note)
         | ReplayResource::WriteUnpurged(note)
@@ -840,68 +874,60 @@ async fn authorize_resource(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let head = load_note_head_row_opt_tx(tx, &srec.space.id, note).await?;
-    if let Some(head) = head {
-        let ancestry =
-            load_folder_ancestry_tx(tx, &srec.space.id, &head.parent_folder_id, false).await?;
-        let project_memory = if head.lifecycle == notarium_core::model::Lifecycle::Purged
-            && head.doc_class == DocClass::AgentMemory
-            && head.parent_folder_id == srec.root_folder_id
-        {
-            crate::domain::purge::was_project_memory_tx(tx, &srec.space.id, note).await?
-        } else {
-            head.memory_slot
-                .as_ref()
-                .is_some_and(|slot| slot.is_project())
-        };
-        let (facts, ancestry) = ancestry.for_resource_scope(
-            &srec.space,
-            head.doc_class,
-            project_memory,
-            Some(head.note_id.clone()),
-        );
-        if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        if let ReplayResource::CreateAt(_, orig_class) = target
-            && *orig_class != head.doc_class
-        {
-            let (orig_facts, _) = build_resource_facts_tx(
-                tx,
-                &srec.space,
-                &head.parent_folder_id,
-                *orig_class,
-                None,
-                Some(head.note_id.clone()),
-                false,
-            )
-            .await?;
-            auth.authorize_direct_write(&orig_facts, &orig_facts)?;
-        }
-        let taint = authorize_head(
-            auth,
-            target,
-            &facts,
-            crate::domain::common::combine_lifecycle(head.lifecycle, ancestry.folder_lifecycle),
-        )?;
-        // Link preconditions describe the source. Its read-only target
-        // can be an ordinary document in another project.
-        if !matches!(target, ReplayResource::Read(_)) {
-            crate::catalog::abilities::check_ability_scope(&facts, &ancestry, ability_scope)?;
-        }
-        if let Some((parent, class)) = destination(target, Some(head.doc_class)) {
-            authorize_destination_tx(tx, srec, auth, parent, class, head.memory_slot.as_ref())
-                .await?;
-        }
-        Ok(taint)
-    } else if ability_scope.is_some() || !matches!(target, ReplayResource::Create(..)) {
-        Err(DomainError::ResourceNotFound.into())
+    let Some(head) = load_note_head_row_opt_tx(tx, &srec.space.id, note).await? else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    let ancestry =
+        load_folder_ancestry_tx(tx, &srec.space.id, &head.parent_folder_id, false).await?;
+    let project_memory = if head.lifecycle == notarium_core::model::Lifecycle::Purged
+        && head.doc_class == DocClass::AgentMemory
+        && head.parent_folder_id == srec.root_folder_id
+    {
+        crate::domain::purge::was_project_memory_tx(tx, &srec.space.id, note).await?
     } else {
-        if let Some((parent, class)) = destination(target, None) {
-            authorize_destination_tx(tx, srec, auth, parent, class, None).await?;
-        }
-        Ok(notarium_core::auth::PendingTaint::CLEAN)
+        head.memory_slot
+            .as_ref()
+            .is_some_and(|slot| slot.is_project())
+    };
+    let (facts, ancestry) = ancestry.for_resource_scope(
+        &srec.space,
+        head.doc_class,
+        project_memory,
+        Some(head.note_id.clone()),
+    );
+    if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
+        return Err(DomainError::ResourceNotFound.into());
     }
+    let taint = authorize_head(
+        auth,
+        target,
+        &facts,
+        crate::domain::common::combine_lifecycle(head.lifecycle, ancestry.folder_lifecycle),
+    )?;
+    // Link preconditions describe the source. Its read-only target
+    // can be an ordinary document in another project.
+    if !matches!(target, ReplayResource::Read(_)) {
+        crate::catalog::abilities::check_ability_scope(&facts, &ancestry, ability_scope)?;
+    }
+    if let ReplayResource::CreateAt(_, orig_class) = target
+        && *orig_class != head.doc_class
+    {
+        let (orig_facts, _) = build_resource_facts_tx(
+            tx,
+            &srec.space,
+            &head.parent_folder_id,
+            *orig_class,
+            None,
+            Some(head.note_id.clone()),
+            false,
+        )
+        .await?;
+        auth.authorize_direct_write(&orig_facts, &orig_facts)?;
+    }
+    if let Some((parent, class)) = destination(target, Some(head.doc_class)) {
+        authorize_destination_tx(tx, srec, auth, parent, class, head.memory_slot.as_ref()).await?;
+    }
+    Ok(taint)
 }
 
 pub(crate) fn destination(

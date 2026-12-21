@@ -1071,29 +1071,24 @@ impl CanonicalStore {
                             );
                             let mut preloaded_notes = std::collections::HashSet::new();
                             let mut note_id_list = Vec::new();
+                            let mut live_folder_seeds = Vec::new();
                             for row in page_rows {
                                 if row.entity_type == "note"
                                     && let Ok(nid) = NoteId::parse(&row.entity_id)
                                     && preloaded_notes.insert(nid.clone())
                                 {
                                     note_id_list.push(nid);
+                                } else if row.entity_type == "folder"
+                                    && let Ok(fid) = FolderId::parse(&row.entity_id)
+                                {
+                                    live_folder_seeds.push(fid);
+                                }
+                                if let Some(Ok(rev)) = &row.preloaded_rev
+                                    && let Some((parent, _)) = &rev.note
+                                {
+                                    live_folder_seeds.push(parent.clone());
                                 }
                             }
-                            let folder_cuts: Vec<i64> = match (page_rows.first(), page_rows.last())
-                            {
-                                (Some(first), Some(last))
-                                    if first.command_last_seq < last.command_last_seq =>
-                                {
-                                    load_folder_cuts_tx(
-                                        tx,
-                                        &after.scope,
-                                        first.command_last_seq,
-                                        last.command_last_seq,
-                                    )
-                                    .await?
-                                }
-                                _ => Vec::new(),
-                            };
                             let fenced_notes = crate::runtime::purge_fenced_note_ids_tx(
                                 tx,
                                 &after.scope.space_id,
@@ -1102,25 +1097,30 @@ impl CanonicalStore {
                             .await?;
                             let note_heads = if !vis.all_notes_visible() && !note_id_list.is_empty()
                             {
-                                Some(
-                                    crate::domain::common::load_note_heads_batch_tx(
-                                        tx,
-                                        &after.scope.space_id,
-                                        &note_id_list,
-                                    )
-                                    .await?,
+                                let heads = crate::domain::common::load_note_heads_batch_tx(
+                                    tx,
+                                    &after.scope.space_id,
+                                    &note_id_list,
                                 )
+                                .await?;
+                                for head in heads.values() {
+                                    if head.lifecycle != Lifecycle::Purged {
+                                        live_folder_seeds.push(head.parent_folder_id.clone());
+                                    }
+                                }
+                                Some(heads)
                             } else {
                                 None
                             };
-                            Some(vis.with_preload(
+                            let mut vis = vis.with_preload(
                                 crate::domain::change_visibility::ChangePagePreload {
-                                    folder_cuts,
                                     preloaded_notes,
                                     fenced_notes,
                                     note_heads,
                                 },
-                            ))
+                            );
+                            vis.preload_live_folders_tx(tx, &live_folder_seeds).await?;
+                            Some(vis)
                         } else {
                             None
                         };
@@ -1634,44 +1634,6 @@ impl CanonicalStore {
                 None => Err(err),
             },
         }
-    }
-}
-
-async fn load_folder_cuts_tx(
-    tx: &mut BackendConn<'_>,
-    scope: &HistoryScope,
-    min_cut: i64,
-    max_cut: i64,
-) -> Result<Vec<i64>, PortError> {
-    match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "SELECT DISTINCT command_last_seq FROM change_log
-             WHERE space_id = ? AND history_incarnation = ?
-               AND space_seq > ? AND space_seq <= ?
-               AND entity_type = 'folder'
-             ORDER BY command_last_seq ASC",
-        )
-        .bind(scope.space_id.as_str())
-        .bind(scope.incarnation.as_bytes().as_slice())
-        .bind(min_cut)
-        .bind(max_cut)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_read_folder_cuts", err.to_string())),
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "SELECT DISTINCT command_last_seq FROM change_log
-             WHERE space_id = $1 AND history_incarnation = $2
-               AND space_seq > $3 AND space_seq <= $4
-               AND entity_type = 'folder'
-             ORDER BY command_last_seq ASC",
-        )
-        .bind(scope.space_id.as_str())
-        .bind(scope.incarnation.as_bytes().as_slice())
-        .bind(min_cut)
-        .bind(max_cut)
-        .fetch_all(&mut **conn)
-        .await
-        .map_err(|err| crate::runtime::pg_read_error("pg_read_folder_cuts", err)),
     }
 }
 

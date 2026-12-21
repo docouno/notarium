@@ -18,7 +18,7 @@ use notarium_core::{
     value::Timestamp,
 };
 
-use notarium_syntax::ability::{ABILITIES_FOLDER_SLUG, FolderName};
+use notarium_syntax::ability::{ABILITIES_FOLDER_SLUG, FolderName, project_abilities_folder_slug};
 
 use crate::{
     CanonicalStore, SpaceRecord,
@@ -75,10 +75,11 @@ async fn authorize_folder_write_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
     folder: &FolderId,
     class: DocClass,
 ) -> Result<FolderAncestryFacts, PortError> {
-    let ancestry = FolderAncestryCache::default()
+    let ancestry = folders
         .load_ancestry_tx(tx, &space.space.id, folder, true)
         .await?;
     let facts = ancestry.for_folder(&space.space, class);
@@ -95,6 +96,9 @@ pub(super) async fn resolve(
     let path_components = components(&path)?;
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
+    if !auth.spaces().contains_key(&scope.space_id) {
+        return Ok(None);
+    }
     let confirmed = ctx.confirmed_chat_step().cloned();
     let (resolved, pending_taint) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
@@ -133,7 +137,7 @@ pub(super) async fn resolve(
                     && !destination.missing_suffix.is_empty()
                 {
                     let parts = components(&destination.missing_suffix)?;
-                    confirmed_prefix_tx(tx, &space, &auth, step, &parts).await?;
+                    confirmed_prefix_tx(tx, &space, &auth, &mut folders, step, &parts).await?;
                 }
                 let ancestry = if_visible(
                     folders
@@ -388,6 +392,13 @@ impl CanonicalStore {
     ) -> Result<(), PortError> {
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
+        if !auth.can_access_project(&scope.space_id, &folder) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let stale = || DomainError::validation(ValidationReason::CursorStale);
+        if from > through || i64::try_from(through.get()).is_err() {
+            return Err(stale().into());
+        }
         let (result, boundary) = self
             .with_read_tx_budget(Some(&ctx.budget), |tx| {
                 Box::pin(async move {
@@ -408,11 +419,16 @@ impl CanonicalStore {
                             &mut folders,
                         )
                         .await?;
+                        if !row.is_project
+                            || ancestry.project.as_ref() != Some(&folder)
+                            || space.space.kind == SpaceKind::Instance
+                        {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
                         boundary.merge(
                             auth.check_folder_read(&space.space, ancestry.project.as_ref())?,
                         );
-                        let stale = || DomainError::validation(ValidationReason::CursorStale);
-                        if from > through || through > space.last_seq {
+                        if through > space.last_seq {
                             return Err(stale().into());
                         }
                         if from == through {
@@ -1136,6 +1152,9 @@ pub(super) async fn space_schema_snapshot(
 ) -> Result<notarium_core::ports::SpaceSchemaSnapshot, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
+    if !auth.spaces().contains_key(&scope.space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let (tx_result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
@@ -1256,13 +1275,22 @@ pub(super) async fn ensure(
                     live.scope.check(&scope)?;
                     auth.authorize_space_write(&live.space)?;
                     let class = folder_mutation_class(&auth, &scope.space_id)?;
-                    preflight_ensure_suffix_base_tx(tx, &live, &auth, &base, &parts, class, false)
-                        .await?;
-                    let (mut folder, existing_count) =
-                        existing_prefix_tx(tx, &live, &auth, base.clone(), &parts, None).await?;
+                    let mut folders = FolderAncestryCache::default();
+                    let (mut folder, existing_count, _) = resolve_unconfirmed_suffix_tx(
+                        tx,
+                        &live,
+                        &auth,
+                        &mut folders,
+                        &base,
+                        &parts,
+                        class,
+                        false,
+                        false,
+                    )
+                    .await?;
                     let missing = &parts[existing_count..];
-                    let ancestry =
-                        authorize_folder_write_tx(tx, &live, &auth, &folder, class).await?;
+                    authorize_folder_write_tx(tx, &live, &auth, &mut folders, &folder, class)
+                        .await?;
                     if missing.is_empty() {
                         return Err(DomainError::PathConflict {
                             target: PathTarget {
@@ -1271,13 +1299,6 @@ pub(super) async fn ensure(
                                 component: String::new(),
                             },
                         }
-                        .into());
-                    }
-                    if ancestry.ancestors.len().saturating_sub(1) + missing.len() > MAX_FOLDER_DEPTH
-                    {
-                        return Err(DomainError::validation(
-                            ValidationReason::InvalidPathComponent,
-                        )
                         .into());
                     }
 
@@ -1343,10 +1364,10 @@ pub(super) async fn ensure(
         }
     };
     match deadline
-        .submit_with_replay::<StoredCommittedFolderRefV1>(store, &ctx.budget, intent)
+        .submit::<StoredCommittedFolderRefV1>(store, &ctx.budget, intent)
         .await
     {
-        Ok((result, _)) => Ok(notarium_core::ports::EnsuredFolder {
+        Ok(result) => Ok(notarium_core::ports::EnsuredFolder {
             folder: result.value,
             created: true,
         }),
@@ -1381,14 +1402,23 @@ async fn authorize_existing_folder_ensure(
                 space.scope.check(&scope)?;
                 auth.authorize_space_write(&space.space)?;
                 let class = folder_mutation_class(&auth, &scope.space_id)?;
-                preflight_ensure_suffix_base_tx(tx, &space, &auth, &base, &parts, class, false)
-                    .await?;
-                let (folder, matched) =
-                    existing_prefix_tx(tx, &space, &auth, base, &parts, None).await?;
+                let mut folders = FolderAncestryCache::default();
+                let (folder, matched, _) = resolve_unconfirmed_suffix_tx(
+                    tx,
+                    &space,
+                    &auth,
+                    &mut folders,
+                    &base,
+                    &parts,
+                    class,
+                    false,
+                    false,
+                )
+                .await?;
                 if matched != parts.len() {
                     return Ok(None);
                 }
-                authorize_folder_write_tx(tx, &space, &auth, &folder, class).await?;
+                authorize_folder_write_tx(tx, &space, &auth, &mut folders, &folder, class).await?;
                 Ok(Some(FolderRef {
                     space_id: scope.space_id,
                     folder_id: folder,
@@ -1398,40 +1428,83 @@ async fn authorize_existing_folder_ensure(
         .await
 }
 
-fn can_create_missing_folder(
+fn is_valid_ability_container_child(
+    space: &SpaceRecord,
     auth: &EngineAuthContext,
-    space_id: &notarium_core::ids::SpaceId,
-    note_class: DocClass,
-    base: &FolderId,
-    root: &FolderId,
-    parts: &[(String, String)],
-    is_create: bool,
+    parent: &FolderId,
+    parent_ancestry: &FolderAncestryFacts,
+    folded: &str,
 ) -> bool {
-    if folder_mutation_class(auth, space_id).is_ok() {
+    if parent == &space.root_folder_id
+        && folded == ABILITIES_FOLDER_SLUG
+        && auth.can_access_space_wide(&space.space.id)
+    {
         return true;
     }
-    note_class == DocClass::Skill
-        && parts.len() == 1
-        && (parts[0].1 == ABILITIES_FOLDER_SLUG
-            || (is_create
-                && base == root
-                && FolderName::classify(&parts[0].1) == FolderName::ProjectAbilities))
-        && auth.authorize_ability_mutation().is_ok()
+    space.space.kind != SpaceKind::Instance
+        && parent_ancestry.project.as_ref() == Some(parent)
+        && folded == project_abilities_folder_slug(parent == &space.root_folder_id)
 }
 
-async fn preflight_ensure_suffix_base_tx(
+#[allow(clippy::too_many_arguments)]
+fn resolve_missing_folder_write_class(
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    parent: &FolderId,
+    parent_ancestry: &FolderAncestryFacts,
+    missing: &[(String, String)],
+    total_parts_len: usize,
+    note_class: DocClass,
+    is_create: bool,
+) -> Result<DocClass, DomainError> {
+    match folder_mutation_class(auth, &space.scope.space_id) {
+        Ok(class) => Ok(class),
+        Err(DomainError::SpaceReadOnly)
+            if is_create
+                && note_class == DocClass::Skill
+                && total_parts_len == 1
+                && missing.len() == 1
+                && is_valid_ability_container_child(
+                    space,
+                    auth,
+                    parent,
+                    parent_ancestry,
+                    &missing[0].1,
+                )
+                && auth.authorize_ability_mutation().is_ok() =>
+        {
+            Ok(DocClass::Skill)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn preflight_ensure_suffix_base_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
     base: &FolderId,
     parts: &[(String, String)],
     write_class: DocClass,
+    for_note: bool,
     is_create: bool,
-) -> Result<(), PortError> {
-    let base_ancestry =
-        super::common::load_folder_ancestry_tx(tx, &space.space.id, base, true).await?;
+) -> Result<FolderAncestryFacts, PortError> {
+    let base_ancestry = folders
+        .load_ancestry_tx(tx, &space.space.id, base, true)
+        .await?;
     auth.can_view_folder(&space.space, base_ancestry.project.as_ref())?;
-    let base_facts = base_ancestry.for_folder(&space.space, write_class);
+    let base_facts = if for_note {
+        let mut note_ancestry = base_ancestry.clone();
+        // `EnsureSuffix` always places the note in a strict child of `base`.
+        note_ancestry.is_root_child = false;
+        note_ancestry
+            .for_resource_scope(&space.space, write_class, false, None)
+            .0
+    } else {
+        base_ancestry.for_folder(&space.space, write_class)
+    };
     auth.authorize_direct_write(&base_facts, &base_facts)?;
     if base_ancestry.ancestors.len().saturating_sub(1) + parts.len() > MAX_FOLDER_DEPTH {
         return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
@@ -1444,23 +1517,67 @@ async fn preflight_ensure_suffix_base_tx(
                 return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
             }
             FolderName::Abilities if !auth.can_access_space_wide(&space.space.id) => {
-                if !can_create_missing_folder(
-                    auth,
-                    &space.scope.space_id,
-                    write_class,
-                    base,
-                    &space.root_folder_id,
-                    parts,
-                    is_create,
-                ) {
-                    return Err(DomainError::SpaceReadOnly.into());
+                if for_note {
+                    resolve_missing_folder_write_class(
+                        space,
+                        auth,
+                        base,
+                        &base_ancestry,
+                        parts,
+                        parts.len(),
+                        write_class,
+                        is_create,
+                    )?;
                 }
                 return Err(DomainError::ResourceNotFound.into());
             }
             _ => {}
         }
     }
-    Ok(())
+    Ok(base_ancestry)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_unconfirmed_suffix_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
+    base: &FolderId,
+    parts: &[(String, String)],
+    write_class: DocClass,
+    for_note: bool,
+    is_create: bool,
+) -> Result<(FolderId, usize, FolderAncestryFacts), PortError> {
+    let base_ancestry = preflight_ensure_suffix_base_tx(
+        tx,
+        space,
+        auth,
+        folders,
+        base,
+        parts,
+        write_class,
+        for_note,
+        is_create,
+    )
+    .await?;
+    match existing_prefix_tx(tx, space, auth, folders, base.clone(), parts, None).await {
+        Ok((folder, matched)) => Ok((folder, matched, base_ancestry)),
+        Err(PortError::Domain(DomainError::ResourceNotFound)) if for_note => {
+            resolve_missing_folder_write_class(
+                space,
+                auth,
+                base,
+                &base_ancestry,
+                parts,
+                parts.len(),
+                write_class,
+                is_create,
+            )?;
+            Err(DomainError::ResourceNotFound.into())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn invalid_destination() -> PortError {
@@ -1479,26 +1596,25 @@ async fn existing_prefix_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
     parent: FolderId,
     parts: &[(String, String)],
     confirmation: Option<ContentDigest>,
 ) -> Result<(FolderId, usize), PortError> {
-    let mut folders = FolderAncestryCache::default();
     let base_ancestry = folders
         .load_ancestry_tx(tx, &space.space.id, &parent, true)
         .await?;
     auth.can_view_folder(&space.space, base_ancestry.project.as_ref())?;
     let mut matched = if let [(_, folded)] = parts {
         let Some((found, step_taint)) =
-            resolve_folder_component_tx(tx, space, auth, &parent, folded, false, &mut folders)
-                .await?
+            resolve_folder_component_tx(tx, space, auth, &parent, folded, false, folders).await?
         else {
             return Ok((parent, 0));
         };
         step_taint.discard();
         vec![found.folder_id]
     } else {
-        visible_prefix_tx(tx, space, auth, &parent, parts, &mut folders, true).await?
+        visible_prefix_tx(tx, space, auth, &parent, parts, folders, true).await?
     };
     if let Some(confirmation) = confirmation {
         for folder in &matched {
@@ -1534,12 +1650,13 @@ async fn confirmed_prefix_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
     step: &ConfirmedChatStep,
     parts: &[(String, String)],
 ) -> Result<(FolderId, usize), PortError> {
     let approved = step.destination().ok_or_else(invalid_destination)?;
     let id = &approved.anchor.folder_id;
-    let ancestry = FolderAncestryCache::default()
+    let ancestry = folders
         .load_ancestry_tx(tx, &space.space.id, id, true)
         .await?;
     auth.can_view_folder(&space.space, ancestry.project.as_ref())?;
@@ -1584,6 +1701,7 @@ async fn confirmed_prefix_tx(
         tx,
         space,
         auth,
+        folders,
         id.clone(),
         parts,
         Some(confirmation_marker(step)),
@@ -1600,7 +1718,9 @@ pub(super) async fn check_confirmed_note_destination_tx(
 ) -> Result<(), PortError> {
     let approved = step.destination().ok_or_else(invalid_destination)?;
     let parts = components(&approved.missing_suffix)?;
-    let (folder, matched) = confirmed_prefix_tx(tx, space, auth, step, &parts).await?;
+    let mut folders = FolderAncestryCache::default();
+    let (folder, matched) =
+        confirmed_prefix_tx(tx, space, auth, &mut folders, step, &parts).await?;
     if matched != parts.len() || &folder != destination {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -1699,10 +1819,68 @@ impl PlannedNoteDestination {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn authorize_missing_note_folders_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
+    nearest_folder: &FolderId,
+    missing: &[(String, String)],
+    total_parts_len: usize,
+    note_class: DocClass,
+    is_create: bool,
+    confirmed_create: bool,
+) -> Result<bool, PortError> {
+    let create_project_abilities = is_create
+        && note_class == DocClass::Skill
+        && nearest_folder == &space.root_folder_id
+        && matches!(missing, [(_, key)] if FolderName::classify(key) == FolderName::ProjectAbilities);
+    if missing.is_empty() {
+        return Ok(create_project_abilities);
+    }
+    check_new_child(
+        space,
+        auth,
+        nearest_folder,
+        &missing[0].1,
+        create_project_abilities,
+    )?;
+    let nearest_ancestry = folders
+        .load_ancestry_tx(tx, &space.space.id, nearest_folder, true)
+        .await?;
+    let folder_class = if confirmed_create {
+        DocClass::UserDoc
+    } else {
+        resolve_missing_folder_write_class(
+            space,
+            auth,
+            nearest_folder,
+            &nearest_ancestry,
+            missing,
+            total_parts_len,
+            note_class,
+            is_create,
+        )?
+    };
+    let facts = nearest_ancestry.for_folder(&space.space, folder_class);
+    auth.authorize_direct_write(&facts, &facts)?;
+    if create_project_abilities && nearest_ancestry.project.as_ref() != Some(&space.root_folder_id)
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    if nearest_ancestry.ancestors.len().saturating_sub(1) + missing.len() > MAX_FOLDER_DEPTH {
+        return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
+    }
+    Ok(create_project_abilities)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_destination_preflight_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
     destination: &ResolvedNoteDestination,
     note_class: DocClass,
     is_create: bool,
@@ -1711,26 +1889,24 @@ pub(super) async fn resolve_destination_preflight_tx(
     match destination {
         ResolvedNoteDestination::Existing(parent) => Ok((parent.clone(), None)),
         ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
-            preflight_ensure_suffix_base_tx(tx, space, auth, base, parts, note_class, is_create)
-                .await?;
-            let (nearest, existing_count) =
-                match existing_prefix_tx(tx, space, auth, base.clone(), parts, None).await {
-                    Ok(prefix) => prefix,
-                    Err(PortError::Domain(DomainError::ResourceNotFound))
-                        if !can_create_missing_folder(
-                            auth,
-                            &space.scope.space_id,
-                            note_class,
-                            base,
-                            &space.root_folder_id,
-                            parts,
-                            is_create,
-                        ) =>
-                    {
-                        return Err(DomainError::SpaceReadOnly.into());
-                    }
-                    Err(err) => return Err(err),
-                };
+            let (nearest, existing_count, _) = resolve_unconfirmed_suffix_tx(
+                tx, space, auth, folders, base, parts, note_class, true, is_create,
+            )
+            .await?;
+            let missing = &parts[existing_count..];
+            authorize_missing_note_folders_tx(
+                tx,
+                space,
+                auth,
+                folders,
+                &nearest,
+                missing,
+                parts.len(),
+                note_class,
+                is_create,
+                false,
+            )
+            .await?;
             Ok((
                 nearest,
                 parts.get(existing_count).map(|(_, key)| key.clone()),
@@ -1739,92 +1915,58 @@ pub(super) async fn resolve_destination_preflight_tx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn plan_note_destination_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
     destination: &ResolvedNoteDestination,
     confirmed: Option<&ConfirmedChatStep>,
     note_class: DocClass,
     is_create: bool,
 ) -> Result<PlannedNoteDestination, PortError> {
-    let (nearest_folder, missing, confirmation) = match destination {
+    let (nearest_folder, missing, total_parts_len, confirmation) = match destination {
         ResolvedNoteDestination::Existing(parent) => {
             if let Some(step) = confirmed {
                 check_confirmed_note_destination_tx(tx, space, auth, step, parent).await?;
             }
-            (parent.clone(), Vec::new(), None)
+            (parent.clone(), Vec::new(), 0, None)
         }
         ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
             auth.authorize_space_write(&space.space)?;
             let (folder, existing_count, confirmation) = if let Some(step) = confirmed {
-                let (folder, count) = confirmed_prefix_tx(tx, space, auth, step, parts).await?;
+                let (folder, count) =
+                    confirmed_prefix_tx(tx, space, auth, folders, step, parts).await?;
                 (folder, count, Some(confirmation_marker(step)))
             } else {
-                preflight_ensure_suffix_base_tx(
-                    tx, space, auth, base, parts, note_class, is_create,
+                let (folder, count, _) = resolve_unconfirmed_suffix_tx(
+                    tx, space, auth, folders, base, parts, note_class, true, is_create,
                 )
                 .await?;
-                let (folder, count) =
-                    match existing_prefix_tx(tx, space, auth, base.clone(), parts, None).await {
-                        Ok(prefix) => prefix,
-                        Err(PortError::Domain(DomainError::ResourceNotFound))
-                            if !can_create_missing_folder(
-                                auth,
-                                &space.scope.space_id,
-                                note_class,
-                                base,
-                                &space.root_folder_id,
-                                parts,
-                                is_create,
-                            ) =>
-                        {
-                            return Err(DomainError::SpaceReadOnly.into());
-                        }
-                        Err(err) => return Err(err),
-                    };
                 (folder, count, None)
             };
-            (folder, parts[existing_count..].to_vec(), confirmation)
+            (
+                folder,
+                parts[existing_count..].to_vec(),
+                parts.len(),
+                confirmation,
+            )
         }
     };
-    let create_project_abilities = is_create
-        && note_class == DocClass::Skill
-        && nearest_folder == space.root_folder_id
-        && matches!(missing.as_slice(), [(_, key)] if FolderName::classify(key) == FolderName::ProjectAbilities);
-    if !missing.is_empty() {
-        check_new_child(
-            space,
-            auth,
-            &nearest_folder,
-            &missing[0].1,
-            create_project_abilities,
-        )?;
-        let folder_class = if confirmed.is_some() && is_create {
-            DocClass::UserDoc
-        } else if note_class == DocClass::Skill
-            && missing.len() == 1
-            && (missing[0].1 == ABILITIES_FOLDER_SLUG || create_project_abilities)
-        {
-            match folder_mutation_class(auth, &space.scope.space_id) {
-                Ok(class) => class,
-                Err(DomainError::SpaceReadOnly) if auth.authorize_ability_mutation().is_ok() => {
-                    DocClass::Skill
-                }
-                Err(err) => return Err(err.into()),
-            }
-        } else {
-            folder_mutation_class(auth, &space.scope.space_id)?
-        };
-        let ancestry =
-            authorize_folder_write_tx(tx, space, auth, &nearest_folder, folder_class).await?;
-        if create_project_abilities && ancestry.project.as_ref() != Some(&space.root_folder_id) {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
-        }
-        if ancestry.ancestors.len().saturating_sub(1) + missing.len() > MAX_FOLDER_DEPTH {
-            return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
-        }
-    }
+    let create_project_abilities = authorize_missing_note_folders_tx(
+        tx,
+        space,
+        auth,
+        folders,
+        &nearest_folder,
+        &missing,
+        total_parts_len,
+        note_class,
+        is_create,
+        confirmed.is_some() && is_create,
+    )
+    .await?;
     Ok(PlannedNoteDestination {
         nearest_folder,
         missing,

@@ -1120,3 +1120,210 @@ async fn folder_spelling_reconcile_rejects_nested_collision_under_renamed_ancest
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_spelling_collision_does_not_prematurely_rename_ancestor() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let (team, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([187; 16]),
+            parent: None,
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let (sub, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([188; 16]),
+            parent: Some(team.folder_id.clone()),
+            slug: "sub".into(),
+            display_name: "sub".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let doc1 = NoteId::from_bytes([189; 16]);
+    fixture
+        .store
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 189),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: doc1.clone(),
+                    parent: Some(sub.folder_id.clone()),
+                    slug: "doc1".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# doc1\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&fixture.root.join("team/sub/doc1.md")) == Some(doc1.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Rename `team -> Team`, create colliding `Team/Sub` while leaving empty `Team/sub`
+    // intact, and move the sole note `doc1.md` to `Team/Sub/doc1.md`. Because `Sub` fails
+    // validation, neither `team` nor `sub` may be renamed in canonical.
+    fs::rename(fixture.root.join("team"), fixture.root.join("Team")).unwrap();
+    fs::create_dir(fixture.root.join("Team/Sub")).unwrap();
+    fs::rename(
+        fixture.root.join("Team/sub/doc1.md"),
+        fixture.root.join("Team/Sub/doc1.md"),
+    )
+    .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| !state.conflicts.is_empty()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("expected NameCollision conflict: {:?}", status.borrow()));
+    assert!(
+        settled
+            .conflicts
+            .iter()
+            .any(|issue| issue.reason == notarium_vault::ConflictReason::NameCollision),
+        "expected NameCollision conflict: {settled:?}"
+    );
+    let team_snap = fixture
+        .store
+        .resolve_folder_path(ctx.clone(), Some(team.folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let sub_snap = fixture
+        .store
+        .resolve_folder_path(ctx.clone(), Some(sub.folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(team_snap.name, "team");
+    assert_eq!(sub_snap.name, "sub");
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cover_stem_rejection_does_not_commit_folder_spelling_rename() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let (team, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([185; 16]),
+            parent: None,
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let cover = NoteId::from_bytes([186; 16]);
+    fixture
+        .store
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 186),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: true,
+                    note: cover.clone(),
+                    parent: Some(team.folder_id.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Cover\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&fixture.root.join("team/index.md")) == Some(cover.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Rename `team -> Team` and simultaneously move `index.md -> readme.md` (invalid
+    // cover-stem rename). Rejection must happen BEFORE `reconcile_folder_spelling` so
+    // canonical `team` keeps its original spelling.
+    fs::rename(fixture.root.join("team"), fixture.root.join("Team")).unwrap();
+    fs::rename(
+        fixture.root.join("Team/index.md"),
+        fixture.root.join("Team/readme.md"),
+    )
+    .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| !state.conflicts.is_empty()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("expected UnsafePath conflict: {:?}", status.borrow()));
+    assert!(
+        settled
+            .conflicts
+            .iter()
+            .any(|issue| issue.reason == notarium_vault::ConflictReason::UnsafePath),
+        "moving cover index.md -> readme.md must report UnsafePath: {settled:?}"
+    );
+    let team_snap = fixture
+        .store
+        .resolve_folder_path(ctx.clone(), Some(team.folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        team_snap.name, "team",
+        "rejected cover-stem move must NOT commit canonical folder spelling rename `team -> Team`"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

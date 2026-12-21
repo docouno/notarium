@@ -418,6 +418,7 @@ impl SearchEngine {
                     .len()
                     <= top_k
             };
+            let unprobed_overflow = can_widen && pass1_overflow && !need_widen;
 
             if need_widen {
                 let wide_lexical = lexical_candidates(
@@ -540,55 +541,57 @@ impl SearchEngine {
             // Prefer an early budget/recall overflow witness so `finish_hits`
             // validates it live before reporting truncation.
             let note_overflow = early_overflow.or(note_overflow_candidate);
-            let (mut chat_hits, chat_truncated, chat_overflow_witness) = if let Some(state) =
-                state.clone().filter(|_| {
+            let (mut chat_hits, chat_truncated, chat_overflow_witness, chat_lost) =
+                if let Some(state) = state.clone().filter(|_| {
                     recall.is_none()
                         && request.include_chats
                         && !browse
                         && !matches!(filter.chat_access, EligibleChatAccess::None)
                 }) {
-                if hits.is_empty() {
-                    ctx.budget = clock.remaining()?;
-                    self.search_chats(
-                        &ctx,
-                        clock,
-                        &request,
-                        snapshot.clone(),
-                        state,
-                        filter.clone(),
-                    )
-                    .await?
-                } else {
-                    // Reserve a short tail for final live-visibility verification so
-                    // a chat deadline preserves already-hydrated note hits.
-                    let mut chat_budget = clock.remaining()?;
-                    let reserve = Duration::from_millis(25).min(chat_budget.remaining / 5);
-                    if chat_budget.remaining <= reserve {
-                        (Vec::new(), true, None)
+                    if hits.is_empty() {
+                        ctx.budget = clock.remaining()?;
+                        self.search_chats(
+                            &ctx,
+                            clock,
+                            &request,
+                            snapshot.clone(),
+                            state,
+                            filter.clone(),
+                        )
+                        .await?
                     } else {
-                        chat_budget.remaining -= reserve;
-                        let chat_clock = Clock::new(&chat_budget)?;
-                        ctx.budget = chat_clock.remaining()?;
-                        match chat_clock
-                            .within(self.search_chats(
-                                &ctx,
-                                &chat_clock,
-                                &request,
-                                snapshot.clone(),
-                                state,
-                                filter.clone(),
-                            ))
-                            .await
-                        {
-                            Ok(result) => result,
-                            Err(PortError::DeadlineExceeded(_)) => (Vec::new(), true, None),
-                            Err(error) => return Err(error),
+                        // Reserve a short tail for final live-visibility verification so
+                        // a chat deadline preserves already-hydrated note hits.
+                        let mut chat_budget = clock.remaining()?;
+                        let reserve = Duration::from_millis(25).min(chat_budget.remaining / 5);
+                        if chat_budget.remaining <= reserve {
+                            (Vec::new(), true, None, false)
+                        } else {
+                            chat_budget.remaining -= reserve;
+                            let chat_clock = Clock::new(&chat_budget)?;
+                            ctx.budget = chat_clock.remaining()?;
+                            match chat_clock
+                                .within(self.search_chats(
+                                    &ctx,
+                                    &chat_clock,
+                                    &request,
+                                    snapshot.clone(),
+                                    state,
+                                    filter.clone(),
+                                ))
+                                .await
+                            {
+                                Ok(result) => result,
+                                Err(PortError::DeadlineExceeded(_)) => {
+                                    (Vec::new(), true, None, false)
+                                }
+                                Err(error) => return Err(error),
+                            }
                         }
                     }
-                }
-            } else {
-                (Vec::new(), false, None)
-            };
+                } else {
+                    (Vec::new(), false, None, false)
+                };
             let delivery_ctx = ctx.with_staged_taint();
             let (hits, packing_truncated, delivery_lost) = self
                 .finish_hits(
@@ -606,7 +609,9 @@ impl SearchEngine {
                 )
                 .await?;
             if delivery_lost.note_overflow
-                || (lost || delivery_lost.notes) && hits.len() < top_k
+                || (lost || delivery_lost.notes)
+                    && (hits.len() < top_k || (unprobed_overflow && !packing_truncated))
+                || chat_lost
                 || delivery_lost.chats
                 || (pinned_project && !preflight_was_enabled && delivery_lost.head_advanced)
             {

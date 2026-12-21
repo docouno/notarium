@@ -40,8 +40,7 @@ use crate::{
         FolderAncestryCache, FolderAncestryFacts, MAX_FOLDER_DEPTH, StoredCommittedFolderRevV1,
         build_resource_facts_tx, count_active_skill_notes_capped_tx, derive_command_identity_spec,
         extract_agent_run_from_auth, insert_folder_alias_tx, is_abilities_container_tx,
-        load_folder_ancestry_tx, load_note_head_row_opt_tx, upsert_agent_run_head_tx,
-        validate_mutation_identity,
+        load_note_head_row_opt_tx, upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{
         FolderHeadRow, active_folder_sibling_exists, active_project_slug_exists,
@@ -263,7 +262,15 @@ async fn apply_change(
         auth.authorize_direct_write(&facts, &next)?;
         None
     };
-    let subtree = authorize_folder_subtree_tx(tx, live, folder, auth, true).await?;
+    if let FolderChange::Rename(r) = &change {
+        normalize_slug_key(&r.name)?;
+        validate_project_display_name(&r.name)?;
+    }
+    if let Some(dest) = &destination
+        && (before.is_root || dest.ancestors.contains(&before.folder_id))
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
     if let Some(revision) = expected
         && revision != before.head_rev_id
     {
@@ -273,6 +280,7 @@ async fn apply_change(
         }
         .into());
     }
+    let subtree = authorize_folder_subtree_tx(tx, live, folder, auth, true).await?;
     let mut after = before;
     let before = PreviousAddress {
         parent_folder_id: after.parent_folder_id.clone(),
@@ -1229,13 +1237,18 @@ pub(crate) async fn set_folder_write_lock_impl(
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                let anc = load_folder_ancestry_tx(tx, &scope.space_id, &folder_cl, true).await?;
+                let mut cache = FolderAncestryCache::default();
+                cache.insert_preloaded_row(scope.space_id.clone(), &folder_row);
+                let anc = cache
+                    .load_ancestry_tx(tx, &scope.space_id, &folder_cl, true)
+                    .await?;
                 auth.can_view_folder(&live_space.space, anc.project.as_ref())?;
                 if folder_row.is_project {
                     authorize_project_space_write(&auth, &live_space.space)?;
                 }
                 let strict_ancestor_locked = if let Some(parent_id) = &folder_row.parent_folder_id {
-                    load_folder_ancestry_tx(tx, &scope.space_id, parent_id, true)
+                    cache
+                        .load_ancestry_tx(tx, &scope.space_id, parent_id, true)
                         .await?
                         .write_locked
                 } else {

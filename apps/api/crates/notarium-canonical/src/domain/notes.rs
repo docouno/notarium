@@ -1177,10 +1177,51 @@ fn build_create_note_core_intent(
                     }
                     CreateTarget::Resolved(resolved) => resolved,
                 };
+                let mut folders = FolderAncestryCache::default();
+                let mut checked_collision = false;
+                if let super::folder_paths::ResolvedNoteDestination::EnsureSuffix {
+                    base,
+                    parts,
+                    ..
+                } = &resolved
+                    && confirmed.is_none()
+                {
+                    super::folder_paths::preflight_ensure_suffix_base_tx(
+                        tx,
+                        &live_space,
+                        &auth,
+                        &mut folders,
+                        base,
+                        parts,
+                        input.class,
+                        true,
+                        true,
+                    )
+                    .await?;
+                    if input.folder_page {
+                        super::folders::folder_mutation_class(&auth, &scope_cl.space_id)?;
+                    }
+                    if let Some(current) = super::common::authorized_collision_revision_tx(
+                        tx,
+                        &live_space.space,
+                        &auth,
+                        &input.note,
+                    )
+                    .await?
+                    {
+                        return Err(DomainError::RevisionConflict {
+                            current,
+                            lineage: None,
+                        }
+                        .into());
+                    }
+                    checked_collision = true;
+                }
                 let planned = super::folder_paths::plan_note_destination_tx(
                     tx,
                     &live_space,
                     &auth,
+                    &mut folders,
                     &resolved,
                     confirmed.as_deref(),
                     input.class,
@@ -1234,13 +1275,14 @@ fn build_create_note_core_intent(
                     auth.authorize_direct_write(&folder_facts, &folder_facts)?;
                 }
 
-                if let Some(current) = super::common::authorized_collision_revision_tx(
-                    tx,
-                    &live_space.space,
-                    &auth,
-                    &input.note,
-                )
-                .await?
+                if !checked_collision
+                    && let Some(current) = super::common::authorized_collision_revision_tx(
+                        tx,
+                        &live_space.space,
+                        &auth,
+                        &input.note,
+                    )
+                    .await?
                 {
                     return Err(DomainError::RevisionConflict {
                         current,
@@ -1542,11 +1584,14 @@ async fn placement_facts_tx(
 async fn authorize_create_at_placement(
     store: &CanonicalStore,
     ctx: &SpaceContext,
+    note: &NoteId,
     destination: &super::folder_paths::ResolvedNoteDestination,
     class: DocClass,
+    folder_page: bool,
 ) -> Result<crate::SpaceRecord, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
+    let note = note.clone();
     let destination = destination.clone();
     store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
@@ -1554,11 +1599,49 @@ async fn authorize_create_at_placement(
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
                 auth.authorize_space_write(&space.space)?;
+                let mut folders = FolderAncestryCache::default();
+                if let super::folder_paths::ResolvedNoteDestination::EnsureSuffix {
+                    base,
+                    parts,
+                    ..
+                } = &destination
+                {
+                    super::folder_paths::preflight_ensure_suffix_base_tx(
+                        tx,
+                        &space,
+                        &auth,
+                        &mut folders,
+                        base,
+                        parts,
+                        class,
+                        true,
+                        true,
+                    )
+                    .await?;
+                    if folder_page {
+                        super::folders::folder_mutation_class(&auth, &scope.space_id)?;
+                    }
+                    if let Some(current) = super::common::authorized_collision_revision_tx(
+                        tx,
+                        &space.space,
+                        &auth,
+                        &note,
+                    )
+                    .await?
+                    {
+                        return Err(DomainError::RevisionConflict {
+                            current,
+                            lineage: None,
+                        }
+                        .into());
+                    }
+                }
                 let (nearest, first_missing) =
                     super::folder_paths::resolve_destination_preflight_tx(
                         tx,
                         &space,
                         &auth,
+                        &mut folders,
                         &destination,
                         class,
                         true,
@@ -1692,7 +1775,14 @@ pub(crate) async fn create_note_at_impl(
     ctx.budget.remaining = deadline.remaining(&budget)?;
     let space_rec = deadline
         .wait(&budget, || {
-            authorize_create_at_placement(store, &ctx, &resolved, request.input.class)
+            authorize_create_at_placement(
+                store,
+                &ctx,
+                &request.input.note,
+                &resolved,
+                request.input.class,
+                request.input.folder_page,
+            )
         })
         .await??;
 
@@ -3183,6 +3273,7 @@ pub(crate) async fn move_note_with_vault(
         &request.input.note,
         request.preconditions.revision.as_ref(),
     )?;
+    notarium_syntax::unicode::PortableFilename::note_slug(&request.input.slug)?;
     let new_slug_fold = normalize_slug_key(&request.input.slug)?;
 
     let mut idemp = move_note_identity(
@@ -3278,6 +3369,7 @@ pub(crate) async fn move_note_to_impl(
         &request.input.note,
         request.preconditions.revision.as_ref(),
     )?;
+    notarium_syntax::unicode::PortableFilename::note_slug(&request.input.slug)?;
     let new_slug_fold = normalize_slug_key(&request.input.slug)?;
 
     let space_rec = deadline
@@ -3326,7 +3418,11 @@ pub(crate) async fn move_note_to_impl(
                     &ctx,
                     &request.input.note,
                     &request.preconditions,
-                    NoteMutationAccess::MoveAt(resolved.clone()),
+                    NoteMutationAccess::MoveAt(
+                        resolved.clone(),
+                        request.input.slug.clone(),
+                        new_slug_fold.clone(),
+                    ),
                 )
             })
             .await?;
@@ -3558,6 +3654,61 @@ fn build_move_note_intent(
                     resolved,
                     super::folder_paths::ResolvedNoteDestination::Existing(_)
                 );
+                let mut source_preconditions_checked = false;
+                let mut folder_page = false;
+                let mut folders = FolderAncestryCache::default();
+                if head.memory_slot.is_none()
+                    && let super::folder_paths::ResolvedNoteDestination::EnsureSuffix {
+                        base,
+                        parts,
+                        ..
+                    } = &resolved
+                    && confirmed.is_none()
+                {
+                    super::folder_paths::preflight_ensure_suffix_base_tx(
+                        tx,
+                        &live_space,
+                        &auth,
+                        &mut folders,
+                        base,
+                        parts,
+                        head.doc_class,
+                        true,
+                        false,
+                    )
+                    .await?;
+                    if let Some(prec_rev) = &preconditions.revision
+                        && *prec_rev != head.head_rev_id
+                    {
+                        return Err(DomainError::RevisionConflict {
+                            current: head.head_rev_id,
+                            lineage: None,
+                        }
+                        .into());
+                    }
+                    check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
+                        .await?;
+                    folder_page = if head.slug_fold == super::folder_cover::SLUG {
+                        crate::runtime::load_folder_head_row(
+                            tx,
+                            &scope_cl.space_id,
+                            &head.parent_folder_id,
+                        )
+                        .await?
+                        .cover_note_id
+                        .as_ref()
+                            == Some(&note_id)
+                    } else {
+                        false
+                    };
+                    super::folder_cover::validate_slug_change(
+                        &head.slug_fold,
+                        &new_slug_fold,
+                        &slug,
+                        folder_page,
+                    )?;
+                    source_preconditions_checked = true;
+                }
                 let (planned, after_anc) = if head.memory_slot.is_some() {
                     ensure_fixed_memory_destination_stays_tx(
                         tx,
@@ -3579,6 +3730,7 @@ fn build_move_note_intent(
                         tx,
                         &live_space,
                         &auth,
+                        &mut folders,
                         &resolved,
                         (!existing_dest).then_some(confirmed.as_deref()).flatten(),
                         head.doc_class,
@@ -3601,7 +3753,8 @@ fn build_move_note_intent(
                     (planned, after_anc)
                 };
 
-                if let Some(prec_rev) = &preconditions.revision
+                if !source_preconditions_checked
+                    && let Some(prec_rev) = &preconditions.revision
                     && *prec_rev != head.head_rev_id
                 {
                     return Err(DomainError::RevisionConflict {
@@ -3623,30 +3776,34 @@ fn build_move_note_intent(
                     )
                     .await?;
                 }
-                check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
-                    .await?;
+                if !source_preconditions_checked {
+                    check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
+                        .await?;
+                }
 
                 let _pin_guard = lock_move_pin_tx(tx, &scope_cl, &head, pin?).await?;
 
-                let folder_page = if head.slug_fold == super::folder_cover::SLUG {
-                    crate::runtime::load_folder_head_row(
-                        tx,
-                        &scope_cl.space_id,
-                        &head.parent_folder_id,
-                    )
-                    .await?
-                    .cover_note_id
-                    .as_ref()
-                        == Some(&note_id)
-                } else {
-                    false
-                };
-                super::folder_cover::validate_slug_change(
-                    &head.slug_fold,
-                    &new_slug_fold,
-                    &slug,
-                    folder_page,
-                )?;
+                if !source_preconditions_checked {
+                    folder_page = if head.slug_fold == super::folder_cover::SLUG {
+                        crate::runtime::load_folder_head_row(
+                            tx,
+                            &scope_cl.space_id,
+                            &head.parent_folder_id,
+                        )
+                        .await?
+                        .cover_note_id
+                        .as_ref()
+                            == Some(&note_id)
+                    } else {
+                        false
+                    };
+                    super::folder_cover::validate_slug_change(
+                        &head.slug_fold,
+                        &new_slug_fold,
+                        &slug,
+                        folder_page,
+                    )?;
+                }
                 let creating_folders = !planned.missing.is_empty();
                 let move_cover = folder_page
                     && (creating_folders || planned.nearest_folder != head.parent_folder_id);
@@ -4037,6 +4194,7 @@ pub(crate) async fn rename_note_impl(
     if request.input.title.is_some() && request.input.plan.is_some() {
         return Err(DomainError::validation(ValidationReason::InvalidQuery).into());
     }
+    notarium_syntax::unicode::PortableFilename::note_slug(&request.input.slug)?;
     let new_slug_fold = normalize_slug_key(&request.input.slug)?;
 
     let idemp = rename_identity(
@@ -9048,6 +9206,40 @@ pub(crate) async fn hydrate_cards_impl(
                     )
                     .await?;
 
+                    let live_parents: Vec<notarium_core::ids::FolderId> = live_heads
+                        .values()
+                        .filter(|head| {
+                            head.lifecycle == Lifecycle::Active
+                                && head.doc_class != DocClass::EncryptedNote
+                        })
+                        .map(|head| head.parent_folder_id.clone())
+                        .collect();
+                    folder_cache
+                        .preload_batch_tx(tx, &scope.space_id, &live_parents)
+                        .await?;
+                    let hist_parents: Vec<notarium_core::ids::FolderId> = historical_notes
+                        .iter()
+                        .filter(|(nid, nm)| {
+                            nm.lifecycle == Lifecycle::Active
+                                && nm.doc_class != DocClass::EncryptedNote
+                                && nm.content_digest.is_some()
+                                && live_heads.get(*nid).is_some_and(|head| {
+                                    head.lifecycle == Lifecycle::Active
+                                        && head.doc_class != DocClass::EncryptedNote
+                                })
+                        })
+                        .map(|(_, nm)| nm.parent_folder_id.clone())
+                        .collect();
+                    origins
+                        .preload_missing_tx(
+                            tx,
+                            &scope.space_id,
+                            &folder_cache,
+                            &hist_parents,
+                            valid_cut,
+                        )
+                        .await?;
+
                     let mut output_remaining = result_bytes;
                     let mut out = Vec::with_capacity(notes_in.len());
                     for nid in notes_in {
@@ -9411,7 +9603,7 @@ struct SearchMetadataPlan {
 enum NoteMutationAccess {
     Current,
     Move(Option<notarium_core::ids::FolderId>),
-    MoveAt(super::folder_paths::ResolvedNoteDestination),
+    MoveAt(super::folder_paths::ResolvedNoteDestination, String, String),
     Link(LinkTarget, bool),
 }
 
@@ -9455,10 +9647,12 @@ async fn ensure_fixed_memory_destination_stays_tx(
             parent == &head.parent_folder_id
         }
         super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. } => {
+            let mut folders = FolderAncestryCache::default();
             match super::folder_paths::resolve_destination_preflight_tx(
                 tx,
                 space,
                 auth,
+                &mut folders,
                 destination,
                 head.doc_class,
                 false,
@@ -9557,7 +9751,7 @@ async fn read_active_note_for_mutation_tx(
             )
             .await?
         }
-        NoteMutationAccess::MoveAt(dest) => {
+        NoteMutationAccess::MoveAt(dest, raw_slug, new_slug_fold) => {
             if head.memory_slot.is_some() {
                 ensure_fixed_memory_destination_stays_tx(
                     tx,
@@ -9570,11 +9764,61 @@ async fn read_active_note_for_mutation_tx(
                 .await?;
                 source_anc
             } else {
+                let mut folders = FolderAncestryCache::default();
+                if let super::folder_paths::ResolvedNoteDestination::EnsureSuffix {
+                    base,
+                    parts,
+                    ..
+                } = dest
+                {
+                    super::folder_paths::preflight_ensure_suffix_base_tx(
+                        tx,
+                        &srec,
+                        auth,
+                        &mut folders,
+                        base,
+                        parts,
+                        head.doc_class,
+                        true,
+                        false,
+                    )
+                    .await?;
+                    if let Some(expected_rev) = &prec.revision
+                        && *expected_rev != head.head_rev_id
+                    {
+                        return Err(DomainError::RevisionConflict {
+                            current: head.head_rev_id,
+                            lineage: None,
+                        }
+                        .into());
+                    }
+                    check_collab_preconditions_tx(tx, &scope.space_id, nid, prec).await?;
+                    let folder_page = if head.slug_fold == super::folder_cover::SLUG {
+                        crate::runtime::load_folder_head_row(
+                            tx,
+                            &scope.space_id,
+                            &head.parent_folder_id,
+                        )
+                        .await?
+                        .cover_note_id
+                        .as_ref()
+                            == Some(nid)
+                    } else {
+                        false
+                    };
+                    super::folder_cover::validate_slug_change(
+                        &head.slug_fold,
+                        new_slug_fold,
+                        raw_slug,
+                        folder_page,
+                    )?;
+                }
                 let (destination, first_missing) =
                     super::folder_paths::resolve_destination_preflight_tx(
                         tx,
                         &srec,
                         auth,
+                        &mut folders,
                         dest,
                         head.doc_class,
                         false,

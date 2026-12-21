@@ -3,7 +3,7 @@ pub mod projects;
 pub mod regressions;
 pub mod remote;
 
-use notarium_canonical::{CanonicalStore, chats::search::HydratedChatHit};
+use notarium_canonical::{CanonicalStore, chats::search::PreparedSearchChatHits};
 use notarium_core::{
     DomainError, DomainResult,
     auth::{EngineAuthContext, SpaceGrant, SpaceRole, VerifiedHuman},
@@ -740,14 +740,7 @@ impl SearchCarrierReadPort for ControlledCarriers {
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<
-        'a,
-        (
-            Vec<HydratedChatHit>,
-            bool,
-            Option<(ChatThreadId, ThreadEntrySeq)>,
-        ),
-    > {
+    ) -> PortFuture<'a, PreparedSearchChatHits> {
         Box::pin(async move {
             if self.hold_chat.swap(false, Ordering::SeqCst) {
                 self.chat_held.notify_one();

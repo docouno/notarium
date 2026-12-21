@@ -455,7 +455,7 @@ pub(crate) fn project_members(
         // A Keeper can read individual Space skills outside its project.
         visible.and_inplace(&project_notes(index, project)?);
     }
-    exclude_service_and_covers(index, &mut visible)?;
+    exclude_service_and_active_covers(index, LifecycleMask::Active, &mut visible)?;
     Ok(visible)
 }
 
@@ -463,16 +463,6 @@ pub(crate) fn project_members(
 pub(crate) fn exclude_space_service(index: &IndexView, rows: &mut Bitmap) -> Result<(), PortError> {
     index
         .andnot_posting_inplace(rows, &PostingKey::SpaceService)
-        .map_err(index_failure)
-}
-
-pub(crate) fn exclude_service_and_covers(
-    index: &IndexView,
-    rows: &mut Bitmap,
-) -> Result<(), PortError> {
-    exclude_space_service(index, rows)?;
-    index
-        .andnot_posting_inplace(rows, &PostingKey::CoverNotes)
         .map_err(index_failure)
 }
 

@@ -100,7 +100,7 @@ pub(crate) fn validate_segment_length(value: &str) -> DomainResult<()> {
 
 pub(crate) fn validate_segment_characters(value: &str) -> DomainResult<()> {
     let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
-    if value.is_empty() || value == "." || value == ".." || value.ends_with(['.', ' ']) {
+    if value.trim().is_empty() || value == "." || value == ".." || value.ends_with(['.', ' ']) {
         return Err(invalid());
     }
     for (offset, ch) in value.char_indices() {
@@ -142,5 +142,19 @@ mod tests {
         let revision = RevisionId::from_bytes([1; 16]);
         let conflict = PortableFilename::conflict(&slug, &revision).unwrap();
         assert_eq!(conflict.as_str(), format!("note.conflict-{revision}.md"));
+    }
+
+    #[test]
+    fn rejects_unicode_whitespace_only_segments() {
+        for segment in ["\u{00a0}", "\u{2003}", "\u{3000}", "\u{00a0}\u{3000}"] {
+            assert!(
+                PortableFilename::parse(segment).is_err(),
+                "expected invalid path component for {segment:?}"
+            );
+            assert!(
+                PortableFilename::note_slug(segment).is_err(),
+                "expected invalid note slug for {segment:?}"
+            );
+        }
     }
 }

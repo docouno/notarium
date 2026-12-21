@@ -489,6 +489,8 @@ impl ControlCatalogPort for CanonicalStore {
                     let space = load_space_record(tx, &ctx.scope().space_id).await?;
                     ctx.check_current(&space.scope)?;
                     ctx.auth().authorize_space_write(&space.space)?;
+                    let class =
+                        crate::domain::folders::folder_mutation_class(ctx.auth(), &space.space.id)?;
                     let anc = crate::domain::common::load_folder_ancestry_tx(
                         tx,
                         &space.space.id,
@@ -507,18 +509,8 @@ impl ControlCatalogPort for CanonicalStore {
                             &space.space,
                         )?;
                     }
-                    let class =
-                        crate::domain::folders::folder_mutation_class(ctx.auth(), &space.space.id)?;
                     let facts = anc.for_folder(&space.space, class);
                     ctx.auth().authorize_direct_write(&facts, &facts)?;
-                    crate::domain::folders::authorize_folder_subtree_tx(
-                        tx,
-                        &space,
-                        &folder,
-                        ctx.auth(),
-                        true,
-                    )
-                    .await?;
                     let current = anc
                         .ancestor_revisions
                         .into_iter()
@@ -533,6 +525,14 @@ impl ControlCatalogPort for CanonicalStore {
                         }
                         .into());
                     }
+                    crate::domain::folders::authorize_folder_subtree_tx(
+                        tx,
+                        &space,
+                        &folder,
+                        ctx.auth(),
+                        true,
+                    )
+                    .await?;
                     Ok(())
                 })
             })

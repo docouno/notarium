@@ -1362,6 +1362,25 @@ impl<'a> ToolCallContext<'a> {
         Ok(next)
     }
 
+    /// Intersect `scope` with the live in-app provider `project_only` restriction
+    /// so mid-run narrowing propagates into direct write and address seams.
+    pub(super) async fn narrow_project_scope(
+        &self,
+        scope: SpaceContext,
+    ) -> Result<SpaceContext, PortError> {
+        if !self.is_in_app() {
+            return Ok(scope);
+        }
+        let Some(selection) = self.provider_selection(&scope).await? else {
+            return Ok(scope);
+        };
+        if let Some(required) = &selection.project_only {
+            Ok(scope.restrict_to_project(required)?)
+        } else {
+            Ok(scope)
+        }
+    }
+
     fn command_key(&self, label: &str, ordinal: u16) -> CommandKey {
         subcommand_key(&self.request_key, label, ordinal)
     }

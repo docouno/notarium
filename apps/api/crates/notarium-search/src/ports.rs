@@ -5,7 +5,7 @@ use crate::layout::{RemoteVectorModel, VectorModel};
 pub use notarium_canonical::changes::search::{
     SearchDocumentTarget, SearchIndexedNote, SearchNotesSeedPage, SearchOverlayNote,
 };
-use notarium_canonical::{CanonicalStore, chats::search::HydratedChatHit};
+use notarium_canonical::{CanonicalStore, chats::search::PreparedSearchChatHits};
 use notarium_core::{
     classes::{ClassifiedDocument, ProviderPolicy},
     ids::{
@@ -169,21 +169,13 @@ pub trait SearchCarrierReadPort: Send + Sync {
     ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>>;
 
     /// Prepare authorized candidate text without marking the caller's branch taint.
-    #[allow(clippy::type_complexity)]
     fn prepare_search_chat_hits<'a>(
         &'a self,
         authority: &'a ServiceAuthority,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<
-        'a,
-        (
-            Vec<HydratedChatHit>,
-            bool,
-            Option<(ChatThreadId, ThreadEntrySeq)>,
-        ),
-    >;
+    ) -> PortFuture<'a, PreparedSearchChatHits>;
 }
 
 impl SearchCarrierReadPort for CanonicalStore {
@@ -268,21 +260,13 @@ impl SearchCarrierReadPort for CanonicalStore {
         ))
     }
 
-    #[allow(clippy::type_complexity)]
     fn prepare_search_chat_hits<'a>(
         &'a self,
         authority: &'a ServiceAuthority,
         ctx: &'a SpaceContext,
         candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
         limit: PageLimit,
-    ) -> PortFuture<
-        'a,
-        (
-            Vec<HydratedChatHit>,
-            bool,
-            Option<(ChatThreadId, ThreadEntrySeq)>,
-        ),
-    > {
+    ) -> PortFuture<'a, PreparedSearchChatHits> {
         Box::pin(CanonicalStore::prepare_search_chat_hits(
             self, authority, ctx, candidates, limit,
         ))

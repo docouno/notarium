@@ -192,8 +192,12 @@ impl Record {
         if self.is_uncertain() {
             return false;
         }
-        self.flag(ReservedConflictKind::ExternalChange);
+        self.set_conflict(ReservedConflictKind::ExternalChange);
         true
+    }
+
+    fn flag_publication_uncertain(&mut self) {
+        self.set_conflict(ReservedConflictKind::PublicationUncertain);
     }
 
     fn can_replace_missing(&self) -> bool {
@@ -205,7 +209,7 @@ impl Record {
         })
     }
 
-    fn flag(&mut self, kind: ReservedConflictKind) {
+    fn set_conflict(&mut self, kind: ReservedConflictKind) {
         self.conflict = Some(ReservedConflict {
             path: self.target.path().to_owned(),
             kind,
@@ -921,7 +925,7 @@ impl ReservedMaterials {
         match vault.matches_stamp(target.path(), expected) {
             Ok(true) if record.conflict.is_some() => record.conflict = None,
             Ok(false) if record.conflict.is_none() => {
-                record.flag(ReservedConflictKind::ExternalChange)
+                let _ = record.flag_external_change();
             }
             Ok(_) => return Ok(()),
             Err(error) if path_error(&error) => {
@@ -1106,7 +1110,7 @@ impl ReservedMaterials {
                 Err(error) => {
                     if path_error(&error) && matches!(vault.entry_kind(&slot), Ok(None)) {
                         record.pending = None;
-                        record.flag(ReservedConflictKind::ExternalChange);
+                        let _ = record.flag_external_change();
                         self.save(record)?;
                     }
                     return Err(error.into());
@@ -1342,7 +1346,7 @@ impl ReservedMaterials {
                         // Live withdrawal failed before creating `slot` and left
                         // `path` intact; clear the unused intent before flagging.
                         record.pending = None;
-                        record.flag(ReservedConflictKind::ExternalChange);
+                        let _ = record.flag_external_change();
                         self.save(record.clone())?;
                     } else if let Some(slot_state) = capture_entry_state(vault, slot) {
                         self.ready_path_errors.insert(
@@ -1380,7 +1384,7 @@ impl ReservedMaterials {
                     record.current = None;
                     record.conflict = None;
                 } else {
-                    record.flag(ReservedConflictKind::ExternalChange);
+                    let _ = record.flag_external_change();
                     self.path_error_targets.remove(&record.target);
                 }
             } else if live_not_applied
@@ -1394,7 +1398,7 @@ impl ReservedMaterials {
                     displaced: desired.clone(),
                     disposing: false,
                 });
-                record.flag(ReservedConflictKind::ExternalChange);
+                let _ = record.flag_external_change();
                 self.path_error_targets.remove(&record.target);
             } else {
                 self.archive_uncertain(vault, record, &path, slot, slot_present)?;
@@ -1430,7 +1434,7 @@ impl ReservedMaterials {
                 SlotLocation::Shared(None),
             )?;
         }
-        record.flag(ReservedConflictKind::PublicationUncertain);
+        record.flag_publication_uncertain();
         record.pending = None;
         Ok(())
     }
@@ -2226,7 +2230,7 @@ mod tests {
         let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
         let target = Target::Ability(NoteId::from_bytes([1; 16]), ".abilities/audit.md".into());
         let mut record = state.record(&target);
-        record.flag(ReservedConflictKind::ExternalChange);
+        let _ = record.flag_external_change();
         state.save(record.clone()).unwrap();
 
         state.state_dir.remove_file(target.name()).unwrap();
@@ -4775,7 +4779,7 @@ mod tests {
             VaultDir::operation_slot(&schema_path, &random_digest().unwrap().to_hex()).unwrap();
         let mut record = state.record(&schema);
         record.pending = Some(Pending::Staging { slot });
-        record.flag(ReservedConflictKind::ExternalChange);
+        let _ = record.flag_external_change();
         state.save(record).unwrap();
         state.path_error_targets.insert(schema.clone());
 
@@ -5251,7 +5255,7 @@ mod tests {
         let mut desired_uncertain = reopened.record(&Target::Ability(note2.clone(), new2.clone()));
         desired_uncertain.current = None;
         desired_uncertain.pending = None;
-        desired_uncertain.flag(ReservedConflictKind::PublicationUncertain);
+        desired_uncertain.flag_publication_uncertain();
         reopened.save(desired_uncertain).unwrap();
 
         reopened
@@ -5259,7 +5263,7 @@ mod tests {
             .unwrap();
         let rec2 = reopened
             .records
-            .get(&Target::Ability(note2.clone(), new2))
+            .get(&Target::Ability(note2.clone(), new2.clone()))
             .expect("desired record with PublicationUncertain");
         assert!(
             rec2.current.is_none(),
@@ -5271,37 +5275,59 @@ mod tests {
             "adoption must never overwrite PublicationUncertain"
         );
 
-        // Third check: a `path_error` (e.g. PermissionDenied on Unix) during
-        // `update_ability` / `observe_record` must NEVER downgrade
+        // Third check: live path errors (`update_ability`, `observe_record` with
+        // `current = Some(...)`, and `withdraw`) must NEVER downgrade
         // `PublicationUncertain` to `ExternalChange`.
         #[cfg(unix)]
-        {
+        if rustix::process::geteuid().as_raw() != 0 {
             use std::os::unix::fs::PermissionsExt;
+            let guard_target = Target::Ability(note2.clone(), new2.clone());
+            // Exercise `observe_record` when `current = Some(...)` and `PublicationUncertain`.
+            let stamp = FileStamp {
+                identity: crate::filesystem::FileIdentity { volume: 1, file: 1 },
+                size: 1,
+                mtime_ns: 1,
+                digest: digest(b"old"),
+            };
+            let mut rec_with_current = reopened.record(&guard_target);
+            rec_with_current.current = Some(Published {
+                version: Version::Ability(RevisionId::from_bytes([88; 16])),
+                stamp,
+            });
+            rec_with_current.pending = None;
+            rec_with_current.flag_publication_uncertain();
+            reopened.save(rec_with_current).unwrap();
+
             let proj_dir = root.join("Proj");
             let saved_mode = fs::metadata(&proj_dir).unwrap().permissions().mode();
             fs::set_permissions(&proj_dir, fs::Permissions::from_mode(0o000)).unwrap();
-            let err_res = reopened.update_ability(
+            assert!(
+                vault.entry_kind(&new2).is_err(),
+                "0o000 directory must deny path traversal for non-root UID"
+            );
+            let observe_res = reopened.observe_record(vault, &guard_target);
+            let update_res = reopened.update_ability(
                 vault,
                 &note2,
                 Some((
-                    PathBuf::from("Proj/.abilities/guard.md"),
+                    new2.clone(),
                     RevisionId::from_bytes([89; 16]),
                     b"---\nname: helper\n---\nBody\n".to_vec(),
                 )),
             );
+            let withdraw_res = reopened.update_ability(vault, &note2, None);
             fs::set_permissions(&proj_dir, fs::Permissions::from_mode(saved_mode)).unwrap();
-            err_res.unwrap();
+            observe_res.unwrap();
+            update_res.unwrap();
+            withdraw_res.unwrap();
             let rec2_after = reopened
                 .records
-                .get(&Target::Ability(
-                    note2,
-                    PathBuf::from("Proj/.abilities/guard.md"),
-                ))
+                .get(&guard_target)
                 .expect("desired record still present");
             assert_eq!(
                 rec2_after.conflict.as_ref().map(|c| c.kind),
                 Some(ReservedConflictKind::PublicationUncertain),
-                "path_error must never downgrade PublicationUncertain to ExternalChange"
+                "path_error in observe/update/withdraw must never downgrade PublicationUncertain"
             );
         }
     }

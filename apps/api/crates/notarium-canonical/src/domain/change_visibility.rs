@@ -1,5 +1,5 @@
 //! Authority for log metadata and bounded overlay versions at one command boundary.
-use super::common::{BatchNoteHead, FolderAncestryCache, combine_lifecycle};
+use super::common::{BatchNoteHead, FolderAncestryCache, HistoricalFolderCache, combine_lifecycle};
 use crate::{
     CanonicalStore, SpaceRecord,
     changes::LogRevision,
@@ -12,7 +12,7 @@ use notarium_core::{
     auth::{EngineAuthContext, PendingTaint, PrincipalKind},
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{JobId, NoteId, RevisionId, SpaceSeq},
+    ids::{FolderId, JobId, NoteId, RevisionId, SpaceSeq},
     model::Lifecycle,
     ports::{
         Change, ChangeKind, ContentJobKind, EntityId, MaintenanceContext, NoteProvenance,
@@ -26,7 +26,6 @@ use std::{
 };
 
 pub(crate) struct ChangePagePreload {
-    pub(crate) folder_cuts: Vec<i64>,
     pub(crate) preloaded_notes: HashSet<NoteId>,
     pub(crate) fenced_notes: HashSet<NoteId>,
     pub(crate) note_heads: Option<BTreeMap<NoteId, BatchNoteHead>>,
@@ -36,10 +35,8 @@ pub(crate) struct ChangeVisibility<'a> {
     space: &'a SpaceRecord,
     auth: &'a EngineAuthContext,
     live: FolderAncestryCache,
-    historical: FolderAncestryCache,
+    historical: HistoricalFolderCache,
     cut: SpaceSeq,
-    folder_cuts: Option<Vec<i64>>,
-    historical_epoch: Option<usize>,
     preloaded_notes: Option<HashSet<NoteId>>,
     fenced_notes: Option<HashSet<NoteId>>,
     preloaded_heads: Option<BTreeMap<NoteId, BatchNoteHead>>,
@@ -63,8 +60,6 @@ impl<'a> ChangeVisibility<'a> {
             live: Default::default(),
             historical: Default::default(),
             cut: SpaceSeq::ZERO,
-            folder_cuts: None,
-            historical_epoch: None,
             preloaded_notes: None,
             fenced_notes: None,
             preloaded_heads: None,
@@ -75,11 +70,23 @@ impl<'a> ChangeVisibility<'a> {
     }
 
     pub(crate) fn with_preload(mut self, preload: ChangePagePreload) -> Self {
-        self.folder_cuts = Some(preload.folder_cuts);
         self.preloaded_notes = Some(preload.preloaded_notes);
         self.fenced_notes = Some(preload.fenced_notes);
         self.preloaded_heads = preload.note_heads;
         self
+    }
+
+    pub(crate) async fn preload_live_folders_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        folders: &[FolderId],
+    ) -> Result<(), PortError> {
+        if !folders.is_empty() {
+            self.live
+                .preload_batch_tx(tx, &self.space.space.id, folders)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn all_notes_visible(&self) -> bool {
@@ -206,9 +213,12 @@ impl<'a> ChangeVisibility<'a> {
             };
             let (facts, ancestry) = self
                 .historical
-                .build_resource_facts_tx(
+                .build_resource_facts_at_cut_tx(
                     tx,
+                    &self.space.scope,
                     &self.space.space,
+                    self.cut,
+                    &self.live,
                     parent,
                     *class,
                     revision.memory_slot.as_ref(),
@@ -301,17 +311,6 @@ impl<'a> ChangeVisibility<'a> {
         if self.cut != cut {
             self.cut = cut;
             self.visible_versions.clear();
-            let keep_historical = self.folder_cuts.as_ref().is_some_and(|cuts| {
-                let epoch = cuts.partition_point(|&v| v <= cut.get() as i64);
-                let can_keep = self.historical_epoch == Some(epoch);
-                if !can_keep {
-                    self.historical_epoch = Some(epoch);
-                }
-                can_keep
-            });
-            if !keep_historical {
-                self.historical = FolderAncestryCache::at_cut(&self.space.scope, cut);
-            }
         }
         let record = self.space;
         let space = &record.space;
@@ -414,7 +413,14 @@ impl<'a> ChangeVisibility<'a> {
                     self.auth.can_view_folder(space, live.project.as_ref())?;
                     let old = self
                         .historical
-                        .load_ancestry_tx(tx, &space.id, folder, false)
+                        .load_ancestry_at_cut_tx(
+                            tx,
+                            &self.space.scope,
+                            cut,
+                            &self.live,
+                            folder,
+                            false,
+                        )
                         .await?;
                     Ok(self.auth.check_folder_read(space, old.project.as_ref())?)
                 }
@@ -490,9 +496,12 @@ impl<'a> ChangeVisibility<'a> {
                 {
                     let (_, ancestry) = self
                         .historical
-                        .build_resource_facts_tx(
+                        .build_resource_facts_at_cut_tx(
                             tx,
+                            &self.space.scope,
                             space,
+                            cut,
+                            &self.live,
                             parent,
                             *class,
                             revision.memory_slot.as_ref(),

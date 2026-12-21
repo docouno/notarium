@@ -534,44 +534,71 @@ async fn reject_purged_binding(path: &Path, scratch: &Path, target: &RestoreTarg
     };
     reject_archive(target, purged, "purged note still bound").await;
 
-    // Parity between SQLite and PostgreSQL integrity validators: a `mark_project`
-    // command_kind attached to a non-folder event must be rejected on both drivers.
-    let bogus_mark = match target {
-        RestoreTarget::Local { .. } => {
-            change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
-                let sql = "UPDATE change_commands SET command_kind='mark_project'
-                           WHERE rowid = (
-                               SELECT c.rowid FROM change_commands c
-                               JOIN change_log l
-                                 ON l.space_id=c.space_id AND l.space_seq=c.last_seq
-                                AND l.command_id=c.command_id
-                               WHERE c.first_seq=c.last_seq AND l.entity_type='note'
-                               LIMIT 1
-                           )";
-                assert_eq!(db.execute(sql, []).unwrap(), 1);
-            })
-        }
-        RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
-            let mut note_cmd_id = None;
-            change_table(spool, "change_log", |rows| {
-                let et = column_index("change_log", "entity_type");
-                let cid = column_index("change_log", "command_id");
-                note_cmd_id = rows.iter().find_map(|r| match (&r[et], &r[cid]) {
-                    (Text(e), Text(c)) if e == "note" => Some(c.clone()),
-                    _ => None,
+    // Parity between SQLite and PostgreSQL integrity validators: `mark_project` and
+    // `create_folder` command kinds attached to a payload-less non-folder event
+    // (where `EffectSource` cannot catch a mismatch) must be rejected on both drivers.
+    for bogus_kind in ["mark_project", "create_folder"] {
+        let bogus = match target {
+            RestoreTarget::Local { .. } => {
+                change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
+                    let sql = "UPDATE change_commands SET command_kind = ?1
+                               WHERE rowid = (
+                                   SELECT c.rowid FROM change_commands c
+                                   JOIN change_log l
+                                     ON l.space_id=c.space_id AND l.space_seq=c.last_seq
+                                    AND l.command_id=c.command_id
+                                   WHERE c.first_seq=c.last_seq
+                                     AND c.payload_id IS NULL
+                                     AND l.entity_type != 'folder'
+                                   LIMIT 1
+                               )";
+                    assert_eq!(db.execute(sql, [bogus_kind]).unwrap(), 1);
+                })
+            }
+            RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+                let mut payloadless_cmds = std::collections::BTreeSet::new();
+                change_table(spool, "change_commands", |rows| {
+                    let cid = column_index("change_commands", "command_id");
+                    let first = column_index("change_commands", "first_seq");
+                    let last = column_index("change_commands", "last_seq");
+                    let pid = column_index("change_commands", "payload_id");
+                    for r in rows.iter() {
+                        if r[first] == r[last]
+                            && matches!(r[pid], PostgresSpoolValue::Null)
+                            && let Text(c) = &r[cid]
+                        {
+                            payloadless_cmds.insert(c.clone());
+                        }
+                    }
                 });
-            });
-            let note_cmd_id = note_cmd_id.expect("note change_log row");
-            change_table(spool, "change_commands", |rows| {
-                let cid = column_index("change_commands", "command_id");
-                let kind = column_index("change_commands", "command_kind");
-                let row = rows
-                    .iter_mut()
-                    .find(|r| matches!(&r[cid], Text(c) if *c == note_cmd_id))
-                    .unwrap();
-                row[kind] = Text("mark_project".into());
-            });
-        }),
-    };
-    reject_archive(target, bogus_mark, "mark_project on non-folder event").await;
+                let mut target_cmd_id = None;
+                change_table(spool, "change_log", |rows| {
+                    let et = column_index("change_log", "entity_type");
+                    let cid = column_index("change_log", "command_id");
+                    target_cmd_id = rows.iter().find_map(|r| match (&r[et], &r[cid]) {
+                        (Text(e), Text(c)) if e != "folder" && payloadless_cmds.contains(c) => {
+                            Some(c.clone())
+                        }
+                        _ => None,
+                    });
+                });
+                let target_cmd_id = target_cmd_id.expect("payload-less non-folder change_log row");
+                change_table(spool, "change_commands", |rows| {
+                    let cid = column_index("change_commands", "command_id");
+                    let kind = column_index("change_commands", "command_kind");
+                    let row = rows
+                        .iter_mut()
+                        .find(|r| matches!(&r[cid], Text(c) if *c == target_cmd_id))
+                        .unwrap();
+                    row[kind] = Text(bogus_kind.into());
+                });
+            }),
+        };
+        reject_archive(
+            target,
+            bogus,
+            &format!("{bogus_kind} on payload-less non-folder event"),
+        )
+        .await;
+    }
 }

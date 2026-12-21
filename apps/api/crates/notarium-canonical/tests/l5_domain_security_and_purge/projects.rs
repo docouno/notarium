@@ -2207,6 +2207,465 @@ async fn cut_and_fingerprint_regressions(
         "narrowed UserDoc-only replay of move_note on EncryptedNote must return ResourceNotFound, not SpaceReadOnly"
     );
 
+    // Skill-only grant (no folder mutation permission) must NOT create `.abilities` inside
+    // ordinary non-project folders via create_note_at or move_note_to.
+    let (ordinary_dir, ordinary_dir_rev, _) = store
+        .create_folder(folder(ctx, 194, Some(&nested.folder_id), "ordinary-sub"))
+        .await
+        .unwrap();
+    let mut skill_only_grants = std::collections::BTreeMap::new();
+    skill_only_grants.insert(
+        scope.space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: std::collections::BTreeSet::from([DocClass::Skill]),
+            write_classes: std::collections::BTreeSet::from([DocClass::Skill]),
+            project_root: Some(nested.folder_id.clone()),
+        },
+    );
+    let skill_only_nested = SpaceContext::new(
+        EngineAuthContext::for_human(
+            VerifiedHuman::attest(
+                owner.clone(),
+                GrantId::from_bytes([194; 16]),
+                skill_only_grants,
+                true,
+            )
+            .with_human_management(true),
+        ),
+        scope.clone(),
+        ctx.budget.clone(),
+    )
+    .unwrap();
+    for (base, suffix) in [
+        (ordinary_dir.folder_id.clone(), ".abilities"),
+        (nested.folder_id.clone(), "ordinary-sub/.abilities"),
+        (nested.folder_id.clone(), "secret-child/.abilities"),
+        (nested.folder_id.clone(), "no-such/.abilities"),
+    ] {
+        assert_eq!(
+            store
+                .create_note_at(
+                    skill_only_nested.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        notarium_core::ports::CreateNoteAt {
+                            note: sample_note_id(195),
+                            destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                                base: Some(base),
+                                suffix: suffix.into(),
+                            },
+                            slug: "sneaky-skill".into(),
+                            class: DocClass::Skill,
+                            carrier: "---\nname: sneaky\ndescription: x\n---\nBody\n".into(),
+                            folder_page: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::SpaceReadOnly),
+            "Skill-only grant must not create .abilities outside project root ({suffix})"
+        );
+    }
+
+    // Narrow read_classes = {AgentMemory} with write_classes = {UserDoc, AgentMemory}
+    // (as produced by `for_in_app_provider`): `folder_mutation_class` returns ResourceNotFound,
+    // so hidden nested project and absent folder must BOTH return ResourceNotFound.
+    let mut mem_read_grants = std::collections::BTreeMap::new();
+    mem_read_grants.insert(
+        scope.space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: std::collections::BTreeSet::from([DocClass::AgentMemory]),
+            write_classes: std::collections::BTreeSet::from([
+                DocClass::UserDoc,
+                DocClass::AgentMemory,
+            ]),
+            project_root: Some(nested.folder_id.clone()),
+        },
+    );
+    let mem_read_nested = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([196; 16]),
+            mem_read_grants,
+            false,
+        )),
+        scope.clone(),
+        ctx.budget.clone(),
+    )
+    .unwrap();
+    for suffix in ["secret-child", "no-such-child"] {
+        assert_eq!(
+            store
+                .create_note_at(
+                    mem_read_nested.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        notarium_core::ports::CreateNoteAt {
+                            note: sample_note_id(196),
+                            destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                                base: Some(nested.folder_id.clone()),
+                                suffix: suffix.into(),
+                            },
+                            slug: "mem-probe".into(),
+                            class: DocClass::AgentMemory,
+                            carrier: "# Memory\n".into(),
+                            folder_page: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::ResourceNotFound),
+            "narrow read_classes EnsureSuffix must return identical ResourceNotFound ({suffix})"
+        );
+    }
+
+    // DocClass::Profile in EnsureSuffix under a write-locked subfolder must return
+    // ResourceNotFound identically for hidden nested project and absent folder.
+    let (locked_sub, _, _) = store
+        .create_folder(folder(
+            ctx,
+            197,
+            Some(&nested.folder_id),
+            "locked-profile-sub",
+        ))
+        .await
+        .unwrap();
+    let (locked_secret, locked_secret_rev, _) = store
+        .create_folder(folder(
+            ctx,
+            198,
+            Some(&locked_sub.folder_id),
+            "secret-in-lock",
+        ))
+        .await
+        .unwrap();
+    store
+        .mark_project(
+            ctx.clone(),
+            mark(
+                ctx,
+                &locked_secret.folder_id,
+                locked_secret_rev,
+                "secret-in-lock",
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .set_folder_write_lock(ctx.clone(), locked_sub.folder_id.clone(), true)
+        .await
+        .unwrap();
+    for suffix in [
+        "locked-profile-sub/secret-in-lock",
+        "locked-profile-sub/no-such",
+    ] {
+        assert_eq!(
+            store
+                .create_note_at(
+                    nested_pin_all.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        notarium_core::ports::CreateNoteAt {
+                            note: sample_note_id(198),
+                            destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                                base: Some(nested.folder_id.clone()),
+                                suffix: suffix.into(),
+                            },
+                            slug: "profile-probe".into(),
+                            class: DocClass::Profile,
+                            carrier: "# Profile\n".into(),
+                            folder_page: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::ResourceNotFound),
+            "Profile EnsureSuffix under write-locked subfolder must fail ResourceNotFound ({suffix})"
+        );
+    }
+    store
+        .set_folder_write_lock(ctx.clone(), locked_sub.folder_id.clone(), false)
+        .await
+        .unwrap();
+
+    // Non-ASCII whitespace-only segment, existing NoteId collision in create_note_at,
+    // and stale revision / reserved `index` slug in move_note_to must reject BEFORE
+    // descending into EnsureSuffix so hidden nested projects are indistinguishable from absent.
+    let visible_note_id = sample_note_id(199);
+    store
+        .create_note(
+            nested_pin_all.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: false,
+                    note: visible_note_id.clone(),
+                    parent: Some(nested.folder_id.clone()),
+                    slug: "own-note-for-oracle-check".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Own\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    for suffix in ["secret-child", "no-such-child"] {
+        let nbsp_err = store
+            .ensure_folder_path(
+                nested_pin_all.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    notarium_core::ports::EnsureFolderPath {
+                        base: Some(nested.folder_id.clone()),
+                        path: format!("{suffix}/\u{00a0}"),
+                    },
+                ),
+            )
+            .await;
+        assert_validation_err(&nbsp_err, ValidationReason::InvalidPathComponent);
+
+        let collision_err = store
+            .create_note_at(
+                nested_pin_all.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    notarium_core::ports::CreateNoteAt {
+                        note: visible_note_id.clone(),
+                        destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                            base: Some(nested.folder_id.clone()),
+                            suffix: suffix.into(),
+                        },
+                        slug: "collide".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Collide\n".into(),
+                        folder_page: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                collision_err,
+                PortError::Domain(DomainError::RevisionConflict { .. })
+            ),
+            "create_note_at NoteId collision must fail RevisionConflict before descending ({suffix}): {collision_err:?}"
+        );
+
+        let stale_move_err = store
+            .move_note_to(
+                nested_pin_all.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    RevisionId::from_bytes([0xde; 16]),
+                    notarium_core::ports::MoveNoteTo {
+                        note: visible_note_id.clone(),
+                        destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                            base: Some(nested.folder_id.clone()),
+                            suffix: suffix.into(),
+                        },
+                        slug: "moved".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                stale_move_err,
+                PortError::Domain(DomainError::RevisionConflict { .. })
+            ),
+            "move_note_to stale revision must fail RevisionConflict before descending ({suffix}): {stale_move_err:?}"
+        );
+
+        let index_move_err = store
+            .move_note_to(
+                nested_pin_all.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    notarium_core::ports::MoveNoteTo {
+                        note: visible_note_id.clone(),
+                        destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                            base: Some(nested.folder_id.clone()),
+                            suffix: suffix.into(),
+                        },
+                        slug: "index".into(),
+                    },
+                ),
+            )
+            .await;
+        assert_validation_err(&index_move_err, ValidationReason::InvalidPathComponent);
+    }
+
+    // Folder subtree-content non-oracle: rename_folder invalid name / stale revision and
+    // move_folder self-move must return identical errors on a folder holding a hidden nested
+    // project (`locked_sub` contains `locked_secret`) and a clean folder (`ordinary_dir`).
+    let locked_sub_rev = store
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(locked_sub.folder_id.clone()),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    for (label, target_folder, _target_rev) in [
+        (
+            "with hidden nested project",
+            &locked_sub.folder_id,
+            &locked_sub_rev,
+        ),
+        (
+            "clean ordinary folder",
+            &ordinary_dir.folder_id,
+            &ordinary_dir_rev,
+        ),
+    ] {
+        let empty_name = store
+            .rename_folder(
+                nested_pin_all.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    RenameFolder {
+                        folder: target_folder.clone(),
+                        name: "".into(),
+                    },
+                ),
+            )
+            .await;
+        assert_validation_err(&empty_name, ValidationReason::InvalidPathComponent);
+
+        let self_move = store
+            .move_folder(
+                nested_pin_all.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    MoveFolder {
+                        folder: target_folder.clone(),
+                        new_parent: Some(target_folder.clone()),
+                    },
+                ),
+            )
+            .await;
+        assert_validation_err(&self_move, ValidationReason::InvalidState);
+
+        let stale_rename = store
+            .rename_folder(
+                nested_pin_all.clone(),
+                next_mutation_rev(
+                    scope,
+                    owner,
+                    RevisionId::from_bytes([0xcd; 16]),
+                    RenameFolder {
+                        folder: target_folder.clone(),
+                        name: "renamed-stale".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                stale_rename,
+                PortError::Domain(DomainError::RevisionConflict { .. })
+            ),
+            "stale rename_folder must fail RevisionConflict before subtree scan ({label}): {stale_rename:?}"
+        );
+    }
+
+    // `check_project_folder_cut` Phase-0 validation and non-project rejection:
+    let cut_now = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    assert_eq!(
+        store
+            .check_project_folder_cut(
+                ctx.clone(),
+                ordinary_dir.folder_id.clone(),
+                cut_now,
+                cut_now,
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "check_project_folder_cut must reject ordinary non-project folder"
+    );
+    let reversed_cut = store
+        .check_project_folder_cut(
+            ctx.clone(),
+            nested.folder_id.clone(),
+            SpaceSeq::new(cut_now.get() + 1).unwrap(),
+            cut_now,
+        )
+        .await;
+    assert_validation_err(&reversed_cut, ValidationReason::CursorStale);
+
+    // `ReplayResource::Create` with mismatched command hash (`!hash_matches`) must NOT
+    // probe `note_heads` / `revision_purge_fences`: both a hidden-project NoteId and a
+    // nonexistent NoteId must return `IdempotencyKeyReused`.
+    let hidden_note_id = sample_note_id(200);
+    store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                scope,
+                owner,
+                CreateNote {
+                    folder_page: false,
+                    note: hidden_note_id.clone(),
+                    parent: Some(hidden_child.folder_id.clone()),
+                    slug: "hidden-probe-target".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Secret\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let reused_key = next_mutation(
+        scope,
+        owner,
+        CreateNote {
+            folder_page: false,
+            note: sample_note_id(201),
+            parent: Some(nested.folder_id.clone()),
+            slug: "seed-for-replay".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Seed\n".into(),
+        },
+    );
+    store
+        .create_note(nested_pin_all.clone(), reused_key.clone())
+        .await
+        .unwrap();
+    for probe_note in [hidden_note_id, sample_note_id(202)] {
+        let mut mismatch = reused_key.clone();
+        mismatch.input.note = probe_note;
+        mismatch.input.slug = "different-slug".into();
+        assert_eq!(
+            store
+                .create_note(nested_pin_all.clone(), mismatch)
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::IdempotencyKeyReused),
+            "mismatched Create replay must return IdempotencyKeyReused without probing NoteId"
+        );
+    }
+
     // `move_note_to` must authorize the source note BEFORE planning the destination
     // so a hidden active note (encrypted or in another project) never discloses existence
     // via destination validation (`InvalidPathComponent`) or folder write locks (`SpaceReadOnly`).

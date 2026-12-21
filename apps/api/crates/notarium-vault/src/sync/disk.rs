@@ -1821,19 +1821,9 @@ impl Worker<'_> {
         if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
             return Ok(());
         }
-        match self.reconcile_folder_spelling(&old.path, &path).await {
-            Ok(()) => {}
-            Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
-                return self.conflict(&relative, ConflictReason::NameCollision, None);
-            }
-            Err(VaultError::Filesystem(error)) if path_error(&error) => {
-                self.inventory_incomplete = true;
-                return self.conflict(&relative, ConflictReason::UnsafePath, None);
-            }
-            Err(error) => return Err(error),
-        }
         // Reject moves into or out of the reserved folder-cover stem (`index`)
-        // using canonical cover metadata before creating any destination folders.
+        // using canonical cover metadata before committing any spelling renames
+        // or creating destination folders.
         let old_disk_index = Path::new(&old.path.relative)
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -1854,6 +1844,17 @@ impl Worker<'_> {
             {
                 return self.conflict(&relative, ConflictReason::UnsafePath, None);
             }
+        }
+        match self.reconcile_folder_spelling(&old.path, &path).await {
+            Ok(()) => {}
+            Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
+                return self.conflict(&relative, ConflictReason::NameCollision, None);
+            }
+            Err(VaultError::Filesystem(error)) if path_error(&error) => {
+                self.inventory_incomplete = true;
+                return self.conflict(&relative, ConflictReason::UnsafePath, None);
+            }
+            Err(error) => return Err(error),
         }
         let Some((parent, slug)) = self.destination(&relative).await? else {
             return Ok(());
@@ -2617,6 +2618,7 @@ impl Worker<'_> {
         let mut previous_prefix = PathBuf::new();
         let mut new_prefix = PathBuf::new();
         let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
+        let mut planned = Vec::new();
         for (previous, new) in common {
             let previous = previous.as_os_str().to_str().ok_or_else(invalid)?;
             let new = new.as_os_str().to_str().ok_or_else(invalid)?;
@@ -2633,36 +2635,39 @@ impl Worker<'_> {
                     || self.vault.entry_kind_exact(&previous_prefix)?.is_some()
                     || (old_under_current != previous_prefix
                         && self.vault.entry_kind_exact(&old_under_current)?.is_some())
-                    || self.vault.entry_kind(&new_prefix)? != Some(EntryKind::Directory)
+                    || self.vault.entry_kind_exact(&new_prefix)? != Some(EntryKind::Directory)
                 {
                     return Err(invalid().into());
                 }
-                let identity = self.command(
-                    "folder spelling",
-                    &[
-                        folder.id.as_str().as_bytes(),
-                        folder.revision.as_str().as_bytes(),
-                        new.as_bytes(),
-                    ],
-                );
-                self.store
-                    .rename_folder(
-                        self.config.context.clone(),
-                        Mutation {
-                            identity,
-                            preconditions: Preconditions {
-                                revision: Some(folder.revision),
-                                ..Preconditions::default()
-                            },
-                            input: RenameFolder {
-                                folder: folder.id.clone(),
-                                name: new.to_owned(),
-                            },
-                        },
-                    )
-                    .await?;
+                planned.push((folder.id.clone(), folder.revision, new.to_owned()));
             }
             parent = Some(folder.id);
+        }
+        for (folder_id, revision, new) in planned {
+            let identity = self.command(
+                "folder spelling",
+                &[
+                    folder_id.as_str().as_bytes(),
+                    revision.as_str().as_bytes(),
+                    new.as_bytes(),
+                ],
+            );
+            self.store
+                .rename_folder(
+                    self.config.context.clone(),
+                    Mutation {
+                        identity,
+                        preconditions: Preconditions {
+                            revision: Some(revision),
+                            ..Preconditions::default()
+                        },
+                        input: RenameFolder {
+                            folder: folder_id,
+                            name: new,
+                        },
+                    },
+                )
+                .await?;
         }
         Ok(())
     }

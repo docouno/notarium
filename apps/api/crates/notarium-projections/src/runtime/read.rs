@@ -3946,16 +3946,27 @@ impl StructuralReadPort for ProjectionEngine {
                     let mut remaining = MAX_BATCH_METADATA_BYTES;
                     // Unrelated changes can force even a current page through
                     // historical paths. A moved chain may need the whole read
-                    // window. Retry only the unfinished suffix in that case.
+                    // window. Start with the full batch when budget allows and
+                    // step down only the unfinished suffix on snapshot timeout.
+                    const FALLBACK_FULL_BATCH_BUDGET: Duration = Duration::from_millis(480);
+                    let started = Instant::now();
                     let mut pending = notes.as_slice();
-                    let mut limit = 8;
+                    let mut limit = if staged.budget.remaining >= FALLBACK_FULL_BATCH_BUDGET {
+                        notes.len().clamp(1, 200)
+                    } else {
+                        8
+                    };
                     while !pending.is_empty() {
                         let (batch, rest) = pending.split_at(limit.min(pending.len()));
-                        let page = self.canonical
-                            .hydrate_cards(staged.clone(), historical.clone(), batch.to_vec())
+                        let mut attempt = staged.clone();
+                        attempt.budget.remaining =
+                            staged.budget.remaining.saturating_sub(started.elapsed());
+                        let page = self
+                            .canonical
+                            .hydrate_cards(attempt, historical.clone(), batch.to_vec())
                             .await;
                         if matches!(page, Err(PortError::DeadlineExceeded(_))) && batch.len() > 1 {
-                            limit = 1;
+                            limit = if limit > 8 { 8 } else { 1 };
                             continue;
                         }
                         append_cards(&mut cards, page?, &mut remaining)?;

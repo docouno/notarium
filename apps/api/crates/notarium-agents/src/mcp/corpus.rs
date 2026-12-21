@@ -1052,7 +1052,8 @@ pub(super) async fn authorize_nearest_folder_write(
     path: &str,
     class: DocClass,
 ) -> Result<(FolderSnapshot, String), PortError> {
-    let (anchor, tail) = resolve_nearest_live_folder(call, write_scope, base, path).await?;
+    let confined_write = call.narrow_project_scope(write_scope.clone()).await?;
+    let (anchor, tail) = resolve_nearest_live_folder(call, &confined_write, base, path).await?;
     admit_folder_write(
         call,
         read_scope,
@@ -1061,7 +1062,7 @@ pub(super) async fn authorize_nearest_folder_write(
         class,
     )
     .await?;
-    let _ = authorize_folder_direct_write(call, write_scope, &anchor.reference, class).await?;
+    let _ = authorize_folder_direct_write(call, &confined_write, &anchor.reference, class).await?;
     Ok((anchor, tail))
 }
 

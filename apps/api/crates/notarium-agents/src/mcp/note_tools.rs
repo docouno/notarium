@@ -134,10 +134,13 @@ async fn observe_note_with_class(
 ) -> Result<(NoteRoute, SpaceContext, NoteMetadataSnapshot), PortError> {
     let (scope, catalog) = if let Some(pin) = call.auth.pinned_write_space() {
         let scope = session::space(call, pin).await?;
+        let scope = call.narrow_project_scope(scope).await?;
         let catalog = corpus::note_in_space_preflight(call, &scope, note).await?;
         (scope, catalog)
     } else {
-        corpus::locate_note_preflight(call, note).await?
+        let (scope, catalog) = corpus::locate_note_preflight(call, note).await?;
+        let scope = call.narrow_project_scope(scope).await?;
+        (scope, catalog)
     };
     corpus::admit_note_write(call, &scope, &catalog).await?;
     authorize_note_write(&scope, &catalog.facts)?;
@@ -668,7 +671,9 @@ async fn route_metadata_snapshot(
     call: &ToolCallContext<'_>,
     route: &NoteRoute,
 ) -> Result<(SpaceContext, NoteMetadataSnapshot), PortError> {
-    let scope = call.space(route.scope.clone())?;
+    let scope = call
+        .narrow_project_scope(call.space(route.scope.clone())?)
+        .await?;
     let observed = metadata_snapshot(
         call,
         &scope,
@@ -684,7 +689,9 @@ async fn route_snapshot(
     call: &ToolCallContext<'_>,
     route: &NoteRoute,
 ) -> Result<(SpaceContext, NoteSnapshot), PortError> {
-    let scope = call.space(route.scope.clone())?;
+    let scope = call
+        .narrow_project_scope(call.space(route.scope.clone())?)
+        .await?;
     let observed = snapshot(
         call,
         &scope,
@@ -907,7 +914,9 @@ async fn resolve_create_path_suffix(
     }
     // A historical alias is not a live child. Verify both the depth below
     // this project and the actual component names in one lookup.
-    let scope = &call.space(project.scope.clone())?;
+    let scope = &call
+        .narrow_project_scope(call.space(project.scope.clone())?)
+        .await?;
     let project_id = &project.reference.folder_id;
     let prefix_live = call
         .registry

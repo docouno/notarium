@@ -1469,6 +1469,7 @@ impl Room {
 
     async fn retry_authorized(&mut self, writes: Vec<PendingUpdate>) -> Result<(), PortError> {
         let facts = self.refresh_metadata(&self.budget()).await?;
+        self.reconcile_peers(&facts).await?;
         for mut update in writes {
             let Some(peer) = self.peers.get(&update.peer) else {
                 continue;

@@ -945,6 +945,7 @@ impl SearchEngine {
             Vec<ChatSearchHit>,
             bool,
             Option<(ChatThreadId, ThreadEntrySeq)>,
+            bool,
         ),
         PortError,
     > {
@@ -956,6 +957,7 @@ impl SearchEngine {
         let mut context = ctx.clone();
         let mut pages = 0usize;
         let mut page_capped = false;
+        let mut prechecked = false;
         loop {
             let state_page = state.clone();
             let eligible_page = eligible.clone();
@@ -1001,12 +1003,13 @@ impl SearchEngine {
             }
             // An isolated page can go directly through the final live fence.
             // Otherwise admit keys without reading content or marking branch taint.
-            if next.is_none() && selected.is_empty() && request.folder.is_none() {
+            if pages == 1 && next.is_none() && selected.is_empty() && request.folder.is_none() {
                 selected = keys;
                 scores = page_scores;
                 break;
             }
             context.budget = clock.remaining()?;
+            prechecked = true;
             keys = self
                 .services
                 .deps
@@ -1038,16 +1041,21 @@ impl SearchEngine {
             page_size = 200;
         }
         if selected.is_empty() {
-            return Ok((Vec::new(), page_capped, None));
+            return Ok((Vec::new(), page_capped, None, false));
         }
         context.budget = clock.remaining()?;
-        let (rows, _truncated, overflow_witness) = self
+        let prepared = self
             .services
             .deps
             .carriers
             .prepare_search_chat_hits(&self.services.authority, &context, &selected, request.top_k)
             .await?;
-        let hits = rows
+        let prechecked_lost = prechecked
+            && ((selected.len() > limit && prepared.overflow_witness.is_none())
+                || (!prepared.byte_capped && prepared.hits.len() < selected.len().min(limit)));
+        let chat_lost = prepared.lost || prechecked_lost;
+        let hits = prepared
+            .hits
             .into_iter()
             .filter_map(|chat| {
                 let score = scores.remove(&(chat.thread.clone(), chat.entry))?;
@@ -1062,7 +1070,7 @@ impl SearchEngine {
                 })
             })
             .collect();
-        Ok((hits, page_capped, overflow_witness))
+        Ok((hits, page_capped, prepared.overflow_witness, chat_lost))
     }
 }
 

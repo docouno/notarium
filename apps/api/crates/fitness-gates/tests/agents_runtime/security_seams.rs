@@ -323,13 +323,148 @@ async fn project_only_mutations_and_owned_space_abilities(fixture: &RuntimeFixtu
         fixture
             .canonical
             .resolve_folder_path(
-                shared_ctx,
+                shared_ctx.clone(),
                 Some(p2.folder_id.clone()),
                 "injected-dir".into()
             )
             .await
             .unwrap()
             .is_none()
+    );
+
+    // Mid-run `selection.project_only` narrowing to a nested project at depth >= 2:
+    // direct MCP write/address seams (`rename_folder`, `move_note`, `create_note`) must
+    // narrow `SpaceContext` by `selection.project_only`, accept rebased paths (`sub`),
+    // and never expose parent folder names (`alpha`).
+    let p_deep = FolderRef {
+        space_id: shared.history.space_id.clone(),
+        folder_id: FolderId::from_bytes([122; 16]),
+    };
+    let p_deep_sub = FolderId::from_bytes([123; 16]);
+    for (id, parent, slug, is_project) in [
+        (
+            &p_deep.folder_id,
+            Some(p1.folder_id.clone()),
+            "nested-deep",
+            true,
+        ),
+        (&p_deep_sub, Some(p_deep.folder_id.clone()), "sub", false),
+    ] {
+        fixture
+            .canonical
+            .create_folder(CreateFolderSpec {
+                scope: shared.history.clone(),
+                active_epoch: storage.active_epoch,
+                folder_id: id.clone(),
+                parent,
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project,
+                project_slug: is_project.then(|| slug.into()),
+                actor: human.auth().principal().clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let p_deep_handle = format!("{}/nested-deep", shared.slug);
+    let p_deep_note = call(
+        fixture,
+        &human,
+        124,
+        "create_note",
+        json!({"project": p_deep_handle, "title": "Deep note", "body": "In nested-deep."}),
+    )
+    .await
+    .unwrap()
+    .structured_content["noteId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    approve_disclosure(
+        fixture,
+        &human,
+        &local,
+        125,
+        ProviderAttachmentTarget::Project(p_deep.clone()),
+        [DocClass::UserDoc, DocClass::Skill, DocClass::AgentMemory].into(),
+    )
+    .await;
+    let deep_call = |tag: u8, name: &'static str, args: Value| {
+        let registry = fixture.registry.clone();
+        let invocation = McpInvocationContext {
+            account: AccountContext::new(run_auth.clone(), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: local.resource.id.clone(),
+                model: local.model.clone(),
+                primary_project: Some(p_deep.clone()),
+            },
+            request_key: CommandKey::from_bytes([tag; 16]),
+        };
+        async move { registry.call_tool(invocation, name, args).await }
+    };
+    // Guessing parent folder name `"alpha/nested-deep/sub"` must fail closed.
+    assert!(matches!(
+        deep_call(
+            126,
+            "rename_folder",
+            json!({"folder": "alpha/nested-deep/sub", "name": "sub"})
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    // Rebased path `"sub"` succeeds under narrowed project scope without leaking `"alpha"`.
+    let renamed_sub = deep_call(
+        127,
+        "rename_folder",
+        json!({"folder": "sub", "name": "sub-renamed"}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert!(
+        !renamed_sub.to_string().contains("alpha"),
+        "narrowed rename_folder must not expose ancestor folder names: {renamed_sub}"
+    );
+    // `move_note` with the hidden ancestor prefix `"alpha/nested-deep/sub-renamed"` must
+    // fail closed, while the rebased project path `"nested-deep/sub-renamed"` succeeds
+    // inside `nested-deep` without exposing `"alpha"`.
+    assert!(matches!(
+        deep_call(
+            129,
+            "move_note",
+            json!({"ref": p_deep_note, "toFolder": "alpha/nested-deep/sub-renamed"}),
+        )
+        .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound))
+    ));
+    let moved_deep = deep_call(
+        128,
+        "move_note",
+        json!({"ref": p_deep_note, "toFolder": "nested-deep/sub-renamed"}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert!(
+        !moved_deep.to_string().contains("alpha"),
+        "narrowed move_note must not expose ancestor folder names: {moved_deep}"
+    );
+    let moved_meta = fixture
+        .canonical
+        .get_note_metadata(
+            shared_ctx,
+            GetNote {
+                note: NoteId::parse(&p_deep_note).unwrap(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        moved_meta.metadata.current_project().as_ref(),
+        Some(&p_deep)
     );
 
     // OwnedSpace abilities restricted to P2 or disabled must not leak through authoring list/get/use.

@@ -195,6 +195,196 @@ async fn project_paths(
         matches!(invalid, Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) if diagnostic.reason == ValidationReason::InvalidPathComponent)
     );
 
+    // Side-effect-free existence-oracle closure in proposal planning: a tainted
+    // project-pinned Personal chat bound to `tree.team` (where `provider` cannot see
+    // nested project `Docs` while detached `owner` can) must NOT distinguish hidden
+    // nested project `Docs` from nonexistent `NoSuch` when planning `create_note`.
+    let team_handle = format!("{slug}/team");
+    let team_pinned_ctx = ctx.clone().restrict_to_project(&tree.team).unwrap();
+    let mut probe_confirm = None;
+    let mut probe_outcomes = Vec::new();
+    for (tag, path) in [(1u8, "Docs"), (5u8, "NoSuch")] {
+        let actor = owner.auth().principal();
+        let bytes16 = |b: u8| {
+            [
+                0x7c, b, 0x7c, b, 0x7c, b, 0x7c, b, 0x7c, b, 0x7c, b, 0x7c, b, 0x7c, b,
+            ]
+        };
+        let bytes32 = |b: u8| {
+            let half = bytes16(b);
+            let mut out = [0u8; 32];
+            out[..16].copy_from_slice(&half);
+            out[16..].copy_from_slice(&half);
+            out
+        };
+        let thread = ChatThreadId::from_bytes(bytes16(tag));
+        let run = AgentRunId::from_bytes(bytes16(tag));
+        let mutation = |id| CommandIdentity {
+            scope: ctx.scope().clone(),
+            actor: actor.clone(),
+            key: CommandKey::from_bytes(bytes16(id)),
+            hash: ContentDigest::from_bytes(bytes32(id)),
+        };
+        fixture
+            .canonical
+            .create_chat(
+                ctx.clone(),
+                Mutation {
+                    identity: mutation(tag),
+                    preconditions: Preconditions::default(),
+                    input: CreateChat {
+                        thread: thread.clone(),
+                        kind: ChatThreadKind::Personal,
+                        owner: actor.clone(),
+                        project_folder: Some(tree.team.folder_id.clone()),
+                        title: "Pinned team oracle fixture".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let team_grants = team_pinned_ctx.auth().spaces().clone();
+        let run_auth = owner
+            .auth()
+            .for_agent_run(
+                run.clone(),
+                ctx.scope().space_id.clone(),
+                notarium_core::auth::ChatAudience::Personal,
+                team_grants,
+            )
+            .unwrap();
+        let run_scope = SpaceContext::new(run_auth.clone(), ctx.scope().clone(), budget()).unwrap();
+        assert_eq!(
+            fixture
+                .canonical
+                .claim_active_run(
+                    run_scope.clone(),
+                    ClaimChatRun {
+                        thread: thread.clone(),
+                        run,
+                        expected_leaf: ThreadEntrySeq::ZERO,
+                        previous_run: None,
+                    },
+                )
+                .await
+                .unwrap(),
+            ClaimChatRunOutcome::Claimed
+        );
+        let key = CommandKey::from_bytes(bytes16(tag + 1));
+        let args = json!({
+            "project": team_handle,
+            "title": format!("Probe{tag}"),
+            "body": "Probe.",
+            "path": path,
+        });
+        let model_entry = fixture
+            .canonical
+            .append_chat(
+                run_scope.clone(),
+                Mutation {
+                    identity: mutation(tag + 1),
+                    preconditions: Preconditions::default(),
+                    input: AppendChat {
+                        thread: thread.clone(),
+                        parent: ThreadEntrySeq::ZERO,
+                        kind: ChatEntryKind::Model,
+                        body: ChatInputBody::Text("Propose create_note.".into()),
+                        tool_calls: vec![ProviderToolCall {
+                            id: ProviderToolCallId::new(key.as_str().into()).unwrap(),
+                            name: "create_note".into(),
+                            arguments: args.as_object().unwrap().clone().into_iter().collect(),
+                        }],
+                        compacts_through: None,
+                        egress_delta: None,
+                        interruption: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: vec![],
+                        tainted: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        run_auth.taint().mark_external_read();
+        let res = fixture
+            .registry
+            .call_personal_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(run_auth, budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        primary_project: Some(tree.team.clone()),
+                    },
+                    request_key: key.clone(),
+                },
+                notarium_agents::mcp::PersonalToolInvocation {
+                    source: ctx.scope().clone(),
+                    thread: thread.clone(),
+                    leaf: model_entry.value.seq,
+                    owner: owner.clone(),
+                },
+                "create_note",
+                args,
+            )
+            .await
+            .expect(
+                "tainted project-pinned proposal must return approvalRequired, not ResourceNotFound",
+            );
+        probe_outcomes.push(res.structured_content["outcome"].clone());
+        if path == "Docs" {
+            let proposal = res.proposal().unwrap();
+            let entry = fixture
+                .canonical
+                .append_chat(
+                    run_scope,
+                    Mutation {
+                        identity: mutation(tag + 2),
+                        preconditions: Preconditions::default(),
+                        input: AppendChat {
+                            thread: thread.clone(),
+                            parent: model_entry.value.seq,
+                            kind: ChatEntryKind::Tool { call_id: key },
+                            body: ChatInputBody::Text(res.content[0].text.clone()),
+                            tool_calls: vec![],
+                            compacts_through: None,
+                            egress_delta: Some(res.egress.clone()),
+                            interruption: None,
+                            proposed_diff: Some(proposal.envelope().to_owned()),
+                            proposed_effect: Some(proposal.effect()),
+                            referenced_notes: vec![],
+                            tainted: true,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            probe_confirm = Some(notarium_agents::mcp::ConfirmProposedDiff {
+                source: ctx.scope().clone(),
+                thread,
+                entry: entry.value.seq,
+                proposal: proposal.id(),
+            });
+        }
+    }
+    assert_eq!(
+        probe_outcomes[0], probe_outcomes[1],
+        "hidden nested project Docs must be indistinguishable from absent NoSuch during proposal planning"
+    );
+    assert!(
+        matches!(
+            fixture
+                .registry
+                .apply_proposed_diff(owner.clone(), probe_confirm.unwrap())
+                .await,
+            Err(PortError::Domain(
+                DomainError::RevisionConflict { .. } | DomainError::ResourceNotFound
+            ))
+        ),
+        "applying a proposal whose missing suffix collides with a hidden nested project must fail"
+    );
+
     let (stale, _) = pending_note_action_in(
         fixture,
         project,

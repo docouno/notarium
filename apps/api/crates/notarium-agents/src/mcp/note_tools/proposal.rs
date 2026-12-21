@@ -1547,8 +1547,18 @@ pub(super) async fn resolve_destination(
     path: &str,
     class: DocClass,
 ) -> Result<(FolderSnapshot, String), PortError> {
-    let (anchor, tail) = corpus::resolve_nearest_live_folder(owner, scope, base, path).await?;
-    if usize::from(anchor.depth) + usize::from(super::segment_count(&tail)?) > MAX_FOLDER_DEPTH {
+    let confined_provider = provider
+        .narrow_project_scope(provider_scope.clone())
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
+    let preflight_provider = confined_provider.with_preflight_taint();
+    let (visible_anchor, tail) =
+        corpus::resolve_nearest_live_folder(provider, &preflight_provider, base, path)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
+    if usize::from(visible_anchor.depth) + usize::from(super::segment_count(&tail)?)
+        > MAX_FOLDER_DEPTH
+    {
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
     // Only missing folders derive a display name from their physical slug.
@@ -1557,15 +1567,25 @@ pub(super) async fn resolve_destination(
             notarium_syntax::ability::validate_project_display_name(segment)?;
         }
     }
-    let project = super::note_destination_project(provider_scope, &anchor, &tail, class)?;
-    if !tail.is_empty() && project != anchor.project.as_ref() {
+    let project =
+        super::note_destination_project(&confined_provider, &visible_anchor, &tail, class)?;
+    corpus::admit_folder_write(
+        provider,
+        &confined_provider,
+        &visible_anchor.reference,
+        project,
+        class,
+    )
+    .await
+    .map_err(|err| provider.collapse_hidden(err))?;
+    if !tail.is_empty() && project != visible_anchor.project.as_ref() {
         // A missing suffix cannot introduce a new project boundary after approval.
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
-    corpus::admit_folder_write(provider, provider_scope, &anchor.reference, project, class)
-        .await
-        .map_err(|err| provider.collapse_hidden(err))?;
     super::authorize_proposal_note_class(class)?;
+    // Load the full Space-relative ancestor chain strictly for the already
+    // provider-visible anchor ID without ever descending `tail` under `owner`.
+    let anchor = folder_base(owner, scope, &visible_anchor.reference.folder_id).await?;
     corpus::authorize_folder_direct_write(owner, scope, &anchor.reference, class).await?;
     Ok((anchor, tail))
 }
@@ -1728,15 +1748,19 @@ async fn move_path(
     scope: &SpaceContext,
     path: String,
 ) -> Result<(Option<FolderId>, String), PortError> {
-    let grant = scope
+    let confined = provider
+        .narrow_project_scope(scope.clone())
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
+    let grant = confined
         .auth()
         .spaces()
-        .get(&scope.scope().space_id)
+        .get(&confined.scope().space_id)
         .ok_or(DomainError::ResourceNotFound)?;
     let Some(base) = &grant.project_root else {
         return Ok((None, path));
     };
-    let root = folder_base(provider, &scope.with_preflight_taint(), base)
+    let root = folder_base(provider, &confined.with_preflight_taint(), base)
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
     let suffix =

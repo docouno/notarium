@@ -1113,6 +1113,7 @@ struct PlacementChange {
     revision: Key,
     visibility: i64,
     has_parent: bool,
+    is_folder: bool,
 }
 
 #[derive(Default)]
@@ -1546,8 +1547,24 @@ impl Partition<'_> {
             let first_seq = r.int(const { col("change_commands", "first_seq") })?;
             let last_seq = r.int(const { col("change_commands", "last_seq") })?;
             let kind = r.text(const { col("change_commands", "command_kind") })?;
-            if matches!(kind, "mark_project" | "create_folder") && first_seq != last_seq {
-                return Err(invalid_history());
+            if matches!(kind, "mark_project" | "create_folder") {
+                if first_seq != last_seq {
+                    return Err(invalid_history());
+                }
+                let space = r.text(const { col("change_commands", "space_id") })?;
+                let seq = sequence_key(space, last_seq);
+                if self.includes(&seq) {
+                    let Some(placement) = self.history.placements.get(&seq) else {
+                        return Err(invalid_history());
+                    };
+                    if !placement.is_folder || placement.has_parent != (kind == "mark_project") {
+                        return Err(invalid_history());
+                    }
+                    if let Some(start) = self.history.project_starts.get_mut(&seq) {
+                        start.command = Some(FolderCommand::from_kind(kind));
+                    }
+                }
+                return Ok(None);
             }
             if first_seq == last_seq
                 && (!self.history.schemas.is_empty()
@@ -1558,21 +1575,6 @@ impl Partition<'_> {
             {
                 let space = r.text(const { col("change_commands", "space_id") })?;
                 match kind {
-                    kind @ ("mark_project" | "create_folder") => {
-                        let seq = sequence_key(space, last_seq);
-                        if let Some(start) = self.history.project_starts.get_mut(&seq) {
-                            start.command = Some(FolderCommand::from_kind(kind));
-                        }
-                        if kind == "create_folder"
-                            && self
-                                .history
-                                .placements
-                                .get(&seq)
-                                .is_some_and(|p| p.has_parent)
-                        {
-                            return Err(invalid_history());
-                        }
-                    }
                     "rollback_agent_run" => {
                         if let Some((_, noop)) = self
                             .history
@@ -1830,6 +1832,7 @@ impl Partition<'_> {
                         revision: key(&[kind, owner, rev]),
                         visibility: visibility_seq,
                         has_parent,
+                        is_folder: kind == "folder",
                     };
                     if self.history.placements.insert(seq, change).is_some() {
                         return Err(invalid_history());

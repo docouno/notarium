@@ -213,7 +213,7 @@ pub(in super::super) async fn resolve_project_for_direct_write(
     handle: &str,
 ) -> Result<(SpaceContext, ProjectInfo), PortError> {
     let (space, slug) = project_handle(handle)?;
-    let mut scope = if let Some(pin) = call.auth.pinned_write_space() {
+    let scope = if let Some(pin) = call.auth.pinned_write_space() {
         // Check the Space ID before resolving the slug. A direct writer only
         // needs its pinned catalog entry, regardless of other readable Spaces.
         let entry = readable_space(call, pin).await?;
@@ -222,6 +222,7 @@ pub(in super::super) async fn resolve_project_for_direct_write(
         space_by_slug(call, space).await?
     };
     let project = resolve_project_in(call, &scope, slug).await?;
+    let mut scope = call.narrow_project_scope(scope).await?;
     // The writer must keep the history that resolved this address.
     scope.budget = call.budget();
     Ok((scope, project))
@@ -253,7 +254,9 @@ pub(in super::super) async fn resolve_project_in(
         admit_in_app_address(call, scope, None).await?;
     }
     let catalog = &call.registry.catalog;
-    let ctx = call.refresh_space(scope)?;
+    let ctx = call
+        .narrow_project_scope(call.refresh_space(scope)?)
+        .await?;
     let lookup = match slug {
         Some(slug) => catalog.project_by_slug(ctx, slug.to_owned()),
         None => catalog.root_project(ctx),
@@ -295,6 +298,7 @@ pub(in super::super) async fn project_for_folder(
         admit_in_app_address(call, &scope, None).await?;
     }
     admit_in_app_address(call, &scope, Some(project)).await?;
+    let scope = call.narrow_project_scope(scope).await?;
     let item = match call
         .registry
         .catalog
