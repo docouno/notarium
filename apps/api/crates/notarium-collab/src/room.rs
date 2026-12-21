@@ -274,25 +274,33 @@ pub(crate) struct RoomHandle {
     opening_space_epoch: AuthorityVersion,
 }
 
+fn record_policy_eviction_inner(
+    requested: &AtomicU64,
+    settled_counter: &AtomicU64,
+    scopes_lock: &std::sync::Mutex<BoundedPolicyEvictions>,
+    evicted: EvictedPeerScope,
+) -> u64 {
+    let eviction_gen = requested.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+    let mut scopes = scopes_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let settled = settled_counter.load(Ordering::Acquire);
+    if eviction_gen > settled {
+        scopes.record(evicted, eviction_gen);
+    }
+    eviction_gen
+}
+
 impl RoomHandle {
     pub fn opening_space_epoch(&self) -> AuthorityVersion {
         self.opening_space_epoch
     }
 
     pub fn record_policy_eviction(&self, evicted: EvictedPeerScope) -> u64 {
-        let eviction_gen = self
-            .policy_eviction_requested
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
-        let mut scopes = self
-            .policy_evicted_scopes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let settled = self.policy_eviction_settled.load(Ordering::Acquire);
-        if eviction_gen > settled {
-            scopes.record(evicted, eviction_gen);
-        }
-        eviction_gen
+        record_policy_eviction_inner(
+            &self.policy_eviction_requested,
+            &self.policy_eviction_settled,
+            &self.policy_evicted_scopes,
+            evicted,
+        )
     }
 
     pub fn policy_eviction_matching<F>(&self, predicate: F) -> Option<u64>
@@ -1079,6 +1087,15 @@ impl Room {
         for peer in self.peers.values() {
             if !is_authorized(&peer.ctx, peer.role, facts) {
                 peer.outbound.guard.close(SessionClose::POLICY);
+                // Record directly on the room in case this peer had already
+                // been closed for a non-policy reason (e.g. SLOW_CONSUMER) and
+                // detached its hub registration before revocation was observed.
+                record_policy_eviction_inner(
+                    &self.policy_eviction_requested,
+                    &self.policy_eviction_settled,
+                    &self.policy_evicted_scopes,
+                    EvictedPeerScope::from_context(&peer.ctx),
+                );
             }
         }
     }
@@ -1420,6 +1437,24 @@ impl Room {
                     }));
                 }
                 Err(reason) => {
+                    let has_foreign_prefix =
+                        !staged_after_flush && prefix.iter().any(|update| update.peer != id);
+                    if has_foreign_prefix {
+                        // A preceding update from another peer in `prefix` may be
+                        // rejected on flush (e.g. revoked author) or have dirtied
+                        // the staging twin. Flush `prefix` without closing this
+                        // peer's input and retry staging against authoritative state.
+                        self.reset_staging(prefix)?;
+                        self.flush_batch(prefix).await?;
+                        let Some(peer) = self.peers.get(&id) else {
+                            return Ok(None);
+                        };
+                        if peer.role != PeerRole::Editor || peer.outbound.guard.check().is_err() {
+                            return Ok(None);
+                        }
+                        staged_after_flush = true;
+                        continue;
+                    }
                     if let Some(peer) = self.peers.get(&id) {
                         peer.outbound.guard.stop_input();
                     }

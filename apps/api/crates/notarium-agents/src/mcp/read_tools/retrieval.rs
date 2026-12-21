@@ -178,37 +178,20 @@ pub(super) async fn retrieve(
     let outcome: Result<Value, PortError> = async {
         let mut delivery_scope: Option<SpaceContext> = None;
         if let Some(target) = target.as_ref() {
-            let mut scope = call.space(target.scope.clone())?;
             let foreign_space = call.is_in_app()
-                && !scope.auth().is_instance_space(&target.scope.space_id)
-                && scope
-                    .auth()
+                && !call.auth.is_instance_space(&target.scope.space_id)
+                && call
+                    .auth
                     .pinned_write_space()
                     .is_some_and(|pin| pin != &target.scope.space_id);
-            // Scope remote query intent ids to this tool invocation so multi-step
-            // chat/keeper runs sharing one run RequestId can issue repeated search
-            // or recall calls without colliding on provider_call_log intent keys.
-            let req_digest = derive_digest(
-                "notarium.mcp.retrieval.request.v1",
-                &[
-                    call.request.as_str().as_bytes(),
-                    call.request_key.as_str().as_bytes(),
-                    if recall { b"recall" } else { b"search" },
-                ],
-            );
-            scope.budget.request = RequestId::from_bytes(
-                req_digest.as_bytes()[..16]
-                    .try_into()
-                    .expect("fixed digest"),
-            );
             let mut effective_classes = classes.clone();
             let mut effective_project = target.project.clone();
             let mut run_query = true;
             let mut source_classes = None;
             let mut source_project = None;
-            if call.is_in_app() {
-                if let Some(narrowed) = call.narrowed_space(scope.clone()).await? {
-                    scope = narrowed.scope;
+            let maybe_scope = if call.is_in_app() {
+                if let Some(narrowed) = call.try_narrowed_space(target.scope.clone()).await? {
+                    let scope = narrowed.scope;
                     if let Some(allowed) = &narrowed.allowed_classes {
                         effective_classes.retain(|class| allowed.contains(class));
                     }
@@ -235,158 +218,180 @@ pub(super) async fn retrieve(
                         source_classes = narrowed.allowed_classes;
                         source_project = Some(narrowed.project_only);
                     }
+                    Some(scope)
                 } else {
                     run_query = false;
+                    None
                 }
-            }
-            delivery_scope = Some(scope.clone());
-            // Profiles remain Space-wide even when stored inside a project.
-            if effective_project.is_some() {
-                effective_classes.remove(&DocClass::Profile);
-            }
-            if run_query && !effective_classes.is_empty() {
-                if foreign_space && effective_classes.contains(&DocClass::Skill) {
-                    // Searching/recalling Skill documents in a consented foreign Space
-                    // observes foreign Skill presence/absence even on zero hits.
-                    observed_foreign_skill_space = true;
-                    call.witness_foreign_space_error(
-                        &scope.scope().space_id,
-                        super::super::ForeignSpaceWitnessKind::Skill,
-                    )?;
+            } else {
+                Some(call.confined_space(target.scope.clone()).await?)
+            };
+            if let Some(mut scope) = maybe_scope {
+                // Scope remote query intent ids to this tool invocation so multi-step
+                // chat/keeper runs sharing one run RequestId can issue repeated search
+                // or recall calls without colliding on provider_call_log intent keys.
+                let req_digest = derive_digest(
+                    "notarium.mcp.retrieval.request.v1",
+                    &[
+                        call.request.as_str().as_bytes(),
+                        call.request_key.as_str().as_bytes(),
+                        if recall { b"recall" } else { b"search" },
+                    ],
+                );
+                scope.budget.request = RequestId::from_bytes(
+                    req_digest.as_bytes()[..16]
+                        .try_into()
+                        .expect("fixed digest"),
+                );
+                delivery_scope = Some(scope.clone());
+                // Profiles remain Space-wide even when stored inside a project.
+                if effective_project.is_some() {
+                    effective_classes.remove(&DocClass::Profile);
                 }
-                let query = SearchQuery {
-                    text: args.query.clone(),
-                    filter: unrestricted(),
-                    classes: effective_classes.clone(),
-                    top_k,
-                    model: None,
-                    causal: target.causal(),
-                    include_chats: false,
-                    // The root also shares storage with Space abilities and memory.
-                    // An implicit project pin already excludes them by authority.
-                    exclude_space_service: target.selected_root,
-                    folder: effective_project
-                        .as_ref()
-                        .map(|project| project.folder_id.clone()),
-                };
-                let recipient = Recipient {
-                    call,
-                    scope: &scope,
-                    classes: &effective_classes,
-                    project: effective_project.as_ref(),
-                    source_classes,
-                    source_project,
-                    max_note_tokens: recall.then_some(budget),
-                };
-                let result = if recall {
-                    call.registry
-                        .engine
-                        .recall_for(
-                            scope.clone(),
-                            RecallQuery {
-                                query,
-                                graph_depth: args.depth.unwrap_or(1),
-                                token_budget: budget,
-                                max_per_source,
-                            },
-                            Some(&recipient),
-                        )
-                        .await
-                } else {
-                    let recipient = recipient
-                        .filters_notes()
-                        .then_some(&recipient as &dyn SearchRecipient);
-                    call.registry
-                        .engine
-                        .search_for(scope.clone(), query, recipient)
-                        .await
-                }?;
-                target.scope.check(&result.cut.scope)?;
-                if result.hits.len() > usize::from(top_k.get()) {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-                truncated |= result.truncated;
-                if let Some(reason) = result.degraded {
-                    if foreign_space {
-                        foreign_degradation.insert(degraded(reason));
+                if run_query && !effective_classes.is_empty() {
+                    if foreign_space && effective_classes.contains(&DocClass::Skill) {
+                        // Searching/recalling Skill documents in a consented foreign Space
+                        // observes foreign Skill presence/absence even on zero hits.
+                        observed_foreign_skill_space = true;
+                        call.witness_foreign_space_error(
+                            &scope.scope().space_id,
+                            super::super::ForeignSpaceWitnessKind::Skill,
+                        )?;
+                    }
+                    let query = SearchQuery {
+                        text: args.query.clone(),
+                        filter: unrestricted(),
+                        classes: effective_classes.clone(),
+                        top_k,
+                        model: None,
+                        causal: target.causal(),
+                        include_chats: false,
+                        // The root also shares storage with Space abilities and memory.
+                        // An implicit project pin already excludes them by authority.
+                        exclude_space_service: target.selected_root,
+                        folder: effective_project
+                            .as_ref()
+                            .map(|project| project.folder_id.clone()),
+                    };
+                    let recipient = Recipient {
+                        call,
+                        scope: &scope,
+                        classes: &effective_classes,
+                        project: effective_project.as_ref(),
+                        source_classes,
+                        source_project,
+                        max_note_tokens: recall.then_some(budget),
+                    };
+                    let result = if recall {
+                        call.registry
+                            .engine
+                            .recall_for(
+                                scope.clone(),
+                                RecallQuery {
+                                    query,
+                                    graph_depth: args.depth.unwrap_or(1),
+                                    token_budget: budget,
+                                    max_per_source,
+                                },
+                                Some(&recipient),
+                            )
+                            .await
                     } else {
-                        own_degradation.insert(degraded(reason));
+                        let recipient = recipient
+                            .filters_notes()
+                            .then_some(&recipient as &dyn SearchRecipient);
+                        call.registry
+                            .engine
+                            .search_for(scope.clone(), query, recipient)
+                            .await
+                    }?;
+                    target.scope.check(&result.cut.scope)?;
+                    if result.hits.len() > usize::from(top_k.get()) {
+                        return Err(invalid(ValidationReason::InvalidState));
                     }
-                } else if call.registry.vector_search && !args.query.trim().is_empty() {
-                    any_vector_ran = true;
-                }
-                const MAX_IN_APP_CANDIDATES: usize = 4096;
-                const MAX_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
-                let hit_byte_size = |hit: &notarium_core::ports::SearchHit| -> usize {
-                    hit.card
-                        .title
-                        .len()
-                        .saturating_add(hit.card.path.len())
-                        .saturating_add(
-                            hit.chunks
-                                .iter()
-                                .map(|chunk| chunk.text().len())
-                                .sum::<usize>(),
-                        )
-                };
-                for mut hit in result.hits {
-                    let metadata = hit.card.document.provenance();
-                    if metadata.reference().space_id != target.scope.space_id
-                        || !hit.score.is_finite()
-                    {
-                        return Err(invalid(ValidationReason::SourceMismatch));
-                    }
-                    if !matches_target(
-                        metadata,
-                        &effective_classes,
-                        effective_project.as_ref(),
-                        scope.auth(),
-                    ) {
-                        continue;
-                    }
-                    if recall {
-                        let note_id = &metadata.reference().note_id;
-                        let eligible = if hit.chunks.is_empty() {
-                            title_only_framing_tokens(note_id) <= budget
+                    truncated |= result.truncated;
+                    if let Some(reason) = result.degraded {
+                        if foreign_space {
+                            foreign_degradation.insert(degraded(reason));
                         } else {
-                            let first_charge = framing_tokens(note_id, true);
-                            let tail_charge = framing_tokens(note_id, false);
-                            let any_first = hit.chunks.iter().any(|chunk| {
-                                let tokens = chunk.part().tokens();
-                                tokens <= source_budget
-                                    && tokens.saturating_add(first_charge) <= budget
-                            });
-                            if any_first {
-                                let before_len = hit.chunks.len();
-                                hit.chunks.retain(|chunk| {
-                                    let tokens = chunk.part().tokens();
-                                    tokens <= source_budget
-                                        && tokens.saturating_add(tail_charge) <= budget
-                                });
-                                if hit.chunks.len() < before_len {
-                                    truncated = true;
-                                }
-                            }
-                            any_first
-                        };
-                        if !eligible {
-                            truncated = true;
+                            own_degradation.insert(degraded(reason));
+                        }
+                    } else if call.registry.vector_search && !args.query.trim().is_empty() {
+                        any_vector_ran = true;
+                    }
+                    const MAX_IN_APP_CANDIDATES: usize = 4096;
+                    const MAX_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
+                    let hit_byte_size = |hit: &notarium_core::ports::SearchHit| -> usize {
+                        hit.card
+                            .title
+                            .len()
+                            .saturating_add(hit.card.path.len())
+                            .saturating_add(
+                                hit.chunks
+                                    .iter()
+                                    .map(|chunk| chunk.text().len())
+                                    .sum::<usize>(),
+                            )
+                    };
+                    for mut hit in result.hits {
+                        let metadata = hit.card.document.provenance();
+                        if metadata.reference().space_id != target.scope.space_id
+                            || !hit.score.is_finite()
+                        {
+                            return Err(invalid(ValidationReason::SourceMismatch));
+                        }
+                        if !matches_target(
+                            metadata,
+                            &effective_classes,
+                            effective_project.as_ref(),
+                            scope.auth(),
+                        ) {
                             continue;
                         }
+                        if recall {
+                            let note_id = &metadata.reference().note_id;
+                            let eligible = if hit.chunks.is_empty() {
+                                title_only_framing_tokens(note_id) <= budget
+                            } else {
+                                let first_charge = framing_tokens(note_id, true);
+                                let tail_charge = framing_tokens(note_id, false);
+                                let any_first = hit.chunks.iter().any(|chunk| {
+                                    let tokens = chunk.part().tokens();
+                                    tokens <= source_budget
+                                        && tokens.saturating_add(first_charge) <= budget
+                                });
+                                if any_first {
+                                    let before_len = hit.chunks.len();
+                                    hit.chunks.retain(|chunk| {
+                                        let tokens = chunk.part().tokens();
+                                        tokens <= source_budget
+                                            && tokens.saturating_add(tail_charge) <= budget
+                                    });
+                                    if hit.chunks.len() < before_len {
+                                        truncated = true;
+                                    }
+                                }
+                                any_first
+                            };
+                            if !eligible {
+                                truncated = true;
+                                continue;
+                            }
+                        }
+                        let hit_bytes = hit_byte_size(&hit);
+                        candidate_bytes = candidate_bytes.saturating_add(hit_bytes);
+                        if (!external && candidates.len() >= MAX_IN_APP_CANDIDATES)
+                            || candidate_bytes > MAX_CANDIDATE_BYTES
+                        {
+                            return Err(invalid(ValidationReason::BudgetExceeded));
+                        }
+                        candidates.push(hit);
                     }
-                    let hit_bytes = hit_byte_size(&hit);
-                    candidate_bytes = candidate_bytes.saturating_add(hit_bytes);
-                    if (!external && candidates.len() >= MAX_IN_APP_CANDIDATES)
-                        || candidate_bytes > MAX_CANDIDATE_BYTES
-                    {
-                        return Err(invalid(ValidationReason::BudgetExceeded));
+                    if external && candidates.len() > MAX_CANDIDATES {
+                        candidates.sort_by(rank);
+                        candidates.truncate(MAX_CANDIDATES);
+                        truncated = true;
                     }
-                    candidates.push(hit);
-                }
-                if external && candidates.len() > MAX_CANDIDATES {
-                    candidates.sort_by(rank);
-                    candidates.truncate(MAX_CANDIDATES);
-                    truncated = true;
                 }
             }
         }
@@ -397,11 +402,7 @@ pub(super) async fn retrieve(
         let mut combined = String::new();
         let mut best = None;
 
-        if let Some(target) = target.as_ref() {
-            let narrowed_scope = match delivery_scope {
-                Some(scope) => scope,
-                None => call.space(target.scope.clone())?,
-            };
+        if let Some(narrowed_scope) = delivery_scope {
             if recall {
                 struct RecalledNote {
                     hit: notarium_core::ports::SearchHit,

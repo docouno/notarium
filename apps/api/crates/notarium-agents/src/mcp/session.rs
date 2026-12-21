@@ -6,7 +6,7 @@ use address::visible_projects;
 pub(super) use address::{
     admit_in_app_address, project_for_folder, project_handle, readable_space, readable_spaces,
     resolve_project, resolve_project_for_direct_write, resolve_project_in, resolve_space,
-    resolve_space_for_project, resolve_space_raw, space, space_by_slug,
+    resolve_space_for_project, resolve_space_raw, space, space_by_slug, space_history_by_slug,
 };
 
 use notarium_core::{
@@ -340,12 +340,20 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
             let slug = if external {
                 card.slug
             } else {
-                let ctx = call.space(card.history)?;
-                let project_root = call
-                    .auth
-                    .spaces()
-                    .get(&space.id)
-                    .and_then(|grant| grant.project_root.clone());
+                let Some(narrowed) = call.try_narrowed_space(card.history).await? else {
+                    continue;
+                };
+                let ctx = narrowed.scope;
+                let project_root = narrowed
+                    .project_only
+                    .as_ref()
+                    .map(|p| p.folder_id.clone())
+                    .or_else(|| {
+                        ctx.auth()
+                            .spaces()
+                            .get(&space.id)
+                            .and_then(|grant| grant.project_root.clone())
+                    });
                 let source = match project_root.as_ref() {
                     Some(folder_id) => CatalogDisclosure::Folder(FolderRef {
                         space_id: space.id.clone(),
@@ -527,12 +535,22 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                     if space.space.kind == SpaceKind::Instance {
                         continue;
                     }
-                    let scope = call.space(space.history.clone())?;
-                    let project_root = call
-                        .auth
-                        .spaces()
-                        .get(&space.space.id)
-                        .and_then(|grant| grant.project_root.clone());
+                    let Some(narrowed) = call.try_narrowed_space(space.history.clone()).await?
+                    else {
+                        continue;
+                    };
+                    let scope = narrowed.scope;
+                    let project_root = narrowed
+                        .project_only
+                        .as_ref()
+                        .map(|p| p.folder_id.clone())
+                        .or_else(|| {
+                            scope
+                                .auth()
+                                .spaces()
+                                .get(&space.space.id)
+                                .and_then(|grant| grant.project_root.clone())
+                        });
                     if let Some(folder_id) = project_root {
                         let folder = FolderRef {
                             space_id: space.space.id.clone(),

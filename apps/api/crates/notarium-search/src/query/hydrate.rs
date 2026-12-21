@@ -35,7 +35,6 @@ const HYDRATE_BATCH: usize = 8;
 #[derive(Default)]
 pub(super) struct DeliveryLoss {
     pub notes: bool,
-    pub note_overflow: bool,
     pub chats: bool,
     pub head_advanced: bool,
 }
@@ -852,17 +851,12 @@ impl SearchEngine {
             }
             visibility_head = admission.head;
         };
-        // The extra match proves truncation. Losing it — or losing any hit
-        // when byte-budget truncation stopped batch hydration early — requires
-        // a retry even if the whole requested page survived, because an
-        // earlier lost hit may have consumed the bytes that truncated a later
-        // surviving hit.
-        let notes_lost = flags[..hits.len()].contains(&false);
-        let any_excerpt_truncated = hits.iter().any(|item| item.excerpt_truncated);
+        // Losing any selected hit or the overflow witness triggers one retry
+        // from the pinned ranking inputs under the caller's original deadline.
+        let notes_lost =
+            flags[..hits.len()].contains(&false) || flags.get(hits.len()) == Some(&false);
         let lost = DeliveryLoss {
             notes: notes_lost,
-            note_overflow: flags.get(hits.len()) == Some(&false)
-                || (notes_lost && any_excerpt_truncated),
             chats: keys
                 .iter()
                 .any(|key| !chat_admission.entries.contains_key(key)),

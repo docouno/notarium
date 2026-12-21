@@ -516,7 +516,7 @@ fn receipt_and_indexed_candidates_share_the_same_rrf_window() {
         let overlay =
             LexicalIndex::rank_overlay(query, &receipt, Some(&base), browse, budget).unwrap();
         let hits = index
-            .search_with_overlay(&base, query, &filter, limit, 1, browse, &overlay)
+            .search_with_overlay(&base, query, &filter, limit, 1, 1, browse, &overlay)
             .unwrap()
             .hits;
         let expected: Vec<_> = (0..expected_len)
@@ -539,7 +539,7 @@ fn receipt_and_indexed_candidates_share_the_same_rrf_window() {
     let overlay =
         LexicalIndex::rank_overlay(query, &strict_receipt, Some(&base), false, budget).unwrap();
     let window = index
-        .search_with_overlay(&base, query, &filter, limit, limit, false, &overlay)
+        .search_with_overlay(&base, query, &filter, limit, limit, limit, false, &overlay)
         .unwrap();
     assert_eq!(window.strict_len, 1);
     assert_eq!(window.hits.len(), limit);

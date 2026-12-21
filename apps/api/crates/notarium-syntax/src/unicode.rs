@@ -116,7 +116,12 @@ pub(crate) fn validate_segment_characters(value: &str) -> DomainResult<()> {
 
 pub fn validate_component(value: &str) -> DomainResult<()> {
     validate_segment_characters(value)?;
-    let stem = value.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.starts_with("COM") || stem.starts_with("LPT"))
             && matches!(
@@ -156,5 +161,18 @@ mod tests {
                 "expected invalid note slug for {segment:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_windows_device_names_with_spaces_before_dot() {
+        for name in ["CON .md", "NUL  .txt", "COM1 .a.md", "lpt9 .foo"] {
+            assert!(
+                validate_component(name).is_err(),
+                "reserved Windows device name {name:?} must fail"
+            );
+            assert!(PortableFilename::parse(name).is_err());
+        }
+        assert!(PortableFilename::note_slug("CON .foo").is_err());
+        assert!(PortableFilename::note_slug("CON ").is_err());
     }
 }

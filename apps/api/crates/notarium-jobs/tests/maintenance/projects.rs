@@ -156,12 +156,28 @@ pub(super) async fn exercise(
         .value
         .revision;
     let obsolete = store
-        .resolve_or_ensure_memory_target(
+        .inspect_memory_target(
             AccountContext::new(ctx.auth().clone(), budget()),
             MemoryTarget::Project {
                 folder: archived.folder.clone(),
             },
             "obsolete".into(),
+        )
+        .await
+        .unwrap()
+        .resolved;
+    store
+        .append_memory(
+            ctx.clone(),
+            mutation(
+                ctx,
+                AppendMemory {
+                    target: obsolete.clone(),
+                    text: "Obsolete project memory".into(),
+                    summary: None,
+                    mode: MemoryWriteMode::RequireAbsent,
+                },
+            ),
         )
         .await
         .unwrap();

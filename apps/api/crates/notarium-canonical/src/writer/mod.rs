@@ -3880,21 +3880,14 @@ async fn execute_single_item_in_savepoint(
     if let Some(guard) = &item_guard {
         guard.check().map_err(ItemFailure::Guard)?;
     }
-    if let Some(idemp) = &intent.idempotency {
-        idemp
-            .authorize_confirmed_chat_step(tx, &intent.scope, true)
-            .await?;
-    }
-
-    // 2. Idempotent command receipt lookup (`command_receipts`) BEFORE purge fence and stale head CAS
-    //    so idempotent retries of Purge / MintAndPurge replay their sanitized receipt rather than ResourceNotFound!
+    // 2. Idempotent command receipt lookup (`command_receipts`) with Phase 1 pre-lookup
+    //    authority gate BEFORE purge fence and stale head CAS so idempotent retries of
+    //    Purge / MintAndPurge replay their sanitized receipt while unauthorized callers
+    //    never probe `command_receipts` or `revision_purge_fences`.
     if let Some(idemp) = &intent.idempotency
-        && let Some(existing) = lookup_active_command_receipt_tx(tx, &intent.scope, idemp).await?
+        && let Some(existing) =
+            lookup_active_command_receipt_tx(tx, &intent.scope, idemp, true).await?
     {
-        if existing.command_hash != idemp.command_hash {
-            existing.pending_taint.discard();
-            return Err(DomainError::IdempotencyKeyReused.into());
-        }
         #[cfg(feature = "test-support")]
         maybe_pause_active_sql(faults, item_guard.as_ref()).await;
         if let Some(guard) = &item_guard
@@ -3946,12 +3939,8 @@ async fn execute_single_item_in_savepoint(
         };
     }
 
-    // 3. Space-level write authorization BEFORE purge-fence or entity probes so
-    //    foreign-pinned, read-only, tainted, or Archived-Space callers cannot
-    //    probe note existence or purge fences.
-    if let Some(idemp) = &intent.idempotency {
-        idemp.authorize_document_space_write(&space_rec.space)?;
-    }
+    // 3. Purge-fence gate (Phase 1 space-level write authorization already ran
+    //    inside `lookup_active_command_receipt_tx` when `idempotency` is present).
     if are_any_notes_purge_fenced_tx(tx, &intent.scope.space_id, &intent.source_note_ids).await? {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -4131,7 +4120,7 @@ pub(crate) async fn lookup_command_receipt_tx(
     if let Some(guard) = idemp.canonical_effect() {
         guard.check()?;
     }
-    let receipt = lookup_active_command_receipt_tx(tx, scope, idemp).await?;
+    let receipt = lookup_active_command_receipt_tx(tx, scope, idemp, false).await?;
     #[cfg(feature = "test-support")]
     if receipt.is_some()
         && let Some(writer) = inner.writer_coord.get()
@@ -4148,7 +4137,9 @@ async fn lookup_active_command_receipt_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     idemp: &CommandIdentitySpec,
+    committing: bool,
 ) -> Result<Option<StoredReceiptRow>, PortError> {
+    let srec = idemp.authorize_pre_lookup_tx(tx, scope, committing).await?;
     let raw: Option<RawReceiptRow> = match tx {
         BackendConn::Sqlite(conn) => {
             let row = sqlx::query(
@@ -4206,9 +4197,12 @@ async fn lookup_active_command_receipt_tx(
         .map_err(|_| internal_not_committed("corrupt_receipt_hash", "command_hash != 32B"))?;
 
     let hash = ContentDigest::from_bytes(arr);
-    let hash_matches = idemp.command_hash == hash;
-    let mut pending_taint = idemp.authorize_replay(tx, scope, hash_matches).await?;
-    let require_detail = idemp.require_receipt_detail && hash_matches;
+    if idemp.command_hash != hash {
+        idemp.authorize_replay_mismatch_tx(tx, &srec).await?;
+        return Err(DomainError::IdempotencyKeyReused.into());
+    }
+    let mut pending_taint = idemp.authorize_replay_match_tx(tx, &srec).await?;
+    let require_detail = idemp.require_receipt_detail;
     let effective_blob = if let Some(pid) = resp_payload_id {
         let detail_opt: Option<(i32, Option<Vec<u8>>)> = match tx {
             BackendConn::Sqlite(conn) => {

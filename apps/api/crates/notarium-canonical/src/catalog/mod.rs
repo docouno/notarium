@@ -539,6 +539,33 @@ impl ControlCatalogPort for CanonicalStore {
             .await
         })
     }
+    fn preflight_folder_change(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderId,
+        expected_revision: RevisionId,
+        change: FolderChangePreflight,
+    ) -> PortFuture<'_, FolderPreflightOutcome> {
+        Box::pin(async move {
+            let budget = ctx.budget.clone();
+            self.with_read_tx_budget(Some(&budget), move |tx| {
+                Box::pin(async move {
+                    let space = load_space_record(tx, &ctx.scope().space_id).await?;
+                    ctx.check_current(&space.scope)?;
+                    crate::domain::folders::preflight_folder_change_tx(
+                        tx,
+                        &space,
+                        ctx.auth(),
+                        &folder,
+                        expected_revision,
+                        change,
+                    )
+                    .await
+                })
+            })
+            .await
+        })
+    }
     fn note(&self, ctx: AccountContext, reference: NoteRef) -> PortFuture<'_, CatalogNote> {
         Box::pin(async move {
             let budget = ctx.budget.clone();
@@ -681,7 +708,7 @@ impl ControlCatalogPort for CanonicalStore {
             Ok(visible)
         })
     }
-    fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote> {
+    fn locate_notes(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, Vec<CatalogNote>> {
         Box::pin(async move {
             let spaces: Vec<String> = ctx
                 .auth()
@@ -690,7 +717,7 @@ impl ControlCatalogPort for CanonicalStore {
                 .map(|id| id.as_str().to_owned())
                 .collect();
             if spaces.is_empty() {
-                return Err(DomainError::ResourceNotFound.into());
+                return Ok(Vec::new());
             }
             let budget = ctx.budget.clone();
             self.with_read_tx_budget(Some(&budget), move |tx| {
@@ -726,8 +753,8 @@ impl ControlCatalogPort for CanonicalStore {
                             .await
                         }
                     }
-                    .map_err(|err| crate::runtime::pg_read_error("locate_note", err))?;
-                    let mut visible: Option<CatalogNote> = None;
+                    .map_err(|err| crate::runtime::pg_read_error("locate_notes", err))?;
+                    let mut visible = Vec::new();
                     for raw_space in matched {
                         let space_id = SpaceId::parse(&raw_space)?;
                         let rec = match load_space_record(tx, &space_id).await {
@@ -740,20 +767,12 @@ impl ControlCatalogPort for CanonicalStore {
                             note_id: note.clone(),
                         };
                         match note_metadata(tx, ctx.auth(), &rec, reference).await {
-                            Ok(found) => {
-                                if visible.is_some() {
-                                    return Err(DomainError::validation(
-                                        ValidationReason::ScopeMismatch,
-                                    )
-                                    .into());
-                                }
-                                visible = Some(found);
-                            }
+                            Ok(found) => visible.push(found),
                             Err(PortError::Domain(DomainError::ResourceNotFound)) => continue,
                             Err(err) => return Err(err),
                         }
                     }
-                    visible.ok_or_else(|| DomainError::ResourceNotFound.into())
+                    Ok(visible)
                 })
             })
             .await
@@ -827,21 +846,12 @@ impl ControlCatalogPort for CanonicalStore {
     ) -> PortFuture<'_, CatalogSpace> {
         Box::pin(commands::lifecycle(self, budget, id, scope, lifecycle))
     }
-    fn resolve_or_ensure_memory_target(
-        &self,
-        ctx: AccountContext,
-        target: MemoryTarget,
-        category: String,
-    ) -> PortFuture<'_, ResolvedMemoryTarget> {
-        Box::pin(memory::resolve(self, ctx, target, category))
-    }
-
     fn inspect_memory_target(
         &self,
         ctx: AccountContext,
         target: MemoryTarget,
         category: String,
     ) -> PortFuture<'_, MemoryTargetSnapshot> {
-        Box::pin(async move { memory::inspect(self, &ctx, target, category, true).await })
+        Box::pin(async move { memory::inspect(self, &ctx, target, category).await })
     }
 }

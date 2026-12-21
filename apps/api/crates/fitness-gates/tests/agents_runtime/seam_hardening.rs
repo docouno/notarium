@@ -21653,7 +21653,8 @@ async fn verify_part_i_paths_and_subtree(
         ),
         "renaming project containing write_locked descendant must fail SpaceReadOnly, got {lock_proj_ren:?}"
     );
-    // 2. AgentRun (no EncryptedNote write class) moving or renaming folder containing EncryptedNote fails SpaceReadOnly.
+    // 2. AgentRun (neither read nor write access to EncryptedNote) moving or renaming a
+    //    folder containing EncryptedNote fails ResourceNotFound to avoid an existence oracle.
     let mut s2_agent_grants = owner.auth().spaces().clone();
     if let Some(g) = s2_agent_grants.get_mut(&s2.history.space_id) {
         g.read_classes.remove(&DocClass::EncryptedNote);
@@ -21691,8 +21692,11 @@ async fn verify_part_i_paths_and_subtree(
         )
         .await;
     assert!(
-        matches!(enc_mv, Err(PortError::Domain(DomainError::SpaceReadOnly))),
-        "AgentRun moving folder containing EncryptedNote must fail SpaceReadOnly, got {enc_mv:?}"
+        matches!(
+            enc_mv,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "AgentRun moving folder containing unreadable EncryptedNote must fail ResourceNotFound, got {enc_mv:?}"
     );
     let enc_ren = fixture
         .canonical
@@ -21716,8 +21720,11 @@ async fn verify_part_i_paths_and_subtree(
         )
         .await;
     assert!(
-        matches!(enc_ren, Err(PortError::Domain(DomainError::SpaceReadOnly))),
-        "AgentRun renaming folder containing EncryptedNote must fail SpaceReadOnly, got {enc_ren:?}"
+        matches!(
+            enc_ren,
+            Err(PortError::Domain(DomainError::ResourceNotFound))
+        ),
+        "AgentRun renaming folder containing unreadable EncryptedNote must fail ResourceNotFound, got {enc_ren:?}"
     );
     // 3. AgentRun (no AbilityWrite) moving or renaming folder containing Skill note fails AbilityWriteForbidden.
     let skill_mv = fixture

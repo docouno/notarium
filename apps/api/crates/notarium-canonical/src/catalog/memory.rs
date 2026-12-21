@@ -1,5 +1,4 @@
 use super::*;
-use notarium_core::receipt::CommandIdentity;
 
 pub const MEMORY_UNDONE_SLOT_SQL: &str = "WITH RECURSIVE source(rev_id, parent_rev_id, restored_from_rev_id, visibility_seq, agent_run_id) AS (
     SELECT rev_id, parent_rev_id, restored_from_rev_id, visibility_seq, agent_run_id
@@ -188,20 +187,7 @@ pub(super) async fn inspect(
     ctx: &AccountContext,
     target: MemoryTarget,
     category: String,
-    for_append: bool,
 ) -> Result<MemoryTargetSnapshot, PortError> {
-    Ok(inspect_slot(store, ctx, target, category, for_append)
-        .await?
-        .0)
-}
-
-async fn inspect_slot(
-    store: &CanonicalStore,
-    ctx: &AccountContext,
-    target: MemoryTarget,
-    category: String,
-    for_append: bool,
-) -> Result<(MemoryTargetSnapshot, FolderId), PortError> {
     let note_id = fixed_note_id(&target, &category)?;
     let auth = ctx.auth().clone();
     store
@@ -221,97 +207,15 @@ async fn inspect_slot(
                     category,
                 };
                 let (parent, head) = authorized_slot(tx, &auth, &rec, &resolved).await?;
-                if !for_append
-                    && head
-                        .as_ref()
-                        .is_some_and(|head| head.lifecycle == Lifecycle::Trashed)
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                Ok((
-                    MemoryTargetSnapshot {
-                        resolved,
-                        scope: rec.scope,
-                        parent,
-                        revision: head
-                            .filter(|head| head.lifecycle == Lifecycle::Active)
-                            .map(|head| head.head_rev_id),
-                    },
-                    rec.root_folder_id,
-                ))
+                Ok(MemoryTargetSnapshot {
+                    resolved,
+                    scope: rec.scope,
+                    parent,
+                    revision: head
+                        .filter(|head| head.lifecycle == Lifecycle::Active)
+                        .map(|head| head.head_rev_id),
+                })
             })
         })
         .await
-}
-
-pub(super) async fn resolve(
-    store: &CanonicalStore,
-    ctx: AccountContext,
-    target: MemoryTarget,
-    category: String,
-) -> Result<ResolvedMemoryTarget, PortError> {
-    let (
-        MemoryTargetSnapshot {
-            resolved,
-            scope,
-            parent,
-            revision,
-        },
-        root,
-    ) = inspect_slot(store, &ctx, target, category, false).await?;
-    if revision.is_none() {
-        let reference = &resolved.note;
-        let category = &resolved.category;
-        let hash = blake3::hash(&crate::codec::encode_msgpack(&(
-            "ensure-memory-v1",
-            reference,
-            category,
-        ))?);
-        let scoped = SpaceContext::new(ctx.auth().clone(), scope.clone(), ctx.budget.clone())?;
-        let identity = CommandIdentity {
-            scope,
-            actor: ctx.auth().principal().clone(),
-            key: CommandKey::from_bytes(hash.as_bytes()[..16].try_into().expect("digest prefix")),
-            hash: ContentDigest::from_bytes(*hash.as_bytes()),
-        };
-        let request = Mutation {
-            identity,
-            preconditions: Preconditions::default(),
-            input: CreateNote {
-                folder_page: false,
-                note: reference.note_id.clone(),
-                parent: Some(parent),
-                slug: initial_slug(&resolved, &root),
-                class: DocClass::AgentMemory,
-                carrier: initial_carrier(category),
-            },
-        };
-        // The serialized writer rechecks this exact address. An ordinary note
-        // with a colliding ID or slug must never become a slot by observation.
-        match crate::domain::notes::create_note_with_slot(
-            store,
-            scoped,
-            request,
-            Some(resolved.clone()),
-        )
-        .await
-        {
-            Ok(_) => {}
-            Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
-                let current = inspect(
-                    store,
-                    &ctx,
-                    resolved.target.clone(),
-                    resolved.category.clone(),
-                    false,
-                )
-                .await?;
-                if current.revision.is_none() || current.resolved.note != resolved.note {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(resolved)
 }

@@ -682,16 +682,35 @@ impl PeerGuard {
     }
 
     pub(crate) fn policy_closed(&self) -> bool {
-        matches!(&*self.state(), PeerState::Closed(close) | PeerState::Ending { close, .. }
-            if close.code == SessionClose::POLICY.code)
+        self.policy_closed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn resolve_close(&self, lease: &dyn RevocationLease, requested: SessionClose) -> SessionClose {
+        if self.credentials_valid(lease) {
+            requested
+        } else {
+            SessionClose::POLICY
+        }
     }
 
     pub(crate) fn close(&self, close: SessionClose) {
-        let state = self.state();
-        if let PeerState::Closed(_) = &*state {
-            return;
+        let mut state = self.state();
+        match &*state {
+            PeerState::Closed(existing) => {
+                if close.code == SessionClose::POLICY.code
+                    && existing.code != SessionClose::POLICY.code
+                {
+                    self.policy_closed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    *state = PeerState::Closed(SessionClose::POLICY);
+                }
+            }
+            PeerState::Open(lease) | PeerState::Ending { lease, .. } => {
+                let effective = self.resolve_close(lease.as_ref(), close);
+                self.close_locked(state, effective);
+            }
         }
-        self.close_locked(state, close);
     }
 
     fn finish(&self, final_frame: Option<Outgoing>, close: SessionClose) {
@@ -699,15 +718,21 @@ impl PeerGuard {
         let PeerState::Open(lease) = &*state else {
             return;
         };
-        if !self.credentials_valid(lease.as_ref()) {
-            self.close_locked(state, SessionClose::POLICY);
-            return;
+        let effective = self.resolve_close(lease.as_ref(), close);
+        if effective.code == SessionClose::POLICY.code {
+            self.policy_closed
+                .store(true, std::sync::atomic::Ordering::Release);
+            if close.code != SessionClose::POLICY.code {
+                self.close_locked(state, SessionClose::POLICY);
+                return;
+            }
         }
-        if let PeerState::Open(lease) = std::mem::replace(&mut *state, PeerState::Closed(close)) {
+        if let PeerState::Open(lease) = std::mem::replace(&mut *state, PeerState::Closed(effective))
+        {
             *state = PeerState::Ending {
                 lease,
                 final_frame,
-                close,
+                close: effective,
             };
         }
         self.input_stopped.cancel();
@@ -740,7 +765,7 @@ impl PeerGuard {
             }
             Ok(()) => {
                 if last {
-                    let status = *close;
+                    let status = self.resolve_close(lease.as_ref(), *close);
                     self.close_locked(state, status);
                 }
                 true
@@ -1180,5 +1205,38 @@ mod tests {
         drop(outbound);
         drop(rx);
         runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_consumer_and_revocation_latch_policy_closed() {
+        // Case 1: SLOW_CONSUMER arrives first, then POLICY re-close upgrades and latches.
+        let (guard, _, _) = registration(None);
+        guard.close(SessionClose::SLOW_CONSUMER);
+        assert!(!guard.policy_closed());
+        assert!(matches!(
+            guard.ending(),
+            Some(Ending::Closed(SessionClose::SLOW_CONSUMER))
+        ));
+        guard.close(SessionClose::POLICY);
+        assert!(guard.policy_closed());
+        assert!(matches!(
+            guard.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        // Case 2: cancellation already fired before SLOW_CONSUMER close arrives -> resolves to POLICY.
+        let (guard2, cancel2, _) = registration(None);
+        cancel2.cancel();
+        guard2.close(SessionClose::SLOW_CONSUMER);
+        assert!(guard2.policy_closed());
+        assert!(matches!(
+            guard2.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        // Case 3: finish with POLICY latches policy_closed immediately even while draining.
+        let (guard3, _, _) = registration(None);
+        guard3.finish(Some(terminal_frame()), SessionClose::POLICY);
+        assert!(guard3.policy_closed());
     }
 }

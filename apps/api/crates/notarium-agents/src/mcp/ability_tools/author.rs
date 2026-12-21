@@ -115,7 +115,7 @@ async fn writer(
         .control
         .fence_canonical_effect(
             call.auth.clone(),
-            call.space(history.clone())?,
+            call.confined_space(history.clone()).await?,
             CanonicalEffect::AbilityAuthoring,
         )
         .await

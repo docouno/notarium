@@ -116,6 +116,10 @@ pub(crate) struct OverlayHits {
 }
 
 impl OverlayHits {
+    pub(crate) fn strict_len(&self) -> usize {
+        self.strict.len()
+    }
+
     pub(crate) fn merge(
         &self,
         mut strict: Vec<LexicalHit>,
@@ -440,12 +444,14 @@ impl LexicalIndex {
         top_k: usize,
         filtered: bool,
     ) -> Result<Vec<LexicalHit>, LexicalError> {
+        let floor = top_k.min(MAX_FALLBACK_FLOOR);
         self.search_with_overlay(
             searcher,
             text,
             filter,
             candidate_limit,
-            top_k.min(MAX_FALLBACK_FLOOR),
+            floor,
+            floor,
             filtered,
             &OverlayHits::default(),
         )
@@ -459,7 +465,8 @@ impl LexicalIndex {
         text: &str,
         filter: &LexicalFilter<'_>,
         candidate_limit: usize,
-        fallback_floor: usize,
+        fallback_trigger: usize,
+        fallback_limit: usize,
         filtered: bool,
         overlay: &OverlayHits,
     ) -> Result<RankedLexical, LexicalError> {
@@ -501,8 +508,14 @@ impl LexicalIndex {
         };
         let decode = |(score, address)| decode_hit(searcher, address, score);
         let ranked = collect(false, candidate_limit)?;
-        let floor = fallback_floor.min(candidate_limit);
-        let missing = floor.saturating_sub(ranked.len() + overlay.strict.len());
+        let trigger = fallback_trigger.min(candidate_limit);
+        let limit = fallback_limit.min(candidate_limit).max(trigger);
+        let strict_total = ranked.len() + overlay.strict.len();
+        let missing = if strict_total < trigger {
+            limit.saturating_sub(strict_total)
+        } else {
+            0
+        };
         let fallback = if missing != 0 && query.can_fallback() {
             let seen: HashSet<_> = ranked.iter().map(|(_, address)| *address).collect();
             collect(true, seen.len() + missing)?
@@ -515,7 +528,8 @@ impl LexicalIndex {
             Vec::new()
         };
         let strict = ranked.into_iter().map(decode).collect::<Result<_, _>>()?;
-        Ok(overlay.merge(strict, fallback, candidate_limit, floor, false))
+        let merge_floor = if strict_total < trigger { limit } else { 0 };
+        Ok(overlay.merge(strict, fallback, candidate_limit, merge_floor, false))
     }
 
     pub(crate) fn chat_page(

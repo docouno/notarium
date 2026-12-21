@@ -453,7 +453,7 @@ async fn project_only_mutations_and_owned_space_abilities(fixture: &RuntimeFixtu
     let moved_meta = fixture
         .canonical
         .get_note_metadata(
-            shared_ctx,
+            shared_ctx.clone(),
             GetNote {
                 note: NoteId::parse(&p_deep_note).unwrap(),
                 revision: None,
@@ -466,6 +466,42 @@ async fn project_only_mutations_and_owned_space_abilities(fixture: &RuntimeFixtu
         moved_meta.metadata.current_project().as_ref(),
         Some(&p_deep)
     );
+    assert_eq!(moved_meta.parent.as_ref(), Some(&p_deep_sub));
+    let created_deep = deep_call(
+        130,
+        "create_note",
+        json!({
+            "project": format!("{}/nested-deep", shared.slug),
+            "path": "sub-renamed",
+            "title": "Deep Created Note",
+            "body": "created inside narrowed nested project",
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert!(
+        !created_deep.to_string().contains("alpha"),
+        "narrowed create_note must not expose ancestor folder names: {created_deep}"
+    );
+    let created_deep_id = NoteId::parse(created_deep["noteId"].as_str().unwrap()).unwrap();
+    let created_deep_meta = fixture
+        .canonical
+        .get_note_metadata(
+            shared_ctx.clone(),
+            GetNote {
+                note: created_deep_id,
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        created_deep_meta.metadata.current_project().as_ref(),
+        Some(&p_deep)
+    );
+    assert_eq!(created_deep_meta.parent.as_ref(), Some(&p_deep_sub));
 
     // OwnedSpace abilities restricted to P2 or disabled must not leak through authoring list/get/use.
     let authored_list = provider_call(29, "list_abilities", json!({"view": "authoring"}))

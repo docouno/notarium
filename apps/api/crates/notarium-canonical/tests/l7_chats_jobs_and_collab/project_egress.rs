@@ -5,10 +5,10 @@ use notarium_core::{
     ids::{FolderId, RevisionId},
     model::{FolderRef, Lifecycle},
     ports::{
-        AcceptBatch, AccountContext, BatchItem, BranchEgressScope, CatalogDisclosure, Change,
-        ChatContentRead, ControlCatalogPort, MaintenanceContext, MarkProject, MemoryTarget,
-        MoveFolder, MoveNote, NoteEgressWitness, NoteRevision, ProviderEgressCatalogPort,
-        ProviderEgressRequest, SetProjectArchived,
+        AcceptBatch, AccountContext, AppendMemory, BatchItem, BranchEgressScope, CatalogDisclosure,
+        Change, ChatContentRead, ControlCatalogPort, MaintenanceContext, MarkProject, MemoryTarget,
+        MemoryWriteMode, MoveFolder, MoveNote, NoteEgressWitness, NoteRevision,
+        ProviderEgressCatalogPort, ProviderEgressRequest, SetProjectArchived,
     },
 };
 
@@ -630,28 +630,66 @@ async fn root_and_space(store: &CanonicalStore, ctx: &SpaceContext, root: &Folde
     assert!(rendered["parent"].is_null());
 
     let before_slots = store.read_space(&root.space_id).await.unwrap().last_seq;
-    let user_slot = store
-        .resolve_or_ensure_memory_target(
-            account(ctx),
-            MemoryTarget::User {
-                owner: ctx.auth().principal().clone(),
-            },
-            "navigation".into(),
-        )
-        .await
-        .unwrap()
-        .note;
-    let project_slot = store
-        .resolve_or_ensure_memory_target(
-            account(&scoped),
-            MemoryTarget::Project {
-                folder: root.clone(),
-            },
-            "navigation".into(),
-        )
-        .await
-        .unwrap()
-        .note;
+    let user_slot = {
+        let resolved = store
+            .inspect_memory_target(
+                account(ctx),
+                MemoryTarget::User {
+                    owner: ctx.auth().principal().clone(),
+                },
+                "navigation".into(),
+            )
+            .await
+            .unwrap()
+            .resolved;
+        store
+            .append_memory(
+                ctx.clone(),
+                next_mutation(
+                    ctx.scope(),
+                    ctx.auth().principal(),
+                    AppendMemory {
+                        target: resolved.clone(),
+                        text: "Personal navigation fact.".into(),
+                        summary: None,
+                        mode: MemoryWriteMode::RequireAbsent,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        resolved.note
+    };
+    let project_slot = {
+        let resolved = store
+            .inspect_memory_target(
+                account(&scoped),
+                MemoryTarget::Project {
+                    folder: root.clone(),
+                },
+                "navigation".into(),
+            )
+            .await
+            .unwrap()
+            .resolved;
+        store
+            .append_memory(
+                scoped.clone(),
+                next_mutation(
+                    scoped.scope(),
+                    scoped.auth().principal(),
+                    AppendMemory {
+                        target: resolved.clone(),
+                        text: "Project navigation fact.".into(),
+                        summary: None,
+                        mode: MemoryWriteMode::RequireAbsent,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        resolved.note
+    };
     let unbound = NoteRef {
         space_id: root.space_id.clone(),
         note_id: sample_note_id(1),

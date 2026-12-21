@@ -158,20 +158,20 @@ pub(super) async fn resolve(
                 let mut idx = 0usize;
                 while idx < components.len() {
                     if components.len() - idx > 1 {
-                        let Some(mut matched) = if_visible(
-                            visible_prefix_tx(
-                                tx,
-                                &space,
-                                &auth,
-                                &parent,
-                                &components[idx..],
-                                &mut folders,
-                                false,
-                            )
-                            .await,
-                        )?
-                        else {
-                            return Ok((None, taint.into_pending()));
+                        let mut matched = match walk_visible_prefix_tx(
+                            tx,
+                            &space,
+                            &auth,
+                            &parent,
+                            &components[idx..],
+                            &mut folders,
+                        )
+                        .await?
+                        {
+                            PrefixWalk::Visible(matched) => matched,
+                            PrefixWalk::HiddenAfter { .. } => {
+                                return Ok((None, taint.into_pending()));
+                            }
                         };
                         idx += matched.len();
                         if let Some(last) = matched.pop() {
@@ -864,46 +864,47 @@ async fn batch_readable_cover_notes_tx(
     Ok(readable)
 }
 
-async fn visible_prefix_tx(
+enum PrefixWalk {
+    Visible(Vec<FolderId>),
+    HiddenAfter {
+        matched: Vec<FolderId>,
+        parent: FolderAncestryFacts,
+    },
+}
+
+async fn walk_visible_prefix_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
     base: &FolderId,
     parts: &[(String, String)],
     folders: &mut FolderAncestryCache,
-    check_write_locked: bool,
-) -> Result<Vec<FolderId>, PortError> {
+) -> Result<PrefixWalk, PortError> {
     let folded: Vec<_> = parts.iter().map(|(_, key)| key.as_str()).collect();
     let space_id = &space.scope.space_id;
     let matched = resolve_active_prefix_tx(tx, space_id, base, &folded, folders).await?;
-    // Both callers have authorized the base. An exact downward walk cannot
-    // re-enter that same project after crossing a project or service boundary.
-    // On write paths, inspect cached matched prefixes in order so a locked
-    // visible ancestor returns SpaceReadOnly instead of revealing a hidden child.
-    if check_write_locked {
-        let mut prev_write_locked = folders
-            .load_ancestry_tx(tx, space_id, base, true)
-            .await?
-            .write_locked;
-        for folder in &matched {
-            let ancestry = folders.load_ancestry_tx(tx, space_id, folder, true).await?;
-            if auth
-                .can_view_folder(&space.space, ancestry.project.as_ref())
-                .is_err()
-            {
-                return Err(if prev_write_locked {
-                    DomainError::SpaceReadOnly.into()
-                } else {
-                    DomainError::ResourceNotFound.into()
-                });
-            }
-            prev_write_locked = ancestry.write_locked;
+    let mut prev = folders.load_ancestry_tx(tx, space_id, base, true).await?;
+    let mut visible = Vec::with_capacity(matched.len());
+    // Callers have authorized the base. Inspect matched prefixes in order so
+    // the caller can apply the exact same authorization policy to a hidden
+    // child as to a missing child under `prev`.
+    for folder in matched {
+        let ancestry = folders
+            .load_ancestry_tx(tx, space_id, &folder, true)
+            .await?;
+        if auth
+            .can_view_folder(&space.space, ancestry.project.as_ref())
+            .is_err()
+        {
+            return Ok(PrefixWalk::HiddenAfter {
+                matched: visible,
+                parent: prev,
+            });
         }
-    } else if let Some(folder) = matched.last() {
-        let ancestry = folders.load_ancestry_tx(tx, space_id, folder, true).await?;
-        auth.can_view_folder(&space.space, ancestry.project.as_ref())?;
+        visible.push(folder);
+        prev = ancestry;
     }
-    Ok(matched)
+    Ok(PrefixWalk::Visible(visible))
 }
 
 /// Resolve the longest active prefix in one query. Only the final snapshot
@@ -1232,28 +1233,40 @@ pub(super) async fn ensure(
         ctx.auth(),
         ReplayPolicy::Documents(vec![ReplayResource::EnsureFolder(base.clone())]),
     );
-    let replay = deadline
+    let base_cl = base.clone();
+    let parts_cl = parts.clone();
+    let auth_cl = ctx.auth().clone();
+    match deadline
         .prepare(&budget, || {
-            super::notes::try_replay_completed_receipt::<StoredCommittedFolderRefV1>(
+            super::notes::preflight_or_replay_tx::<StoredCommittedFolderRefV1, _, _>(
                 store,
-                &space.scope,
+                &ctx,
                 &idemp,
-                Some(&budget),
+                move |tx, live| {
+                    Box::pin(async move {
+                        authorize_existing_folder_ensure_tx(
+                            tx, &live, &auth_cl, &base_cl, &parts_cl,
+                        )
+                        .await
+                    })
+                },
             )
         })
-        .await?;
-    if let Some(replay) = replay {
-        return Ok(notarium_core::ports::EnsuredFolder {
-            folder: replay.value,
-            created: true,
-        });
-    }
-    ctx.budget.remaining = deadline.remaining(&budget)?;
-    if let Some(found) = authorize_existing_folder_ensure(store, &ctx, &base, &parts).await? {
-        return Ok(notarium_core::ports::EnsuredFolder {
-            folder: found,
-            created: false,
-        });
+        .await?
+    {
+        super::notes::PreflightOrReplay::Replayed(replay) => {
+            return Ok(notarium_core::ports::EnsuredFolder {
+                folder: replay.value,
+                created: true,
+            });
+        }
+        super::notes::PreflightOrReplay::Proceed(Some(found)) => {
+            return Ok(notarium_core::ports::EnsuredFolder {
+                folder: found,
+                created: false,
+            });
+        }
+        super::notes::PreflightOrReplay::Proceed(None) => {}
     }
     ctx.budget.remaining = deadline.remaining(&budget)?;
 
@@ -1276,7 +1289,7 @@ pub(super) async fn ensure(
                     auth.authorize_space_write(&live.space)?;
                     let class = folder_mutation_class(&auth, &scope.space_id)?;
                     let mut folders = FolderAncestryCache::default();
-                    let (mut folder, existing_count, _) = resolve_unconfirmed_suffix_tx(
+                    let (mut folder, existing_count) = resolve_unconfirmed_suffix_tx(
                         tx,
                         &live,
                         &auth,
@@ -1385,6 +1398,38 @@ pub(super) async fn ensure(
     }
 }
 
+async fn authorize_existing_folder_ensure_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    base: &FolderId,
+    parts: &[(String, String)],
+) -> Result<Option<FolderRef>, PortError> {
+    auth.authorize_space_write(&space.space)?;
+    let class = folder_mutation_class(auth, &space.scope.space_id)?;
+    let mut folders = FolderAncestryCache::default();
+    let (folder, matched) = resolve_unconfirmed_suffix_tx(
+        tx,
+        space,
+        auth,
+        &mut folders,
+        base,
+        parts,
+        class,
+        false,
+        false,
+    )
+    .await?;
+    if matched != parts.len() {
+        return Ok(None);
+    }
+    authorize_folder_write_tx(tx, space, auth, &mut folders, &folder, class).await?;
+    Ok(Some(FolderRef {
+        space_id: space.scope.space_id.clone(),
+        folder_id: folder,
+    }))
+}
+
 async fn authorize_existing_folder_ensure(
     store: &CanonicalStore,
     ctx: &SpaceContext,
@@ -1400,29 +1445,7 @@ async fn authorize_existing_folder_ensure(
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
-                auth.authorize_space_write(&space.space)?;
-                let class = folder_mutation_class(&auth, &scope.space_id)?;
-                let mut folders = FolderAncestryCache::default();
-                let (folder, matched, _) = resolve_unconfirmed_suffix_tx(
-                    tx,
-                    &space,
-                    &auth,
-                    &mut folders,
-                    &base,
-                    &parts,
-                    class,
-                    false,
-                    false,
-                )
-                .await?;
-                if matched != parts.len() {
-                    return Ok(None);
-                }
-                authorize_folder_write_tx(tx, &space, &auth, &mut folders, &folder, class).await?;
-                Ok(Some(FolderRef {
-                    space_id: scope.space_id,
-                    folder_id: folder,
-                }))
+                authorize_existing_folder_ensure_tx(tx, &space, &auth, &base, &parts).await
             })
         })
         .await
@@ -1480,7 +1503,7 @@ fn resolve_missing_folder_write_class(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn preflight_ensure_suffix_base_tx(
+async fn preflight_ensure_suffix_base_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
@@ -1518,23 +1541,31 @@ pub(super) async fn preflight_ensure_suffix_base_tx(
             }
             FolderName::Abilities if !auth.can_access_space_wide(&space.space.id) => {
                 if for_note {
-                    resolve_missing_folder_write_class(
-                        space,
-                        auth,
-                        base,
-                        &base_ancestry,
-                        parts,
-                        parts.len(),
-                        write_class,
-                        is_create,
-                    )?;
+                    folder_mutation_class(auth, &space.scope.space_id)?;
                 }
                 return Err(DomainError::ResourceNotFound.into());
+            }
+            FolderName::ProjectAbilities
+                if space.space.kind == SpaceKind::Instance
+                    || base_ancestry.project.as_ref() != Some(&space.root_folder_id) =>
+            {
+                let create_project_abilities =
+                    for_note && is_create && write_class == DocClass::Skill && parts.len() == 1;
+                check_new_child(space, auth, base, first, create_project_abilities)?;
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
             _ => {}
         }
     }
     Ok(base_ancestry)
+}
+
+#[derive(Clone, Copy)]
+struct SuffixWritePolicy {
+    for_note: bool,
+    write_class: DocClass,
+    is_create: bool,
+    confirmed_create: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1548,8 +1579,8 @@ async fn resolve_unconfirmed_suffix_tx(
     write_class: DocClass,
     for_note: bool,
     is_create: bool,
-) -> Result<(FolderId, usize, FolderAncestryFacts), PortError> {
-    let base_ancestry = preflight_ensure_suffix_base_tx(
+) -> Result<(FolderId, usize), PortError> {
+    preflight_ensure_suffix_base_tx(
         tx,
         space,
         auth,
@@ -1561,23 +1592,22 @@ async fn resolve_unconfirmed_suffix_tx(
         is_create,
     )
     .await?;
-    match existing_prefix_tx(tx, space, auth, folders, base.clone(), parts, None).await {
-        Ok((folder, matched)) => Ok((folder, matched, base_ancestry)),
-        Err(PortError::Domain(DomainError::ResourceNotFound)) if for_note => {
-            resolve_missing_folder_write_class(
-                space,
-                auth,
-                base,
-                &base_ancestry,
-                parts,
-                parts.len(),
-                write_class,
-                is_create,
-            )?;
-            Err(DomainError::ResourceNotFound.into())
-        }
-        Err(err) => Err(err),
-    }
+    existing_prefix_tx(
+        tx,
+        space,
+        auth,
+        folders,
+        base.clone(),
+        parts,
+        None,
+        SuffixWritePolicy {
+            for_note,
+            write_class,
+            is_create,
+            confirmed_create: false,
+        },
+    )
+    .await
 }
 
 fn invalid_destination() -> PortError {
@@ -1592,6 +1622,7 @@ fn confirmation_marker(step: &ConfirmedChatStep) -> ContentDigest {
     ContentDigest::from_bytes(*hash.finalize().as_bytes())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn existing_prefix_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
@@ -1600,21 +1631,54 @@ async fn existing_prefix_tx(
     parent: FolderId,
     parts: &[(String, String)],
     confirmation: Option<ContentDigest>,
+    policy: SuffixWritePolicy,
 ) -> Result<(FolderId, usize), PortError> {
     let base_ancestry = folders
         .load_ancestry_tx(tx, &space.space.id, &parent, true)
         .await?;
     auth.can_view_folder(&space.space, base_ancestry.project.as_ref())?;
-    let mut matched = if let [(_, folded)] = parts {
-        let Some((found, step_taint)) =
-            resolve_folder_component_tx(tx, space, auth, &parent, folded, false, folders).await?
-        else {
-            return Ok((parent, 0));
-        };
-        step_taint.discard();
-        vec![found.folder_id]
-    } else {
-        visible_prefix_tx(tx, space, auth, &parent, parts, folders, true).await?
+    let mut matched = match walk_visible_prefix_tx(tx, space, auth, &parent, parts, folders).await?
+    {
+        PrefixWalk::Visible(matched) => matched,
+        PrefixWalk::HiddenAfter {
+            matched,
+            parent: parent_ancestry,
+        } => {
+            let nearest = matched.last().unwrap_or(&parent);
+            let remaining = &parts[matched.len()..];
+            if parent_ancestry.write_locked {
+                if policy.for_note {
+                    authorize_missing_note_folders_tx(
+                        tx,
+                        space,
+                        auth,
+                        folders,
+                        nearest,
+                        remaining,
+                        parts.len(),
+                        policy.write_class,
+                        policy.is_create,
+                        policy.confirmed_create,
+                    )
+                    .await?;
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                return Err(DomainError::SpaceReadOnly.into());
+            }
+            if policy.for_note && !policy.confirmed_create {
+                resolve_missing_folder_write_class(
+                    space,
+                    auth,
+                    nearest,
+                    &parent_ancestry,
+                    remaining,
+                    parts.len(),
+                    policy.write_class,
+                    policy.is_create,
+                )?;
+            }
+            return Err(DomainError::ResourceNotFound.into());
+        }
     };
     if let Some(confirmation) = confirmation {
         for folder in &matched {
@@ -1646,14 +1710,14 @@ async fn existing_prefix_tx(
     Ok((matched.pop().unwrap_or(parent), count))
 }
 
-async fn confirmed_prefix_tx(
+async fn verify_confirmed_anchor_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
     folders: &mut FolderAncestryCache,
     step: &ConfirmedChatStep,
     parts: &[(String, String)],
-) -> Result<(FolderId, usize), PortError> {
+) -> Result<(FolderId, ContentDigest), PortError> {
     let approved = step.destination().ok_or_else(invalid_destination)?;
     let id = &approved.anchor.folder_id;
     let ancestry = folders
@@ -1694,37 +1758,38 @@ async fn confirmed_prefix_tx(
         }
         .into());
     }
+    Ok((id.clone(), confirmation_marker(step)))
+}
+
+async fn confirmed_prefix_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folders: &mut FolderAncestryCache,
+    step: &ConfirmedChatStep,
+    parts: &[(String, String)],
+) -> Result<(FolderId, usize), PortError> {
+    let (id, marker) = verify_confirmed_anchor_tx(tx, space, auth, folders, step, parts).await?;
     if parts.is_empty() {
-        return Ok((id.clone(), 0));
+        return Ok((id, 0));
     }
+    let is_create = step.witness().effect_kind().is_create();
     existing_prefix_tx(
         tx,
         space,
         auth,
         folders,
-        id.clone(),
+        id,
         parts,
-        Some(confirmation_marker(step)),
+        Some(marker),
+        SuffixWritePolicy {
+            for_note: true,
+            write_class: DocClass::UserDoc,
+            is_create,
+            confirmed_create: is_create,
+        },
     )
     .await
-}
-
-pub(super) async fn check_confirmed_note_destination_tx(
-    tx: &mut BackendConn<'_>,
-    space: &SpaceRecord,
-    auth: &EngineAuthContext,
-    step: &ConfirmedChatStep,
-    destination: &FolderId,
-) -> Result<(), PortError> {
-    let approved = step.destination().ok_or_else(invalid_destination)?;
-    let parts = components(&approved.missing_suffix)?;
-    let mut folders = FolderAncestryCache::default();
-    let (folder, matched) =
-        confirmed_prefix_tx(tx, space, auth, &mut folders, step, &parts).await?;
-    if matched != parts.len() || &folder != destination {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1875,44 +1940,52 @@ async fn authorize_missing_note_folders_tx(
     Ok(create_project_abilities)
 }
 
+pub(super) enum VerifiedDestinationBase {
+    Unconfirmed,
+    Confirmed {
+        anchor: FolderId,
+        marker: ContentDigest,
+    },
+}
+
+/// Phase A of note-destination planning (zero suffix descent): validates base
+/// folder write authority, depth, reserved root children, and confirmed anchor
+/// invariants once per transaction.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn resolve_destination_preflight_tx(
+pub(super) async fn preflight_destination_base_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     auth: &EngineAuthContext,
     folders: &mut FolderAncestryCache,
     destination: &ResolvedNoteDestination,
+    confirmed: Option<&ConfirmedChatStep>,
     note_class: DocClass,
     is_create: bool,
-) -> Result<(FolderId, Option<String>), PortError> {
+) -> Result<VerifiedDestinationBase, PortError> {
     auth.authorize_space_write(&space.space)?;
-    match destination {
-        ResolvedNoteDestination::Existing(parent) => Ok((parent.clone(), None)),
-        ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
-            let (nearest, existing_count, _) = resolve_unconfirmed_suffix_tx(
-                tx, space, auth, folders, base, parts, note_class, true, is_create,
-            )
-            .await?;
-            let missing = &parts[existing_count..];
-            authorize_missing_note_folders_tx(
-                tx,
-                space,
-                auth,
-                folders,
-                &nearest,
-                missing,
-                parts.len(),
-                note_class,
-                is_create,
-                false,
-            )
-            .await?;
-            Ok((
-                nearest,
-                parts.get(existing_count).map(|(_, key)| key.clone()),
-            ))
+    if let Some(step) = confirmed {
+        let approved = step.destination().ok_or_else(invalid_destination)?;
+        let parts = match destination {
+            ResolvedNoteDestination::Existing(_) => components(&approved.missing_suffix)?,
+            ResolvedNoteDestination::EnsureSuffix { parts, .. } => parts.clone(),
+        };
+        let (anchor, marker) =
+            verify_confirmed_anchor_tx(tx, space, auth, folders, step, &parts).await?;
+        if let ResolvedNoteDestination::Existing(parent) = destination
+            && parts.is_empty()
+            && &anchor != parent
+        {
+            return Err(DomainError::ResourceNotFound.into());
         }
+        return Ok(VerifiedDestinationBase::Confirmed { anchor, marker });
     }
+    if let ResolvedNoteDestination::EnsureSuffix { base, parts, .. } = destination {
+        preflight_ensure_suffix_base_tx(
+            tx, space, auth, folders, base, parts, note_class, true, is_create,
+        )
+        .await?;
+    }
+    Ok(VerifiedDestinationBase::Unconfirmed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1922,36 +1995,90 @@ pub(super) async fn plan_note_destination_tx(
     auth: &EngineAuthContext,
     folders: &mut FolderAncestryCache,
     destination: &ResolvedNoteDestination,
+    verified_base: Option<VerifiedDestinationBase>,
     confirmed: Option<&ConfirmedChatStep>,
     note_class: DocClass,
     is_create: bool,
 ) -> Result<PlannedNoteDestination, PortError> {
-    let (nearest_folder, missing, total_parts_len, confirmation) = match destination {
-        ResolvedNoteDestination::Existing(parent) => {
-            if let Some(step) = confirmed {
-                check_confirmed_note_destination_tx(tx, space, auth, step, parent).await?;
+    let verified = match verified_base {
+        Some(v) => v,
+        None => {
+            preflight_destination_base_tx(
+                tx,
+                space,
+                auth,
+                folders,
+                destination,
+                confirmed,
+                note_class,
+                is_create,
+            )
+            .await?
+        }
+    };
+    let confirmed_create = confirmed.is_some() && is_create;
+    let policy = SuffixWritePolicy {
+        for_note: true,
+        write_class: note_class,
+        is_create,
+        confirmed_create,
+    };
+    let (nearest_folder, missing, total_parts_len, confirmation) = match (destination, verified) {
+        (
+            ResolvedNoteDestination::Existing(parent),
+            VerifiedDestinationBase::Confirmed { anchor, marker },
+        ) => {
+            let step = confirmed.ok_or_else(invalid_destination)?;
+            let approved = step.destination().ok_or_else(invalid_destination)?;
+            let parts = components(&approved.missing_suffix)?;
+            if !parts.is_empty() {
+                let (folder, matched) = existing_prefix_tx(
+                    tx,
+                    space,
+                    auth,
+                    folders,
+                    anchor,
+                    &parts,
+                    Some(marker),
+                    policy,
+                )
+                .await?;
+                if matched != parts.len() || &folder != parent {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+            } else if &anchor != parent {
+                return Err(DomainError::ResourceNotFound.into());
             }
             (parent.clone(), Vec::new(), 0, None)
         }
-        ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
-            auth.authorize_space_write(&space.space)?;
-            let (folder, existing_count, confirmation) = if let Some(step) = confirmed {
-                let (folder, count) =
-                    confirmed_prefix_tx(tx, space, auth, folders, step, parts).await?;
-                (folder, count, Some(confirmation_marker(step)))
-            } else {
-                let (folder, count, _) = resolve_unconfirmed_suffix_tx(
-                    tx, space, auth, folders, base, parts, note_class, true, is_create,
-                )
-                .await?;
-                (folder, count, None)
-            };
-            (
-                folder,
-                parts[existing_count..].to_vec(),
-                parts.len(),
-                confirmation,
+        (ResolvedNoteDestination::Existing(parent), VerifiedDestinationBase::Unconfirmed) => {
+            (parent.clone(), Vec::new(), 0, None)
+        }
+        (
+            ResolvedNoteDestination::EnsureSuffix { parts, .. },
+            VerifiedDestinationBase::Confirmed { anchor, marker },
+        ) => {
+            let (folder, count) = existing_prefix_tx(
+                tx,
+                space,
+                auth,
+                folders,
+                anchor,
+                parts,
+                Some(marker),
+                policy,
             )
+            .await?;
+            (folder, parts[count..].to_vec(), parts.len(), Some(marker))
+        }
+        (
+            ResolvedNoteDestination::EnsureSuffix { base, parts, .. },
+            VerifiedDestinationBase::Unconfirmed,
+        ) => {
+            let (folder, count) =
+                existing_prefix_tx(tx, space, auth, folders, base.clone(), parts, None, policy)
+                    .await?;
+            (folder, parts[count..].to_vec(), parts.len(), None)
         }
     };
     let create_project_abilities = authorize_missing_note_folders_tx(
@@ -1964,7 +2091,7 @@ pub(super) async fn plan_note_destination_tx(
         total_parts_len,
         note_class,
         is_create,
-        confirmed.is_some() && is_create,
+        confirmed_create,
     )
     .await?;
     Ok(PlannedNoteDestination {

@@ -204,8 +204,8 @@ struct PreviousAddress {
     project_slug_fold: Option<String>,
 }
 
-/// Authorize both sides and the subtree under writer serialization. Check
-/// revision and uniqueness only after verifying the caller can see the target.
+/// Authorize both sides, deterministic single-level invariants, and then the
+/// subtree under writer serialization.
 async fn apply_change(
     tx: &mut BackendConn<'_>,
     live: &SpaceRecord,
@@ -215,6 +215,7 @@ async fn apply_change(
     change: FolderChange,
 ) -> Result<(PreviousAddress, FolderHeadRow), PortError> {
     let space = &live.space;
+    // P1: Static caller authority before loading target rows.
     let class = match change {
         FolderChange::Mark(_) | FolderChange::Archive(_) => {
             authorize_project_management(auth, space)?;
@@ -231,6 +232,7 @@ async fn apply_change(
             folder_mutation_class(auth, &space.id)?
         }
     };
+    // P2: Direct target & destination visibility and write authority.
     let before = load_folder_head_row(tx, &space.id, folder).await?;
     let mut cache = FolderAncestryCache::default();
     cache.insert_preloaded_row(space.id.clone(), &before);
@@ -262,6 +264,7 @@ async fn apply_change(
         auth.authorize_direct_write(&facts, &next)?;
         None
     };
+    // P3 (pre-revision): Pure argument syntax and direct root/cycle checks.
     if let FolderChange::Rename(r) = &change {
         normalize_slug_key(&r.name)?;
         validate_project_display_name(&r.name)?;
@@ -280,9 +283,12 @@ async fn apply_change(
         }
         .into());
     }
-    let subtree = authorize_folder_subtree_tx(tx, live, folder, auth, true).await?;
+    // P3 (post-revision): Subtree-independent structural & argument validation.
+    let was_project = before.is_project;
+    let is_mark = matches!(&change, FolderChange::Mark(_));
+    let is_rename = matches!(&change, FolderChange::Rename(_));
     let mut after = before;
-    let before = PreviousAddress {
+    let prev = PreviousAddress {
         parent_folder_id: after.parent_folder_id.clone(),
         slug: after.slug.clone(),
         slug_fold: after.slug_fold.clone(),
@@ -290,8 +296,8 @@ async fn apply_change(
     };
     match change {
         FolderChange::Move(m) => {
-            let dest = destination.expect("authorized destination");
-            check_move(live, &after, &source, &dest, subtree)?;
+            let dest = destination.as_ref().expect("authorized destination");
+            check_move_before_subtree(live, &after, &source, dest)?;
             after.parent_folder_id =
                 Some(m.new_parent.unwrap_or_else(|| live.root_folder_id.clone()));
         }
@@ -309,19 +315,18 @@ async fn apply_change(
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
                 if after.project_slug_fold.as_deref() == Some(after.slug_fold.as_str())
-                    && after.project_slug.as_deref() == Some(before.slug.as_str())
+                    && after.project_slug.as_deref() == Some(prev.slug.as_str())
                 {
                     after.project_slug = Some(r.name.clone());
                 }
-                if after.display_name == before.slug {
+                if after.display_name == prev.slug {
                     after.display_name = r.name.clone();
                 }
                 after.slug = r.name;
             } else {
                 if key != after.slug_fold
-                    && ((after.parent_folder_id.as_ref() == Some(&live.root_folder_id)
-                        && (is_reserved_folder(&after.slug_fold) || is_reserved_folder(&key)))
-                        || (subtree.contains_project && is_reserved_folder(&key)))
+                    && after.parent_folder_id.as_ref() == Some(&live.root_folder_id)
+                    && (is_reserved_folder(&after.slug_fold) || is_reserved_folder(&key))
                 {
                     return Err(DomainError::validation(ValidationReason::InvalidState).into());
                 }
@@ -345,7 +350,6 @@ async fn apply_change(
                 validate_project_display_name(&after.display_name)?;
             }
             after.project_slug_fold = Some(project_slug_key(&m.project_slug)?);
-            check_mark_ability_directory(tx, live, &after).await?;
             after.is_project = true;
             after.project_slug = Some(m.project_slug);
             after.root_project_display_name = m.display_name;
@@ -358,6 +362,7 @@ async fn apply_change(
         }
     }
 
+    // P3.5: Single-level deterministic conflict checks before subtree probing.
     let conflict = |parent: Option<FolderId>, component: String| DomainError::PathConflict {
         target: PathTarget {
             space_id: space.id.clone(),
@@ -365,27 +370,99 @@ async fn apply_change(
             component,
         },
     };
-    if after.project_slug_fold != before.project_slug_fold
+    if after.project_slug_fold != prev.project_slug_fold
         && let (Some(key), Some(name)) = (&after.project_slug_fold, &after.project_slug)
         && active_project_slug_exists(tx, &space.id, key).await?
     {
         return Err(conflict(None, name.clone()).into());
     }
-    if (after.slug_fold != before.slug_fold || after.parent_folder_id != before.parent_folder_id)
+    let parent_or_slug_changed =
+        after.slug_fold != prev.slug_fold || after.parent_folder_id != prev.parent_folder_id;
+    if parent_or_slug_changed
         && let Some(parent) = &after.parent_folder_id
+        && active_folder_sibling_exists(tx, &space.id, parent, &after.slug_fold).await?
     {
-        if active_folder_sibling_exists(tx, &space.id, parent, &after.slug_fold).await? {
-            return Err(conflict(Some(parent.clone()), after.slug.clone()).into());
-        }
-        if is_abilities_container_tx(tx, live, parent, &after.slug_fold).await? {
-            let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
-            if count_active_skill_notes_capped_tx(tx, &space.id, folder, None, cap + 1).await? > cap
-            {
-                return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
-            }
+        return Err(conflict(Some(parent.clone()), after.slug.clone()).into());
+    }
+
+    // P4: Subtree authority (nested projects, locks, classes, ability cap).
+    let subtree = authorize_folder_subtree_tx(tx, live, folder, auth, true).await?;
+
+    // P5: Subtree-dependent structural & cap checks.
+    if let Some(dest) = &destination {
+        check_move_subtree(dest, subtree)?;
+    }
+    if is_rename
+        && !was_project
+        && after.slug_fold != prev.slug_fold
+        && subtree.contains_project
+        && is_reserved_folder(&after.slug_fold)
+    {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    if is_mark {
+        check_mark_ability_directory(tx, live, &after).await?;
+    }
+    if parent_or_slug_changed
+        && let Some(parent) = &after.parent_folder_id
+        && is_abilities_container_tx(tx, live, parent, &after.slug_fold).await?
+    {
+        let cap = notarium_core::ports::MAX_ABILITIES_PER_FOLDER;
+        if count_active_skill_notes_capped_tx(tx, &space.id, folder, None, cap + 1).await? > cap {
+            return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
         }
     }
-    Ok((before, after))
+    Ok((prev, after))
+}
+
+pub(crate) async fn preflight_folder_change_tx(
+    tx: &mut BackendConn<'_>,
+    live: &SpaceRecord,
+    auth: &EngineAuthContext,
+    folder: &FolderId,
+    expected: RevisionId,
+    preflight: notarium_core::ports::FolderChangePreflight,
+) -> Result<notarium_core::ports::FolderPreflightOutcome, PortError> {
+    let before_head = load_folder_head_row(tx, &live.space.id, folder).await.ok();
+    let change = match preflight {
+        notarium_core::ports::FolderChangePreflight::Move { new_parent } => {
+            FolderChange::Move(MoveFolder {
+                folder: folder.clone(),
+                new_parent,
+            })
+        }
+        notarium_core::ports::FolderChangePreflight::Rename { name } => {
+            FolderChange::Rename(RenameFolder {
+                folder: folder.clone(),
+                name,
+            })
+        }
+        notarium_core::ports::FolderChangePreflight::RenameProject(request) => {
+            FolderChange::RenameProject(request)
+        }
+    };
+    let (_, after) = apply_change(tx, live, auth, folder, Some(expected), change).await?;
+    let Some(before) = before_head else {
+        return Ok(notarium_core::ports::FolderPreflightOutcome::WouldApply);
+    };
+    let before_root_name = before
+        .root_project_display_name
+        .as_deref()
+        .unwrap_or(&live.slug);
+    let after_root_name = after
+        .root_project_display_name
+        .as_deref()
+        .unwrap_or(&live.slug);
+    let unchanged = after.parent_folder_id == before.parent_folder_id
+        && after.slug == before.slug
+        && after.display_name == before.display_name
+        && after.project_slug == before.project_slug
+        && (!before.is_root || after_root_name == before_root_name);
+    Ok(if unchanged {
+        notarium_core::ports::FolderPreflightOutcome::Unchanged
+    } else {
+        notarium_core::ports::FolderPreflightOutcome::WouldApply
+    })
 }
 
 /// A logical address follows the physical leaf only while their normalized
@@ -427,24 +504,33 @@ fn root_directory(path: &str) -> FolderName {
     FolderName::classify(&lookup_key(path.split('/').next().unwrap_or_default()))
 }
 
-fn check_move(
+fn check_move_before_subtree(
     live: &SpaceRecord,
     row: &FolderHeadRow,
     source: &FolderAncestryFacts,
     destination: &FolderAncestryFacts,
-    subtree: SubtreeFacts,
 ) -> Result<(), PortError> {
     // A folder move must not reassign the Space and root-project ability
     // directories or turn a branch of ordinary notes into Space services.
     if row.is_root
         || destination.ancestors.contains(&row.folder_id)
-        || (subtree.contains_project && contains_reserved_folder(&destination.folder_path))
         || (destination.is_root_child
             && is_reserved_folder(&row.slug_fold)
             && row.parent_folder_id.as_ref() != Some(&live.root_folder_id))
         || (row.parent_folder_id.as_ref() != destination.ancestors.first()
             && root_directory(&source.folder_path) != root_directory(&destination.folder_path))
+        || destination.ancestors.len() > MAX_FOLDER_DEPTH
     {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    Ok(())
+}
+
+fn check_move_subtree(
+    destination: &FolderAncestryFacts,
+    subtree: SubtreeFacts,
+) -> Result<(), PortError> {
+    if subtree.contains_project && contains_reserved_folder(&destination.folder_path) {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     // The destination path includes the root, so its length equals the
@@ -1449,6 +1535,7 @@ pub(super) async fn is_note_live_readable_filtered_tx(
 #[cfg(feature = "test-support")]
 pub mod measurements;
 
+#[derive(Clone, Copy)]
 pub(crate) struct SubtreeFacts {
     contains_project: bool,
     /// Edges from the subtree root to its deepest non-purged descendant.
@@ -1516,7 +1603,11 @@ pub(crate) async fn authorize_folder_subtree_tx(
         grant.write_classes.contains(&DocClass::UserDoc),
     )
     .await?;
-    if pinned && classes.contains(&DocClass::Profile) {
+    if (pinned && classes.contains(&DocClass::Profile))
+        || classes.iter().any(|class| {
+            !grant.read_classes.contains(class) && !grant.write_classes.contains(class)
+        })
+    {
         return Err(DomainError::ResourceNotFound.into());
     }
     if classes

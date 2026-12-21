@@ -647,6 +647,25 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
     {
         return Err(invalid_history());
     }
+    if db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM change_commands c
+              WHERE c.command_kind IN ('mark_project', 'create_folder')
+                AND (c.first_seq <> c.last_seq OR NOT EXISTS (
+                  SELECT 1 FROM change_log l
+                  WHERE l.space_id = c.space_id
+                    AND l.history_incarnation = c.history_incarnation
+                    AND l.space_seq = c.last_seq
+                    AND l.command_id = c.command_id
+                    AND l.entity_type = 'folder'
+                )))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(sql_error)?
+    {
+        return Err(invalid_history());
+    }
     sqlite_schemas(db, cancellation)?;
     sqlite_note_heads(db, cancellation)?;
     sqlite_folder_tree_and_covers(db, cancellation)?;
@@ -1102,6 +1121,43 @@ impl FolderCommand {
     }
 }
 
+/// Map whose entries are inserted under an owner's partition key and probed
+/// unconditionally from another table's partition key on every pass, so a
+/// probe can never accidentally be gated behind `if self.includes(&other_key)`.
+struct CrossPartitionProbe<V>(BTreeMap<Key, V>);
+
+impl<V> Default for CrossPartitionProbe<V> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<V> CrossPartitionProbe<V> {
+    fn insert_owned(&mut self, key: Key, value: V) -> Option<V> {
+        self.0.insert(key, value)
+    }
+
+    fn remove_owned(&mut self, key: &Key) -> Option<V> {
+        self.0.remove(key)
+    }
+
+    fn probe_unconditional_mut(&mut self, key: &Key) -> Option<&mut V> {
+        self.0.get_mut(key)
+    }
+
+    fn take_unconditional(&mut self, key: &Key) -> Option<V> {
+        self.0.remove(key)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn values(&self) -> std::collections::btree_map::Values<'_, Key, V> {
+        self.0.values()
+    }
+}
+
 // Keep only the first transition per folder in the entity partition.
 // The event witnesses below partition independently by Space and sequence.
 struct ProjectStart {
@@ -1114,6 +1170,7 @@ struct PlacementChange {
     visibility: i64,
     has_parent: bool,
     is_folder: bool,
+    is_project: bool,
 }
 
 #[derive(Default)]
@@ -1141,7 +1198,7 @@ struct ParentRevision {
 #[derive(Default)]
 pub(super) struct Histories {
     entities: BTreeMap<Key, Entity>,
-    project_starts: BTreeMap<Key, ProjectStart>,
+    project_starts: CrossPartitionProbe<ProjectStart>,
     placements: BTreeMap<Key, PlacementChange>,
     rollback_runs: BTreeMap<Key, (Key, bool)>,
     parent_revisions: BTreeMap<Key, ParentRevision>,
@@ -1150,7 +1207,7 @@ pub(super) struct Histories {
     schemas: BTreeMap<Key, SchemaWitness>,
     threads: BTreeMap<Key, ThreadEntries>,
     thread_changes: BTreeMap<Key, ThreadChange>,
-    input_targets: BTreeMap<Key, bool>,
+    input_targets: CrossPartitionProbe<bool>,
     // Each Space and its room and revision sequence bounds meet in one
     // partition. Room rows have a Space ID but no incarnation of their own.
     cuts: BTreeMap<Key, SpaceCut>,
@@ -1501,7 +1558,7 @@ impl Partition<'_> {
                 // Visit the creation event's partition too. A direct append
                 // cannot satisfy a queued handoff even if its author matches.
                 let target = key(&[space, owner, &seq.to_string()]);
-                if self.history.input_targets.remove(&target) == Some(false) {
+                if self.history.input_targets.take_unconditional(&target) == Some(false) {
                     return Err(invalid_history());
                 }
                 self.domain_key(
@@ -1553,15 +1610,20 @@ impl Partition<'_> {
                 }
                 let space = r.text(const { col("change_commands", "space_id") })?;
                 let seq = sequence_key(space, last_seq);
+                // Always probe `project_starts` unconditionally across partitions:
+                // its owner lives in the folder-entity partition, not the seq partition.
+                if let Some(start) = self.history.project_starts.probe_unconditional_mut(&seq) {
+                    start.command = Some(FolderCommand::from_kind(kind));
+                }
                 if self.includes(&seq) {
                     let Some(placement) = self.history.placements.get(&seq) else {
                         return Err(invalid_history());
                     };
-                    if !placement.is_folder || placement.has_parent != (kind == "mark_project") {
+                    if !placement.is_folder
+                        || placement.has_parent != (kind == "mark_project")
+                        || (kind == "mark_project" && !placement.is_project)
+                    {
                         return Err(invalid_history());
-                    }
-                    if let Some(start) = self.history.project_starts.get_mut(&seq) {
-                        start.command = Some(FolderCommand::from_kind(kind));
                     }
                 }
                 return Ok(None);
@@ -1569,8 +1631,6 @@ impl Partition<'_> {
             if first_seq == last_seq
                 && (!self.history.schemas.is_empty()
                     || !self.history.thread_changes.is_empty()
-                    || !self.history.project_starts.is_empty()
-                    || !self.history.placements.is_empty()
                     || !self.history.rollback_runs.is_empty())
             {
                 let space = r.text(const { col("change_commands", "space_id") })?;
@@ -1725,7 +1785,9 @@ impl Partition<'_> {
                 // requirement in this partition until its input arrives.
                 if handoff {
                     let target = key(&[space, owner, &seq.to_string()]);
-                    self.history.input_targets.insert(target, change.consume);
+                    self.history
+                        .input_targets
+                        .insert_owned(target, change.consume);
                 }
             }
             if self.includes(&id) {
@@ -1826,20 +1888,12 @@ impl Partition<'_> {
                 return Err(invalid_history());
             }
             let seq = sequence_key(space, space_seq);
-            if space_seq > 0 && self.includes(&seq) {
-                if matches!(kind, "note" | "folder" | "thread") {
-                    let change = PlacementChange {
-                        revision: key(&[kind, owner, rev]),
-                        visibility: visibility_seq,
-                        has_parent,
-                        is_folder: kind == "folder",
-                    };
-                    if self.history.placements.insert(seq, change).is_some() {
-                        return Err(invalid_history());
-                    }
-                } else if kind == "agent_run" && visibility_seq == space_seq {
-                    self.history.rollback_runs.insert(seq, (key(&[rev]), false));
-                }
+            if space_seq > 0
+                && self.includes(&seq)
+                && kind == "agent_run"
+                && visibility_seq == space_seq
+            {
+                self.history.rollback_runs.insert(seq, (key(&[rev]), false));
             }
             let creation = kind == "folder" && !has_parent && self.includes(&key(&[space]));
             let id = key(&[space, kind, owner]);
@@ -1885,6 +1939,18 @@ impl Partition<'_> {
                     owner,
                     r.bytes(const { col("revisions", "metadata_msgpack") })?,
                 )?;
+                if space_seq > 0 && need_placement {
+                    let change = PlacementChange {
+                        revision: key(&[kind, owner, rev]),
+                        visibility: visibility_seq,
+                        has_parent,
+                        is_folder: kind == "folder",
+                        is_project: matches!(&value, RevisionMetadataPayload::Folder(f) if f.is_project),
+                    };
+                    if self.history.placements.insert(seq, change).is_some() {
+                        return Err(invalid_history());
+                    }
+                }
                 self.history.folders.check_revision(
                     space,
                     &value,
@@ -1995,9 +2061,9 @@ impl Partition<'_> {
                         if let Some((_, prev)) = previous {
                             self.history
                                 .project_starts
-                                .remove(&sequence_key(space, prev));
+                                .remove_owned(&sequence_key(space, prev));
                         }
-                        self.history.project_starts.insert(
+                        self.history.project_starts.insert_owned(
                             seq,
                             ProjectStart {
                                 has_parent,
@@ -2640,5 +2706,541 @@ mod tests {
         fields.description = None;
         fields.write_locked = false;
         assert_ne!(original, fields.witness("revision", "parent", 7));
+    }
+
+    #[test]
+    fn cross_partition_project_start_and_tampered_mark_project_are_enforced() {
+        use notarium_canonical::backup::PostgresSpoolValue::{Bytes, Int, Null, Text};
+        use notarium_canonical::codec::{NoteRevisionMetadata, RevisionMetadataEnvelope};
+        use notarium_canonical::schema::manifest::CANONICAL_TABLES;
+        use notarium_core::ids::SpaceId;
+
+        let spec_len = |name: &str| {
+            CANONICAL_TABLES
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .columns
+                .len()
+        };
+        let space = SpaceId::from_bytes([0x41; 16]);
+        let root = FolderId::from_bytes([0x42; 16]);
+        let folder = FolderId::from_bytes([0x43; 16]);
+        let note = NoteId::from_bytes([0x44; 16]);
+        let actor = PrincipalId::from_bytes([0x45; 16]);
+        let rev_root = RevisionId::from_bytes([0x50; 16]);
+        let rev_create = RevisionId::from_bytes([0x51; 16]);
+        let rev_mark = RevisionId::from_bytes([0x52; 16]);
+        let rev_note = RevisionId::from_bytes([0x53; 16]);
+        let inc = vec![0x77_u8; 16];
+
+        let root_meta =
+            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(FolderRevisionMetadata {
+                confirmation: None,
+                folder_id: root.clone(),
+                parent_folder_id: None,
+                is_root: true,
+                slug: "root".into(),
+                slug_fold: "root".into(),
+                display_name: "/".into(),
+                is_project: false,
+                project_slug: None,
+                project_archived: false,
+                root_project_display_name: None,
+                description: None,
+                cover_note_id: None,
+                write_locked: false,
+                lifecycle: Lifecycle::Active,
+            }))
+            .encode()
+            .unwrap();
+        let create_meta =
+            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(FolderRevisionMetadata {
+                confirmation: None,
+                folder_id: folder.clone(),
+                parent_folder_id: Some(root.clone()),
+                is_root: false,
+                slug: "alpha".into(),
+                slug_fold: "alpha".into(),
+                display_name: "Alpha".into(),
+                is_project: false,
+                project_slug: None,
+                project_archived: false,
+                root_project_display_name: None,
+                description: None,
+                cover_note_id: None,
+                write_locked: false,
+                lifecycle: Lifecycle::Active,
+            }))
+            .encode()
+            .unwrap();
+        let make_mark_meta = |is_project: bool| {
+            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Folder(FolderRevisionMetadata {
+                confirmation: None,
+                folder_id: folder.clone(),
+                parent_folder_id: Some(root.clone()),
+                is_root: false,
+                slug: "alpha".into(),
+                slug_fold: "alpha".into(),
+                display_name: "Alpha".into(),
+                is_project,
+                project_slug: is_project.then(|| "alpha".into()),
+                project_archived: false,
+                root_project_display_name: None,
+                description: None,
+                cover_note_id: None,
+                write_locked: false,
+                lifecycle: Lifecycle::Active,
+            }))
+            .encode()
+            .unwrap()
+        };
+        let note_meta =
+            RevisionMetadataEnvelope::v1(RevisionMetadataPayload::Note(NoteRevisionMetadata {
+                folder_page: false,
+                note_id: note.clone(),
+                parent_folder_id: root.clone(),
+                is_root_child: true,
+                slug: "hello".into(),
+                slug_fold: "hello".into(),
+                title: "Hello".into(),
+                doc_class: notarium_core::classes::DocClass::UserDoc,
+                memory_slot: None,
+                lifecycle: Lifecycle::Active,
+                visibility_mask: 0,
+                byte_size: 0,
+                content_digest: None,
+                schema_revision: None,
+                raw_fields: None,
+                evaluated_fields: BTreeMap::new(),
+                diagnostics: Vec::new(),
+                logical_updated_at: None,
+            }))
+            .encode()
+            .unwrap();
+
+        let make_rev = |entity_type: &str,
+                        entity_key: &str,
+                        rev_id: &RevisionId,
+                        parent_rev: Option<&RevisionId>,
+                        seq: i64,
+                        meta: Vec<u8>| {
+            let mut row = vec![Null; spec_len("revisions")];
+            row[const { col("revisions", "space_id") }] = Text(space.as_str().into());
+            row[const { col("revisions", "history_incarnation") }] = Bytes(inc.clone());
+            row[const { col("revisions", "rev_id") }] = Text(rev_id.as_str().into());
+            row[const { col("revisions", "entity_type") }] = Text(entity_type.into());
+            row[const { col("revisions", "entity_key") }] = Text(entity_key.into());
+            row[const { col("revisions", "space_seq") }] = Int(seq);
+            row[const { col("revisions", "visibility_seq") }] = Int(seq);
+            row[const { col("revisions", "parent_rev_id") }] =
+                parent_rev.map_or(Null, |p| Text(p.as_str().into()));
+            row[const { col("revisions", "metadata_msgpack") }] = Bytes(meta);
+            row[const { col("revisions", "actor_id") }] = Text(actor.as_str().into());
+            row[const { col("revisions", "created_at_sec") }] = Int(1);
+            row[const { col("revisions", "created_at_nsec") }] = Int(0);
+            row
+        };
+        let make_space = || {
+            let mut row = vec![Null; spec_len("spaces")];
+            row[const { col("spaces", "space_id") }] = Text(space.as_str().into());
+            row[const { col("spaces", "history_incarnation") }] = Bytes(inc.clone());
+            row[const { col("spaces", "root_folder_id") }] = Text(root.as_str().into());
+            row[const { col("spaces", "slug") }] = Text("shared".into());
+            row[const { col("spaces", "slug_fold") }] = Text("shared".into());
+            row[const { col("spaces", "space_kind") }] = Text("shared".into());
+            row[const { col("spaces", "owner_id") }] = Text(actor.as_str().into());
+            row[const { col("spaces", "lifecycle_state") }] = Text("active".into());
+            row[const { col("spaces", "active_epoch") }] = Int(0);
+            row[const { col("spaces", "last_seq") }] = Int(2);
+            row[const { col("spaces", "erasure_batch_seq") }] = Int(0);
+            row[const { col("spaces", "settings_json") }] = Text("{}".into());
+            row[const { col("spaces", "created_at_sec") }] = Int(1);
+            row[const { col("spaces", "created_at_nsec") }] = Int(0);
+            row
+        };
+        let make_cmd = |cmd_id: &str, first: i64, last: i64, kind: &str| {
+            let mut row = vec![Null; spec_len("change_commands")];
+            row[const { col("change_commands", "space_id") }] = Text(space.as_str().into());
+            row[const { col("change_commands", "history_incarnation") }] = Bytes(inc.clone());
+            row[const { col("change_commands", "command_id") }] = Text(cmd_id.into());
+            row[const { col("change_commands", "first_seq") }] = Int(first);
+            row[const { col("change_commands", "last_seq") }] = Int(last);
+            row[const { col("change_commands", "command_kind") }] = Text(kind.into());
+            row[const { col("change_commands", "committed_at_ms") }] = Int(1);
+            row
+        };
+        let make_log =
+            |seq: i64, cmd_id: &str, etype: &str, eid: &str, op: &str, rev: &RevisionId| {
+                let mut row = vec![Null; spec_len("change_log")];
+                row[const { col("change_log", "space_id") }] = Text(space.as_str().into());
+                row[const { col("change_log", "space_seq") }] = Int(seq);
+                row[const { col("change_log", "history_incarnation") }] = Bytes(inc.clone());
+                row[const { col("change_log", "command_id") }] = Text(cmd_id.into());
+                row[const { col("change_log", "command_first_seq") }] = Int(seq);
+                row[const { col("change_log", "command_last_seq") }] = Int(seq);
+                row[const { col("change_log", "entity_type") }] = Text(etype.into());
+                row[const { col("change_log", "entity_id") }] = Text(eid.into());
+                row[const { col("change_log", "op_kind") }] = Text(op.into());
+                row[const { col("change_log", "rev_id") }] = Text(rev.as_str().into());
+                row[const { col("change_log", "lifecycle_state") }] = Text("active".into());
+                row[const { col("change_log", "committed_at_ms") }] = Int(1);
+                if etype == "note" {
+                    row[const { col("change_log", "doc_class") }] = Text("user-doc".into());
+                }
+                row
+            };
+        let make_folder_head = |fid: &FolderId,
+                                parent: Option<&FolderId>,
+                                is_root: bool,
+                                slug: &str,
+                                display: &str,
+                                is_project: bool,
+                                rev: &RevisionId,
+                                seq: i64| {
+            let mut row = vec![Null; spec_len("folder_heads")];
+            row[const { col("folder_heads", "space_id") }] = Text(space.as_str().into());
+            row[const { col("folder_heads", "folder_id") }] = Text(fid.as_str().into());
+            row[const { col("folder_heads", "parent_folder_id") }] =
+                parent.map_or(Null, |p| Text(p.as_str().into()));
+            row[const { col("folder_heads", "is_root") }] = Int(i64::from(is_root));
+            row[const { col("folder_heads", "slug") }] = Text(slug.into());
+            row[const { col("folder_heads", "slug_fold") }] = Text(slug.into());
+            row[const { col("folder_heads", "display_name") }] = Text(display.into());
+            row[const { col("folder_heads", "is_project") }] = Int(i64::from(is_project));
+            row[const { col("folder_heads", "project_slug") }] =
+                if is_project { Text(slug.into()) } else { Null };
+            row[const { col("folder_heads", "project_slug_fold") }] =
+                if is_project { Text(slug.into()) } else { Null };
+            row[const { col("folder_heads", "project_archived") }] = Int(0);
+            row[const { col("folder_heads", "lifecycle_state") }] = Text("active".into());
+            row[const { col("folder_heads", "rev_seq") }] = Int(seq);
+            row[const { col("folder_heads", "head_rev_id") }] = Text(rev.as_str().into());
+            row[const { col("folder_heads", "created_seq") }] = Int(if is_root { 0 } else { 1 });
+            row[const { col("folder_heads", "updated_seq") }] = Int(seq);
+            row[const { col("folder_heads", "updated_at_sec") }] = Int(1);
+            row[const { col("folder_heads", "updated_at_nsec") }] = Int(0);
+            row
+        };
+        let make_note_head = |seq: i64| {
+            let mut row = vec![Null; spec_len("note_heads")];
+            row[const { col("note_heads", "space_id") }] = Text(space.as_str().into());
+            row[const { col("note_heads", "note_id") }] = Text(note.as_str().into());
+            row[const { col("note_heads", "parent_folder_id") }] = Text(root.as_str().into());
+            row[const { col("note_heads", "slug") }] = Text("hello".into());
+            row[const { col("note_heads", "slug_fold") }] = Text("hello".into());
+            row[const { col("note_heads", "title") }] = Text("Hello".into());
+            row[const { col("note_heads", "title_fold") }] = Text("hello".into());
+            row[const { col("note_heads", "doc_class") }] = Text("user-doc".into());
+            row[const { col("note_heads", "head_rev_id") }] = Text(rev_note.as_str().into());
+            row[const { col("note_heads", "byte_size") }] = Int(0);
+            row[const { col("note_heads", "lifecycle_state") }] = Text("active".into());
+            row[const { col("note_heads", "visibility_mask") }] = Int(0);
+            row[const { col("note_heads", "created_seq") }] = Int(seq);
+            row[const { col("note_heads", "updated_seq") }] = Int(seq);
+            row[const { col("note_heads", "created_at_sec") }] = Int(1);
+            row[const { col("note_heads", "created_at_nsec") }] = Int(0);
+            row[const { col("note_heads", "updated_at_sec") }] = Int(1);
+            row[const { col("note_heads", "updated_at_nsec") }] = Int(0);
+            row[const { col("note_heads", "last_actor_id") }] = Text(actor.as_str().into());
+            row
+        };
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            ValidMark,
+            MarkOnNonFolder,
+            MarkOnNonProjectFolder,
+        }
+        let run_pg = |target_bits: u8, case: Case| -> Result<(), PortError> {
+            let cancellation = Cancellation::default();
+            Relations(BTreeMap::new())
+                .verify(&cancellation, |keys| {
+                    if keys.bits < target_bits {
+                        keys.full = true;
+                        return Ok(());
+                    }
+                    keys.history_row("spaces", &make_space())?;
+                    keys.history_row(
+                        "revisions",
+                        &make_rev(
+                            "folder",
+                            root.as_str(),
+                            &rev_root,
+                            None,
+                            0,
+                            root_meta.clone(),
+                        ),
+                    )?;
+                    keys.history_row(
+                        "revisions",
+                        &make_rev(
+                            "folder",
+                            folder.as_str(),
+                            &rev_create,
+                            None,
+                            1,
+                            create_meta.clone(),
+                        ),
+                    )?;
+                    match case {
+                        Case::ValidMark => {
+                            keys.history_row(
+                                "revisions",
+                                &make_rev(
+                                    "folder",
+                                    folder.as_str(),
+                                    &rev_mark,
+                                    Some(&rev_create),
+                                    2,
+                                    make_mark_meta(true),
+                                ),
+                            )?;
+                            keys.history_row(
+                                "folder_heads",
+                                &make_folder_head(
+                                    &root, None, true, "root", "/", false, &rev_root, 0,
+                                ),
+                            )?;
+                            keys.history_row(
+                                "folder_heads",
+                                &make_folder_head(
+                                    &folder,
+                                    Some(&root),
+                                    false,
+                                    "alpha",
+                                    "Alpha",
+                                    true,
+                                    &rev_mark,
+                                    2,
+                                ),
+                            )?;
+                            keys.history_row(
+                                "change_commands",
+                                &make_cmd("c1", 1, 1, "create_folder"),
+                            )?;
+                            keys.history_row(
+                                "change_commands",
+                                &make_cmd("c2", 2, 2, "mark_project"),
+                            )?;
+                            keys.history_row(
+                                "change_log",
+                                &make_log(
+                                    1,
+                                    "c1",
+                                    "folder",
+                                    folder.as_str(),
+                                    "create",
+                                    &rev_create,
+                                ),
+                            )?;
+                            keys.history_row(
+                                "change_log",
+                                &make_log(2, "c2", "folder", folder.as_str(), "edit", &rev_mark),
+                            )?;
+                        }
+                        Case::MarkOnNonFolder => {
+                            keys.history_row(
+                                "revisions",
+                                &make_rev(
+                                    "note",
+                                    note.as_str(),
+                                    &rev_note,
+                                    None,
+                                    2,
+                                    note_meta.clone(),
+                                ),
+                            )?;
+                            keys.history_row(
+                                "folder_heads",
+                                &make_folder_head(
+                                    &root, None, true, "root", "/", false, &rev_root, 0,
+                                ),
+                            )?;
+                            keys.history_row(
+                                "folder_heads",
+                                &make_folder_head(
+                                    &folder,
+                                    Some(&root),
+                                    false,
+                                    "alpha",
+                                    "Alpha",
+                                    false,
+                                    &rev_create,
+                                    1,
+                                ),
+                            )?;
+                            keys.history_row("note_heads", &make_note_head(2))?;
+                            keys.history_row(
+                                "change_commands",
+                                &make_cmd("c1", 1, 1, "create_folder"),
+                            )?;
+                            keys.history_row(
+                                "change_commands",
+                                &make_cmd("c2", 2, 2, "mark_project"),
+                            )?;
+                            keys.history_row(
+                                "change_log",
+                                &make_log(
+                                    1,
+                                    "c1",
+                                    "folder",
+                                    folder.as_str(),
+                                    "create",
+                                    &rev_create,
+                                ),
+                            )?;
+                            keys.history_row(
+                                "change_log",
+                                &make_log(2, "c2", "note", note.as_str(), "create", &rev_note),
+                            )?;
+                        }
+                        Case::MarkOnNonProjectFolder => {
+                            keys.history_row(
+                                "revisions",
+                                &make_rev(
+                                    "folder",
+                                    folder.as_str(),
+                                    &rev_mark,
+                                    Some(&rev_create),
+                                    2,
+                                    make_mark_meta(false),
+                                ),
+                            )?;
+                            keys.history_row(
+                                "folder_heads",
+                                &make_folder_head(
+                                    &root, None, true, "root", "/", false, &rev_root, 0,
+                                ),
+                            )?;
+                            keys.history_row(
+                                "folder_heads",
+                                &make_folder_head(
+                                    &folder,
+                                    Some(&root),
+                                    false,
+                                    "alpha",
+                                    "Alpha",
+                                    false,
+                                    &rev_mark,
+                                    2,
+                                ),
+                            )?;
+                            keys.history_row(
+                                "change_commands",
+                                &make_cmd("c1", 1, 1, "create_folder"),
+                            )?;
+                            keys.history_row(
+                                "change_commands",
+                                &make_cmd("c2", 2, 2, "mark_project"),
+                            )?;
+                            keys.history_row(
+                                "change_log",
+                                &make_log(
+                                    1,
+                                    "c1",
+                                    "folder",
+                                    folder.as_str(),
+                                    "create",
+                                    &rev_create,
+                                ),
+                            )?;
+                            keys.history_row(
+                                "change_log",
+                                &make_log(2, "c2", "folder", folder.as_str(), "edit", &rev_mark),
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })
+                .map(|_| ())
+        };
+
+        for bits in [0_u8, 3_u8] {
+            run_pg(bits, Case::ValidMark)
+                .unwrap_or_else(|e| panic!("valid mark_project must pass at bits={bits}: {e:?}"));
+            assert!(
+                run_pg(bits, Case::MarkOnNonFolder).is_err(),
+                "mark_project pointing to a note revision must fail at bits={bits}"
+            );
+            assert!(
+                run_pg(bits, Case::MarkOnNonProjectFolder).is_err(),
+                "mark_project pointing to a non-project folder revision must fail at bits={bits}"
+            );
+        }
+
+        // SQLite parity check: a `mark_project` command with `first_seq <> last_seq`
+        // or pointing to a non-folder `change_log` row must be rejected by `changes::sqlite`.
+        let db = trusted(true).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db.execute(
+            "INSERT INTO spaces
+                (space_id, history_incarnation, root_folder_id, slug, slug_fold, space_kind,
+                 owner_id, lifecycle_state, active_epoch, last_seq, erasure_batch_seq,
+                 settings_json, created_at_sec, created_at_nsec)
+             VALUES (?1, ?2, ?3, 'shared', 'shared', 'shared', ?4, 'active', 0, 2, 0, '{}', 1, 0)",
+            params![space.as_str(), &inc, root.as_str(), actor.as_str()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO change_log
+                (space_id, space_seq, history_incarnation, command_id, command_first_seq,
+                 command_last_seq, entity_type, entity_id, op_kind, rev_id, lifecycle_state,
+                 committed_at_ms)
+             VALUES (?1, 1, ?2, 'c2', 1, 2, 'folder', ?3, 'create', ?4, 'active', 1),
+                    (?1, 2, ?2, 'c2', 1, 2, 'folder', ?3, 'edit', ?5, 'active', 1)",
+            params![
+                space.as_str(),
+                &inc,
+                folder.as_str(),
+                rev_create.as_str(),
+                rev_mark.as_str()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO change_commands
+                (space_id, history_incarnation, command_id, first_seq, last_seq, command_kind, payload_id, committed_at_ms)
+             VALUES (?1, ?2, 'c2', 1, 2, 'batch_write', NULL, 1)",
+            params![space.as_str(), &inc],
+        )
+        .unwrap();
+        changes::sqlite(&db, &Cancellation::default())
+            .expect("baseline multi-seq batch_write must pass changes::sqlite");
+        db.execute(
+            "UPDATE change_commands SET command_kind = 'mark_project' WHERE command_id = 'c2'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            changes::sqlite(&db, &Cancellation::default()).is_err(),
+            "SQLite integrity check must reject mark_project with first_seq <> last_seq"
+        );
+        db.execute(
+            "INSERT INTO change_commands
+                (space_id, history_incarnation, command_id, first_seq, last_seq, command_kind, payload_id, committed_at_ms)
+             VALUES (?1, ?2, 'c1', 1, 1, 'create_folder', NULL, 1)",
+            params![space.as_str(), &inc],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE change_log SET command_id = 'c1', command_last_seq = 1 WHERE space_seq = 1",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE change_commands SET first_seq = 2 WHERE command_id = 'c2'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE change_log SET command_first_seq = 2, entity_type = 'note', entity_id = ?1, doc_class = 'user-doc' WHERE space_seq = 2",
+            params![note.as_str()],
+        )
+        .unwrap();
+        assert!(
+            changes::sqlite(&db, &Cancellation::default()).is_err(),
+            "SQLite integrity check must reject mark_project pointing to a non-folder change_log row"
+        );
     }
 }

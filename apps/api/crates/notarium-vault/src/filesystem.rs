@@ -611,6 +611,14 @@ impl VaultDir {
         Ok(platform::file_name_matches(&file, leaf)?.then_some(kind))
     }
 
+    pub(crate) fn has_sibling_alias(&self, path: &Path) -> io::Result<bool> {
+        let (parent, leaf) = split_target(path)?;
+        let Some(dir) = self.open_dir_exact(parent)? else {
+            return Ok(false);
+        };
+        has_alias_entry(&dir, leaf, None)
+    }
+
     /// Returns only a held directory whose components have the requested spelling.
     fn open_dir_exact(&self, path: &Path) -> io::Result<Option<Dir>> {
         validate_relative_path(path)?;
@@ -1059,10 +1067,13 @@ fn logical_name(name: &OsStr) -> String {
     lookup_key(name.to_str().expect("validated UTF-8 name"))
 }
 
-fn reject_alias(parent: &Dir, name: &OsStr, former: Option<&OsStr>) -> io::Result<()> {
+fn has_alias_entry(parent: &Dir, name: &OsStr, former: Option<&OsStr>) -> io::Result<bool> {
     let key = logical_name(name);
     for entry in parent.entries()? {
-        let actual = entry?.file_name();
+        let Some(entry) = present(entry)? else {
+            continue;
+        };
+        let actual = entry.file_name();
         if actual != name
             && Some(actual.as_os_str()) != former
             && actual.to_str().is_some_and(|actual| {
@@ -1075,8 +1086,15 @@ fn reject_alias(parent: &Dir, name: &OsStr, former: Option<&OsStr>) -> io::Resul
                 }
             })
         {
-            return Err(conflict("case or Unicode filename collision"));
+            return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+fn reject_alias(parent: &Dir, name: &OsStr, former: Option<&OsStr>) -> io::Result<()> {
+    if has_alias_entry(parent, name, former)? {
+        return Err(conflict("case or Unicode filename collision"));
     }
     Ok(())
 }

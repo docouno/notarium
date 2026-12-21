@@ -2615,31 +2615,30 @@ impl Worker<'_> {
             return Ok(());
         }
         let mut parent = None;
-        let mut previous_prefix = PathBuf::new();
         let mut new_prefix = PathBuf::new();
         let invalid = || DomainError::validation(ValidationReason::InvalidPathComponent);
         let mut planned = Vec::new();
         for (previous, new) in common {
             let previous = previous.as_os_str().to_str().ok_or_else(invalid)?;
             let new = new.as_os_str().to_str().ok_or_else(invalid)?;
-            let old_under_current = new_prefix.join(previous);
-            previous_prefix.push(previous);
             new_prefix.push(new);
             let folder = self
                 .store
                 .vault_folder_at(&self.config.context, &self.binding, parent.as_ref(), new)
                 .await?
                 .ok_or_else(invalid)?;
-            if folder.name != new {
-                if folder.name != previous
-                    || self.vault.entry_kind_exact(&previous_prefix)?.is_some()
-                    || (old_under_current != previous_prefix
-                        && self.vault.entry_kind_exact(&old_under_current)?.is_some())
+            if previous != new || folder.name != new {
+                if self.vault.has_sibling_alias(&new_prefix)?
                     || self.vault.entry_kind_exact(&new_prefix)? != Some(EntryKind::Directory)
                 {
                     return Err(invalid().into());
                 }
-                planned.push((folder.id.clone(), folder.revision, new.to_owned()));
+                if folder.name != new {
+                    if folder.name != previous {
+                        return Err(invalid().into());
+                    }
+                    planned.push((folder.id.clone(), folder.revision, new.to_owned()));
+                }
             }
             parent = Some(folder.id);
         }

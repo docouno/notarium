@@ -2431,11 +2431,13 @@ where
 }
 
 type HistoricalFolderInterval = (SpaceSeq, Option<SpaceSeq>, Option<AncestryRow>);
+type ResolvedHistoricalAncestry = (SpaceSeq, Option<SpaceSeq>, FolderAncestryFacts);
 
 /// Cross-cut memoization cache for historical folder ancestry queries.
-/// Reuses live `FolderAncestryCache` rows when `updated_seq <= cutoff` and caches
+/// Reuses live `FolderAncestryCache` rows when `updated_seq <= cutoff`, caches
 /// historical revision validity intervals `[rev_vis_seq, next_change_seq)` (including
-/// negative intervals for missing folders) so multi-item pages across distinct
+/// negative intervals for missing folders), and caches resolved ancestry chains
+/// across their intersected validity intervals so multi-item pages across distinct
 /// publication cuts avoid repeated ancestor walks.
 #[derive(Default)]
 pub(crate) struct HistoricalFolderCache {
@@ -2443,6 +2445,7 @@ pub(crate) struct HistoricalFolderCache {
     // preloaded live chain. Fetch that branch once, not once per level.
     other_branches: FolderAncestryCache,
     intervals: HashMap<(SpaceId, FolderId), Vec<HistoricalFolderInterval>>,
+    resolved: HashMap<(SpaceId, FolderId), Vec<ResolvedHistoricalAncestry>>,
 }
 
 /// A revision still at the head follows folder moves. Once superseded it
@@ -2585,26 +2588,27 @@ impl HistoricalFolderCache {
         })
     }
 
-    async fn load_row_at_cut_opt(
+    async fn load_row_with_bounds_at_cut_opt(
         &mut self,
         tx: &mut BackendConn<'_>,
         scope: &HistoryScope,
         cutoff: SpaceSeq,
         live: &FolderAncestryCache,
         folder: &FolderId,
-    ) -> Result<Option<AncestryRow>, PortError> {
+    ) -> Result<Option<(AncestryRow, SpaceSeq, Option<SpaceSeq>)>, PortError> {
         let key = (scope.space_id.clone(), folder.clone());
         if let Some(row) = live.rows.get(&key)
-            && row.updated_seq.is_some_and(|seq| seq <= cutoff)
+            && let Some(seq) = row.updated_seq
+            && seq <= cutoff
         {
-            return Ok(Some(row.clone()));
+            return Ok(Some((row.clone(), seq, None)));
         }
         if let Some(entries) = self.intervals.get(&key)
-            && let Some((_, _, row)) = entries
+            && let Some((lo, hi, row)) = entries
                 .iter()
                 .find(|(lo, hi, _)| *lo <= cutoff && hi.is_none_or(|next| cutoff < next))
         {
-            return Ok(row.clone());
+            return Ok(row.clone().map(|r| (r, *lo, *hi)));
         }
         if !live.rows.contains_key(&key) {
             if !self.other_branches.rows.contains_key(&key) {
@@ -2618,26 +2622,27 @@ impl HistoricalFolderCache {
                     .await?;
             }
             if let Some(row) = self.other_branches.rows.get(&key)
-                && row.updated_seq.is_some_and(|seq| seq <= cutoff)
+                && let Some(seq) = row.updated_seq
+                && seq <= cutoff
             {
-                return Ok(Some(row.clone()));
+                return Ok(Some((row.clone(), seq, None)));
             }
         }
         let interval = folder_interval_tx(tx, scope, folder, cutoff).await?;
-        let row = interval.2.clone();
+        let (lo, hi, row) = (interval.0, interval.1, interval.2.clone());
         self.intervals.entry(key).or_default().push(interval);
-        Ok(row)
+        Ok(row.map(|r| (r, lo, hi)))
     }
 
-    async fn load_row_at_cut(
+    async fn load_row_with_bounds_at_cut(
         &mut self,
         tx: &mut BackendConn<'_>,
         scope: &HistoryScope,
         cutoff: SpaceSeq,
         live: &FolderAncestryCache,
         folder: &FolderId,
-    ) -> Result<AncestryRow, PortError> {
-        self.load_row_at_cut_opt(tx, scope, cutoff, live, folder)
+    ) -> Result<(AncestryRow, SpaceSeq, Option<SpaceSeq>), PortError> {
+        self.load_row_with_bounds_at_cut_opt(tx, scope, cutoff, live, folder)
             .await?
             .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale).into())
     }
@@ -2651,20 +2656,52 @@ impl HistoricalFolderCache {
         folder_id: &FolderId,
         require_active_folders: bool,
     ) -> Result<FolderAncestryFacts, PortError> {
+        let combine_hi = |a: Option<SpaceSeq>, b: Option<SpaceSeq>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
         let mut chain = FolderChain::default();
         let mut current = folder_id.clone();
-        loop {
-            let row = self
-                .load_row_at_cut(tx, scope, cutoff, live, &current)
-                .await?;
-            if require_active_folders && row.lifecycle != Lifecycle::Active {
-                return Err(DomainError::ResourceNotFound.into());
+        let mut max_lo = SpaceSeq::ZERO;
+        let mut min_hi: Option<SpaceSeq> = None;
+        let facts = loop {
+            if let Some(entries) = self
+                .resolved
+                .get(&(scope.space_id.clone(), current.clone()))
+                && let Some((lo, hi, base)) = entries
+                    .iter()
+                    .find(|(lo, hi, _)| *lo <= cutoff && hi.is_none_or(|next| cutoff < next))
+            {
+                max_lo = max_lo.max(*lo);
+                min_hi = combine_hi(min_hi, *hi);
+                let resolved = chain.resolve(base.clone())?;
+                if current != *folder_id {
+                    self.resolved
+                        .entry((scope.space_id.clone(), folder_id.clone()))
+                        .or_default()
+                        .push((max_lo, min_hi, resolved.clone()));
+                }
+                break resolved;
             }
+            let (row, lo, hi) = self
+                .load_row_with_bounds_at_cut(tx, scope, cutoff, live, &current)
+                .await?;
+            max_lo = max_lo.max(lo);
+            min_hi = combine_hi(min_hi, hi);
             if row.is_root {
-                return chain.resolve(FolderAncestryFacts::root(row));
+                let resolved = chain.resolve(FolderAncestryFacts::root(row))?;
+                self.resolved
+                    .entry((scope.space_id.clone(), folder_id.clone()))
+                    .or_default()
+                    .push((max_lo, min_hi, resolved.clone()));
+                break resolved;
             }
             current = chain.push(row)?;
+        };
+        if require_active_folders && facts.folder_lifecycle != Lifecycle::Active {
+            return Err(DomainError::ResourceNotFound.into());
         }
+        Ok(facts)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3150,6 +3187,25 @@ pub(crate) async fn authorized_collision_revision_tx(
     Ok(Some(head.head_rev_id))
 }
 
+pub(crate) async fn check_new_note_id_available_tx(
+    tx: &mut BackendConn<'_>,
+    space: &Space,
+    auth: &notarium_core::auth::EngineAuthContext,
+    note: &NoteId,
+) -> Result<(), PortError> {
+    if crate::runtime::is_note_purge_fenced_tx(tx, &space.id, note.as_str()).await? {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let Some(current) = authorized_collision_revision_tx(tx, space, auth, note).await? {
+        return Err(DomainError::RevisionConflict {
+            current,
+            lineage: None,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn active_note_sibling_exists_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
@@ -3228,7 +3284,7 @@ pub(crate) async fn count_active_skill_notes_capped_tx(
     let count: i64 = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_scalar(
             "SELECT COUNT(*) FROM (
-                SELECT 1 FROM note_heads nh
+                SELECT 1 FROM note_heads nh INDEXED BY idx_note_heads_active_skills
                  WHERE nh.space_id = ?1 AND nh.parent_folder_id = ?2
                    AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
                    AND nh.note_id <> ?3

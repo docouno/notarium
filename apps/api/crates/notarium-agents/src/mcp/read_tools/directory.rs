@@ -123,8 +123,8 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         // taint while valid ones stay untainted.
         if let Some(handle) = args.project.as_deref() {
             let (space_slug, _) = session::project_handle(handle)?;
-            let resolved_space = session::space_by_slug(call, space_slug).await?;
-            if prev.scope.space_id != resolved_space.scope().space_id {
+            let resolved_space = session::space_history_by_slug(call, space_slug).await?;
+            if prev.scope.space_id != resolved_space.space_id {
                 return Err(DomainError::ResourceNotFound.into());
             }
         } else if let Some(ep_id) = args.session.as_ref() {
@@ -165,59 +165,45 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let mut scope = call.space(target.scope.clone())?;
     let foreign_space = !external
-        && !scope.auth().is_instance_space(&scope.scope().space_id)
-        && scope
-            .auth()
+        && !call.auth.is_instance_space(&target.scope.space_id)
+        && call
+            .auth
             .pinned_write_space()
-            .is_some_and(|pin| pin != &scope.scope().space_id);
+            .is_some_and(|pin| pin != &target.scope.space_id);
     let mut allow_user_doc = true;
-    if !external {
-        let selection = match call.provider_selection(&scope).await {
-            Ok(selection) => selection,
-            Err(error) if corpus::hidden(&error) => {
-                if previous.is_some() {
-                    if foreign_space && targeted_project {
-                        call.auth.taint().mark_external_read();
-                    }
-                    return Err(invalid(ValidationReason::CursorStale));
+    let scope = if !external {
+        let Some(narrowed) = call.try_narrowed_space(target.scope.clone()).await? else {
+            if previous.is_some() {
+                if foreign_space && targeted_project {
+                    call.auth.taint().mark_external_read();
                 }
-                return Ok(empty(external));
+                return Err(invalid(ValidationReason::CursorStale));
             }
-            Err(error) => return Err(error),
+            return Ok(empty(external));
         };
-        if let Some(sel) = selection {
-            allow_user_doc = sel.policy.allowed_classes.contains(&DocClass::UserDoc);
-            if let Some(required) = &sel.project_only {
-                if target
-                    .project
-                    .as_ref()
-                    .is_some_and(|existing| existing != required)
-                {
-                    if previous.is_some() {
-                        if foreign_space && targeted_project {
-                            call.auth.taint().mark_external_read();
-                        }
-                        return Err(invalid(ValidationReason::CursorStale));
-                    }
-                    return Ok(empty(external));
+        allow_user_doc = narrowed
+            .allowed_classes
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&DocClass::UserDoc));
+        if let Some(required) = &narrowed.project_only
+            && target
+                .project
+                .as_ref()
+                .is_some_and(|existing| existing != required)
+        {
+            if previous.is_some() {
+                if foreign_space && targeted_project {
+                    call.auth.taint().mark_external_read();
                 }
-                scope = match scope.restrict_to_project(required) {
-                    Ok(narrowed) => narrowed,
-                    Err(_) => {
-                        if previous.is_some() {
-                            if foreign_space && targeted_project {
-                                call.auth.taint().mark_external_read();
-                            }
-                            return Err(invalid(ValidationReason::CursorStale));
-                        }
-                        return Ok(empty(external));
-                    }
-                };
+                return Err(invalid(ValidationReason::CursorStale));
             }
+            return Ok(empty(external));
         }
-    }
+        narrowed.scope
+    } else {
+        call.confined_space(target.scope.clone()).await?
+    };
     // A project selector chooses a subtree. Only a grant or provider
     // restriction narrows authority to a single project.
     let err_checkpoint = call.egress_checkpoint();

@@ -77,10 +77,15 @@ before shutting down canonical storage.
   weak match marks it truncated while the fallback floor is still unfilled.
   Provider-facing tools omit this flag and hidden counts. The larger window reuses the same query embedding. Ordinary
   search and recall retain their `max(100, 4 * top_k)` candidate limits.
-- If a move removes selected notes during loading or the final visibility
-  check and leaves a project query short, search can repeat selection once
-  from the same ranking under the original deadline. A second such loss
-  returns `CursorStale`. The retry reuses the query embedding.
+- If a concurrent move, trash, or permission change removes any selected note,
+  note overflow witness, or chat candidate during hydration or final live
+  verification, search repeats selection once from the same pinned ranking
+  inputs under the original deadline and graph budget, refreshing exact receipt
+  placements and enabling canonical preflight. For unscoped queries, single-clause
+  lexical fallback triggers on the pinned cut when strict matches are below
+  `min(top_k, 10)` and keeps a bounded reserve for the retry; a second live
+  loss on the same query returns `CursorStale`. The retry reuses the query
+  embedding.
 - The hybrid path fuses lexical and vector ranks with reciprocal rank fusion
   (`k = 60`). The vector branch ranks each note by its best matching chunk
   and also retains the leading chunks for recall. Recall can expand the

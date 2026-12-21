@@ -315,7 +315,11 @@ impl SearchEngine {
         } else {
             max_probe_k
         };
-        let initial_fallback = if scoped { initial_k } else { floor };
+        let (fallback_trigger, fallback_limit) = if scoped {
+            (initial_k, initial_k)
+        } else {
+            (floor, initial_k)
+        };
         let lexical = lexical_candidates(
             clock,
             snapshot.clone(),
@@ -324,7 +328,8 @@ impl SearchEngine {
             excluded.clone(),
             request.text.clone(),
             initial_k,
-            initial_fallback,
+            fallback_trigger,
+            fallback_limit,
             filtered,
             overlay_hits.clone(),
         );
@@ -356,19 +361,16 @@ impl SearchEngine {
         let mut retry = Some((notes.clone(), vectors.hits.clone()));
         loop {
             let preflight_was_enabled = admission.preflight;
-            let strict_overflow = notes.strict_len > initial_cap;
-            let weak_overflow = !strict_overflow && notes.hits.len() > initial_cap;
-            notes.hits.truncate(initial_cap);
-            notes.strict_len = notes.strict_len.min(initial_cap);
-            let pass1_vector_overflow = initial_k > initial_cap
-                && ranking::trim_vector_window(&mut vectors.hits, initial_cap);
-            let floor_filled = if scoped && (notes.hits.len() > notes.strict_len || weak_overflow) {
-                admission.fill_fallback(self, &mut notes, floor).await?
-            } else {
-                false
-            };
-            let pass1_overflow =
-                strict_overflow || pass1_vector_overflow || (weak_overflow && !floor_filled);
+            let (pass1_overflow, pass1_vector_overflow) = trim_and_fill_window(
+                self,
+                &mut admission,
+                &mut notes,
+                &mut vectors.hits,
+                initial_k,
+                initial_cap,
+                floor,
+            )
+            .await?;
             let hydrate_limit = if recall.is_some() {
                 top_k
                     .saturating_mul(4)
@@ -418,7 +420,6 @@ impl SearchEngine {
                     .len()
                     <= top_k
             };
-            let unprobed_overflow = can_widen && pass1_overflow && !need_widen;
 
             if need_widen {
                 let wide_lexical = lexical_candidates(
@@ -428,6 +429,7 @@ impl SearchEngine {
                     filter.clone(),
                     excluded.clone(),
                     request.text.clone(),
+                    max_probe_k,
                     max_probe_k,
                     max_probe_k,
                     filtered,
@@ -454,18 +456,7 @@ impl SearchEngine {
                         })
                     }
                 };
-                let (mut notes, mut wide_vec) = tokio::try_join!(wide_lexical, wide_vectors)?;
-                let strict_overflow = notes.strict_len > RECIPIENT_LIMIT;
-                let weak_overflow = !strict_overflow && notes.hits.len() > RECIPIENT_LIMIT;
-                notes.hits.truncate(RECIPIENT_LIMIT);
-                notes.strict_len = notes.strict_len.min(RECIPIENT_LIMIT);
-                let wide_vector_overflow = max_probe_k > RECIPIENT_LIMIT
-                    && ranking::trim_vector_window(&mut wide_vec.hits, RECIPIENT_LIMIT);
-                let floor_filled = if notes.hits.len() > notes.strict_len || weak_overflow {
-                    admission.fill_fallback(self, &mut notes, floor).await?
-                } else {
-                    false
-                };
+                let (mut notes, wide_vec) = tokio::try_join!(wide_lexical, wide_vectors)?;
                 if wide_vec.embedder.is_some() {
                     embedder = wide_vec.embedder;
                 }
@@ -475,14 +466,23 @@ impl SearchEngine {
                 // Fall back to pass-1 vector hits ONLY when widened vector search
                 // actually failed (never merely because `EmbeddingsPending` is set),
                 // and preserve `pass1_vector_overflow` on `window_truncated`.
-                let (effective_vectors, effective_vector_overflow) = if wide_vec.search_failed {
-                    (pass1_vectors, pass1_vector_overflow)
+                let (mut effective_vectors, vector_probe_k) = if wide_vec.search_failed {
+                    (pass1_vectors, 0)
                 } else {
-                    (wide_vec.hits, wide_vector_overflow)
+                    (wide_vec.hits, max_probe_k)
                 };
-                window_truncated = strict_overflow
-                    || effective_vector_overflow
-                    || (weak_overflow && !floor_filled);
+                let (wide_overflow, _) = trim_and_fill_window(
+                    self,
+                    &mut admission,
+                    &mut notes,
+                    &mut effective_vectors,
+                    vector_probe_k,
+                    RECIPIENT_LIMIT,
+                    floor,
+                )
+                .await?;
+                window_truncated =
+                    wide_overflow || (wide_vec.search_failed && pass1_vector_overflow);
                 candidates = ranking::fuse(notes.hits, effective_vectors, browse);
                 selected = None;
             }
@@ -608,13 +608,10 @@ impl SearchEngine {
                     aligned.cut.canonical_seq,
                 )
                 .await?;
-            if delivery_lost.note_overflow
-                || (lost || delivery_lost.notes)
-                    && (hits.len() < top_k || (unprobed_overflow && !packing_truncated))
-                || chat_lost
-                || delivery_lost.chats
-                || (pinned_project && !preflight_was_enabled && delivery_lost.head_advanced)
-            {
+            let note_retry = lost
+                || delivery_lost.notes
+                || (pinned_project && !preflight_was_enabled && delivery_lost.head_advanced);
+            if note_retry || chat_lost || delivery_lost.chats {
                 // Never re-embed the query or reset the deadline or graph limits.
                 (notes, vectors.hits) = retry
                     .take()
@@ -1457,6 +1454,30 @@ pub(super) async fn lexical_work_with_retry<T: Send + 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn trim_and_fill_window(
+    engine: &SearchEngine,
+    admission: &mut hydrate::NoteAdmission<'_>,
+    notes: &mut RankedLexical,
+    vector_hits: &mut Vec<VectorHit>,
+    probe_k: usize,
+    cap: usize,
+    floor: usize,
+) -> Result<(bool, bool), PortError> {
+    let strict_overflow = notes.strict_len > cap;
+    let weak_overflow = !strict_overflow && notes.hits.len() > cap;
+    notes.hits.truncate(cap);
+    notes.strict_len = notes.strict_len.min(cap);
+    let vector_overflow = probe_k > cap && ranking::trim_vector_window(vector_hits, cap);
+    let floor_filled = if notes.hits.len() > notes.strict_len || weak_overflow {
+        admission.fill_fallback(engine, notes, floor).await?
+    } else {
+        false
+    };
+    let overflow = strict_overflow || vector_overflow || (weak_overflow && !floor_filled);
+    Ok((overflow, vector_overflow))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn lexical_candidates(
     clock: &Clock,
     snapshot: Arc<dyn StructuralSnapshot>,
@@ -1465,16 +1486,24 @@ async fn lexical_candidates(
     excluded: Arc<BTreeSet<NoteId>>,
     text: String,
     candidate_k: usize,
-    fallback_window: usize,
+    fallback_trigger: usize,
+    fallback_limit: usize,
     filtered: bool,
     overlay: Arc<OverlayHits>,
 ) -> Result<RankedLexical, PortError> {
     let Some(state) = state else {
+        let merge_floor = if overlay.strict_len() < fallback_trigger {
+            fallback_limit
+                .min(candidate_k)
+                .max(fallback_trigger.min(candidate_k))
+        } else {
+            0
+        };
         return Ok(overlay.merge(
             Vec::new(),
             Vec::new(),
             candidate_k,
-            fallback_window,
+            merge_floor,
             text.trim().is_empty(),
         ));
     };
@@ -1494,7 +1523,8 @@ async fn lexical_candidates(
             &text,
             &notes_filter,
             candidate_k,
-            fallback_window,
+            fallback_trigger,
+            fallback_limit,
             filtered,
             &overlay,
         )

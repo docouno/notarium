@@ -82,7 +82,7 @@ impl MemoryArgs {
                     // project as part of the authorized slot lookup.
                     corpus::admit_folder_boundary(
                         call,
-                        &call.space(scope.clone())?,
+                        &call.confined_space(scope.clone()).await?,
                         folder,
                         Some(&folder.folder_id),
                         read,
@@ -103,8 +103,12 @@ impl MemoryArgs {
             history.check(&snapshot.scope)?;
         }
         if call.is_in_app() && matches!(target, MemoryTarget::User { .. }) {
-            corpus::admit_space_root_boundary(call, &call.space(snapshot.scope.clone())?, read)
-                .await?;
+            corpus::admit_space_root_boundary(
+                call,
+                &call.confined_space(snapshot.scope.clone()).await?,
+                read,
+            )
+            .await?;
         }
         Ok(snapshot)
     }
@@ -197,7 +201,7 @@ pub(super) async fn admit_user_boundary(
     if space.space.kind != notarium_core::auth::SpaceKind::Personal {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let scope = call.space(space.history)?;
+    let scope = call.confined_space(space.history).await?;
     corpus::admit_space_root_boundary(
         call,
         &scope,
@@ -246,7 +250,7 @@ pub(super) async fn handle(
     } else {
         resolved.ok_or_else(|| invalid(ValidationReason::InvalidState))?
     };
-    let scope = call.space(route.scope.clone())?;
+    let scope = call.confined_space(route.scope.clone()).await?;
     let category = resolved.category.clone();
     let note = resolved.note.clone();
     let identity = call.command_identity(&route.scope, "append_memory", 0);
@@ -273,12 +277,12 @@ pub(super) async fn handle(
         ));
     }
     if let EgressTarget::InAppProvider { .. } = &call.target {
-        let scope = call
-            .space(route.scope)
-            .map_err(|error| super::note_tools::post_commit_error(LABEL, error))?;
-        if let Err(error) =
+        let receipt_check = async {
+            let scope = call.confined_space(route.scope).await?;
             admit_receipt_metadata(call, scope, &route.target, &note, &committed).await
-        {
+        }
+        .await;
+        if let Err(error) = receipt_check {
             if corpus::hidden(&error) {
                 tracing::debug!(code = error.code(), "memory receipt metadata unavailable");
                 return Ok(json!({

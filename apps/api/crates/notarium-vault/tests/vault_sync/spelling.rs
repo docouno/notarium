@@ -1327,3 +1327,94 @@ async fn cover_stem_rejection_does_not_commit_folder_spelling_rename() {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn third_casing_sibling_rejects_folder_spelling_reconcile() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let (team, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([187; 16]),
+            parent: None,
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let note = NoteId::from_bytes([188; 16]);
+    fixture
+        .store
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 188),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: note.clone(),
+                    parent: Some(team.folder_id.clone()),
+                    slug: "alpha".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Alpha\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&fixture.root.join("team/alpha.md")) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Rename `team -> Team` while also introducing a third-casing sibling `TEAM`.
+    // Spelling reconciliation must reject the move cleanly without committing
+    // a canonical folder rename to `Team`.
+    fs::rename(fixture.root.join("team"), fixture.root.join("Team")).unwrap();
+    fs::create_dir(fixture.root.join("TEAM")).unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| !state.conflicts.is_empty()),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "expected conflict on 3rd-casing sibling: {:?}",
+            status.borrow()
+        )
+    });
+    assert!(
+        !settled.conflicts.is_empty(),
+        "expected conflict on 3rd-casing sibling: {settled:?}"
+    );
+    let team_snap = fixture
+        .store
+        .resolve_folder_path(ctx.clone(), Some(team.folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        team_snap.name, "team",
+        "third-casing sibling must prevent canonical folder spelling rename `team -> Team`"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

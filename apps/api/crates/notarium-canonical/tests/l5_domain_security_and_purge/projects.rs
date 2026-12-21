@@ -999,19 +999,33 @@ async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Fold
         .set_folder_write_lock(ctx.clone(), leaf.folder_id.clone(), true)
         .await
         .unwrap();
+    let locked_free = mark(
+        ctx,
+        &parent.folder_id,
+        parent_revision.clone(),
+        "locked-free",
+    );
+    let active_conflict = mark(ctx, &parent.folder_id, parent_revision.clone(), "AUX");
     for blocked in [
+        store.mark_project(ctx.clone(), conflict.clone()).await,
         store.mark_project(ctx.clone(), pending).await,
         store.set_project_archived(ctx.clone(), request).await,
         store
             .set_project_archived(ctx.clone(), restore.clone())
             .await,
-        store.mark_project(ctx.clone(), conflict.clone()).await,
+        store.mark_project(ctx.clone(), locked_free).await,
     ] {
         assert_eq!(
             blocked.unwrap_err(),
             PortError::Domain(DomainError::SpaceReadOnly)
         );
     }
+    // Single-level active project slug conflicts run BEFORE subtree lock/class scans so a
+    // known slug conflict cannot be used to probe hidden projects or locks in a branch.
+    assert!(matches!(
+        store.mark_project(ctx.clone(), active_conflict).await,
+        Err(PortError::Domain(DomainError::PathConflict { .. }))
+    ));
     store
         .set_folder_write_lock(ctx.clone(), leaf.folder_id, false)
         .await
@@ -1546,6 +1560,118 @@ async fn mixed_classes(store: &CanonicalStore, ctx: &SpaceContext) {
     ])
     .await
     .unwrap();
+
+    // An editor who cannot even READ a class present in the subtree must get
+    // ResourceNotFound (not SpaceReadOnly), avoiding an existence oracle on
+    // unreadable classes inside the folder.
+    let blind_editor = make_human_ctx(
+        ctx.scope(),
+        ctx.auth().principal().clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: [DocClass::UserDoc, DocClass::EncryptedNote]
+                .into_iter()
+                .collect(),
+            write_classes: [DocClass::UserDoc, DocClass::EncryptedNote]
+                .into_iter()
+                .collect(),
+            project_root: None,
+        },
+        true,
+        true,
+    );
+    assert_eq!(
+        store
+            .authorize_folder_subtree_write(
+                blind_editor,
+                parent.folder_id.clone(),
+                FolderWriteCheck::Live(revision.clone()),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "subtree containing a class absent from both read_classes and write_classes must fail ResourceNotFound"
+    );
+
+    // Phase 1 replay barrier: a Viewer reusing an Editor's command key must fail
+    // SpaceReadOnly BEFORE probing `command_receipts`, and a writable caller
+    // reusing a key with a mismatched hash must fail IdempotencyKeyReused
+    // immediately without probing target entities.
+    let key_note = sample_note_id(58);
+    let reused_mut = next_mutation(
+        ctx.scope(),
+        ctx.auth().principal(),
+        CreateNoteAt {
+            folder_page: false,
+            note: key_note.clone(),
+            destination: NoteDestination::Existing(Some(parent.folder_id.clone())),
+            slug: "replay-barrier".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Replay\n".into(),
+        },
+    );
+    let reused_identity = reused_mut.identity.clone();
+    store.create_note_at(ctx.clone(), reused_mut).await.unwrap();
+    let viewer = make_human_ctx(
+        ctx.scope(),
+        ctx.auth().principal().clone(),
+        SpaceGrant {
+            role: SpaceRole::Viewer,
+            read_classes: DocClass::all(),
+            write_classes: BTreeSet::new(),
+            project_root: None,
+        },
+        true,
+        true,
+    );
+    assert_eq!(
+        store
+            .create_note_at(
+                viewer,
+                Mutation {
+                    identity: reused_identity.clone(),
+                    preconditions: Preconditions::default(),
+                    input: CreateNoteAt {
+                        folder_page: false,
+                        note: sample_note_id(59),
+                        destination: NoteDestination::Existing(Some(FolderId::from_bytes(
+                            [0xFE; 16]
+                        ))),
+                        slug: "viewer-probe".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Probe\n".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::SpaceReadOnly),
+        "Viewer reusing an Editor command key must fail SpaceReadOnly before receipt lookup"
+    );
+    assert_eq!(
+        store
+            .create_note_at(
+                ctx.clone(),
+                Mutation {
+                    identity: reused_identity,
+                    preconditions: Preconditions::default(),
+                    input: CreateNoteAt {
+                        folder_page: false,
+                        note: sample_note_id(60),
+                        destination: NoteDestination::Existing(Some(FolderId::from_bytes(
+                            [0xFE; 16]
+                        ))),
+                        slug: "mismatched-hash".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Different\n".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::IdempotencyKeyReused),
+        "mismatched command hash must fail IdempotencyKeyReused without probing nonexistent destination"
+    );
 }
 
 async fn races(store: &CanonicalStore, ctx: &SpaceContext) {

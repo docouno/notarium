@@ -1425,7 +1425,7 @@ impl ReservedMaterials {
             )?;
         }
         let expected = record.current.as_ref().map(|item| &item.stamp);
-        if expected.is_some() && !slot_present && !vault.matches_stamp(path, expected)? {
+        if !slot_present && !vault.matches_stamp(path, expected)? {
             // A missing shared slot does not prove that the displaced
             // object was retired. Keep this evidence after unbinding.
             self.archive_slot(
@@ -2889,6 +2889,61 @@ mod tests {
                 .any(|issue| issue.path == slot
                     && issue.kind == ReservedConflictKind::DisplacedChange),
             "independent slot archive must remain after unbinding"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_uncertain_on_unpublished_ability_missing_slot_retains_capture() {
+        let (_directory, roots, binding) = fixture();
+        let vault = roots.vault().unwrap();
+        let mut state = ReservedMaterials::open(roots.private_dir(), &binding).unwrap();
+        let note = NoteId::from_bytes([25; 16]);
+        let target = Target::Ability(note.clone(), ".abilities/first-publish-raced.md".into());
+        let path = target.path().to_owned();
+        let slot = VaultDir::operation_slot(&path, &random_digest().unwrap().to_hex()).unwrap();
+        let desired = b"canonical skill".to_vec();
+        vault.prepare_parent(&path, PublishMode::Regular).unwrap();
+        let staged = vault.stage(&path, &slot, &desired).unwrap();
+        // Simulate a displaced manual file at the live path while the staged
+        // shared slot is already absent during crash recovery (`current == None`).
+        fs::remove_file(vault.path_for_watcher().join(&slot)).unwrap();
+        fs::write(vault.path_for_watcher().join(&path), b"manual skill").unwrap();
+
+        let mut record = state.record(&target);
+        record.pending = Some(Pending::Ready {
+            slot: slot.clone(),
+            next: Some(Published {
+                version: Version::Ability(RevisionId::from_bytes([26; 16])),
+                stamp: staged,
+            }),
+        });
+        state.save(record).unwrap();
+        state.recover(vault).unwrap();
+        assert!(
+            state.conflicts().any(|issue| issue.path == path
+                && issue.kind == ReservedConflictKind::PublicationUncertain),
+            "raced unpublished Ability must record PublicationUncertain"
+        );
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.path == slot
+                    && issue.kind == ReservedConflictKind::RetainedCapture),
+            "missing slot on raced unpublished Ability must archive RetainedCapture"
+        );
+
+        state.withdraw_ability(vault, &note).unwrap();
+        assert!(
+            !state.conflicts().any(|issue| issue.path == path),
+            "withdrawing unpublished Ability clears PublicationUncertain"
+        );
+        assert!(
+            state
+                .conflicts()
+                .any(|issue| issue.path == slot
+                    && issue.kind == ReservedConflictKind::RetainedCapture),
+            "RetainedCapture slot evidence must survive unbinding"
         );
     }
 

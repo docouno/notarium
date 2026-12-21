@@ -712,6 +712,92 @@ async fn authorize_mint_placement_tx(
     Ok(new_anc)
 }
 
+struct PreparedMintPlan {
+    old_head: crate::domain::common::NoteHeadRow,
+    new_anc: crate::domain::common::FolderAncestryFacts,
+    succ_slug: String,
+    succ_slug_fold: String,
+}
+
+async fn prepare_mint_and_purge_tx(
+    tx: &mut BackendConn<'_>,
+    space: &crate::SpaceRecord,
+    auth: &notarium_core::auth::EngineAuthContext,
+    room_fences: Option<&super::RoomFenceTable>,
+    input: &MintAndPurge,
+    preconditions: &notarium_core::ports::Preconditions,
+) -> Result<PreparedMintPlan, PortError> {
+    auth.authorize_space_write(&space.space)?;
+    if is_note_purge_fenced_tx(tx, &space.scope.space_id, input.old_note.as_str()).await? {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let old_head = load_note_head_row_tx(tx, &space.scope.space_id, &input.old_note).await?;
+    if old_head.lifecycle == Lifecycle::Purged {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let new_anc = authorize_mint_placement_tx(tx, space, &old_head, auth).await?;
+    if old_head.head_rev_id != input.expected_revision {
+        return Err(DomainError::RevisionConflict {
+            current: old_head.head_rev_id,
+            lineage: None,
+        }
+        .into());
+    }
+    if let Some(prec_rev) = &preconditions.revision
+        && *prec_rev != old_head.head_rev_id
+    {
+        return Err(DomainError::RevisionConflict {
+            current: old_head.head_rev_id,
+            lineage: None,
+        }
+        .into());
+    }
+    check_collab_preconditions_tx(tx, &space.scope.space_id, &input.old_note, preconditions)
+        .await?;
+    if let Some(room_fences) = room_fences
+        && is_note_room_active_tx(tx, room_fences, &space.scope, &input.old_note).await?
+    {
+        return Err(unavailable_retryable(
+            "mint_and_purge_blocked_by_active_room",
+            "cannot mint-and-purge note while live collaborative room is active",
+            Duration::from_millis(50),
+        ));
+    }
+    let succ_slug = input
+        .new_slug
+        .clone()
+        .unwrap_or_else(|| old_head.slug.clone());
+    let succ_slug_fold = super::folder_cover::validate_new_slug(&succ_slug, false)?;
+    if active_note_sibling_exists_tx(
+        tx,
+        &space.scope.space_id,
+        &old_head.parent_folder_id,
+        &succ_slug_fold,
+        Some(&input.old_note),
+    )
+    .await?
+    {
+        let report_parent = (old_head.parent_folder_id != space.root_folder_id)
+            .then_some(old_head.parent_folder_id.clone());
+        return Err(DomainError::PathConflict {
+            target: PathTarget {
+                space_id: space.scope.space_id.clone(),
+                parent: report_parent,
+                component: succ_slug,
+            },
+        }
+        .into());
+    }
+    ensure_no_active_backup_holds_for_purge_tx(tx, &space.scope.space_id).await?;
+    super::common::check_new_note_id_available_tx(tx, &space.space, auth, &input.new_note).await?;
+    Ok(PreparedMintPlan {
+        old_head,
+        new_anc,
+        succ_slug,
+        succ_slug_fold,
+    })
+}
+
 pub(crate) async fn mint_and_purge_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -784,9 +870,8 @@ pub(crate) async fn mint_and_purge_impl(
         .inner
         .check_writer_epoch(&space_rec.scope.space_id, space_rec.active_epoch)?;
     let preflight = ctx.clone();
-    let old_note = request.input.old_note.clone();
-    let new_note = request.input.new_note.clone();
-    let expected_rev = request.input.expected_revision.clone();
+    let preflight_input = request.input.clone();
+    let preflight_prec = request.preconditions.clone();
     let check_id = idemp.clone();
     let read_existing = || {
         let inner = std::sync::Arc::clone(&store.inner);
@@ -798,42 +883,17 @@ pub(crate) async fn mint_and_purge_impl(
                     crate::writer::lookup_command_receipt_tx(&inner, tx, &space.scope, &check_id)
                         .await?
                 {
-                    if receipt.command_hash != check_id.command_hash {
-                        receipt.pending_taint.discard();
-                        return Err(DomainError::IdempotencyKeyReused.into());
-                    }
                     return Ok(Some(receipt));
                 }
-                preflight.auth().authorize_space_write(&space.space)?;
-                let head = load_note_head_row_tx(tx, &space.scope.space_id, &old_note).await?;
-                if head.lifecycle == Lifecycle::Purged
-                    || is_note_purge_fenced_tx(tx, &space.scope.space_id, old_note.as_str()).await?
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                authorize_mint_placement_tx(tx, &space, &head, preflight.auth()).await?;
-                let collision = super::common::authorized_collision_revision_tx(
+                prepare_mint_and_purge_tx(
                     tx,
-                    &space.space,
+                    &space,
                     preflight.auth(),
-                    &new_note,
+                    Some(&inner.room_fences),
+                    &preflight_input,
+                    &preflight_prec,
                 )
                 .await?;
-                if head.head_rev_id != expected_rev {
-                    return Err(DomainError::RevisionConflict {
-                        current: head.head_rev_id,
-                        lineage: None,
-                    }
-                    .into());
-                }
-                if let Some(current) = collision {
-                    return Err(DomainError::RevisionConflict {
-                        current,
-                        lineage: None,
-                    }
-                    .into());
-                }
-                ensure_no_active_backup_holds_for_purge_tx(tx, &space.scope.space_id).await?;
                 Ok(None)
             })
         })
@@ -924,93 +984,20 @@ pub(crate) async fn mint_and_purge_impl(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
-                auth.authorize_space_write(&live_space.space)?;
-                if is_note_purge_fenced_tx(tx, &scope.space_id, input.old_note.as_str()).await? {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                if is_note_purge_fenced_tx(tx, &scope.space_id, input.new_note.as_str()).await? {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-
-                let old_head = load_note_head_row_tx(tx, &scope.space_id, &input.old_note).await?;
-                if old_head.lifecycle == Lifecycle::Purged {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let new_anc =
-                    authorize_mint_placement_tx(tx, &live_space, &old_head, &auth).await?;
-
-                let collision = super::common::authorized_collision_revision_tx(
+                let PreparedMintPlan {
+                    old_head,
+                    new_anc,
+                    succ_slug,
+                    succ_slug_fold,
+                } = prepare_mint_and_purge_tx(
                     tx,
-                    &live_space.space,
+                    &live_space,
                     &auth,
-                    &input.new_note,
+                    Some(&room_fences),
+                    &input,
+                    &preconditions,
                 )
                 .await?;
-                ensure_no_active_backup_holds_for_purge_tx(tx, &scope.space_id).await?;
-
-                if old_head.head_rev_id != input.expected_revision {
-                    return Err(DomainError::RevisionConflict {
-                        current: old_head.head_rev_id,
-                        lineage: None,
-                    }
-                    .into());
-                }
-                if let Some(prec_rev) = &preconditions.revision
-                    && *prec_rev != old_head.head_rev_id
-                {
-                    return Err(DomainError::RevisionConflict {
-                        current: old_head.head_rev_id,
-                        lineage: None,
-                    }
-                    .into());
-                }
-                check_collab_preconditions_tx(tx, &scope.space_id, &input.old_note, &preconditions)
-                    .await?;
-
-                // Active live room check BEFORE creating successor (`NotCommitted` retryable failure)!
-                if is_note_room_active_tx(tx, &room_fences, &scope, &input.old_note).await? {
-                    return Err(unavailable_retryable(
-                        "mint_and_purge_blocked_by_active_room",
-                        "cannot mint-and-purge note while live collaborative room is active",
-                        Duration::from_millis(50),
-                    ));
-                }
-
-                if let Some(current) = collision {
-                    return Err(DomainError::RevisionConflict {
-                        current,
-                        lineage: None,
-                    }
-                    .into());
-                }
-
-                let succ_slug = input
-                    .new_slug
-                    .clone()
-                    .unwrap_or_else(|| old_head.slug.clone());
-                let succ_slug_fold = super::folder_cover::validate_new_slug(&succ_slug, false)?;
-
-                // Exclude `old_note` since it transitions to `'purged'` in this exact atomic transaction!
-                if active_note_sibling_exists_tx(
-                    tx,
-                    &scope.space_id,
-                    &old_head.parent_folder_id,
-                    &succ_slug_fold,
-                    Some(&input.old_note),
-                )
-                .await?
-                {
-                    let report_parent = (old_head.parent_folder_id != item_ctx.root_folder_id)
-                        .then_some(old_head.parent_folder_id.clone());
-                    return Err(DomainError::PathConflict {
-                        target: PathTarget {
-                            space_id: scope.space_id.clone(),
-                            parent: report_parent,
-                            component: succ_slug,
-                        },
-                    }
-                    .into());
-                }
 
                 let cover_folders =
                     super::folder_cover::find_cover_folders(tx, &scope.space_id, &input.old_note)
@@ -2152,6 +2139,9 @@ async fn load_pending_purge_for_idempotency(
     let loaded = store
         .with_read_tx(|tx| {
             Box::pin(async move {
+                let srec = idemp_cl
+                    .authorize_pre_lookup_tx(tx, &scope_cl, false)
+                    .await?;
                 let raw: Option<RawLookupPendingPurgeRow> = match tx {
                     BackendConn::Sqlite(conn) => {
                         let row = sqlx::query(
@@ -2216,12 +2206,10 @@ async fn load_pending_purge_for_idempotency(
                 let Some((purge_id, hash_bytes, old_note_raw, ret_json, resp_msgpack, seq)) = raw else {
                     return Ok(None);
                 };
-                let hash_matches = idemp_cl.command_hash.as_bytes() == hash_bytes.as_slice();
-                let pending_taint = idemp_cl.authorize_replay(tx, &scope_cl, hash_matches).await?;
-                if !hash_matches {
-                    pending_taint.discard();
+                if idemp_cl.command_hash.as_bytes() != hash_bytes.as_slice() {
                     return Err(DomainError::IdempotencyKeyReused.into());
                 }
+                let pending_taint = idemp_cl.authorize_replay_match_tx(tx, &srec).await?;
                 let old_note_id = NoteId::parse(&old_note_raw).map_err(|_| {
                     internal_not_committed("corrupt_pending_purge_note", "invalid old_note_id")
                 })?;

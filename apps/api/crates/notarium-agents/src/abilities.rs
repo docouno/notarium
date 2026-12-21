@@ -12,10 +12,11 @@ use notarium_core::{
     model::{FolderRef, HistoryScope, NoteRef},
     ports::{
         AccountContext, CallBudget, Cancellation, MemoryTarget, MemoryTargetSnapshot, PortFuture,
-        ResolvedMemoryTarget, SpaceContext,
+        SpaceContext,
         catalog::{
             AbilitySummary, CatalogDisclosure, CatalogFolder, CatalogNote, CatalogSpace,
-            ControlCatalogPort, EnsureCatalogSpace, FolderWriteCheck, ScheduleAbilityLease,
+            ControlCatalogPort, EnsureCatalogSpace, FolderChangePreflight, FolderPreflightOutcome,
+            FolderWriteCheck, ScheduleAbilityLease,
         },
         control::*,
         provider::{
@@ -335,6 +336,17 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
             .authorize_folder_subtree_write(ctx, folder, check)
     }
 
+    fn preflight_folder_change(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderId,
+        expected_revision: RevisionId,
+        change: FolderChangePreflight,
+    ) -> PortFuture<'_, FolderPreflightOutcome> {
+        self.owned
+            .preflight_folder_change(ctx, folder, expected_revision, change)
+    }
+
     fn note(&self, ctx: AccountContext, note: NoteRef) -> PortFuture<'_, CatalogNote> {
         self.owned.note(ctx, note)
     }
@@ -347,8 +359,8 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         self.owned.visible_notes_batch(ctx, notes)
     }
 
-    fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote> {
-        self.owned.locate_note(ctx, note)
+    fn locate_notes(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, Vec<CatalogNote>> {
+        self.owned.locate_notes(ctx, note)
     }
 
     fn folder(&self, ctx: AccountContext, folder: FolderRef) -> PortFuture<'_, CatalogFolder> {
@@ -404,16 +416,6 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
     ) -> PortFuture<'_, CatalogSpace> {
         self.owned
             .change_lifecycle(budget, identity, scope, lifecycle)
-    }
-
-    fn resolve_or_ensure_memory_target(
-        &self,
-        ctx: AccountContext,
-        target: MemoryTarget,
-        category: String,
-    ) -> PortFuture<'_, ResolvedMemoryTarget> {
-        self.owned
-            .resolve_or_ensure_memory_target(ctx, target, category)
     }
 
     fn inspect_memory_target(

@@ -47,6 +47,21 @@ pub enum FolderWriteCheck {
     Replay,
 }
 
+/// Canonical folder mutation preflight payload evaluated against the same
+/// authorization and structural pipeline as the writer.
+#[derive(Clone, Debug)]
+pub enum FolderChangePreflight {
+    Move { new_parent: Option<FolderId> },
+    Rename { name: String },
+    RenameProject(RenameProject),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FolderPreflightOutcome {
+    WouldApply,
+    Unchanged,
+}
+
 #[derive(Clone, Debug)]
 pub enum CatalogDisclosure {
     Folder(FolderRef),
@@ -597,8 +612,9 @@ pub trait ControlCatalogPort: Send + Sync {
         ctx: AccountContext,
         notes: Vec<NoteRef>,
     ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>>;
-    /// Locate a single note across the caller's authorized Spaces in one read.
-    fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote>;
+    /// Locate all active, caller-viewable notes matching `note` across the
+    /// caller's authorized Spaces in one read, ordered by `space_id`.
+    fn locate_notes(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, Vec<CatalogNote>>;
     fn folder(&self, ctx: AccountContext, folder: FolderRef) -> PortFuture<'_, CatalogFolder>;
     /// Batch-check live visibility for a set of folders across one or more Spaces.
     /// Hidden/purged/unauthorized folders are omitted from the returned set.
@@ -629,6 +645,15 @@ pub trait ControlCatalogPort: Send + Sync {
         folder: FolderId,
         check: FolderWriteCheck,
     ) -> PortFuture<'_, ()>;
+    /// Preflight a folder move, rename, or project rename against the same
+    /// canonical validation and authorization pipeline as the writer.
+    fn preflight_folder_change(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderId,
+        expected: RevisionId,
+        change: FolderChangePreflight,
+    ) -> PortFuture<'_, FolderPreflightOutcome>;
     fn ensure_space(
         &self,
         budget: CallBudget,
@@ -641,12 +666,6 @@ pub trait ControlCatalogPort: Send + Sync {
         scope: HistoryScope,
         lifecycle: SpaceLifecycle,
     ) -> PortFuture<'_, CatalogSpace>;
-    fn resolve_or_ensure_memory_target(
-        &self,
-        ctx: AccountContext,
-        target: MemoryTarget,
-        category: String,
-    ) -> PortFuture<'_, ResolvedMemoryTarget>;
     fn inspect_memory_target(
         &self,
         ctx: AccountContext,

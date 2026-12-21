@@ -832,18 +832,7 @@ pub(crate) async fn create_note_impl(
     ctx: SpaceContext,
     request: Mutation<CreateNote>,
 ) -> Result<Committed<NoteRevision>, PortError> {
-    create_note_inner(store, ctx, request, None, None).await
-}
-
-/// Only the catalog's ensure path may supply a slot here. Validate the
-/// deterministic ID, target, class and parent again at the serialized write.
-pub(crate) async fn create_note_with_slot(
-    store: &CanonicalStore,
-    ctx: SpaceContext,
-    request: Mutation<CreateNote>,
-    slot: Option<ResolvedMemoryTarget>,
-) -> Result<Committed<NoteRevision>, PortError> {
-    create_note_inner(store, ctx, request, slot, None).await
+    create_note_inner(store, ctx, request, None).await
 }
 
 pub(crate) async fn create_note_with_vault(
@@ -852,14 +841,163 @@ pub(crate) async fn create_note_with_vault(
     request: Mutation<CreateNote>,
     vault: Option<Box<VaultWrite>>,
 ) -> Result<Committed<NoteRevision>, PortError> {
-    create_note_inner(store, ctx, request, None, vault).await
+    create_note_inner(store, ctx, request, vault).await
+}
+
+struct PreparedCreateNote {
+    planned: super::folder_paths::PlannedNoteDestination,
+    binding: Option<MemorySlotBinding>,
+    anc: super::common::FolderAncestryFacts,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_create_note_tx(
+    tx: &mut BackendConn<'_>,
+    space: &crate::SpaceRecord,
+    auth: &notarium_core::auth::EngineAuthContext,
+    note: &NoteId,
+    slug: &str,
+    slug_fold: &str,
+    class: DocClass,
+    folder_page: bool,
+    resolved: &super::folder_paths::ResolvedNoteDestination,
+    slot: Option<&ResolvedMemoryTarget>,
+    expected_scope: Option<&AbilityScope>,
+    confirmed: Option<&ConfirmedChatStep>,
+) -> Result<PreparedCreateNote, PortError> {
+    auth.authorize_space_write(&space.space)?;
+    let mut folders = FolderAncestryCache::default();
+    if let Some(step) = confirmed
+        && let Some(targets) = step.create_link_targets()
+    {
+        for (target, project) in targets {
+            let facts = folders
+                .live_note_facts(tx, &space.space, target, true)
+                .await?
+                .ok_or(DomainError::ResourceNotFound)?
+                .facts;
+            if facts.project.as_ref() != project.as_option() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            auth.check_read(&facts)?.commit(auth);
+        }
+    }
+    let verified_base = super::folder_paths::preflight_destination_base_tx(
+        tx,
+        space,
+        auth,
+        &mut folders,
+        resolved,
+        confirmed,
+        class,
+        true,
+    )
+    .await?;
+    // For unconfirmed EnsureSuffix, check note-id collisions before descending
+    // into hidden or locked subfolders so a known collision cannot probe the suffix.
+    let unconfirmed_ensure = confirmed.is_none()
+        && matches!(
+            resolved,
+            super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. }
+        );
+    if unconfirmed_ensure {
+        if folder_page {
+            super::folders::folder_mutation_class(auth, &space.scope.space_id)?;
+        }
+        super::common::check_new_note_id_available_tx(tx, &space.space, auth, note).await?;
+    }
+    let planned = super::folder_paths::plan_note_destination_tx(
+        tx,
+        space,
+        auth,
+        &mut folders,
+        resolved,
+        Some(verified_base),
+        confirmed,
+        class,
+        true,
+    )
+    .await?;
+    let binding = if let Some(target) = slot {
+        let (parent, head) = authorized_slot(tx, auth, space, target).await?;
+        if !planned.missing.is_empty()
+            || parent != planned.nearest_folder
+            || *note != target.note.note_id
+            || class != DocClass::AgentMemory
+        {
+            return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
+        }
+        if let Some(head) = head {
+            return Err(DomainError::RevisionConflict {
+                current: head.head_rev_id,
+                lineage: None,
+            }
+            .into());
+        }
+        Some(slot_binding(target))
+    } else {
+        None
+    };
+    let (facts, anc) = placement_facts_tx(
+        tx,
+        space,
+        &planned.nearest_folder,
+        planned.missing.first().map(|(_, key)| key.as_str()),
+        class,
+        binding.as_ref(),
+        None,
+    )
+    .await?;
+    auth.authorize_direct_write(&facts, &facts)?;
+    if planned.missing.is_empty() {
+        check_ability_scope(&facts, &anc, expected_scope)?;
+    }
+    if folder_page {
+        let folder_class = super::folders::folder_mutation_class(auth, &space.scope.space_id)?;
+        let folder_facts =
+            load_folder_ancestry_tx(tx, &space.scope.space_id, &planned.nearest_folder, true)
+                .await?
+                .for_folder(&space.space, folder_class);
+        auth.authorize_direct_write(&folder_facts, &folder_facts)?;
+    }
+    if planned.missing.is_empty()
+        && active_note_sibling_exists_tx(
+            tx,
+            &space.scope.space_id,
+            &planned.nearest_folder,
+            slug_fold,
+            None,
+        )
+        .await?
+    {
+        let conflict_parent = (planned.nearest_folder != space.root_folder_id)
+            .then(|| planned.nearest_folder.clone());
+        return Err(DomainError::PathConflict {
+            target: PathTarget {
+                space_id: space.scope.space_id.clone(),
+                parent: conflict_parent,
+                component: slug.to_owned(),
+            },
+        }
+        .into());
+    }
+    if planned.missing.is_empty() {
+        enforce_abilities_folder_note_cap_tx(tx, space, &anc, class, None).await?;
+    }
+    if !unconfirmed_ensure {
+        super::common::check_new_note_id_available_tx(tx, &space.space, auth, note).await?;
+    }
+    Ok(PreparedCreateNote {
+        planned,
+        binding,
+        anc,
+    })
 }
 
 async fn create_note_inner(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
     request: Mutation<CreateNote>,
-    slot: Option<ResolvedMemoryTarget>,
     vault: Option<Box<VaultWrite>>,
 ) -> Result<Committed<NoteRevision>, PortError> {
     let budget = ctx.budget.clone();
@@ -904,55 +1042,74 @@ async fn create_note_inner(
     space_rec.scope.check(ctx.scope())?;
 
     let digest = info.prepared_blob.digest;
-    let mut idemp = match &slot {
-        Some(target) => {
-            let fingerprint = crate::codec::encode_msgpack(&slot_binding(target))?;
-            derive_command_identity_spec(&ctx, &request.identity, "ensure_memory", &fingerprint)
-                .with_policy(
-                    ctx.auth(),
-                    crate::writer::replay::ReplayPolicy::Memory(target.clone()),
-                )
-        }
-        None => create_note_identity(
-            &ctx,
-            &request.identity,
-            &request.input,
-            request.preconditions.ability_scope.as_ref(),
-            &space_rec.root_folder_id,
-            digest,
-        ),
-    };
+    let mut idemp = create_note_identity(
+        &ctx,
+        &request.identity,
+        &request.input,
+        request.preconditions.ability_scope.as_ref(),
+        &space_rec.root_folder_id,
+        digest,
+    );
     if let Some(vault) = &vault {
         vault.bind_command(&mut idemp)?;
     }
     ctx.budget.remaining = deadline.remaining(&budget)?;
-    if let Some(replayed) = deadline
+    let space_rec = match deadline
         .prepare(&budget, || {
-            try_replay_completed_receipt::<StoredCommittedNoteRevV1>(
+            let ctx_pf = ctx.clone();
+            let note_pf = request.input.note.clone();
+            let slug_pf = request.input.slug.clone();
+            let slug_fold_pf = slug_fold.clone();
+            let parent_pf = request.input.parent.clone();
+            let class_pf = request.input.class;
+            let folder_page_pf = request.input.folder_page;
+            let expected_scope_pf = request.preconditions.ability_scope.clone();
+            let confirmed_pf = idemp
+                .confirmed_chat_step()
+                .filter(|step| step.witness().effect_kind().is_create())
+                .cloned();
+            let vault_pf = vault.as_deref().cloned();
+            preflight_or_replay_tx::<StoredCommittedNoteRevV1, _, _>(
                 store,
-                &space_rec.scope,
+                &ctx,
                 &idemp,
-                Some(&budget),
+                move |tx, live_space| {
+                    Box::pin(async move {
+                        if let Some(vault) = &vault_pf {
+                            vault.check(tx, &ctx_pf).await?;
+                            vault.check_watch_fence()?;
+                        }
+                        let resolved = super::folder_paths::ResolvedNoteDestination::Existing(
+                            parent_pf.unwrap_or_else(|| live_space.root_folder_id.clone()),
+                        );
+                        prepare_create_note_tx(
+                            tx,
+                            &live_space,
+                            ctx_pf.auth(),
+                            &note_pf,
+                            &slug_pf,
+                            &slug_fold_pf,
+                            class_pf,
+                            folder_page_pf,
+                            &resolved,
+                            None,
+                            expected_scope_pf.as_ref(),
+                            confirmed_pf.as_deref(),
+                        )
+                        .await?;
+                        Ok(live_space)
+                    })
+                },
             )
         })
         .await?
     {
-        deadline.remaining(&budget)?;
-        return Ok(replayed.into_committed(true));
-    }
-
-    ctx.budget.remaining = deadline.remaining(&budget)?;
-    let space_rec = deadline
-        .wait(&budget, || {
-            authorize_create_placement(
-                store,
-                &ctx,
-                request.input.parent.clone(),
-                request.input.class,
-                slot.as_ref().map(slot_binding),
-            )
-        })
-        .await??;
+        PreflightOrReplay::Replayed(replayed) => {
+            deadline.remaining(&budget)?;
+            return Ok(replayed.into_committed(true));
+        }
+        PreflightOrReplay::Proceed(space_rec) => space_rec,
+    };
 
     let ticket = deadline
         .wait(&budget, || {
@@ -969,7 +1126,7 @@ async fn create_note_inner(
         Some(idemp),
         ctx.auth().clone(),
         request.input,
-        slot,
+        None,
         slug_fold,
         info,
         ticket,
@@ -1134,7 +1291,6 @@ fn build_create_note_core_intent(
 ) -> PreparedWriteIntent {
     let scope_cl = scope.clone();
     let staged_bytes = ticket.compressed_size;
-    let source_note = input.note.clone();
     let expected_scope = idemp.as_ref().and_then(|id| id.ability_scope()).cloned();
     let confirmed = idemp
         .as_ref()
@@ -1146,29 +1302,12 @@ fn build_create_note_core_intent(
         scope: scope.clone(),
         active_epoch,
         idempotency: idemp,
-        source_note_ids: vec![source_note],
+        source_note_ids: Vec::new(),
         staged_bytes,
         required_semantic_cut: None,
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
-                auth.authorize_space_write(&live_space.space)?;
-                if let Some(step) = &confirmed
-                    && let Some(targets) = step.create_link_targets()
-                {
-                    let mut folders = FolderAncestryCache::default();
-                    for (target, project) in targets {
-                        let facts = folders
-                            .live_note_facts(tx, &live_space.space, target, true)
-                            .await?
-                            .ok_or(DomainError::ResourceNotFound)?
-                            .facts;
-                        if facts.project.as_ref() != project.as_option() {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        auth.check_read(&facts)?.commit(&auth);
-                    }
-                }
                 let resolved = match input.target {
                     CreateTarget::Existing(parent) => {
                         super::folder_paths::ResolvedNoteDestination::Existing(
@@ -1177,145 +1316,25 @@ fn build_create_note_core_intent(
                     }
                     CreateTarget::Resolved(resolved) => resolved,
                 };
-                let mut folders = FolderAncestryCache::default();
-                let mut checked_collision = false;
-                if let super::folder_paths::ResolvedNoteDestination::EnsureSuffix {
-                    base,
-                    parts,
-                    ..
-                } = &resolved
-                    && confirmed.is_none()
-                {
-                    super::folder_paths::preflight_ensure_suffix_base_tx(
-                        tx,
-                        &live_space,
-                        &auth,
-                        &mut folders,
-                        base,
-                        parts,
-                        input.class,
-                        true,
-                        true,
-                    )
-                    .await?;
-                    if input.folder_page {
-                        super::folders::folder_mutation_class(&auth, &scope_cl.space_id)?;
-                    }
-                    if let Some(current) = super::common::authorized_collision_revision_tx(
-                        tx,
-                        &live_space.space,
-                        &auth,
-                        &input.note,
-                    )
-                    .await?
-                    {
-                        return Err(DomainError::RevisionConflict {
-                            current,
-                            lineage: None,
-                        }
-                        .into());
-                    }
-                    checked_collision = true;
-                }
-                let planned = super::folder_paths::plan_note_destination_tx(
+                let PreparedCreateNote {
+                    planned,
+                    binding,
+                    anc,
+                } = prepare_create_note_tx(
                     tx,
                     &live_space,
                     &auth,
-                    &mut folders,
+                    &input.note,
+                    &input.slug,
+                    &slug_fold,
+                    input.class,
+                    input.folder_page,
                     &resolved,
+                    input.slot.as_ref(),
+                    expected_scope.as_ref(),
                     confirmed.as_deref(),
-                    input.class,
-                    true,
                 )
                 .await?;
-                let binding = if let Some(target) = &input.slot {
-                    let (parent, head) = authorized_slot(tx, &auth, &live_space, target).await?;
-                    if !planned.missing.is_empty()
-                        || parent != planned.nearest_folder
-                        || input.note != target.note.note_id
-                        || input.class != DocClass::AgentMemory
-                    {
-                        return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
-                    }
-                    if let Some(head) = head {
-                        return Err(DomainError::RevisionConflict {
-                            current: head.head_rev_id,
-                            lineage: None,
-                        }
-                        .into());
-                    }
-                    Some(slot_binding(target))
-                } else {
-                    None
-                };
-                let (facts, anc) = placement_facts_tx(
-                    tx,
-                    &live_space,
-                    &planned.nearest_folder,
-                    planned.missing.first().map(|(_, key)| key.as_str()),
-                    input.class,
-                    binding.as_ref(),
-                    None,
-                )
-                .await?;
-                auth.authorize_direct_write(&facts, &facts)?;
-                if planned.missing.is_empty() {
-                    check_ability_scope(&facts, &anc, expected_scope.as_ref())?;
-                }
-                if input.folder_page {
-                    let class = super::folders::folder_mutation_class(&auth, &scope_cl.space_id)?;
-                    let folder_facts = load_folder_ancestry_tx(
-                        tx,
-                        &scope_cl.space_id,
-                        &planned.nearest_folder,
-                        true,
-                    )
-                    .await?
-                    .for_folder(&live_space.space, class);
-                    auth.authorize_direct_write(&folder_facts, &folder_facts)?;
-                }
-
-                if !checked_collision
-                    && let Some(current) = super::common::authorized_collision_revision_tx(
-                        tx,
-                        &live_space.space,
-                        &auth,
-                        &input.note,
-                    )
-                    .await?
-                {
-                    return Err(DomainError::RevisionConflict {
-                        current,
-                        lineage: None,
-                    }
-                    .into());
-                }
-
-                if planned.missing.is_empty()
-                    && active_note_sibling_exists_tx(
-                        tx,
-                        &scope_cl.space_id,
-                        &planned.nearest_folder,
-                        &slug_fold,
-                        None,
-                    )
-                    .await?
-                {
-                    let conflict_parent = (planned.nearest_folder != item_ctx.root_folder_id)
-                        .then(|| planned.nearest_folder.clone());
-                    return Err(DomainError::PathConflict {
-                        target: PathTarget {
-                            space_id: scope_cl.space_id.clone(),
-                            parent: conflict_parent,
-                            component: input.slug.clone(),
-                        },
-                    }
-                    .into());
-                }
-                if planned.missing.is_empty() {
-                    enforce_abilities_folder_note_cap_tx(tx, &live_space, &anc, input.class, None)
-                        .await?;
-                }
 
                 let total_seqs = planned.missing.len() as u64 + 1 + u64::from(input.folder_page);
                 let (first_seq, visibility_seq) = item_ctx.preview_seq_range(total_seqs)?;
@@ -1581,89 +1600,6 @@ async fn placement_facts_tx(
     Ok(ancestry.for_resource(&space.space, class, memory_slot, note))
 }
 
-async fn authorize_create_at_placement(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    note: &NoteId,
-    destination: &super::folder_paths::ResolvedNoteDestination,
-    class: DocClass,
-    folder_page: bool,
-) -> Result<crate::SpaceRecord, PortError> {
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
-    let note = note.clone();
-    let destination = destination.clone();
-    store
-        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                auth.authorize_space_write(&space.space)?;
-                let mut folders = FolderAncestryCache::default();
-                if let super::folder_paths::ResolvedNoteDestination::EnsureSuffix {
-                    base,
-                    parts,
-                    ..
-                } = &destination
-                {
-                    super::folder_paths::preflight_ensure_suffix_base_tx(
-                        tx,
-                        &space,
-                        &auth,
-                        &mut folders,
-                        base,
-                        parts,
-                        class,
-                        true,
-                        true,
-                    )
-                    .await?;
-                    if folder_page {
-                        super::folders::folder_mutation_class(&auth, &scope.space_id)?;
-                    }
-                    if let Some(current) = super::common::authorized_collision_revision_tx(
-                        tx,
-                        &space.space,
-                        &auth,
-                        &note,
-                    )
-                    .await?
-                    {
-                        return Err(DomainError::RevisionConflict {
-                            current,
-                            lineage: None,
-                        }
-                        .into());
-                    }
-                }
-                let (nearest, first_missing) =
-                    super::folder_paths::resolve_destination_preflight_tx(
-                        tx,
-                        &space,
-                        &auth,
-                        &mut folders,
-                        &destination,
-                        class,
-                        true,
-                    )
-                    .await?;
-                let (facts, _) = placement_facts_tx(
-                    tx,
-                    &space,
-                    &nearest,
-                    first_missing.as_deref(),
-                    class,
-                    None,
-                    None,
-                )
-                .await?;
-                auth.authorize_direct_write(&facts, &facts)?;
-                Ok(space)
-            })
-        })
-        .await
-}
-
 /// Retry an acknowledged destination plan without permitting a fresh write
 /// through the caller's wider, current grants.
 pub(super) async fn replay_create_note_at_impl(
@@ -1757,34 +1693,54 @@ pub(crate) async fn create_note_at_impl(
         info.prepared_blob.digest,
     );
     ctx.budget.remaining = deadline.remaining(&budget)?;
-    if let Some(replayed) = deadline
+    let space_rec = match deadline
         .prepare(&budget, || {
-            try_replay_completed_receipt::<StoredCommittedNotePlacementV1>(
+            let auth_pf = ctx.auth().clone();
+            let note_pf = request.input.note.clone();
+            let slug_pf = request.input.slug.clone();
+            let slug_fold_pf = slug_fold.clone();
+            let class_pf = request.input.class;
+            let folder_page_pf = request.input.folder_page;
+            let resolved_pf = resolved.clone();
+            let expected_scope_pf = request.preconditions.ability_scope.clone();
+            let confirmed_pf = idemp
+                .confirmed_chat_step()
+                .filter(|step| step.witness().effect_kind().is_create())
+                .cloned();
+            preflight_or_replay_tx::<StoredCommittedNotePlacementV1, _, _>(
                 store,
-                &space_rec.scope,
+                &ctx,
                 &idemp,
-                Some(&budget),
+                move |tx, live_space| {
+                    Box::pin(async move {
+                        prepare_create_note_tx(
+                            tx,
+                            &live_space,
+                            &auth_pf,
+                            &note_pf,
+                            &slug_pf,
+                            &slug_fold_pf,
+                            class_pf,
+                            folder_page_pf,
+                            &resolved_pf,
+                            None,
+                            expected_scope_pf.as_ref(),
+                            confirmed_pf.as_deref(),
+                        )
+                        .await?;
+                        Ok(live_space)
+                    })
+                },
             )
         })
         .await?
     {
-        deadline.remaining(&budget)?;
-        return Ok(replayed.into_committed(true));
-    }
-
-    ctx.budget.remaining = deadline.remaining(&budget)?;
-    let space_rec = deadline
-        .wait(&budget, || {
-            authorize_create_at_placement(
-                store,
-                &ctx,
-                &request.input.note,
-                &resolved,
-                request.input.class,
-                request.input.folder_page,
-            )
-        })
-        .await??;
+        PreflightOrReplay::Replayed(replayed) => {
+            deadline.remaining(&budget)?;
+            return Ok(replayed.into_committed(true));
+        }
+        PreflightOrReplay::Proceed(space_rec) => space_rec,
+    };
 
     let ticket = deadline
         .wait(&budget, || {
@@ -3252,6 +3208,195 @@ pub(crate) async fn move_note_impl(
     move_note_with_vault(store, ctx, request, None).await
 }
 
+struct PreparedMoveBeforePin {
+    head: NoteHeadRow,
+    current: notarium_core::auth::ResourceFacts,
+    source_anc: super::common::FolderAncestryFacts,
+    folder_page: bool,
+    verified_base: Option<super::folder_paths::VerifiedDestinationBase>,
+}
+
+/// Phase A of move/rename validation (shared by preflight before `FilenamePin`
+/// and by the writer before `lock_move_pin_tx`). Never descends an `EnsureSuffix`
+/// path before the room pin check.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_move_before_pin_tx(
+    tx: &mut BackendConn<'_>,
+    space: &crate::SpaceRecord,
+    auth: &notarium_core::auth::EngineAuthContext,
+    note_id: &NoteId,
+    raw_slug: &str,
+    new_slug_fold: &str,
+    resolved: &super::folder_paths::ResolvedNoteDestination,
+    preconditions: &Preconditions,
+    confirmed_source: Option<&ConfirmedChatStep>,
+    confirmed_dest: Option<&ConfirmedChatStep>,
+    folders: &mut FolderAncestryCache,
+) -> Result<PreparedMoveBeforePin, PortError> {
+    auth.authorize_space_write(&space.space)?;
+    if is_note_purge_fenced_tx(tx, &space.scope.space_id, note_id.as_str()).await? {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let head = load_note_head_row_tx(tx, &space.scope.space_id, note_id).await?;
+    if head.lifecycle != Lifecycle::Active {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let (current, source_anc) = authorize_note_source_tx(
+        tx,
+        space,
+        auth,
+        &head,
+        confirmed_source,
+        preconditions.ability_scope.as_ref(),
+    )
+    .await?;
+    let verified_base = if head.memory_slot.is_some() {
+        match resolved {
+            super::folder_paths::ResolvedNoteDestination::Existing(parent)
+                if parent != &head.parent_folder_id =>
+            {
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. }
+                if confirmed_dest.is_some() =>
+            {
+                return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            }
+            _ => None,
+        }
+    } else {
+        let verified = super::folder_paths::preflight_destination_base_tx(
+            tx,
+            space,
+            auth,
+            folders,
+            resolved,
+            confirmed_dest,
+            head.doc_class,
+            false,
+        )
+        .await?;
+        if let super::folder_paths::ResolvedNoteDestination::Existing(parent) = resolved {
+            authorize_note_destination_tx(
+                tx,
+                space,
+                auth,
+                &head,
+                (&current, source_anc.clone()),
+                (parent, None),
+                preconditions.ability_scope.as_ref(),
+            )
+            .await?;
+        }
+        Some(verified)
+    };
+    if let Some(expected_rev) = &preconditions.revision
+        && *expected_rev != head.head_rev_id
+    {
+        return Err(DomainError::RevisionConflict {
+            current: head.head_rev_id,
+            lineage: None,
+        }
+        .into());
+    }
+    check_collab_preconditions_tx(tx, &space.scope.space_id, note_id, preconditions).await?;
+    let folder_page = if head.slug_fold == super::folder_cover::SLUG {
+        crate::runtime::load_folder_head_row(tx, &space.scope.space_id, &head.parent_folder_id)
+            .await?
+            .cover_note_id
+            .as_ref()
+            == Some(note_id)
+    } else {
+        false
+    };
+    super::folder_cover::validate_slug_change(
+        &head.slug_fold,
+        new_slug_fold,
+        raw_slug,
+        folder_page,
+    )?;
+    Ok(PreparedMoveBeforePin {
+        head,
+        current,
+        source_anc,
+        folder_page,
+        verified_base,
+    })
+}
+
+/// Phase B of move/rename destination planning (writer-only, strictly AFTER
+/// `lock_move_pin_tx`). Descends `EnsureSuffix` at most once.
+#[allow(clippy::too_many_arguments)]
+async fn finish_move_plan_after_pin_tx(
+    tx: &mut BackendConn<'_>,
+    space: &crate::SpaceRecord,
+    auth: &notarium_core::auth::EngineAuthContext,
+    prepared: PreparedMoveBeforePin,
+    resolved: &super::folder_paths::ResolvedNoteDestination,
+    confirmed_dest: Option<&ConfirmedChatStep>,
+    ability_scope: Option<&AbilityScope>,
+    folders: &mut FolderAncestryCache,
+) -> Result<
+    (
+        NoteHeadRow,
+        bool,
+        super::folder_paths::PlannedNoteDestination,
+        super::common::FolderAncestryFacts,
+    ),
+    PortError,
+> {
+    let PreparedMoveBeforePin {
+        head,
+        current,
+        source_anc,
+        folder_page,
+        verified_base,
+    } = prepared;
+    let (planned, after_anc) = if head.memory_slot.is_some() {
+        ensure_fixed_memory_destination_stays_tx(
+            tx,
+            space,
+            auth,
+            &head,
+            resolved,
+            confirmed_dest.is_some(),
+        )
+        .await?;
+        (
+            super::folder_paths::PlannedNoteDestination::existing(head.parent_folder_id.clone()),
+            source_anc,
+        )
+    } else {
+        let planned = super::folder_paths::plan_note_destination_tx(
+            tx,
+            space,
+            auth,
+            folders,
+            resolved,
+            verified_base,
+            confirmed_dest,
+            head.doc_class,
+            false,
+        )
+        .await?;
+        let after_anc = authorize_note_destination_tx(
+            tx,
+            space,
+            auth,
+            &head,
+            (&current, source_anc),
+            (
+                &planned.nearest_folder,
+                planned.missing.first().map(|(_, key)| key.as_str()),
+            ),
+            ability_scope,
+        )
+        .await?;
+        (planned, after_anc)
+    };
+    Ok((head, folder_page, planned, after_anc))
+}
+
 pub(crate) async fn move_note_with_vault(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
@@ -3287,31 +3432,54 @@ pub(crate) async fn move_note_with_vault(
     }
 
     let (space_rec, pin) = if let Some(interceptor) = store.inner.collab_interceptor.get() {
-        if let Some(replayed) = deadline
+        let space = match deadline
             .prepare(&ctx.budget, || {
-                try_replay_completed_receipt::<StoredCommittedNoteRevV1>(
+                let ctx_pf = ctx.clone();
+                let note_pf = request.input.note.clone();
+                let slug_pf = request.input.slug.clone();
+                let slug_fold_pf = new_slug_fold.clone();
+                let parent_pf = request.input.parent.clone();
+                let prec_pf = request.preconditions.clone();
+                let confirmed_pf = idemp.confirmed_chat_step().cloned();
+                let vault_pf = vault.as_deref().cloned();
+                preflight_or_replay_tx::<StoredCommittedNoteRevV1, _, _>(
                     store,
-                    ctx.scope(),
+                    &ctx,
                     &idemp,
-                    Some(&ctx.budget),
+                    move |tx, live_space| {
+                        Box::pin(async move {
+                            if let Some(vault) = &vault_pf {
+                                vault.check(tx, &ctx_pf).await?;
+                                vault.check_watch_fence()?;
+                            }
+                            let resolved = super::folder_paths::ResolvedNoteDestination::Existing(
+                                parent_pf.unwrap_or_else(|| live_space.root_folder_id.clone()),
+                            );
+                            let mut folders = FolderAncestryCache::default();
+                            prepare_move_before_pin_tx(
+                                tx,
+                                &live_space,
+                                ctx_pf.auth(),
+                                &note_pf,
+                                &slug_pf,
+                                &slug_fold_pf,
+                                &resolved,
+                                &prec_pf,
+                                confirmed_pf.as_deref(),
+                                confirmed_pf.as_deref(),
+                                &mut folders,
+                            )
+                            .await?;
+                            Ok(live_space)
+                        })
+                    },
                 )
             })
             .await?
         {
-            return Ok(replayed.into_committed(true));
-        }
-        let (space, _) = deadline
-            .prepare(&ctx.budget, || {
-                read_active_note_for_mutation_with_vault(
-                    store,
-                    &ctx,
-                    &request.input.note,
-                    &request.preconditions,
-                    NoteMutationAccess::Move(request.input.parent.clone()),
-                    vault.as_deref(),
-                )
-            })
-            .await?;
+            PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+            PreflightOrReplay::Proceed(space) => space,
+        };
         ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
         let pin = deadline
             .prepare(&ctx.budget, || {
@@ -3398,34 +3566,46 @@ pub(crate) async fn move_note_to_impl(
     );
 
     let (space_rec, pin) = if let Some(interceptor) = store.inner.collab_interceptor.get() {
-        if let Some(replayed) = deadline
+        let space = match deadline
             .prepare(&ctx.budget, || {
-                try_replay_completed_receipt::<StoredCommittedNotePlacementV1>(
+                let auth_pf = ctx.auth().clone();
+                let note_pf = request.input.note.clone();
+                let slug_pf = request.input.slug.clone();
+                let slug_fold_pf = new_slug_fold.clone();
+                let resolved_pf = resolved.clone();
+                let prec_pf = request.preconditions.clone();
+                let confirmed_pf = idemp.confirmed_chat_step().cloned();
+                preflight_or_replay_tx::<StoredCommittedNotePlacementV1, _, _>(
                     store,
-                    &space_rec.scope,
+                    &ctx,
                     &idemp,
-                    Some(&ctx.budget),
+                    move |tx, live_space| {
+                        Box::pin(async move {
+                            let mut folders = FolderAncestryCache::default();
+                            prepare_move_before_pin_tx(
+                                tx,
+                                &live_space,
+                                &auth_pf,
+                                &note_pf,
+                                &slug_pf,
+                                &slug_fold_pf,
+                                &resolved_pf,
+                                &prec_pf,
+                                confirmed_pf.as_deref(),
+                                confirmed_pf.as_deref(),
+                                &mut folders,
+                            )
+                            .await?;
+                            Ok(live_space)
+                        })
+                    },
                 )
             })
             .await?
         {
-            return Ok(replayed.into_committed(true));
-        }
-        let (space, _) = deadline
-            .prepare(&ctx.budget, || {
-                read_active_note_for_mutation(
-                    store,
-                    &ctx,
-                    &request.input.note,
-                    &request.preconditions,
-                    NoteMutationAccess::MoveAt(
-                        resolved.clone(),
-                        request.input.slug.clone(),
-                        new_slug_fold.clone(),
-                    ),
-                )
-            })
-            .await?;
+            PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+            PreflightOrReplay::Proceed(space) => space,
+        };
         ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
         let pin = deadline
             .prepare(&ctx.budget, || {
@@ -3621,20 +3801,7 @@ fn build_move_note_intent(
         execute: Box::new(move |tx, item_ctx| {
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope_cl.space_id).await?;
-                auth.authorize_space_write(&live_space.space)?;
-                let head = load_note_head_row_tx(tx, &scope_cl.space_id, &note_id).await?;
-                if head.lifecycle != Lifecycle::Active {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                let (current, source_anc) = authorize_note_source_tx(
-                    tx,
-                    &live_space,
-                    &auth,
-                    &head,
-                    confirmed.as_deref(),
-                    preconditions.ability_scope.as_ref(),
-                )
-                .await?;
+                let move_confirmed = is_move.then_some(confirmed.as_deref()).flatten();
                 let (slug, resolved) = match change {
                     MetadataChange::Move(mv) => (
                         mv.slug,
@@ -3642,168 +3809,44 @@ fn build_move_note_intent(
                             mv.parent.unwrap_or_else(|| item_ctx.root_folder_id.clone()),
                         ),
                     ),
-                    MetadataChange::Rename(rename) => (
-                        rename.slug,
-                        super::folder_paths::ResolvedNoteDestination::Existing(
-                            head.parent_folder_id.clone(),
-                        ),
-                    ),
+                    MetadataChange::Rename(rename) => {
+                        let parent = load_note_head_row_tx(tx, &scope_cl.space_id, &note_id)
+                            .await?
+                            .parent_folder_id;
+                        (
+                            rename.slug,
+                            super::folder_paths::ResolvedNoteDestination::Existing(parent),
+                        )
+                    }
                     MetadataChange::MoveAt(mv, resolved) => (mv.slug, resolved),
                 };
-                let existing_dest = matches!(
-                    resolved,
-                    super::folder_paths::ResolvedNoteDestination::Existing(_)
-                );
-                let mut source_preconditions_checked = false;
-                let mut folder_page = false;
                 let mut folders = FolderAncestryCache::default();
-                if head.memory_slot.is_none()
-                    && let super::folder_paths::ResolvedNoteDestination::EnsureSuffix {
-                        base,
-                        parts,
-                        ..
-                    } = &resolved
-                    && confirmed.is_none()
-                {
-                    super::folder_paths::preflight_ensure_suffix_base_tx(
-                        tx,
-                        &live_space,
-                        &auth,
-                        &mut folders,
-                        base,
-                        parts,
-                        head.doc_class,
-                        true,
-                        false,
-                    )
-                    .await?;
-                    if let Some(prec_rev) = &preconditions.revision
-                        && *prec_rev != head.head_rev_id
-                    {
-                        return Err(DomainError::RevisionConflict {
-                            current: head.head_rev_id,
-                            lineage: None,
-                        }
-                        .into());
-                    }
-                    check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
-                        .await?;
-                    folder_page = if head.slug_fold == super::folder_cover::SLUG {
-                        crate::runtime::load_folder_head_row(
-                            tx,
-                            &scope_cl.space_id,
-                            &head.parent_folder_id,
-                        )
-                        .await?
-                        .cover_note_id
-                        .as_ref()
-                            == Some(&note_id)
-                    } else {
-                        false
-                    };
-                    super::folder_cover::validate_slug_change(
-                        &head.slug_fold,
-                        &new_slug_fold,
-                        &slug,
-                        folder_page,
-                    )?;
-                    source_preconditions_checked = true;
-                }
-                let (planned, after_anc) = if head.memory_slot.is_some() {
-                    ensure_fixed_memory_destination_stays_tx(
-                        tx,
-                        &live_space,
-                        &auth,
-                        &head,
-                        &resolved,
-                        confirmed.is_some(),
-                    )
-                    .await?;
-                    (
-                        super::folder_paths::PlannedNoteDestination::existing(
-                            head.parent_folder_id.clone(),
-                        ),
-                        source_anc,
-                    )
-                } else {
-                    let planned = super::folder_paths::plan_note_destination_tx(
-                        tx,
-                        &live_space,
-                        &auth,
-                        &mut folders,
-                        &resolved,
-                        (!existing_dest).then_some(confirmed.as_deref()).flatten(),
-                        head.doc_class,
-                        false,
-                    )
-                    .await?;
-                    let after_anc = authorize_note_destination_tx(
-                        tx,
-                        &live_space,
-                        &auth,
-                        &head,
-                        (&current, source_anc),
-                        (
-                            &planned.nearest_folder,
-                            planned.missing.first().map(|(_, key)| key.as_str()),
-                        ),
-                        preconditions.ability_scope.as_ref(),
-                    )
-                    .await?;
-                    (planned, after_anc)
-                };
-
-                if !source_preconditions_checked
-                    && let Some(prec_rev) = &preconditions.revision
-                    && *prec_rev != head.head_rev_id
-                {
-                    return Err(DomainError::RevisionConflict {
-                        current: head.head_rev_id,
-                        lineage: None,
-                    }
-                    .into());
-                }
-                if existing_dest
-                    && is_move
-                    && let Some(step) = &confirmed
-                {
-                    super::folder_paths::check_confirmed_note_destination_tx(
-                        tx,
-                        &live_space,
-                        &auth,
-                        step,
-                        &planned.nearest_folder,
-                    )
-                    .await?;
-                }
-                if !source_preconditions_checked {
-                    check_collab_preconditions_tx(tx, &scope_cl.space_id, &note_id, &preconditions)
-                        .await?;
-                }
-
-                let _pin_guard = lock_move_pin_tx(tx, &scope_cl, &head, pin?).await?;
-
-                if !source_preconditions_checked {
-                    folder_page = if head.slug_fold == super::folder_cover::SLUG {
-                        crate::runtime::load_folder_head_row(
-                            tx,
-                            &scope_cl.space_id,
-                            &head.parent_folder_id,
-                        )
-                        .await?
-                        .cover_note_id
-                        .as_ref()
-                            == Some(&note_id)
-                    } else {
-                        false
-                    };
-                    super::folder_cover::validate_slug_change(
-                        &head.slug_fold,
-                        &new_slug_fold,
-                        &slug,
-                        folder_page,
-                    )?;
-                }
+                let prepared = prepare_move_before_pin_tx(
+                    tx,
+                    &live_space,
+                    &auth,
+                    &note_id,
+                    &slug,
+                    &new_slug_fold,
+                    &resolved,
+                    &preconditions,
+                    confirmed.as_deref(),
+                    move_confirmed,
+                    &mut folders,
+                )
+                .await?;
+                let _pin_guard = lock_move_pin_tx(tx, &scope_cl, &prepared.head, pin?).await?;
+                let (head, folder_page, planned, after_anc) = finish_move_plan_after_pin_tx(
+                    tx,
+                    &live_space,
+                    &auth,
+                    prepared,
+                    &resolved,
+                    move_confirmed,
+                    preconditions.ability_scope.as_ref(),
+                    &mut folders,
+                )
+                .await?;
                 let creating_folders = !planned.missing.is_empty();
                 let move_cover = folder_page
                     && (creating_folders || planned.nearest_folder != head.parent_folder_id);
@@ -4787,6 +4830,15 @@ pub(crate) async fn accept_batch_impl(
     )
 }
 
+fn can_write_batch_space(ctx: &SpaceContext, space: &crate::SpaceRecord) -> bool {
+    ctx.auth().authorize_space_write(&space.space).is_ok()
+        && ctx
+            .auth()
+            .spaces()
+            .get(&space.scope.space_id)
+            .is_some_and(|grant| !grant.write_classes.is_empty())
+}
+
 async fn prepare_batch_intents(
     store: &CanonicalStore,
     ctx: &mut SpaceContext,
@@ -4794,31 +4846,38 @@ async fn prepare_batch_intents(
     request: AcceptBatch,
     deadline: &super::common::CommandDeadline,
 ) -> Result<Vec<PreparedWriteIntent>, PortError> {
-    let keys = request
-        .items
-        .iter()
-        .filter(|item| {
-            matches!(item.input, BatchItem::Create(_) | BatchItem::Edit(_))
-                || (store.inner.collab_interceptor.get().is_some()
-                    && matches!(item.input, BatchItem::Move(_)))
-        })
-        .filter(|item| validate_batch_item(ctx, item).is_ok())
-        .map(|item| item.identity.key.as_str().to_owned())
-        .collect();
-    let receipts = batch_receipt_hashes(store, ctx, keys).await?;
+    let space_write_ok = can_write_batch_space(ctx, space_rec);
+    let receipts = if space_write_ok {
+        let keys = request
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(item.input, BatchItem::Create(_) | BatchItem::Edit(_))
+                    || (store.inner.collab_interceptor.get().is_some()
+                        && matches!(item.input, BatchItem::Move(_)))
+            })
+            .filter(|item| validate_batch_item(ctx, item).is_ok())
+            .map(|item| item.identity.key.as_str().to_owned())
+            .collect();
+        batch_receipt_hashes(store, ctx, keys).await?
+    } else {
+        HashMap::new()
+    };
     let mut sources = BatchEditSources::default();
     let mut edited_notes = BTreeSet::new();
-    for item in &request.items {
-        match &item.input {
-            BatchItem::Edit(edit) if !receipts.contains_key(item.identity.key.as_str()) => {
-                sources
-                    .bytes
-                    .entry((edit.note.clone(), edit.plan.base_content_hash))
-                    .or_default()
-                    .remaining += 1;
-                edited_notes.insert(edit.note.clone());
+    if space_write_ok {
+        for item in &request.items {
+            match &item.input {
+                BatchItem::Edit(edit) if !receipts.contains_key(item.identity.key.as_str()) => {
+                    sources
+                        .bytes
+                        .entry((edit.note.clone(), edit.plan.base_content_hash))
+                        .or_default()
+                        .remaining += 1;
+                    edited_notes.insert(edit.note.clone());
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     for nid in edited_notes {
@@ -4911,6 +4970,61 @@ async fn prepare_batch_intents(
             )));
             continue;
         }
+        // Validate pure item syntax and confirmed-step invariants BEFORE checking
+        // `receipts` so invalid items never probe `command_receipts` existence.
+        enum ValidatedBatchSyntax {
+            Create(String),
+            Move(String),
+            Other,
+        }
+        let validated_syntax = match &item_mut.input {
+            BatchItem::Create(cr) => {
+                if let Some(step) = ctx.confirmed_chat_step()
+                    && (cr.class != DocClass::UserDoc
+                        || step
+                            .destination()
+                            .is_none_or(|destination| destination.move_source.is_some()))
+                {
+                    return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+                }
+                match super::folder_cover::validate_create(cr) {
+                    Ok(sf) => ValidatedBatchSyntax::Create(sf),
+                    Err(err) => {
+                        slots.push(DeferredBatchSlot::Ready(build_failing_item_intent(
+                            &space_rec.scope,
+                            space_rec.active_epoch,
+                            err,
+                        )));
+                        continue;
+                    }
+                }
+            }
+            BatchItem::Delete(del) if del.disposition == DeleteDisposition::Purge => {
+                slots.push(DeferredBatchSlot::Ready(build_failing_item_intent(
+                    &space_rec.scope,
+                    space_rec.active_epoch,
+                    DomainError::validation(ValidationReason::InvalidState).into(),
+                )));
+                continue;
+            }
+            BatchItem::Move(mv) => {
+                validate_confirmed_move(ctx, &mv.note, item_mut.preconditions.revision.as_ref())?;
+                match notarium_syntax::unicode::PortableFilename::note_slug(&mv.slug)
+                    .and_then(|_| normalize_slug_key(&mv.slug))
+                {
+                    Ok(sf) => ValidatedBatchSyntax::Move(sf),
+                    Err(err) => {
+                        slots.push(DeferredBatchSlot::Ready(build_failing_item_intent(
+                            &space_rec.scope,
+                            space_rec.active_epoch,
+                            err.into(),
+                        )));
+                        continue;
+                    }
+                }
+            }
+            _ => ValidatedBatchSyntax::Other,
+        };
         let idemp = match &item_mut.input {
             BatchItem::Create(cr) => Some(create_note_identity(
                 ctx,
@@ -4932,30 +5046,40 @@ async fn prepare_batch_intents(
                 mv,
                 &item_mut.preconditions,
             )),
-            _ => None,
+            BatchItem::Delete(del) => {
+                let disp_tag = match del.disposition {
+                    DeleteDisposition::Trash => "trash_note",
+                    DeleteDisposition::Restore => "restore_note",
+                    DeleteDisposition::Purge => unreachable!(),
+                };
+                let fp = format!("{disp_tag}={}", del.note.as_str());
+                Some(
+                    derive_command_identity_spec(ctx, &item_mut.identity, disp_tag, fp.as_bytes())
+                        .with_preconditions(&item_mut.preconditions)
+                        .with_confirmed_chat_step(ctx, disp_tag)
+                        .for_note(ctx.auth(), &del.note),
+                )
+            }
         };
-        if let (Some(spec), Some(_)) = (&idemp, receipts.get(item_mut.identity.key.as_str())) {
-            let mut replay = build_failing_item_intent(
+        if !space_write_ok
+            || receipts.contains_key(item_mut.identity.key.as_str())
+                && matches!(
+                    item_mut.input,
+                    BatchItem::Create(_) | BatchItem::Edit(_) | BatchItem::Move(_)
+                )
+        {
+            let mut deferred = build_failing_item_intent(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 DomainError::ResourceNotFound.into(),
             );
-            replay.idempotency = Some(spec.clone());
-            slots.push(DeferredBatchSlot::Ready(replay));
+            deferred.idempotency = idemp;
+            slots.push(DeferredBatchSlot::Ready(deferred));
             continue;
         }
-        match item_mut.input {
-            BatchItem::Create(cr) => {
-                if let Some(step) = ctx.confirmed_chat_step()
-                    && (cr.class != DocClass::UserDoc
-                        || step
-                            .destination()
-                            .is_none_or(|destination| destination.move_source.is_some()))
-                {
-                    return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
-                }
+        match (item_mut.input, validated_syntax) {
+            (BatchItem::Create(cr), ValidatedBatchSyntax::Create(slug_fold)) => {
                 let res: Result<(String, PreparedCarrierInfo), PortError> = async {
-                    let slug_fold = super::folder_cover::validate_create(&cr)?;
                     let placement = (cr.parent.clone(), cr.class);
                     let admitted = match placements.entry(placement) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -5009,7 +5133,7 @@ async fn prepare_batch_intents(
                     }
                 }
             }
-            BatchItem::Edit(ed) => {
+            (BatchItem::Edit(ed), ValidatedBatchSyntax::Other) => {
                 type EditVariants = BTreeMap<DocClass, Result<PreparedCarrierInfo, PortError>>;
                 let prepared: Result<(EditVariants, Option<PreparedBlobSource>), PortError> =
                     async {
@@ -5071,61 +5195,33 @@ async fn prepare_batch_intents(
                     ))),
                 }
             }
-            BatchItem::Delete(del) => {
-                if del.disposition == DeleteDisposition::Purge {
-                    slots.push(DeferredBatchSlot::Ready(build_failing_item_intent(
-                        &space_rec.scope,
-                        space_rec.active_epoch,
-                        DomainError::validation(ValidationReason::InvalidState).into(),
-                    )));
-                    continue;
-                }
-                let disp_tag = match del.disposition {
-                    DeleteDisposition::Trash => "trash_note",
-                    DeleteDisposition::Restore => "restore_note",
-                    DeleteDisposition::Purge => unreachable!(),
-                };
-                let fp = format!("{disp_tag}={}", del.note.as_str());
-                let idemp =
-                    derive_command_identity_spec(ctx, &item_mut.identity, disp_tag, fp.as_bytes())
-                        .with_preconditions(&item_mut.preconditions)
-                        .with_confirmed_chat_step(ctx, disp_tag)
-                        .for_note(ctx.auth(), &del.note);
+            (BatchItem::Delete(del), ValidatedBatchSyntax::Other) => {
                 slots.push(DeferredBatchSlot::Ready(build_trash_or_restore_intent(
                     store,
                     &space_rec.scope,
                     space_rec.active_epoch,
-                    Some(idemp),
+                    idemp,
                     ctx.auth().clone(),
                     item_mut.preconditions,
                     del,
                 )));
             }
-            BatchItem::Move(mv) => {
-                validate_confirmed_move(ctx, &mv.note, item_mut.preconditions.revision.as_ref())?;
-                match normalize_slug_key(&mv.slug) {
-                    Ok(sf) => {
-                        let pin = deadline
-                            .wait(&ctx.budget, || prepare_batch_move_pin(store, ctx, &mv))
-                            .await?;
-                        slots.push(DeferredBatchSlot::Ready(build_move_note_intent(
-                            &space_rec.scope,
-                            space_rec.active_epoch,
-                            idemp,
-                            ctx.auth().clone(),
-                            item_mut.preconditions,
-                            MetadataChange::Move(mv),
-                            sf,
-                            pin,
-                        )));
-                    }
-                    Err(err) => slots.push(DeferredBatchSlot::Ready(build_failing_item_intent(
-                        &space_rec.scope,
-                        space_rec.active_epoch,
-                        err.into(),
-                    ))),
-                }
+            (BatchItem::Move(mv), ValidatedBatchSyntax::Move(sf)) => {
+                let pin = deadline
+                    .wait(&ctx.budget, || prepare_batch_move_pin(store, ctx, &mv))
+                    .await?;
+                slots.push(DeferredBatchSlot::Ready(build_move_note_intent(
+                    &space_rec.scope,
+                    space_rec.active_epoch,
+                    idemp,
+                    ctx.auth().clone(),
+                    item_mut.preconditions,
+                    MetadataChange::Move(mv),
+                    sf,
+                    pin,
+                )));
             }
+            _ => unreachable!("validated syntax variant matches batch item"),
         }
     }
 
@@ -5898,14 +5994,19 @@ pub(crate) async fn link_many_impl(
             committed_high_watermark: space.last_seq,
         });
     }
-    let keys = request
-        .items
-        .iter()
-        .map(|item| item.identity.key.as_str().to_owned())
-        .collect();
-    let receipts = deadline
-        .wait(&budget, || batch_receipt_hashes(store, &ctx, keys))
-        .await??;
+    let space_write_ok = can_write_batch_space(&ctx, &space);
+    let receipts = if space_write_ok {
+        let keys = request
+            .items
+            .iter()
+            .map(|item| item.identity.key.as_str().to_owned())
+            .collect();
+        deadline
+            .wait(&budget, || batch_receipt_hashes(store, &ctx, keys))
+            .await??
+    } else {
+        HashMap::new()
+    };
     deadline.remaining(&budget)?;
     let mut pending = request.items.into_iter().peekable();
     let mut outcomes = Vec::with_capacity(pending.len());
@@ -5922,7 +6023,15 @@ pub(crate) async fn link_many_impl(
             let item = pending.next().expect("peeked");
             let result = deadline
                 .wait(&budget, || {
-                    prepare_link_batch_item_unstaged(store, &ctx, &space, item, &receipts, deadline)
+                    prepare_link_batch_item_unstaged(
+                        store,
+                        &ctx,
+                        &space,
+                        item,
+                        space_write_ok,
+                        &receipts,
+                        deadline,
+                    )
                 })
                 .await
                 .map_err(|error| batch_error(error, outcomes.iter().any(has_commit_outcome)))?;
@@ -6026,13 +6135,14 @@ async fn prepare_link_batch_item_unstaged(
     ctx: &SpaceContext,
     space: &crate::runtime::SpaceRecord,
     item: Mutation<Link>,
+    space_write_ok: bool,
     receipts: &HashMap<String, Vec<u8>>,
     deadline: CommandDeadline,
 ) -> Result<PreparedLinkBatchStep, PortError> {
     super::common::validate_confirmable_mutation_identity(ctx, &item.identity)?;
     super::common::reject_schema_precondition(&item.preconditions)?;
     let (spec, line) = prepare_link(ctx, &item)?;
-    if receipts.contains_key(item.identity.key.as_str()) {
+    if !space_write_ok || receipts.contains_key(item.identity.key.as_str()) {
         let mut replay = build_failing_item_intent(
             &space.scope,
             space.active_epoch,
@@ -6500,8 +6610,9 @@ async fn verify_observation_replay(
             let digest = store
                 .with_read_tx_budget(Some(&ctx.budget), |tx| {
                     Box::pin(async move {
+                        let srec = authority.authorize_pre_lookup_tx(tx, &scope, false).await?;
                         authority
-                            .authorize_replay(tx, &scope, true)
+                            .authorize_replay_match_tx(tx, &srec)
                             .await?
                             .discard();
                         if is_note_purge_fenced_tx(tx, &scope.space_id, note.as_str()).await? {
@@ -8708,6 +8819,27 @@ pub(super) async fn get_note_metadata_batch_impl(
                         .preload_batch_tx(tx, &scope.space_id, &seeds)
                         .await?;
                     let mut historical_cache = super::common::HistoricalFolderCache::default();
+                    let mut hist_parents = Vec::new();
+                    let mut max_hist_seq = SpaceSeq::ZERO;
+                    for rev in revs.values() {
+                        if let Ok(Some(snap)) = rev.snapshot() {
+                            hist_parents.push(snap.parent_folder_id.clone());
+                            if let Ok(seq) = crate::codec::i64_to_space_seq(rev.visibility_seq) {
+                                max_hist_seq = max_hist_seq.max(seq);
+                            }
+                        }
+                    }
+                    if !hist_parents.is_empty() {
+                        historical_cache
+                            .preload_missing_tx(
+                                tx,
+                                &scope.space_id,
+                                &live_cache,
+                                &hist_parents,
+                                max_hist_seq,
+                            )
+                            .await?;
+                    }
                     let mut out = Vec::with_capacity(requests.len());
                     for req in requests {
                         if fenced.contains(&req.note) {
@@ -9603,7 +9735,6 @@ struct SearchMetadataPlan {
 enum NoteMutationAccess {
     Current,
     Move(Option<notarium_core::ids::FolderId>),
-    MoveAt(super::folder_paths::ResolvedNoteDestination, String, String),
     Link(LinkTarget, bool),
 }
 
@@ -9648,19 +9779,23 @@ async fn ensure_fixed_memory_destination_stays_tx(
         }
         super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. } => {
             let mut folders = FolderAncestryCache::default();
-            match super::folder_paths::resolve_destination_preflight_tx(
+            match super::folder_paths::plan_note_destination_tx(
                 tx,
                 space,
                 auth,
                 &mut folders,
                 destination,
+                None,
+                None,
                 head.doc_class,
                 false,
             )
             .await
             {
-                Ok((nearest, None)) => nearest == head.parent_folder_id,
-                Ok((_, Some(_))) | Err(PortError::Domain(_)) => false,
+                Ok(planned) => {
+                    planned.missing.is_empty() && planned.nearest_folder == head.parent_folder_id
+                }
+                Err(PortError::Domain(_)) => false,
                 Err(error) => return Err(error),
             }
         }
@@ -9751,91 +9886,6 @@ async fn read_active_note_for_mutation_tx(
             )
             .await?
         }
-        NoteMutationAccess::MoveAt(dest, raw_slug, new_slug_fold) => {
-            if head.memory_slot.is_some() {
-                ensure_fixed_memory_destination_stays_tx(
-                    tx,
-                    &srec,
-                    auth,
-                    &head,
-                    dest,
-                    confirmed.is_some(),
-                )
-                .await?;
-                source_anc
-            } else {
-                let mut folders = FolderAncestryCache::default();
-                if let super::folder_paths::ResolvedNoteDestination::EnsureSuffix {
-                    base,
-                    parts,
-                    ..
-                } = dest
-                {
-                    super::folder_paths::preflight_ensure_suffix_base_tx(
-                        tx,
-                        &srec,
-                        auth,
-                        &mut folders,
-                        base,
-                        parts,
-                        head.doc_class,
-                        true,
-                        false,
-                    )
-                    .await?;
-                    if let Some(expected_rev) = &prec.revision
-                        && *expected_rev != head.head_rev_id
-                    {
-                        return Err(DomainError::RevisionConflict {
-                            current: head.head_rev_id,
-                            lineage: None,
-                        }
-                        .into());
-                    }
-                    check_collab_preconditions_tx(tx, &scope.space_id, nid, prec).await?;
-                    let folder_page = if head.slug_fold == super::folder_cover::SLUG {
-                        crate::runtime::load_folder_head_row(
-                            tx,
-                            &scope.space_id,
-                            &head.parent_folder_id,
-                        )
-                        .await?
-                        .cover_note_id
-                        .as_ref()
-                            == Some(nid)
-                    } else {
-                        false
-                    };
-                    super::folder_cover::validate_slug_change(
-                        &head.slug_fold,
-                        new_slug_fold,
-                        raw_slug,
-                        folder_page,
-                    )?;
-                }
-                let (destination, first_missing) =
-                    super::folder_paths::resolve_destination_preflight_tx(
-                        tx,
-                        &srec,
-                        auth,
-                        &mut folders,
-                        dest,
-                        head.doc_class,
-                        false,
-                    )
-                    .await?;
-                authorize_note_destination_tx(
-                    tx,
-                    &srec,
-                    auth,
-                    &head,
-                    (&current, source_anc),
-                    (&destination, first_missing.as_deref()),
-                    prec.ability_scope.as_ref(),
-                )
-                .await?
-            }
-        }
         _ => source_anc,
     };
     if let NoteMutationAccess::Link(target, has_target_title) = access {
@@ -9915,6 +9965,91 @@ pub(crate) fn missing_applied_outcome() -> PortError {
         "interceptor_receipt_mismatch",
         "the applied receipt lacks a matching retained command outcome",
     )
+}
+
+#[allow(clippy::large_enum_variant)]
+pub(super) enum PreflightOrReplay<R, P> {
+    Replayed(R),
+    Proceed(P),
+}
+
+/// Atomically check for a completed/reused command receipt and, if none is
+/// present, execute the command's read-only preflight in the same snapshot TX.
+pub(super) fn preflight_or_replay_tx<'a, R, P, F>(
+    store: &'a CanonicalStore,
+    ctx: &'a SpaceContext,
+    idemp: &'a crate::writer::CommandIdentitySpec,
+    preflight: F,
+) -> crate::BoxFuture<'a, Result<PreflightOrReplay<R, P>, PortError>>
+where
+    R: serde::de::DeserializeOwned + Send + 'static,
+    P: Send + 'static,
+    F: for<'c> FnOnce(
+            &'c mut BackendConn<'_>,
+            crate::SpaceRecord,
+        ) -> crate::BoxFuture<'c, Result<P, PortError>>
+        + Send
+        + 'static,
+{
+    Box::pin(async move {
+        let scope_cl = ctx.scope().clone();
+        let idemp_cl = idemp.clone();
+        let inner = std::sync::Arc::clone(&store.inner);
+        enum TxOutcome<P> {
+            Replayed(Vec<u8>, notarium_core::auth::PendingTaint),
+            Proceed(P),
+        }
+        let outcome = store
+            .with_read_tx_budget(Some(&ctx.budget), move |tx| {
+                Box::pin(async move {
+                    let srec = load_space_record(tx, &scope_cl.space_id).await?;
+                    srec.scope.check(&scope_cl)?;
+                    inner.check_writer_epoch(&srec.scope.space_id, srec.active_epoch)?;
+                    if let Some(existing) =
+                        crate::writer::lookup_command_receipt_tx(&inner, tx, &scope_cl, &idemp_cl)
+                            .await?
+                    {
+                        let crate::writer::StoredReceiptRow {
+                            command_hash,
+                            status,
+                            response_blob,
+                            pending_taint,
+                        } = existing;
+                        if command_hash != idemp_cl.command_hash {
+                            pending_taint.discard();
+                            return Err(DomainError::IdempotencyKeyReused.into());
+                        }
+                        if status == "completed" {
+                            return Ok(TxOutcome::Replayed(response_blob, pending_taint));
+                        }
+                        pending_taint.discard();
+                    }
+                    let prepared = preflight(tx, srec).await?;
+                    Ok(TxOutcome::Proceed(prepared))
+                })
+            })
+            .await?;
+        match outcome {
+            TxOutcome::Replayed(bytes, pending_taint) => match rmp_serde::from_slice::<R>(&bytes) {
+                Ok(decoded) => {
+                    if let Some(auth) = idemp.authority_auth() {
+                        pending_taint.commit(auth);
+                    } else {
+                        pending_taint.discard();
+                    }
+                    Ok(PreflightOrReplay::Replayed(decoded))
+                }
+                Err(err) => {
+                    pending_taint.discard();
+                    Err(internal_not_committed(
+                        "decode_replayed_receipt",
+                        err.to_string(),
+                    ))
+                }
+            },
+            TxOutcome::Proceed(prepared) => Ok(PreflightOrReplay::Proceed(prepared)),
+        }
+    })
 }
 
 pub(crate) async fn try_replay_completed_receipt_staged<R: serde::de::DeserializeOwned>(

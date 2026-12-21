@@ -219,7 +219,8 @@ pub(in crate::mcp::note_tools) async fn prepare(
         _ => return Err(invalid(ValidationReason::InvalidQuery)),
     };
     let provider_scope = provider
-        .space(project.scope.clone())
+        .confined_space(project.scope.clone())
+        .await
         .map_err(|err| provider.collapse_hidden(err))?;
     let place = project_placement(owner, project, false).await?;
     let mut draft_plans = Vec::with_capacity(drafts.len());

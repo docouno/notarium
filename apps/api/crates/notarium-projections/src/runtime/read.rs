@@ -3816,6 +3816,7 @@ impl StructuralReadPort for ProjectionEngine {
     ) -> PortFuture<'_, Vec<Option<NoteCard>>> {
         Box::pin(async move {
             within_budget(&ctx, async {
+                let started = Instant::now();
                 if !ctx.auth().spaces().contains_key(&ctx.scope().space_id) {
                     return Err(DomainError::ResourceNotFound.into());
                 }
@@ -3949,9 +3950,19 @@ impl StructuralReadPort for ProjectionEngine {
                     // window. Start with the full batch when budget allows and
                     // step down only the unfinished suffix on snapshot timeout.
                     const FALLBACK_FULL_BATCH_BUDGET: Duration = Duration::from_millis(480);
-                    let started = Instant::now();
+                    let remaining_budget = || {
+                        let rem = staged.budget.remaining.saturating_sub(started.elapsed());
+                        if rem.is_zero() {
+                            Err(deadline_not_committed(
+                                "projection_hydrate",
+                                "caller deadline exhausted",
+                            ))
+                        } else {
+                            Ok(rem)
+                        }
+                    };
                     let mut pending = notes.as_slice();
-                    let mut limit = if staged.budget.remaining >= FALLBACK_FULL_BATCH_BUDGET {
+                    let mut limit = if remaining_budget()? >= FALLBACK_FULL_BATCH_BUDGET {
                         notes.len().clamp(1, 200)
                     } else {
                         8
@@ -3959,13 +3970,13 @@ impl StructuralReadPort for ProjectionEngine {
                     while !pending.is_empty() {
                         let (batch, rest) = pending.split_at(limit.min(pending.len()));
                         let mut attempt = staged.clone();
-                        attempt.budget.remaining =
-                            staged.budget.remaining.saturating_sub(started.elapsed());
+                        attempt.budget.remaining = remaining_budget()?;
                         let page = self
                             .canonical
                             .hydrate_cards(attempt, historical.clone(), batch.to_vec())
                             .await;
                         if matches!(page, Err(PortError::DeadlineExceeded(_))) && batch.len() > 1 {
+                            let _ = remaining_budget()?;
                             limit = if limit > 8 { 8 } else { 1 };
                             continue;
                         }

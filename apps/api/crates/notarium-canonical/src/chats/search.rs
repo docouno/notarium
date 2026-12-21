@@ -35,7 +35,6 @@ use std::{
 #[derive(Clone)]
 pub struct PreparedSearchChatHits {
     pub hits: Vec<HydratedChatHit>,
-    pub truncated: bool,
     pub overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
     pub lost: bool,
     pub byte_capped: bool,
@@ -606,8 +605,8 @@ impl CanonicalStore {
             .hydrate_chat_candidates(ctx, candidates, limit, Some(&err_boundary))
             .await
         {
-            Ok(page) if page.hits.is_empty() && page.truncated => {
-                // Retry once if every kept row vanished between plan and recheck
+            Ok(page) if page.lost && page.truncated => {
+                // Retry once if any kept row vanished between plan and recheck
                 // while a surviving overflow candidate remained available.
                 match self
                     .hydrate_chat_candidates(ctx, candidates, limit, Some(&err_boundary))
@@ -651,7 +650,6 @@ impl CanonicalStore {
             .await?;
         Ok(PreparedSearchChatHits {
             hits: page.hits,
-            truncated: page.truncated,
             overflow_witness: page.overflow_witness,
             lost: page.lost,
             byte_capped: page.byte_capped,

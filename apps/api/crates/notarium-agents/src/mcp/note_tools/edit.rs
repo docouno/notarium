@@ -652,7 +652,7 @@ pub(super) async fn edit_note(
     input.validate()?;
     let (route, digest, trashed_replay, fresh_edit) = route_for_edit(call, &input).await?;
     if fresh_edit.is_none() {
-        let scope = call.space(route.scope.clone())?;
+        let scope = call.confined_space(route.scope.clone()).await?;
         if let Some(committed) = replay_edit(
             call,
             call.corpus_writer(scope.clone()).await?,

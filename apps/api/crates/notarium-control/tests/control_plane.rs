@@ -115,36 +115,27 @@ async fn project_pages_and_memory(
 
     // Archive changes discovery only. A root project and personal memory
     // share a physical parent, but a project pin grants only the former.
-    let resolve = |ctx, target| control.resolve_memory_target(ctx, target, "notes".into());
+    let inspect = |ctx, target| control.inspect_memory_target(ctx, target, "notes".into());
     let user = MemoryTarget::User {
         owner: ctx.auth().principal().clone(),
     };
     let target = MemoryTarget::Project { folder: root };
-    let slot = resolve(pinned.clone(), target.clone()).await.unwrap();
-    let personal = resolve(wide.clone(), user.clone()).await.unwrap();
-    assert_ne!(slot.note, personal.note);
+    let slot = inspect(pinned.clone(), target.clone()).await.unwrap();
+    let personal = inspect(wide.clone(), user.clone()).await.unwrap();
+    assert_ne!(slot.resolved.note, personal.resolved.note);
     assert!(matches!(
-        resolve(pinned.clone(), user).await,
+        inspect(pinned.clone(), user).await,
         Err(PortError::Domain(DomainError::SpaceReadOnly))
     ));
     assert!(matches!(
-        resolve(pinned, MemoryTarget::Project { folder: child }).await,
+        inspect(pinned, MemoryTarget::Project { folder: child }).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
 
     // An ordinary descendant folder within the same project cannot own its slot.
-    fixture
-        .catalog
-        .note_entries
-        .lock()
-        .unwrap()
-        .get_mut(&(slot.note.space_id, slot.note.note_id))
-        .unwrap()
-        .facts
-        .ancestor_folders
-        .insert(0, FolderId::from_bytes([82; 16]));
+    *fixture.catalog.memory_parent_override.lock().unwrap() = Some(FolderId::from_bytes([82; 16]));
     assert!(matches!(
-        resolve(wide, target).await,
+        inspect(wide, target).await,
         Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
             if diagnostic.reason == ValidationReason::InvalidState
     ));

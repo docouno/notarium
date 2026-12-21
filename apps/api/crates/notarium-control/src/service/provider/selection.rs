@@ -81,6 +81,106 @@ pub(super) struct PolicyAdmission {
     pub expires_at_ms: Option<i64>,
 }
 
+pub(in crate::service) struct LiveInAppProviderAdmission {
+    pub allowed_classes: BTreeSet<DocClass>,
+    pub project_only: Option<FolderRef>,
+    pub expires_at_ms: Option<i64>,
+    pub revocation_scope: ProviderRevocationScope,
+}
+
+/// Live provider consent check inside an already-open revalidated Control read
+/// transaction for `CanonicalEffect::AgentRuntimeWrite` under an `InAppProviderScope`.
+/// Returns narrowed readable classes, any live `project_only` boundary, minimum
+/// attachment expiry, and provider revocation selectors without touching `write_classes`.
+pub(in crate::service) async fn admit_in_app_provider_tx(
+    tx: &mut Transaction,
+    auth: &EngineAuthContext,
+    iap: &InAppProviderScope,
+    target_space: &Space,
+    now: i64,
+) -> Result<LiveInAppProviderAdmission, PortError> {
+    let resource = resource_read(tx, iap.provider.as_str())
+        .await
+        .map_err(unavailable_if_missing)?;
+    if resource.disabled_at.is_some() {
+        return Err(unavailable());
+    }
+    let owner_auth_version = rows!(
+        tx,
+        (i64,),
+        fetch_optional,
+        "SELECT auth_version FROM users WHERE user_id=$1 AND disabled_at IS NULL",
+        "SELECT auth_version FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";
+        &resource.owner_id
+    )?
+    .ok_or_else(unavailable)?
+    .0;
+    let credential = credential_for_selection(tx, &resource)
+        .await
+        .map_err(unavailable_if_missing)?;
+    let credential_epoch = credential.as_ref().map(|row| row.consent_epoch);
+    let loaded = model_info(
+        &model_read(tx, &resource.id, iap.model.as_str())
+            .await
+            .map_err(unavailable_if_missing)?,
+    )?;
+    if loaded.model.kind != ProviderModelKind::Completion {
+        return Err(unavailable());
+    }
+    let project_arg = if target_space.id == iap.primary_space {
+        iap.primary_project.as_ref()
+    } else {
+        None
+    };
+    let mut admission = policy(
+        tx,
+        auth,
+        &resource,
+        credential_epoch,
+        target_space,
+        project_arg,
+        now,
+        false,
+    )
+    .await?;
+    let Some(grant) = auth.spaces().get(&target_space.id) else {
+        return Err(DomainError::ResourceNotFound.into());
+    };
+    if target_space.id == iap.primary_space {
+        admission.policy.allowed_classes.retain(|class| {
+            iap.primary_classes.contains(class) && grant.read_classes.contains(class)
+        });
+    } else {
+        if admission.project_only.is_some() || grant.project_root.is_some() {
+            return Err(DomainError::AccessDenied.into());
+        }
+        admission
+            .policy
+            .allowed_classes
+            .retain(|class| grant.read_classes.contains(class));
+    }
+    if admission.policy.allowed_classes.is_empty() {
+        return Err(invalid(ValidationReason::ProviderConsentRequired));
+    }
+    let revocation_scope = ProviderRevocationScope {
+        owner: PrincipalId::parse(&resource.owner_id)?,
+        owner_version: owner_auth_version as u64,
+        resource_version: resource.revision as u64,
+        credential: resource
+            .credential_id
+            .as_deref()
+            .map(CredentialId::parse)
+            .transpose()?,
+        credential_version: credential.as_ref().map_or(0, |row| row.revision as u64),
+    };
+    Ok(LiveInAppProviderAdmission {
+        allowed_classes: admission.policy.allowed_classes,
+        project_only: admission.project_only,
+        expires_at_ms: admission.expires_at_ms,
+        revocation_scope,
+    })
+}
+
 /// Deterministic embedding target resolved for background search indexing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedSearchEmbeddingModel {

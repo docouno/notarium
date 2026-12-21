@@ -2738,12 +2738,12 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     ) -> notarium_core::ports::PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
         self.inner.visible_notes_batch(ctx, notes)
     }
-    fn locate_note(
+    fn locate_notes(
         &self,
         ctx: AccountContext,
         note: NoteId,
-    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote> {
-        self.inner.locate_note(ctx, note)
+    ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::CatalogNote>> {
+        self.inner.locate_notes(ctx, note)
     }
     fn folder(
         &self,
@@ -2771,6 +2771,16 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
         self.inner
             .authorize_folder_subtree_write(ctx, folder, check)
     }
+    fn preflight_folder_change(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderId,
+        expected: RevisionId,
+        change: notarium_core::ports::FolderChangePreflight,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::FolderPreflightOutcome> {
+        self.inner
+            .preflight_folder_change(ctx, folder, expected, change)
+    }
     fn ensure_space(
         &self,
         budget: CallBudget,
@@ -2787,15 +2797,6 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
         self.inner
             .change_lifecycle(budget, identity, scope, lifecycle)
-    }
-    fn resolve_or_ensure_memory_target(
-        &self,
-        ctx: AccountContext,
-        target: notarium_core::ports::MemoryTarget,
-        category: String,
-    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ResolvedMemoryTarget> {
-        self.inner
-            .resolve_or_ensure_memory_target(ctx, target, category)
     }
     fn inspect_memory_target(
         &self,
@@ -11890,11 +11891,11 @@ async fn exercise_mcp_cursor_proposal_ability_seams(pg: bool) {
 }
 
 #[inline(never)]
-fn box_step<'a, F>(
+fn box_step<'a, T, F>(
     make: impl FnOnce() -> F,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>
 where
-    F: std::future::Future<Output = ()> + 'a,
+    F: std::future::Future<Output = T> + 'a,
 {
     Box::pin(make())
 }
@@ -12192,6 +12193,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // 1. Direct `create_note` and `create_notes` per-item `idempotencyKey` replay
     //    must fail closed after Hard-Purge on both ExternalMcp and InAppProvider.
     // -------------------------------------------------------------------------
+    box_step(|| async {
     let ext_create_key = CommandKey::from_bytes([0xC1; 16]);
     let ext_create_args = json!({
         "project": personal_proj_handle,
@@ -12346,6 +12348,8 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         batch_replay.structured_content["results"][0]["error"],
         json!("resource_not_found")
     );
+    })
+    .await;
 
     // -------------------------------------------------------------------------
     // 2. Confirmed proposals (`Create`, `Move`, `Rename`, `Delete`) must fail
@@ -12625,6 +12629,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     // 3. `ToolRegistry::call` must sync backfilled `primary_project` into `call.target`
     //    when the caller passes `primary_project: None` on a project-pinned primary grant.
     // -------------------------------------------------------------------------
+    box_step(|| async {
     let mut pinned_grants = BTreeMap::new();
     let mut proj_grant = human.auth().spaces()[&proj_only_s.history.space_id].clone();
     proj_grant.project_root = Some(confined_proj_id.clone());
@@ -12677,101 +12682,104 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .await
         .expect("list_notes with project-pinned grant and primary_project: None must succeed via backfilled target");
     assert!(backfill_notes.structured_content["items"].is_array());
+    })
+    .await;
 
     // -------------------------------------------------------------------------
     // 4. Explicit `space` must override implicit `episode.project_hint` and
     //    `InAppProvider.primary_project` without ScopeMismatch or spurious taint,
     //    while explicit `project` + mismatched `space` still returns ScopeMismatch.
     // -------------------------------------------------------------------------
-    local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "create_ability",
-            json!({
-                "kind": "skill",
-                "name": "shared-space-skill",
-                "scope": { "kind": "space", "space": shared_s.slug },
-                "instructions": "Shared space skill instructions.",
-            }),
-        )
-        .await
-        .unwrap();
-    let instance_space_id = human
-        .auth()
-        .instance_space()
-        .cloned()
-        .expect("instance space");
-    local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "create_ability",
-            json!({
-                "kind": "skill",
-                "name": "inst-global-skill",
-                "scope": { "kind": "instance" },
-                "instructions": "Instance skill instructions.",
-            }),
-        )
-        .await
-        .unwrap();
-    let started = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "start_session",
-            json!({ "project": personal_proj_handle }),
-        )
-        .await
-        .unwrap();
-    let episode_id = started.structured_content["session"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // External MCP: explicit `space` overrides `episode.project_hint` cleanly.
-    let ext_list_shared = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "list_abilities",
-            json!({ "space": shared_s.slug, "session": episode_id }),
-        )
-        .await
-        .expect("list_abilities(space, session) must override implicit episode project_hint");
-    assert!(
-        ext_list_shared.structured_content["items"]
-            .as_array()
+    box_step(|| async {
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xE8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_ability",
+                json!({
+                    "kind": "skill",
+                    "name": "shared-space-skill",
+                    "scope": { "kind": "space", "space": shared_s.slug },
+                    "instructions": "Shared space skill instructions.",
+                }),
+            )
+            .await
+            .unwrap();
+        let instance_space_id = human
+            .auth()
+            .instance_space()
+            .cloned()
+            .expect("instance space");
+        local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xE8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "create_ability",
+                json!({
+                    "kind": "skill",
+                    "name": "inst-global-skill",
+                    "scope": { "kind": "instance" },
+                    "instructions": "Instance skill instructions.",
+                }),
+            )
+            .await
+            .unwrap();
+        let started = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xE8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "start_session",
+                json!({ "project": personal_proj_handle }),
+            )
+            .await
+            .unwrap();
+        let episode_id = started.structured_content["session"]["id"]
+            .as_str()
             .unwrap()
-            .iter()
-            .any(|item| item["name"] == json!("shared-space-skill"))
-    );
-    let ext_get_shared = local
+            .to_owned();
+
+        // External MCP: explicit `space` overrides `episode.project_hint` cleanly.
+        let ext_list_shared = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xE8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "list_abilities",
+                json!({ "space": shared_s.slug, "session": episode_id }),
+            )
+            .await
+            .expect("list_abilities(space, session) must override implicit episode project_hint");
+        assert!(
+            ext_list_shared.structured_content["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == json!("shared-space-skill"))
+        );
+        let ext_get_shared = local
         .registry
         .call_tool(
             McpInvocationContext {
@@ -12786,11 +12794,11 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         )
         .await
         .expect("get_ability(ref, space, session) must override implicit episode project_hint");
-    assert_eq!(
-        ext_get_shared.structured_content["name"],
-        json!("shared-space-skill")
-    );
-    let ext_list_inst = local
+        assert_eq!(
+            ext_get_shared.structured_content["name"],
+            json!("shared-space-skill")
+        );
+        let ext_list_inst = local
         .registry
         .call_tool(
             McpInvocationContext {
@@ -12807,104 +12815,108 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         .expect(
             "list_abilities(instance_space, session) must override implicit episode project_hint",
         );
-    assert!(
-        ext_list_inst.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["name"] == json!("inst-global-skill"))
-    );
+        assert!(
+            ext_list_inst.structured_content["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == json!("inst-global-skill"))
+        );
 
-    // In-app Personal chat with implicit `primary_project`:
-    // - explicit `space: instance_space` succeeds with ZERO taint;
-    // - explicit `space: shared_s` succeeds (no ScopeMismatch).
-    let chat_run_inst = human
-        .auth()
-        .for_agent_run(
-            AgentRunId::from_bytes([0xE9; 16]),
-            personal_scope.scope().space_id.clone(),
-            ChatAudience::Personal,
-            human.auth().spaces().clone(),
-        )
-        .unwrap();
-    let iap_list_inst = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(chat_run_inst.clone(), budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: Some(personal_proj_ref.clone()),
+        // In-app Personal chat with implicit `primary_project`:
+        // - explicit `space: instance_space` succeeds with ZERO taint;
+        // - explicit `space: shared_s` succeeds (no ScopeMismatch).
+        let chat_run_inst = human
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([0xE9; 16]),
+                personal_scope.scope().space_id.clone(),
+                ChatAudience::Personal,
+                human.auth().spaces().clone(),
+            )
+            .unwrap();
+        let iap_list_inst = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(chat_run_inst.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: Some(personal_proj_ref.clone()),
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xE9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
                 },
-                request_key: CommandKey::from_bytes([
-                    0xE9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "list_abilities",
-            json!({ "space": instance_space_id.as_str() }),
-        )
-        .await
-        .expect("in-app list_abilities(space: instance) must override implicit primary_project");
-    assert!(
-        iap_list_inst.structured_content["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["name"] == json!("inst-global-skill"))
-    );
-    assert!(
-        !chat_run_inst.taint().is_tainted(),
-        "pg={pg}: listing Instance Space must not taint an in-app project-attached chat"
-    );
-    let iap_get_shared = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: AccountContext::new(chat_run_inst.clone(), budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: local.resource.id.clone(),
-                    model: local.model.clone(),
-                    primary_project: Some(personal_proj_ref.clone()),
+                "list_abilities",
+                json!({ "space": instance_space_id.as_str() }),
+            )
+            .await
+            .expect(
+                "in-app list_abilities(space: instance) must override implicit primary_project",
+            );
+        assert!(
+            iap_list_inst.structured_content["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == json!("inst-global-skill"))
+        );
+        assert!(
+            !chat_run_inst.taint().is_tainted(),
+            "pg={pg}: listing Instance Space must not taint an in-app project-attached chat"
+        );
+        let iap_get_shared = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: AccountContext::new(chat_run_inst.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: Some(personal_proj_ref.clone()),
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xE9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
                 },
-                request_key: CommandKey::from_bytes([
-                    0xE9, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "get_ability",
-            json!({ "ref": "shared-space-skill", "space": shared_s.slug }),
-        )
-        .await
-        .expect("in-app get_ability(space: shared) must override implicit primary_project");
-    assert_eq!(
-        iap_get_shared.structured_content["name"],
-        json!("shared-space-skill")
-    );
-    assert!(
-        chat_run_inst.taint().is_tainted(),
-        "pg={pg}: reading a foreign Shared Space ability must taint the Personal chat"
-    );
+                "get_ability",
+                json!({ "ref": "shared-space-skill", "space": shared_s.slug }),
+            )
+            .await
+            .expect("in-app get_ability(space: shared) must override implicit primary_project");
+        assert_eq!(
+            iap_get_shared.structured_content["name"],
+            json!("shared-space-skill")
+        );
+        assert!(
+            chat_run_inst.taint().is_tainted(),
+            "pg={pg}: reading a foreign Shared Space ability must taint the Personal chat"
+        );
 
-    // Explicit mismatched `project` + `space` MUST still return ScopeMismatch.
-    let explicit_mismatch = local
-        .registry
-        .call_tool(
-            McpInvocationContext {
-                account: human.clone(),
-                target: EgressTarget::ExternalMcp,
-                request_key: CommandKey::from_bytes([
-                    0xE9, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-                ]),
-            },
-            "list_abilities",
-            json!({ "project": shared_proj_handle, "space": personal_rec.slug }),
-        )
-        .await;
-    assert!(matches!(
-        explicit_mismatch,
-        Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-            if diagnostic.reason == ValidationReason::ScopeMismatch
-    ));
+        // Explicit mismatched `project` + `space` MUST still return ScopeMismatch.
+        let explicit_mismatch = local
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: CommandKey::from_bytes([
+                        0xE9, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "list_abilities",
+                json!({ "project": shared_proj_handle, "space": personal_rec.slug }),
+            )
+            .await;
+        assert!(matches!(
+            explicit_mismatch,
+            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                if diagnostic.reason == ValidationReason::ScopeMismatch
+        ));
+    })
+    .await;
 
     // -------------------------------------------------------------------------
     // 5. `ChatService` interactive entry points (`start`, `enqueue_input`,
@@ -12912,6 +12924,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
     //    `ProposalHumanAccess::ReadOnly` via `live_account`, and DirectHuman
     //    cannot construct `InAppProvider`.
     // -------------------------------------------------------------------------
+    box_step(|| async {
     let _ = confined_proj_ref;
     let chat_iap_scope = InAppProviderScope {
         provider: local.resource.id.clone(),
@@ -13054,12 +13067,15 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         );
     }
     supervisor.shutdown();
+    })
+    .await;
 
     // -------------------------------------------------------------------------
     // 6. `organize/links` replay after target reclassification to `EncryptedNote`
     //    must fail closed (`ResourceNotFound`) even when the historical revision
     //    remains `UserDoc`.
     // -------------------------------------------------------------------------
+    let link_tool_entry = box_step(|| async {
     let link_src_res = local
         .registry
         .call_tool(
@@ -13285,6 +13301,9 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         "pg={pg}: replaying link after target reclassifies to EncryptedNote must fail closed, got {:?}",
         link_replay_after_encrypt.err()
     );
+    link_tool_entry
+    })
+    .await;
 
     // 6b. `DocClass::Profile` write-ceiling & reclassification guard in note proposals:
     //     - A tainted `AgentRun` in Personal Space cannot prepare `edit_note`, `delete_note`,
@@ -15447,8 +15466,12 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         ) -> PortFuture<'_, BTreeSet<NoteRef>> {
             unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
         }
-        fn locate_note(&self, ctx: AccountContext, note: NoteId) -> PortFuture<'_, CatalogNote> {
-            self.inner.locate_note(ctx, note)
+        fn locate_notes(
+            &self,
+            ctx: AccountContext,
+            note: NoteId,
+        ) -> PortFuture<'_, Vec<CatalogNote>> {
+            self.inner.locate_notes(ctx, note)
         }
         fn folder(&self, ctx: AccountContext, folder: FolderRef) -> PortFuture<'_, CatalogFolder> {
             self.inner.folder(ctx, folder)
@@ -15468,6 +15491,15 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         ) -> PortFuture<'_, ()> {
             unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
         }
+        fn preflight_folder_change(
+            &self,
+            _: SpaceContext,
+            _: FolderId,
+            _: RevisionId,
+            _: notarium_core::ports::FolderChangePreflight,
+        ) -> PortFuture<'_, notarium_core::ports::FolderPreflightOutcome> {
+            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
+        }
         fn ensure_space(
             &self,
             _: CallBudget,
@@ -15482,14 +15514,6 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             _: notarium_core::model::HistoryScope,
             _: notarium_core::auth::SpaceLifecycle,
         ) -> PortFuture<'_, CatalogSpace> {
-            unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
-        }
-        fn resolve_or_ensure_memory_target(
-            &self,
-            _: AccountContext,
-            _: MemoryTarget,
-            _: String,
-        ) -> PortFuture<'_, ResolvedMemoryTarget> {
             unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
         }
         fn inspect_memory_target(

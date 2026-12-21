@@ -306,10 +306,7 @@ async fn describe_view(
     let mut page_incomplete = false;
     let mut projected_seq = head;
     let mut canonical_seq = head;
-    let Some(narrowed) = call
-        .narrowed_space(call.space(ctx.scope().clone())?)
-        .await?
-    else {
+    let Some(narrowed) = call.try_narrowed_space(ctx.scope().clone()).await? else {
         item["status"] = json!("ready");
         item["rows"] = Value::Array(Vec::new());
         return Ok(item);
@@ -415,10 +412,7 @@ async fn graph(
     head: SpaceSeq,
 ) -> Result<Value, PortError> {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
-    let Some(narrowed) = call
-        .narrowed_space(call.space(ctx.scope().clone())?)
-        .await?
-    else {
+    let Some(narrowed) = call.try_narrowed_space(ctx.scope().clone()).await? else {
         return Ok(json!({"status": "ready", "edges": []}));
     };
     let query_scope = narrowed.scope;

@@ -127,7 +127,7 @@ async fn placement(
     let (project, replayed): (ProjectRoute, bool) = call
         .journal_plan("create_project", || async {
             let project = observe_project(call, handle).await?;
-            let read_scope = call.space(project.scope.clone())?;
+            let read_scope = call.confined_space(project.scope.clone()).await?;
             let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
             let suffix = if let Some(raw) = precheck.as_ref().and_then(|p| p.draft_path) {
                 let cleaned = clean_path(raw)?;
@@ -175,7 +175,7 @@ async fn project_placement(
     if project.scope.space_id != project.reference.space_id {
         return Err(invalid(ValidationReason::ScopeMismatch));
     }
-    let read_scope = call.space(project.scope.clone())?;
+    let read_scope = call.confined_space(project.scope.clone()).await?;
     let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
     let live_opt = match call
         .registry
@@ -1028,7 +1028,8 @@ async fn resolve_batch_links(
         ],
     );
     let scope = call
-        .space(placement.project.scope.clone())?
+        .confined_space(placement.project.scope.clone())
+        .await?
         .restrict_to_project(&placement.project.reference)?;
     let edited = async {
         let updated_block = ByteSpan::new(block.start(), block.start() + resolved.len())?;

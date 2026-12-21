@@ -1093,6 +1093,18 @@ impl<'a> ToolCallContext<'a> {
         collapse_hidden_error(self.is_in_app(), error)
     }
 
+    pub(super) async fn try_narrowed_space(
+        &self,
+        scope: HistoryScope,
+    ) -> Result<Option<NarrowedSpace>, PortError> {
+        let ctx = match self.raw_space(scope) {
+            Ok(ctx) => ctx,
+            Err(error) if self.is_in_app() && corpus::hidden(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        self.narrowed_space(ctx).await
+    }
+
     pub(super) async fn narrowed_space(
         &self,
         mut scope: SpaceContext,
@@ -1127,7 +1139,9 @@ impl<'a> ToolCallContext<'a> {
         if let Some(required) = &selection.project_only {
             scope = match scope.restrict_to_project(required) {
                 Ok(narrowed) => narrowed,
-                Err(DomainError::ResourceNotFound) => return Ok(None),
+                Err(DomainError::ResourceNotFound | DomainError::SpaceReadOnly) => {
+                    return Ok(None);
+                }
                 Err(error) => return Err(error.into()),
             };
         }
@@ -1136,6 +1150,54 @@ impl<'a> ToolCallContext<'a> {
             allowed_classes: Some(allowed),
             project_only: selection.project_only,
         }))
+    }
+
+    /// Fail-closed space confinement chokepoint: for `InAppProvider`, intersects
+    /// the Space's `read_classes` and `project_root` with live `provider_selection`
+    /// consent (never widening and never touching `write_classes`). For non-provider
+    /// callers, returns `scope` unchanged.
+    pub(super) async fn confine_scope(
+        &self,
+        mut scope: SpaceContext,
+    ) -> Result<SpaceContext, PortError> {
+        if !self.is_in_app() {
+            return Ok(scope);
+        }
+        let Some(selection) = self
+            .provider_selection(&scope)
+            .await
+            .map_err(|err| self.collapse_hidden(err))?
+        else {
+            return Ok(scope);
+        };
+        let allowed: std::collections::BTreeSet<notarium_core::classes::DocClass> = selection
+            .policy
+            .allowed_classes
+            .into_iter()
+            .filter(|class| *class != notarium_core::classes::DocClass::EncryptedNote)
+            .collect();
+        if allowed.is_empty() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        scope = scope
+            .restrict_read_classes(&allowed)
+            .map_err(|err| self.collapse_hidden(err.into()))?;
+        if let Some(required) = &selection.project_only {
+            scope = scope
+                .restrict_to_project(required)
+                .map_err(|err| self.collapse_hidden(err.into()))?;
+        }
+        Ok(scope)
+    }
+
+    pub(super) async fn confined_space(
+        &self,
+        scope: HistoryScope,
+    ) -> Result<SpaceContext, PortError> {
+        let ctx = self
+            .raw_space(scope)
+            .map_err(|err| self.collapse_hidden(err))?;
+        self.confine_scope(ctx).await
     }
 
     pub(super) fn set_pending_retrieval(&self, retrieval: notarium_core::ports::AgentRetrieval) {
@@ -1155,6 +1217,10 @@ impl<'a> ToolCallContext<'a> {
     pub(super) fn mark_committed(&self) {
         self.committed
             .store(true, std::sync::atomic::Ordering::Release);
+        self.selection_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.tentative_plans
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1164,6 +1230,10 @@ impl<'a> ToolCallContext<'a> {
     pub(super) fn mark_batch_item_committed(&self, key: &CommandKey) {
         self.committed
             .store(true, std::sync::atomic::Ordering::Release);
+        self.selection_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.tentative_plans
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1304,12 +1374,15 @@ impl<'a> ToolCallContext<'a> {
         AccountContext::new(self.auth.clone(), self.budget())
     }
 
-    fn space(&self, scope: HistoryScope) -> Result<SpaceContext, PortError> {
+    fn raw_space(&self, scope: HistoryScope) -> Result<SpaceContext, PortError> {
         SpaceContext::new(self.auth.clone(), scope, self.budget()).map_err(Into::into)
     }
 
     async fn corpus_writer(&self, mut scope: SpaceContext) -> Result<SpaceContext, PortError> {
         scope.budget = self.budget();
+        if self.is_in_app() {
+            scope = self.confine_scope(scope).await?;
+        }
         let effect = match self.target {
             EgressTarget::ExternalMcp => CanonicalEffect::ExternalCorpusWrite,
             EgressTarget::InAppProvider { .. } => CanonicalEffect::AgentRuntimeWrite,
@@ -1318,6 +1391,13 @@ impl<'a> ToolCallContext<'a> {
             .control
             .fence_canonical_effect(self.auth.clone(), scope, effect)
             .await
+            .map_err(|err| {
+                if self.is_in_app() && corpus::provider_hidden(&err) {
+                    DomainError::ResourceNotFound.into()
+                } else {
+                    err
+                }
+            })
     }
 
     fn budget(&self) -> CallBudget {
@@ -1360,25 +1440,6 @@ impl<'a> ToolCallContext<'a> {
         let mut next = scope.clone();
         next.budget = self.budget();
         Ok(next)
-    }
-
-    /// Intersect `scope` with the live in-app provider `project_only` restriction
-    /// so mid-run narrowing propagates into direct write and address seams.
-    pub(super) async fn narrow_project_scope(
-        &self,
-        scope: SpaceContext,
-    ) -> Result<SpaceContext, PortError> {
-        if !self.is_in_app() {
-            return Ok(scope);
-        }
-        let Some(selection) = self.provider_selection(&scope).await? else {
-            return Ok(scope);
-        };
-        if let Some(required) = &selection.project_only {
-            Ok(scope.restrict_to_project(required)?)
-        } else {
-            Ok(scope)
-        }
     }
 
     fn command_key(&self, label: &str, ordinal: u16) -> CommandKey {
@@ -1731,7 +1792,7 @@ impl<'a> ToolCallContext<'a> {
                 Ok(selection) => selection,
                 Err(error) if corpus::hidden(&error) => {
                     self.cache_selection(instance_key, None);
-                    return Err(error);
+                    return Err(DomainError::ResourceNotFound.into());
                 }
                 Err(error) => return Err(error),
             };
@@ -1792,7 +1853,7 @@ impl<'a> ToolCallContext<'a> {
                 Ok(selection) => selection,
                 Err(error) if corpus::hidden(&error) => {
                     self.cache_selection(cache_key, None);
-                    return Err(error);
+                    return Err(DomainError::ResourceNotFound.into());
                 }
                 Err(error) => return Err(error),
             };
@@ -1858,6 +1919,42 @@ impl<'a> ToolCallContext<'a> {
     pub(super) fn rollback_egress(&self, checkpoint: BranchEgressScope) {
         let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
         *guard = checkpoint;
+    }
+
+    pub(super) fn observed_foreign_error_spaces_since(
+        &self,
+        checkpoint: &BranchEgressScope,
+    ) -> std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind> {
+        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
+        let mut spaces = std::collections::BTreeMap::new();
+        let mut record = |space_id: &SpaceId, kind: ForeignSpaceWitnessKind| {
+            if self.auth.pinned_write_space() != Some(space_id) {
+                spaces
+                    .entry(space_id.clone())
+                    .and_modify(|cur: &mut ForeignSpaceWitnessKind| *cur = (*cur).max(kind))
+                    .or_insert(kind);
+            }
+        };
+        for space_id in guard.space_metadata.difference(&checkpoint.space_metadata) {
+            record(space_id, ForeignSpaceWitnessKind::Metadata);
+        }
+        for space_id in guard.space_projects.difference(&checkpoint.space_projects) {
+            record(space_id, ForeignSpaceWitnessKind::Projects);
+        }
+        for space_id in guard.skill_spaces.difference(&checkpoint.skill_spaces) {
+            record(space_id, ForeignSpaceWitnessKind::Skill);
+        }
+        for note in guard.notes.difference(&checkpoint.notes) {
+            if note.class == notarium_core::classes::DocClass::Skill {
+                record(&note.reference.space_id, ForeignSpaceWitnessKind::Skill);
+            }
+        }
+        for bucket in guard.note_buckets.difference(&checkpoint.note_buckets) {
+            if bucket.class == notarium_core::classes::DocClass::Skill {
+                record(&bucket.space_id, ForeignSpaceWitnessKind::Skill);
+            }
+        }
+        spaces
     }
 
     pub(super) fn observed_non_primary_skill_spaces_since(

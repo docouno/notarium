@@ -99,7 +99,8 @@ pub(in super::super) async fn space(
     call: &ToolCallContext<'_>,
     id: &SpaceId,
 ) -> Result<SpaceContext, PortError> {
-    call.space(readable_space(call, id).await?.history)
+    call.confined_space(readable_space(call, id).await?.history)
+        .await
 }
 
 pub(in super::super) async fn readable_space(
@@ -197,15 +198,23 @@ fn resolve_space_slug(
     Ok(found)
 }
 
-pub(in super::super) async fn space_by_slug(
+pub(in super::super) async fn space_history_by_slug(
     call: &ToolCallContext<'_>,
     slug: &str,
-) -> Result<SpaceContext, PortError> {
+) -> Result<HistoryScope, PortError> {
     let spaces = readable_spaces(call)
         .await?
         .into_values()
         .map(|entry| (entry.slug, entry.history));
-    call.space(resolve_space_slug(slug, spaces)?)
+    resolve_space_slug(slug, spaces)
+}
+
+pub(in super::super) async fn space_by_slug(
+    call: &ToolCallContext<'_>,
+    slug: &str,
+) -> Result<SpaceContext, PortError> {
+    let history = space_history_by_slug(call, slug).await?;
+    call.confined_space(history).await
 }
 
 pub(in super::super) async fn resolve_project_for_direct_write(
@@ -217,12 +226,13 @@ pub(in super::super) async fn resolve_project_for_direct_write(
         // Check the Space ID before resolving the slug. A direct writer only
         // needs its pinned catalog entry, regardless of other readable Spaces.
         let entry = readable_space(call, pin).await?;
-        call.space(resolve_space_slug(space, [(entry.slug, entry.history)])?)?
+        call.confined_space(resolve_space_slug(space, [(entry.slug, entry.history)])?)
+            .await?
     } else {
         space_by_slug(call, space).await?
     };
     let project = resolve_project_in(call, &scope, slug).await?;
-    let mut scope = call.narrow_project_scope(scope).await?;
+    let mut scope = call.confine_scope(scope).await?;
     // The writer must keep the history that resolved this address.
     scope.budget = call.budget();
     Ok((scope, project))
@@ -254,9 +264,7 @@ pub(in super::super) async fn resolve_project_in(
         admit_in_app_address(call, scope, None).await?;
     }
     let catalog = &call.registry.catalog;
-    let ctx = call
-        .narrow_project_scope(call.refresh_space(scope)?)
-        .await?;
+    let ctx = call.confine_scope(call.refresh_space(scope)?).await?;
     let lookup = match slug {
         Some(slug) => catalog.project_by_slug(ctx, slug.to_owned()),
         None => catalog.root_project(ctx),
@@ -285,7 +293,7 @@ pub(in super::super) async fn project_for_folder(
     project: &FolderRef,
 ) -> Result<ProjectInfo, PortError> {
     let live_space = readable_space(call, &project.space_id).await?;
-    let scope = call.space(live_space.history)?;
+    let scope = call.confined_space(live_space.history).await?;
     let foreign_in_app = matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
@@ -298,7 +306,6 @@ pub(in super::super) async fn project_for_folder(
         admit_in_app_address(call, &scope, None).await?;
     }
     admit_in_app_address(call, &scope, Some(project)).await?;
-    let scope = call.narrow_project_scope(scope).await?;
     let item = match call
         .registry
         .catalog

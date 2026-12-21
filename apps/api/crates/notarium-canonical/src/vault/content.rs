@@ -592,7 +592,7 @@ impl CanonicalStore {
                 file: request.input.file,
             },
         };
-        notes::create_note_with_vault(
+        Box::pin(notes::create_note_with_vault(
             self,
             ctx,
             Mutation {
@@ -601,7 +601,7 @@ impl CanonicalStore {
                 preconditions: request.preconditions,
             },
             Some(Box::new(guard)),
-        )
+        ))
         .await
     }
 
@@ -626,7 +626,7 @@ impl CanonicalStore {
             slug: request.input.slug.clone(),
         };
         let fence: WatchFence = Arc::new(still_safe);
-        notes::move_note_with_vault(
+        Box::pin(notes::move_note_with_vault(
             self,
             ctx,
             request,
@@ -639,7 +639,7 @@ impl CanonicalStore {
                     path: new_path,
                 },
             })),
-        )
+        ))
         .await
     }
 
@@ -660,7 +660,7 @@ impl CanonicalStore {
         let target = request.input.note.clone();
         set_expected_revision(&mut request, &expected, &target)?;
         let fence: WatchFence = Arc::new(still_safe);
-        notes::delete_note_with_vault(
+        Box::pin(notes::delete_note_with_vault(
             self,
             ctx,
             request,
@@ -669,7 +669,7 @@ impl CanonicalStore {
                 watch_fence: Some(fence),
                 change: VaultChange::Trash { expected },
             })),
-        )
+        ))
         .await
     }
 

@@ -178,7 +178,7 @@ pub(in crate::mcp) async fn plan_links(
                     super::super::super::ForeignSpaceWitnessKind::Skill,
                 ));
             }
-            let scope = call.space(provider_scope.scope().clone())?;
+            let scope = call.confined_space(provider_scope.scope().clone()).await?;
             let source_note = corpus::note_in_space(call, &scope, &source).await?;
             corpus::admit_provider_note_read(provider, &provider_scope, &source_note)
                 .await
@@ -251,25 +251,17 @@ pub(in crate::mcp) async fn plan_links(
                         error.clone(),
                     )) =>
             {
-                let item_skill_spaces =
-                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint);
+                let item_observed_spaces =
+                    provider.observed_foreign_error_spaces_since(&item_checkpoint);
                 provider.rollback_egress(item_checkpoint);
                 let mut item_witnesses = std::collections::BTreeMap::new();
                 if let Some((space_id, kind)) = item_non_primary_space {
                     record_foreign(&mut observed_non_primary_spaces, space_id.clone(), kind);
                     record_foreign(&mut item_witnesses, space_id, kind);
                 }
-                for skill_space in item_skill_spaces {
-                    record_foreign(
-                        &mut observed_non_primary_spaces,
-                        skill_space.clone(),
-                        super::super::super::ForeignSpaceWitnessKind::Skill,
-                    );
-                    record_foreign(
-                        &mut item_witnesses,
-                        skill_space,
-                        super::super::super::ForeignSpaceWitnessKind::Skill,
-                    );
+                for (space_id, kind) in item_observed_spaces {
+                    record_foreign(&mut observed_non_primary_spaces, space_id.clone(), kind);
+                    record_foreign(&mut item_witnesses, space_id, kind);
                 }
                 for (space_id, kind) in item_witnesses {
                     if let Err(witness_err) = provider.witness_foreign_space_error(&space_id, kind)
@@ -286,19 +278,15 @@ pub(in crate::mcp) async fn plan_links(
                 });
             }
             Err(error) => {
-                let skill_spaces =
-                    provider.observed_non_primary_skill_spaces_since(&plan_checkpoint);
+                let observed_spaces =
+                    provider.observed_foreign_error_spaces_since(&plan_checkpoint);
                 provider.rollback_egress(plan_checkpoint);
                 if notarium_core::auth::PendingTaint::commits_on_error(&error) {
                     if let Some((space_id, kind)) = item_non_primary_space {
                         record_foreign(&mut observed_non_primary_spaces, space_id, kind);
                     }
-                    for skill_space in skill_spaces {
-                        record_foreign(
-                            &mut observed_non_primary_spaces,
-                            skill_space,
-                            super::super::super::ForeignSpaceWitnessKind::Skill,
-                        );
+                    for (space_id, kind) in observed_spaces {
+                        record_foreign(&mut observed_non_primary_spaces, space_id, kind);
                     }
                     for (space_id, kind) in &observed_non_primary_spaces {
                         provider.witness_foreign_space_error(space_id, *kind)?;
@@ -365,7 +353,7 @@ pub(in crate::mcp) async fn describe_links(
         };
         // A ready step remains executable in the persisted plan. A failed
         // recheck must stop preview, never display it as a rejected step.
-        let scope = call.space(plan.scope.clone())?;
+        let scope = call.confined_space(plan.scope.clone()).await?;
         super::super::super::note_tools::authorize_proposal_note_class(
             authorize(call, &scope, plan, false, None).await?,
         )?;
@@ -412,7 +400,8 @@ pub(in crate::mcp) async fn describe_links(
         }));
     }
     for (history, endpoints) in groups {
-        verify_preview_endpoints(call, &call.space(history.clone())?, &endpoints).await?;
+        let scope = call.confined_space(history.clone()).await?;
+        verify_preview_endpoints(call, &scope, &endpoints).await?;
     }
     Ok(json!({"links": output}))
 }
@@ -445,7 +434,7 @@ pub(in crate::mcp) async fn apply_links(
         };
         let source = (plan.scope.clone(), plan.source.clone());
         let attempt = async {
-            let scope = call.space(plan.scope.clone())?;
+            let scope = call.confined_space(plan.scope.clone()).await?;
             let ordinal =
                 u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
             let identity = step_identity(ordinal, &plan.scope)?;

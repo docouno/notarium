@@ -363,7 +363,7 @@ async fn scan_abilities_folder_tx(
         (BackendConn::Sqlite(c), None) => sqlx::query_as::<_, RawAbility>(
             "SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
                     nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
-               FROM note_heads nh
+               FROM note_heads nh INDEXED BY idx_note_heads_active_skills
                LEFT JOIN revisions r
                  ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
               WHERE nh.space_id = $1 AND nh.parent_folder_id = $2
@@ -654,7 +654,7 @@ async fn batch_scan_project_abilities_tx(
                 "SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
                         nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
                  FROM json_each(?2) AS j
-                 CROSS JOIN note_heads nh
+                 CROSS JOIN note_heads nh INDEXED BY idx_note_heads_active_skills
                  LEFT JOIN revisions r
                    ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
                  WHERE nh.space_id = ?1
@@ -1795,4 +1795,79 @@ pub(super) async fn verify_schedule_shadowing_tx(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::{Connection, Row};
+
+    #[tokio::test]
+    async fn sqlite_skill_queries_use_active_skills_index() {
+        let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for stmt in crate::schema::split_sql_statements(crate::schema::SQLITE_BASELINE_DDL) {
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let queries = [
+            "EXPLAIN QUERY PLAN
+             SELECT nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id, nh.content_blake3,
+                    nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+               FROM note_heads nh INDEXED BY idx_note_heads_active_skills
+               LEFT JOIN revisions r
+                 ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+              WHERE nh.space_id = 's' AND nh.parent_folder_id = 'f'
+                AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
+                AND NOT EXISTS (
+                    SELECT 1 FROM revision_purge_fences pf
+                    WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+                )
+              ORDER BY nh.note_id
+              LIMIT 10",
+            "EXPLAIN QUERY PLAN
+             SELECT nh.parent_folder_id, nh.note_id, nh.slug, nh.doc_class, nh.head_rev_id,
+                    nh.content_blake3, nh.lifecycle_state, nh.updated_seq, r.metadata_msgpack
+               FROM json_each('[\"f\"]') AS j
+               CROSS JOIN note_heads nh INDEXED BY idx_note_heads_active_skills
+               LEFT JOIN revisions r
+                 ON r.space_id = nh.space_id AND r.rev_id = nh.head_rev_id
+              WHERE nh.space_id = 's'
+                AND nh.parent_folder_id = j.value
+                AND nh.doc_class = 'skill'
+                AND nh.lifecycle_state = 'active'
+                AND NOT EXISTS (
+                    SELECT 1 FROM revision_purge_fences pf
+                    WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+                )
+              LIMIT 10",
+            "EXPLAIN QUERY PLAN
+             SELECT COUNT(*) FROM (
+                SELECT 1 FROM note_heads nh INDEXED BY idx_note_heads_active_skills
+                 WHERE nh.space_id = 's' AND nh.parent_folder_id = 'f'
+                   AND nh.doc_class = 'skill' AND nh.lifecycle_state = 'active'
+                   AND nh.note_id <> ''
+                   AND NOT EXISTS (
+                       SELECT 1 FROM revision_purge_fences pf
+                        WHERE pf.space_id = nh.space_id AND pf.note_id = nh.note_id
+                   )
+                 LIMIT 10
+             )",
+        ];
+        for sql in queries {
+            let rows = sqlx::query(sql).fetch_all(&mut conn).await.unwrap();
+            let details: Vec<String> = rows
+                .into_iter()
+                .map(|r| r.get::<String, _>("detail"))
+                .collect();
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("idx_note_heads_active_skills")),
+                "expected idx_note_heads_active_skills in plan: {details:?}"
+            );
+        }
+    }
 }

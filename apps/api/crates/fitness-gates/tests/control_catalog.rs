@@ -232,24 +232,35 @@ async fn exercise(pg: bool) {
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    let memory = control
-        .resolve_memory_target(account.clone(), target.clone(), "architecture".into())
+    let created = canonical
+        .append_memory(
+            SpaceContext::new(account.auth().clone(), absent.scope.clone(), budget()).unwrap(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: absent.scope.clone(),
+                    actor: owner.clone(),
+                    key: CommandKey::from_bytes([0x5a; 16]),
+                    hash: ContentDigest::from_bytes([0x5a; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendMemory {
+                    target: absent.resolved.clone(),
+                    text: "Initial architecture fact.".into(),
+                    summary: None,
+                    mode: MemoryWriteMode::RequireAbsent,
+                },
+            },
+        )
         .await
         .unwrap();
     let present = control
-        .inspect_memory_target(account.clone(), target.clone(), "architecture".into())
+        .inspect_memory_target(account.clone(), target, "architecture".into())
         .await
         .unwrap();
     assert_eq!(absent.resolved.note, present.resolved.note);
-    assert_eq!(present.resolved.note, memory.note);
-    assert!(present.revision.is_some());
     assert_eq!(
-        control
-            .resolve_memory_target(account.clone(), target, "architecture".into())
-            .await
-            .unwrap()
-            .note,
-        memory.note
+        present.revision.as_ref(),
+        Some(&created.value.revision.revision)
     );
     let scoped = SpaceContext::new(account.auth().clone(), first.scope.clone(), budget()).unwrap();
     for tag in 1..=2 {
@@ -375,7 +386,7 @@ async fn exercise(pg: bool) {
     ));
     let private = AccountContext::new(restricted, budget());
     assert!(matches!(
-        canonical.note(private, memory.note.clone()).await,
+        canonical.note(private, absent.resolved.note.clone()).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
     let entry = NoteId::from_bytes([8; 16]);

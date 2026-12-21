@@ -99,23 +99,32 @@ async fn precheck_project_proposal_space(
     Ok(scope)
 }
 
+enum AdmittedProposalTarget {
+    None,
+    Project(note_tools::ProjectRoute),
+    Note(HistoryScope),
+}
+
 async fn admit_proposal_targets(
     call: &ToolCallContext<'_>,
     planning: &ToolCallContext<'_>,
     args: &Value,
-    touched_foreign: &mut Option<(SpaceId, super::ForeignSpaceWitnessKind)>,
-) -> Result<Option<note_tools::ProjectRoute>, PortError> {
-    let record_non_primary = |slot: &mut Option<(SpaceId, super::ForeignSpaceWitnessKind)>,
-                              space_id: &SpaceId,
-                              kind: super::ForeignSpaceWitnessKind| {
-        if call
-            .auth
-            .pinned_write_space()
-            .is_some_and(|pin| pin != space_id)
-        {
-            *slot = Some((space_id.clone(), kind));
-        }
-    };
+    touched_foreign: &mut std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
+) -> Result<AdmittedProposalTarget, PortError> {
+    let record_non_primary =
+        |map: &mut std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
+         space_id: &SpaceId,
+         kind: super::ForeignSpaceWitnessKind| {
+            if call
+                .auth
+                .pinned_write_space()
+                .is_some_and(|pin| pin != space_id)
+            {
+                map.entry(space_id.clone())
+                    .and_modify(|cur| *cur = (*cur).max(kind))
+                    .or_insert(kind);
+            }
+        };
     match call.tool {
         ToolName::EditNote
         | ToolName::DeleteNote
@@ -143,7 +152,7 @@ async fn admit_proposal_targets(
                     super::ForeignSpaceWitnessKind::Skill,
                 );
             }
-            let owner_scope = planning.space(scope.scope().clone())?;
+            let owner_scope = planning.confined_space(scope.scope().clone()).await?;
             let owner_note =
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
             corpus::admit_provider_note_read(call, &scope, &owner_note)
@@ -172,6 +181,7 @@ async fn admit_proposal_targets(
                 )
                 .await?;
             }
+            return Ok(AdmittedProposalTarget::Note(scope.scope().clone()));
         }
         ToolName::CreateNote | ToolName::CreateNotes | ToolName::RememberAboutProject => {
             let (class, required_read) = if call.tool == ToolName::RememberAboutProject {
@@ -206,13 +216,16 @@ async fn admit_proposal_targets(
             .await
             .map_err(|err| call.collapse_hidden(err))?;
             let writer = planning
-                .space(scope.scope().clone())?
+                .confined_space(scope.scope().clone())
+                .await?
                 .restrict_to_project(&project.folder)?;
             corpus::authorize_folder_direct_write(planning, &writer, &project.folder, class)
                 .await?;
             // Carry the exact FolderRef and provider-visible prefix into the
             // plan. A concurrent rename must not redirect a second lookup.
-            return Ok(Some(note_tools::ProjectRoute::new(&scope, project)?));
+            return Ok(AdmittedProposalTarget::Project(
+                note_tools::ProjectRoute::new(&scope, project)?,
+            ));
         }
         ToolName::LinkMany => organize::validate_link_proposal_input(call.tool, args)?,
         ToolName::RememberAboutUser => {
@@ -234,7 +247,8 @@ async fn admit_proposal_targets(
                 super::ForeignSpaceWitnessKind::Metadata,
             );
             let scope = call
-                .space(snapshot.scope)
+                .confined_space(snapshot.scope)
+                .await
                 .map_err(|err| call.collapse_hidden(err))?;
             let required_class = parsed.has_version_token().then_some(DocClass::AgentMemory);
             corpus::admit_space_root_boundary(call, &scope, required_class)
@@ -243,7 +257,7 @@ async fn admit_proposal_targets(
         }
         _ => return Err(invalid(ValidationReason::InvalidQuery)),
     }
-    Ok(None)
+    Ok(AdmittedProposalTarget::None)
 }
 
 pub(super) async fn prepare(
@@ -268,11 +282,11 @@ pub(super) async fn prepare(
     let planning = call.detached_human(owner);
     // Enforce live InAppProvider consent, destination bounds, and pure argument
     // validation before reading any note content/titles under detached human
-    // authority. If an existing consented foreign target fails admission,
-    // emit a single Space-level error witness and external-read taint.
-    let mut touched_foreign: Option<(SpaceId, super::ForeignSpaceWitnessKind)> = None;
+    // authority. Preserve every observed foreign Space witness (including
+    // multi-Space `locate_notes` collisions) across rollback.
+    let mut touched_foreign = std::collections::BTreeMap::new();
     let checkpoint = call.egress_checkpoint();
-    let project = match Box::pin(admit_proposal_targets(
+    let admitted_target = match Box::pin(admit_proposal_targets(
         call,
         &planning,
         &args,
@@ -280,29 +294,42 @@ pub(super) async fn prepare(
     ))
     .await
     {
-        Ok(project) => project,
+        Ok(target) => target,
         Err(error) => {
+            let observed = call.observed_foreign_error_spaces_since(&checkpoint);
             call.rollback_egress(checkpoint);
-            if notarium_core::auth::PendingTaint::commits_on_error(&error)
-                && let Some((ref space_id, kind)) = touched_foreign
-            {
-                let effective_kind =
-                    if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
-                        kind.max(super::ForeignSpaceWitnessKind::Skill)
-                    } else {
-                        kind
-                    };
-                call.witness_foreign_space_error(space_id, effective_kind)?;
+            if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                for (space_id, kind) in observed {
+                    touched_foreign
+                        .entry(space_id)
+                        .and_modify(|cur| *cur = (*cur).max(kind))
+                        .or_insert(kind);
+                }
+                for (space_id, kind) in &touched_foreign {
+                    let effective_kind =
+                        if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
+                            (*kind).max(super::ForeignSpaceWitnessKind::Skill)
+                        } else {
+                            *kind
+                        };
+                    call.witness_foreign_space_error(space_id, effective_kind)?;
+                }
             }
             return Err(error);
         }
+    };
+    let (project, note_scope) = match admitted_target {
+        AdmittedProposalTarget::None => (None, None),
+        AdmittedProposalTarget::Project(project) => (Some(project), None),
+        AdmittedProposalTarget::Note(scope) => (None, Some(scope)),
     };
     // Stage external-read taint only when a foreign Space was targeted/observed
     // so `ToolRegistry::call` commits it on `Ok` or `commits_on_error` domain
     // failures while rolling back cleanly on transient errors, without
     // fabricating `TAINT_EXTERNAL_SPACE` on secret-only runs.
-    if let Some((ref space_id, _)) = touched_foreign
-        && !call.auth.is_instance_space(space_id)
+    if touched_foreign
+        .keys()
+        .any(|space_id| !call.auth.is_instance_space(space_id))
     {
         call.auth.taint().mark_external_read();
     }
@@ -331,7 +358,7 @@ pub(super) async fn prepare(
                     .map(ProposedAction::Memory)?
             }
             _ => Box::pin(note_tools::plan_proposal(
-                &planning, call, call.tool, args, project,
+                &planning, call, call.tool, args, project, note_scope,
             ))
             .await
             .map(ProposedAction::Notes)?,
@@ -339,9 +366,7 @@ pub(super) async fn prepare(
         plan_completed = true;
         for space_id in proposal_target_spaces(&action) {
             if call.auth.pinned_write_space() != Some(&space_id)
-                && touched_foreign
-                    .as_ref()
-                    .is_none_or(|(sp, _)| sp != &space_id)
+                && !touched_foreign.contains_key(&space_id)
             {
                 extra_foreign_spaces
                     .entry(space_id)
@@ -412,7 +437,7 @@ pub(super) async fn prepare(
                     call.rollback_egress(plan_checkpoint);
                 }
                 let mut merged_foreign = extra_foreign_spaces;
-                if let Some((space_id, kind)) = touched_foreign {
+                for (space_id, kind) in touched_foreign {
                     let effective_kind =
                         if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
                             kind.max(super::ForeignSpaceWitnessKind::Skill)
@@ -1020,7 +1045,7 @@ pub(super) async fn personal_source(
     if space.space.kind != SpaceKind::Personal {
         return Err(DomainError::AccessDenied.into());
     }
-    let scope = call.space(binding.source.clone())?;
+    let scope = call.confined_space(binding.source.clone()).await?;
     let branch = call
         .registry
         .engine
@@ -1086,7 +1111,8 @@ async fn plan_memory(
         .inspect(owner.registry.control.as_ref(), owner.account())
         .await?;
     let provider_scope = provider
-        .space(current.scope.clone())
+        .confined_space(current.scope.clone())
+        .await
         .map_err(|err| provider.collapse_hidden(err))?;
     if let Some(project) = &project {
         project

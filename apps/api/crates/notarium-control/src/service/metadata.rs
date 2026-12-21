@@ -80,54 +80,6 @@ impl ControlService {
             .can_view_folder(&value.space, value.project.as_ref())?;
         Ok(value)
     }
-    pub async fn resolve_memory_target(
-        &self,
-        ctx: AccountContext,
-        target: MemoryTarget,
-        category: String,
-    ) -> Result<ResolvedMemoryTarget, PortError> {
-        let budget = OperationBudget::new(ctx.budget.clone());
-        let (current, space) = self
-            .memory_authority(&ctx, &budget, &target, &category)
-            .await?;
-        budget
-            .run(
-                async {
-                    let value = self
-                        .catalog
-                        .resolve_or_ensure_memory_target(
-                            current.clone(),
-                            target.clone(),
-                            category.clone(),
-                        )
-                        .await?;
-                    if value.target != target
-                        || value.category != category
-                        || value.note.space_id != space.space.id
-                    {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    let note = self.catalog_note(&current, &value.note).await?;
-                    let valid_slot = match &target {
-                        MemoryTarget::User { .. } => note.facts.project.is_none(),
-                        MemoryTarget::Project { folder } => {
-                            note.facts.project.as_ref() == Some(&folder.folder_id)
-                                && note.facts.ancestor_folders.first() == Some(&folder.folder_id)
-                        }
-                    };
-                    if note.facts.class != DocClass::AgentMemory || !valid_slot {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    current
-                        .auth()
-                        .authorize_direct_write(&note.facts, &note.facts)?;
-                    Ok(value)
-                },
-                // The canonical owner may create the missing slot before response loss.
-                CommitEffect::Unknown,
-            )
-            .await
-    }
 
     pub async fn inspect_memory_target(
         &self,

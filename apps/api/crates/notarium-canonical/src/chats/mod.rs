@@ -559,7 +559,10 @@ impl ChatPort for CanonicalStore {
     }
 }
 
-fn authorize_chat_write_on_space(auth: &EngineAuthContext, space: &Space) -> Result<(), PortError> {
+pub(crate) fn authorize_chat_write_on_space(
+    auth: &EngineAuthContext,
+    space: &Space,
+) -> Result<(), PortError> {
     if auth.is_proposal_read()
         || (auth.in_app_provider().is_some()
             && !matches!(

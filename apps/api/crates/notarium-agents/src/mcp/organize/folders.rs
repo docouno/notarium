@@ -2,14 +2,14 @@ use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
     ids::{EpisodeId, FolderId, RevisionId},
-    model::{FolderRef, HistoryScope, PathTarget},
+    model::{FolderRef, HistoryScope},
     ports::{
-        FolderSnapshot, FolderWriteCheck, MoveFolder, Mutation, Preconditions, RenameFolder,
-        RenameProject, SpaceContext,
+        FolderChangePreflight, FolderPreflightOutcome, FolderSnapshot, FolderWriteCheck,
+        MoveFolder, Mutation, Preconditions, RenameFolder, RenameProject, SpaceContext,
     },
 };
-use notarium_syntax::ability::{project_slug_key, validate_root_project_display_name};
-use notarium_syntax::unicode::{PortableFilename, lookup_key};
+use notarium_syntax::ability::project_slug_key;
+use notarium_syntax::unicode::PortableFilename;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -63,7 +63,7 @@ enum FolderOperation {
 enum ParsedFolderArgs {
     Move(MoveArgs),
     Rename(RenameArgs),
-    RenameProject(RenameProjectArgs, Option<String>),
+    RenameProject(RenameProjectArgs),
 }
 
 fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError> {
@@ -85,11 +85,11 @@ fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError
             if args.slug.is_none() && args.display_name.is_none() {
                 return Err(invalid(ValidationReason::InvalidQuery));
             }
-            let key = args.slug.as_deref().map(project_slug_key).transpose()?;
+            let _ = args.slug.as_deref().map(project_slug_key).transpose()?;
             if let Some(display_name) = &args.display_name {
                 notarium_syntax::ability::validate_project_display_name(display_name)?;
             }
-            Ok(ParsedFolderArgs::RenameProject(args, key))
+            Ok(ParsedFolderArgs::RenameProject(args))
         }
         _ => Err(DomainError::ResourceNotFound.into()),
     }
@@ -189,9 +189,7 @@ impl FolderAddress {
         {
             return Err(DomainError::SpaceReadOnly.into());
         }
-        let scope = call
-            .narrow_project_scope(session::space(call, &space).await?)
-            .await?;
+        let scope = session::space(call, &space).await?;
         let grant = scope
             .auth()
             .spaces()
@@ -423,44 +421,6 @@ async fn authorize_move_parent_direct_write(
     }
 }
 
-async fn check_rename_sibling(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    source: &FolderSnapshot,
-    leaf: &str,
-) -> Result<(), PortError> {
-    let parent = source
-        .parent
-        .as_ref()
-        .ok_or(DomainError::ResourceNotFound)?;
-    let parent_path = source
-        .path
-        .rsplit_once('/')
-        .map_or("", |(prefix, _)| prefix);
-    if let Some(existing) = call
-        .registry
-        .engine
-        .resolve_folder_path(
-            scope.with_preflight_taint(),
-            Some(parent.clone()),
-            leaf.to_owned(),
-        )
-        .await?
-        && existing.reference != source.reference
-        && corpus::same_folder_path(&existing.path, &corpus::join_folder_path(parent_path, leaf))
-    {
-        return Err(DomainError::PathConflict {
-            target: PathTarget {
-                space_id: scope.scope().space_id.clone(),
-                parent: (source.depth > 1).then(|| parent.clone()),
-                component: leaf.to_owned(),
-            },
-        }
-        .into());
-    }
-    Ok(())
-}
-
 async fn plan(
     call: &ToolCallContext<'_>,
     parsed: &ParsedFolderArgs,
@@ -481,58 +441,30 @@ async fn plan(
             let dest = address.resolve(call, &args.to_folder).await?;
             admit_folder_snapshot(call, &address.scope, &dest).await?;
             authorize_folder_direct_write(call, &address.scope, &dest).await?;
-            if dest.reference.folder_id == source.reference.folder_id
-                || dest.ancestor_folders.contains(&source.reference.folder_id)
-                || usize::from(dest.depth) >= notarium_core::model::MAX_FOLDER_DEPTH
-            {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
-            call.registry
+            let parent = dest.reference.folder_id.clone();
+            let outcome = call
+                .registry
                 .catalog
-                .authorize_folder_subtree_write(
+                .preflight_folder_change(
                     address.scope.clone(),
                     source.reference.folder_id.clone(),
-                    FolderWriteCheck::Live(source.revision.clone()),
+                    source.revision.clone(),
+                    FolderChangePreflight::Move {
+                        new_parent: Some(parent.clone()),
+                    },
                 )
                 .await?;
-            let parent = dest.reference.folder_id.clone();
-            if source.parent.as_ref() != Some(&parent) {
-                let source_leaf = source.path.rsplit('/').next().unwrap_or("");
-                if !source_leaf.is_empty()
-                    && let Some(existing) = call
-                        .registry
-                        .engine
-                        .resolve_folder_path(
-                            address.scope.with_preflight_taint(),
-                            Some(parent.clone()),
-                            source_leaf.to_owned(),
-                        )
-                        .await?
-                    && corpus::same_folder_path(
-                        &existing.path,
-                        &corpus::join_folder_path(&dest.path, source_leaf),
-                    )
-                {
-                    return Err(DomainError::PathConflict {
-                        target: PathTarget {
-                            space_id: address.scope.scope().space_id.clone(),
-                            parent: (!dest.is_root).then(|| parent.clone()),
-                            component: source_leaf.to_owned(),
-                        },
-                    }
-                    .into());
-                }
-            }
-            if source.parent.as_ref() == Some(&parent) {
-                FolderRoute::new(
+            match outcome {
+                FolderPreflightOutcome::Unchanged => FolderRoute::new(
                     source,
                     FolderOperation::Unchanged {
                         move_parent: Some(parent),
                     },
                     None,
-                )
-            } else {
-                FolderRoute::new(source, FolderOperation::Move { parent }, Some(&dest))
+                ),
+                FolderPreflightOutcome::WouldApply => {
+                    FolderRoute::new(source, FolderOperation::Move { parent }, Some(&dest))
+                }
             }
         }
         ParsedFolderArgs::Rename(args) => {
@@ -543,39 +475,31 @@ async fn plan(
                 return Err(invalid(ValidationReason::InvalidState));
             }
             admit_folder_snapshot(call, &address.scope, &source).await?;
-            let source_leaf = source.path.rsplit('/').next().unwrap_or("");
-            let key_changed = lookup_key(source_leaf) != lookup_key(&args.name);
             if source.project_meta.is_some() {
                 authorize_space_wide_project_folder_op(call, &address.scope).await?;
-                if key_changed {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
             }
             authorize_folder_direct_write(call, &address.scope, &source).await?;
-            call.registry
+            let outcome = call
+                .registry
                 .catalog
-                .authorize_folder_subtree_write(
+                .preflight_folder_change(
                     address.scope.clone(),
                     source.reference.folder_id.clone(),
-                    FolderWriteCheck::Live(source.revision.clone()),
+                    source.revision.clone(),
+                    FolderChangePreflight::Rename {
+                        name: args.name.clone(),
+                    },
                 )
                 .await?;
-            if key_changed {
-                check_rename_sibling(call, &address.scope, &source, &args.name).await?;
-            }
-            let unchanged = if source.project_meta.is_some() {
-                source_leaf == args.name
-            } else {
-                same_name(&source, &args.name, &args.name)
-            };
-            let operation = if unchanged {
-                FolderOperation::Unchanged { move_parent: None }
-            } else {
-                FolderOperation::Rename
+            let operation = match outcome {
+                FolderPreflightOutcome::Unchanged => {
+                    FolderOperation::Unchanged { move_parent: None }
+                }
+                FolderPreflightOutcome::WouldApply => FolderOperation::Rename,
             };
             FolderRoute::new(source, operation, None)
         }
-        ParsedFolderArgs::RenameProject(args, new_key) => {
+        ParsedFolderArgs::RenameProject(args) => {
             let (scope, project) =
                 session::resolve_project_for_direct_write(call, &args.project).await?;
             authorize_space_wide_project_folder_op(call, &scope).await?;
@@ -589,71 +513,29 @@ async fn plan(
             }
             admit_folder_snapshot(call, &scope, &source).await?;
             authorize_folder_direct_write(call, &scope, &source).await?;
-            call.registry
+            let outcome = call
+                .registry
                 .catalog
-                .authorize_folder_subtree_write(
+                .preflight_folder_change(
                     scope.clone(),
                     source.reference.folder_id.clone(),
-                    FolderWriteCheck::Live(source.revision.clone()),
+                    source.revision.clone(),
+                    FolderChangePreflight::RenameProject(RenameProject {
+                        folder: source.reference.folder_id.clone(),
+                        project_slug: args.slug.clone(),
+                        display_name: args.display_name.clone(),
+                    }),
                 )
                 .await?;
-            let display_name = args.display_name.as_deref().unwrap_or(&project.name);
-            if source.is_root && args.display_name.is_some() {
-                validate_root_project_display_name(display_name)?;
-            }
-            let old_key = lookup_key(&project.project_slug);
-            let source_leaf = source.path.rsplit('/').next().unwrap_or("");
-            let slug_changed = if let (Some(slug), Some(new_key)) = (&args.slug, new_key) {
-                if old_key != *new_key {
-                    match call
-                        .registry
-                        .catalog
-                        .project_by_slug(scope.clone(), slug.clone())
-                        .await
-                    {
-                        Ok(existing)
-                            if existing.folder != project.folder
-                                && lookup_key(&existing.project_slug) == *new_key =>
-                        {
-                            return Err(DomainError::PathConflict {
-                                target: PathTarget {
-                                    space_id: scope.scope().space_id.clone(),
-                                    parent: None,
-                                    component: slug.clone(),
-                                },
-                            }
-                            .into());
-                        }
-                        Ok(_) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
-                        Err(error) => return Err(error),
-                    }
+            let operation = match outcome {
+                FolderPreflightOutcome::Unchanged => {
+                    FolderOperation::Unchanged { move_parent: None }
                 }
-                // Only projects whose physical leaf still tracks their handle
-                // rename a file-system component when their logical address changes.
-                let coupled = !source.is_root && lookup_key(source_leaf) == old_key;
-                let changed = project.project_slug != *slug || (coupled && source_leaf != slug);
-                if coupled && changed {
-                    PortableFilename::parse(slug)?;
-                    if old_key != *new_key {
-                        check_rename_sibling(call, &scope, &source, slug).await?;
-                    }
-                }
-                changed
-            } else {
-                false
-            };
-            let operation = if !slug_changed && project.name == display_name {
-                FolderOperation::Unchanged { move_parent: None }
-            } else {
-                FolderOperation::RenameProject
+                FolderPreflightOutcome::WouldApply => FolderOperation::RenameProject,
             };
             FolderRoute::new(source, operation, None)
         }
     }
-}
-
-fn same_name(source: &FolderSnapshot, leaf: &str, display_name: &str) -> bool {
-    source.path.rsplit('/').next() == Some(leaf) && source.name == display_name
 }
 
 async fn admit_trashed_replay_folder(
@@ -705,9 +587,7 @@ pub(super) async fn handle(
     let (route, replayed) = call
         .journal_plan("folder-route", || async { plan(call, &parsed).await })
         .await?;
-    let scope = call
-        .narrow_project_scope(call.space(route.scope.clone())?)
-        .await?;
+    let scope = call.confined_space(route.scope.clone()).await?;
     let target_is_project = route.is_project;
     let is_project_folder_op = matches!(name, ToolName::RenameFolder | ToolName::MoveFolder);
     if name == ToolName::RenameProject || (is_project_folder_op && target_is_project) {
@@ -808,7 +688,7 @@ pub(super) async fn handle(
                 )
                 .await?,
         ),
-        (FolderOperation::RenameProject, ParsedFolderArgs::RenameProject(args, _)) => Some(
+        (FolderOperation::RenameProject, ParsedFolderArgs::RenameProject(args)) => Some(
             call.registry
                 .engine
                 .rename_project(

@@ -6532,13 +6532,13 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
             ) -> notarium_core::ports::PortFuture<'_, BTreeSet<NoteRef>> {
                 self.inner.visible_notes_batch(ctx, notes)
             }
-            fn locate_note(
+            fn locate_notes(
                 &self,
                 ctx: AccountContext,
                 note: NoteId,
-            ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote>
+            ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::CatalogNote>>
             {
-                self.inner.locate_note(ctx, note)
+                self.inner.locate_notes(ctx, note)
             }
             fn folder(
                 &self,
@@ -6565,6 +6565,17 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
                 self.inner
                     .authorize_folder_subtree_write(ctx, folder, check)
             }
+            fn preflight_folder_change(
+                &self,
+                ctx: SpaceContext,
+                folder: FolderId,
+                expected: RevisionId,
+                change: notarium_core::ports::FolderChangePreflight,
+            ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::FolderPreflightOutcome>
+            {
+                self.inner
+                    .preflight_folder_change(ctx, folder, expected, change)
+            }
             fn ensure_space(
                 &self,
                 budget: CallBudget,
@@ -6583,16 +6594,6 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
             {
                 self.inner
                     .change_lifecycle(budget, identity, scope, lifecycle)
-            }
-            fn resolve_or_ensure_memory_target(
-                &self,
-                ctx: AccountContext,
-                target: notarium_core::ports::MemoryTarget,
-                category: String,
-            ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ResolvedMemoryTarget>
-            {
-                self.inner
-                    .resolve_or_ensure_memory_target(ctx, target, category)
             }
             fn inspect_memory_target(
                 &self,
@@ -7869,11 +7870,11 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
     ) -> notarium_core::ports::PortFuture<'_, BTreeSet<notarium_core::model::NoteRef>> {
         self.inner.visible_notes_batch(ctx, notes)
     }
-    fn locate_note(
+    fn locate_notes(
         &self,
         ctx: AccountContext,
         note: NoteId,
-    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote> {
+    ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::CatalogNote>> {
         if self.fail_locate_note_transient.as_ref() == Some(&note) {
             return Box::pin(async {
                 Err(PortError::Unavailable(
@@ -7887,7 +7888,7 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
                 ))
             });
         }
-        self.inner.locate_note(ctx, note)
+        self.inner.locate_notes(ctx, note)
     }
     fn folder(
         &self,
@@ -7912,6 +7913,16 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         self.inner
             .authorize_folder_subtree_write(ctx, folder, check)
     }
+    fn preflight_folder_change(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderId,
+        expected: RevisionId,
+        change: notarium_core::ports::FolderChangePreflight,
+    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::FolderPreflightOutcome> {
+        self.inner
+            .preflight_folder_change(ctx, folder, expected, change)
+    }
     fn ensure_space(
         &self,
         budget: CallBudget,
@@ -7928,15 +7939,6 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
         self.inner
             .change_lifecycle(budget, identity, scope, lifecycle)
-    }
-    fn resolve_or_ensure_memory_target(
-        &self,
-        ctx: AccountContext,
-        target: notarium_core::ports::MemoryTarget,
-        category: String,
-    ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ResolvedMemoryTarget> {
-        self.inner
-            .resolve_or_ensure_memory_target(ctx, target, category)
     }
     fn inspect_memory_target(
         &self,

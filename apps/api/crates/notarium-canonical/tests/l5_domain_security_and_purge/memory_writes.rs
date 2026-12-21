@@ -371,12 +371,16 @@ async fn check_root_slots(
             .await,
     );
     let personal_slot = if personal {
-        Some(
-            store
-                .resolve_or_ensure_memory_target(account(ctx), user.clone(), category.into())
-                .await
-                .unwrap(),
-        )
+        let slot = store
+            .inspect_memory_target(account(ctx), user.clone(), category.into())
+            .await
+            .unwrap()
+            .resolved;
+        store
+            .append_memory(ctx.clone(), append(ctx, &slot))
+            .await
+            .unwrap();
+        Some(slot)
     } else {
         None
     };
@@ -445,11 +449,11 @@ async fn check_root_slots(
     }
 
     if !personal {
-        let ensured = store
-            .resolve_or_ensure_memory_target(account(&root_ctx), project.clone(), category.into())
+        let first = store
+            .append_memory(root_ctx.clone(), append(&root_ctx, &project_slot))
             .await
             .unwrap();
-        assert_eq!(ensured.note, project_slot.note);
+        assert_eq!(first.value.outcome, MemoryAppendOutcome::Created);
     }
     let add = append(&root_ctx, &project_slot);
     let result = store
@@ -688,9 +692,10 @@ async fn check_moving_boundary(
     ] {
         let project = project_target(ctx, folder);
         let slot = store
-            .resolve_or_ensure_memory_target(account(scoped), project.clone(), "decisions".into())
+            .inspect_memory_target(account(scoped), project.clone(), "decisions".into())
             .await
-            .unwrap();
+            .unwrap()
+            .resolved;
         let write = append(scoped, &slot);
         store
             .append_memory(scoped.clone(), write.clone())

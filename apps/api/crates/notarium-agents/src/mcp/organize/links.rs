@@ -281,7 +281,8 @@ async fn resolve(
             let check = provider.unwrap_or(call);
             let check_scope = if provider.is_some() {
                 check
-                    .space(scope.scope().clone())
+                    .confined_space(scope.scope().clone())
+                    .await
                     .map_err(|err| check.collapse_hidden(err))?
             } else {
                 scope.clone()
@@ -423,7 +424,8 @@ async fn plan_link_located(
         }
         if let Some(provider) = provider {
             let provider_scope = provider
-                .space(scope.scope().clone())
+                .confined_space(scope.scope().clone())
+                .await
                 .map_err(|err| provider.collapse_hidden(err))?;
             corpus::admit_note_metadata_write(provider, &provider_scope, &snap.metadata)
                 .await
@@ -444,7 +446,8 @@ async fn plan_link_located(
             // / `link_many` re-enforces this check atomically on commit.
             let check = provider.unwrap_or(call);
             let check_scope = check
-                .space(scope.scope().clone())
+                .confined_space(scope.scope().clone())
+                .await
                 .map_err(|err| check.collapse_hidden(err))?;
             let pinned_rev = source_snapshot
                 .as_ref()
@@ -470,7 +473,8 @@ async fn plan_link_located(
         && source_snapshot.is_some()
     {
         let provider_scope = provider
-            .space(scope.scope().clone())
+            .confined_space(scope.scope().clone())
+            .await
             .map_err(|err| provider.collapse_hidden(err))?;
         corpus::record_note_origin_by_id(provider, &provider_scope, &source)
             .await
@@ -1007,7 +1011,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 Ok(plan.to_journaled())
             })
             .await?;
-        let scope = call.space(journaled.scope.clone())?;
+        let scope = call.confined_space(journaled.scope.clone()).await?;
         let (plan, proof) =
             hydrate_journaled(call, &scope, journaled, &input.edge, replayed).await?;
         let identity = call.command_identity(&plan.scope, "link", 0);
@@ -1070,7 +1074,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     Ok(plan.to_journaled())
                 })
                 .await?;
-            let scope = call.space(journaled.scope.clone())?;
+            let scope = call.confined_space(journaled.scope.clone()).await?;
             let (plan, proof) =
                 hydrate_journaled(call, &scope, journaled, &input.edge, replayed).await?;
             Ok::<_, PortError>((plan, proof))
@@ -1111,7 +1115,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     call.rollback_egress(plan_checkpoint);
     for batch in batches.into_values() {
         let (scope, writer) = match async {
-            let scope = call.space(batch[0].plan.scope.clone())?;
+            let scope = call.confined_space(batch[0].plan.scope.clone()).await?;
             let writer = call.corpus_writer(scope.clone()).await?;
             Ok::<_, PortError>((scope, writer))
         }

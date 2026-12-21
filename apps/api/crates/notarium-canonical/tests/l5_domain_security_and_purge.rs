@@ -1372,7 +1372,7 @@ async fn check_batch_and_document_mutations(
     );
 
     // 6. `append_memory`, `link` & `link_many`, `accept_external_observation`, `update_space_schema`.
-    let memory = notarium_core::ports::ControlCatalogPort::resolve_or_ensure_memory_target(
+    let memory = notarium_core::ports::ControlCatalogPort::inspect_memory_target(
         store,
         notarium_core::ports::AccountContext::new(ctx.auth().clone(), ctx.budget.clone()),
         MemoryTarget::Project {
@@ -1384,7 +1384,8 @@ async fn check_batch_and_document_mutations(
         "architecture".to_owned(),
     )
     .await
-    .expect("resolve project memory");
+    .expect("inspect project memory")
+    .resolved;
     store
         .append_memory(
             ctx.clone(),
@@ -1393,7 +1394,7 @@ async fn check_batch_and_document_mutations(
                 owner,
                 AppendMemory {
                     summary: None,
-                    mode: MemoryWriteMode::RequireExisting,
+                    mode: MemoryWriteMode::CreateIfMissing,
                     target: memory,
                     text: "Canonical store owns CAS references.".to_owned(),
                 },

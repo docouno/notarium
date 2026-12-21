@@ -494,12 +494,28 @@ impl Bindings {
             slots.push((slot.resolved, created.value.revision.revision));
         }
         let purged = store
-            .resolve_or_ensure_memory_target(
+            .inspect_memory_target(
                 account,
                 MemoryTarget::Project {
                     folder: tree.docs.clone(),
                 },
                 "obsolete".into(),
+            )
+            .await
+            .unwrap()
+            .resolved;
+        store
+            .append_memory(
+                ctx.clone(),
+                mutation(
+                    ctx,
+                    AppendMemory {
+                        target: purged.clone(),
+                        text: "Obsolete decision.".into(),
+                        summary: None,
+                        mode: MemoryWriteMode::RequireAbsent,
+                    },
+                ),
             )
             .await
             .unwrap();

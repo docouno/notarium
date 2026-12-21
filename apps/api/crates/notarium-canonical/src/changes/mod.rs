@@ -1054,21 +1054,27 @@ impl CanonicalStore {
                         }
 
                         let space_auth = space_auth_in;
+                        let vis_opt = space_auth.as_ref().map(|auth| {
+                            crate::domain::change_visibility::ChangeVisibility::new(
+                                &space_rec, auth,
+                            )
+                        });
+                        let need_rev_preload = vis_opt
+                            .as_ref()
+                            .is_some_and(|vis| !vis.all_notes_visible() || with_provenance);
                         let (rows, mut has_more) = load_log_rows(
                             tx,
                             &after,
                             validated_through,
                             limit,
-                            space_auth.is_some(),
+                            need_rev_preload,
                             with_provenance,
                         )
                         .await?;
                         let page_rows = rows.as_slice();
 
-                        let mut access = if let Some(auth) = space_auth.as_ref() {
-                            let vis = crate::domain::change_visibility::ChangeVisibility::new(
-                                &space_rec, auth,
-                            );
+                        let mut access = if let Some(vis) = vis_opt {
+                            let all_notes_visible = vis.all_notes_visible();
                             let mut preloaded_notes = std::collections::HashSet::new();
                             let mut note_id_list = Vec::new();
                             let mut live_folder_seeds = Vec::new();
@@ -1078,12 +1084,14 @@ impl CanonicalStore {
                                     && preloaded_notes.insert(nid.clone())
                                 {
                                     note_id_list.push(nid);
-                                } else if row.entity_type == "folder"
+                                } else if !all_notes_visible
+                                    && row.entity_type == "folder"
                                     && let Ok(fid) = FolderId::parse(&row.entity_id)
                                 {
                                     live_folder_seeds.push(fid);
                                 }
-                                if let Some(Ok(rev)) = &row.preloaded_rev
+                                if need_rev_preload
+                                    && let Some(Ok(rev)) = &row.preloaded_rev
                                     && let Some((parent, _)) = &rev.note
                                 {
                                     live_folder_seeds.push(parent.clone());
@@ -1095,8 +1103,7 @@ impl CanonicalStore {
                                 &note_id_list,
                             )
                             .await?;
-                            let note_heads = if !vis.all_notes_visible() && !note_id_list.is_empty()
-                            {
+                            let note_heads = if !all_notes_visible && !note_id_list.is_empty() {
                                 let heads = crate::domain::common::load_note_heads_batch_tx(
                                     tx,
                                     &after.scope.space_id,
@@ -1119,7 +1126,9 @@ impl CanonicalStore {
                                     note_heads,
                                 },
                             );
-                            vis.preload_live_folders_tx(tx, &live_folder_seeds).await?;
+                            if !live_folder_seeds.is_empty() {
+                                vis.preload_live_folders_tx(tx, &live_folder_seeds).await?;
+                            }
                             Some(vis)
                         } else {
                             None

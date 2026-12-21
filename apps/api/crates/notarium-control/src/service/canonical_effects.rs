@@ -1,8 +1,8 @@
 use super::ControlService;
-use crate::store::lease::OperationBudget;
+use crate::store::{lease::OperationBudget, statements::rows};
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, PrincipalKind, SpaceRole},
+    auth::{EngineAuthContext, PrincipalKind, Space, SpaceKind, SpaceLifecycle, SpaceRole},
     classes::DocClass,
     error::{CommitEffect, PortError, ValidationReason},
     ports::{
@@ -78,16 +78,105 @@ impl ControlService {
         let _ = authority.selectors_for_revocation(spaces.iter().copied())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let request = ctx.budget.request.clone();
-        // Revalidate live SQL authority first to capture exact per-selector
-        // monotonic versions, then register with the cancellation registry so
-        // any concurrent or subsequent revocation cancels this guard.
-        let (auth, expires_at) = self
-            .current_auth_with_expiry(&budget, &request, &authority)
+        // Revalidate live SQL authority (and live InAppProvider consent when
+        // writing from an in-app provider run) inside ONE read snapshot so
+        // Space membership, credential expiry, provider consent, and revocation
+        // selector versions come from the same commit point.
+        let (mut tx, mut auth) = self
+            .open_revalidated_read(&budget, &request, &authority)
             .await?;
+        let (now_ms, cred_expiry, live_provider) = budget
+            .run(
+                async {
+                    let now_ms = self.clock.now_ms()?;
+                    let cred_expiry = super::sessions::credential_expiry(
+                        tx.inner_mut(),
+                        auth.credential().ok_or(DomainError::AuthenticationFailed)?,
+                    )
+                    .await?;
+                    if cred_expiry.is_some_and(|exp| exp <= now_ms) {
+                        return Err(DomainError::AuthenticationFailed.into());
+                    }
+                    let live_provider = if effect == CanonicalEffect::AgentRuntimeWrite
+                        && let Some(iap) = auth.in_app_provider().cloned()
+                    {
+                        let target_space = if auth.is_instance_space(target) {
+                            Space {
+                                id: target.clone(),
+                                kind: SpaceKind::Instance,
+                                lifecycle: SpaceLifecycle::Active,
+                            }
+                        } else {
+                            let is_personal = rows!(
+                                tx.inner_mut(),
+                                (i64,),
+                                fetch_one,
+                                "SELECT count(*) FROM users WHERE personal_space_id=$1",
+                                "SELECT count(*) FROM v1_control.users WHERE personal_space_id=$1";
+                                target.as_str()
+                            )?
+                            .0 > 0;
+                            Space {
+                                id: target.clone(),
+                                kind: if is_personal {
+                                    SpaceKind::Personal
+                                } else {
+                                    SpaceKind::Shared
+                                },
+                                lifecycle: SpaceLifecycle::Active,
+                            }
+                        };
+                        let admitted = super::provider::selection::admit_in_app_provider_tx(
+                            tx.inner_mut(),
+                            &auth,
+                            &iap,
+                            &target_space,
+                            now_ms,
+                        )
+                        .await?;
+                        Some((iap.provider, admitted))
+                    } else {
+                        None
+                    };
+                    Ok::<_, PortError>((now_ms, cred_expiry, live_provider))
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await?;
+        budget
+            .run(tx.rollback(), CommitEffect::NotCommitted)
+            .await?;
+        let mut provider_selectors = Vec::new();
+        let mut live_expiry_ms = None;
+        if let Some((provider_id, live)) = live_provider {
+            // Narrow ONLY `read_classes` and `project_root` — never `write_classes`
+            // so memory writes without `AgentMemory` read-consent stay permitted.
+            auth = auth.restrict_read_classes(target, &live.allowed_classes)?;
+            if let Some(required_project) = &live.project_only {
+                auth = auth.restrict_to_project(required_project)?;
+            }
+            live_expiry_ms = live.expires_at_ms;
+            provider_selectors = live.revocation_scope.selectors(&provider_id);
+        }
+        let expiry_ms = [cred_expiry, live_expiry_ms].into_iter().flatten().min();
+        let expires_at = if let Some(exp) = expiry_ms {
+            if exp <= now_ms {
+                return Err(DomainError::AuthenticationFailed.into());
+            }
+            let start = std::time::Instant::now();
+            Some(
+                start
+                    .checked_add(std::time::Duration::from_millis(exp.abs_diff(now_ms)))
+                    .ok_or(DomainError::AuthenticationFailed)?,
+            )
+        } else {
+            None
+        };
         if source.is_some_and(|scope| !auth.spaces().contains_key(&scope.space_id)) {
             return Err(DomainError::ResourceNotFound.into());
         }
         let mut selectors = auth.selectors_for_revocation(spaces)?;
+        selectors.extend(provider_selectors);
         if let PrincipalKind::AgentRun(run) | PrincipalKind::Keeper(run) = ctx.auth().kind()
             && let Some(space) = ctx.auth().pinned_write_space()
         {

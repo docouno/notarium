@@ -134,13 +134,10 @@ async fn observe_note_with_class(
 ) -> Result<(NoteRoute, SpaceContext, NoteMetadataSnapshot), PortError> {
     let (scope, catalog) = if let Some(pin) = call.auth.pinned_write_space() {
         let scope = session::space(call, pin).await?;
-        let scope = call.narrow_project_scope(scope).await?;
         let catalog = corpus::note_in_space_preflight(call, &scope, note).await?;
         (scope, catalog)
     } else {
-        let (scope, catalog) = corpus::locate_note_preflight(call, note).await?;
-        let scope = call.narrow_project_scope(scope).await?;
-        (scope, catalog)
+        corpus::locate_note_preflight(call, note).await?
     };
     corpus::admit_note_write(call, &scope, &catalog).await?;
     authorize_note_write(&scope, &catalog.facts)?;
@@ -545,7 +542,7 @@ async fn route_inner(
         {
             return Err(DomainError::SpaceReadOnly.into());
         }
-        let scope = call.space(route.scope.clone())?;
+        let scope = call.confined_space(route.scope.clone()).await?;
         match corpus::note_in_space(call, &scope, &route.note).await {
             Ok(catalog) => {
                 corpus::admit_note_write(call, &scope, &catalog).await?;
@@ -570,7 +567,7 @@ async fn route_inner(
             Err(error) => return Err(error),
         }
     } else if replayed {
-        let scope = call.space(route.scope.clone())?;
+        let scope = call.confined_space(route.scope.clone()).await?;
         match corpus::note_in_space(call, &scope, &route.note).await {
             Ok(catalog) => {
                 authorize_note_write(&scope, &catalog.facts)?;
@@ -671,9 +668,7 @@ async fn route_metadata_snapshot(
     call: &ToolCallContext<'_>,
     route: &NoteRoute,
 ) -> Result<(SpaceContext, NoteMetadataSnapshot), PortError> {
-    let scope = call
-        .narrow_project_scope(call.space(route.scope.clone())?)
-        .await?;
+    let scope = call.confined_space(route.scope.clone()).await?;
     let observed = metadata_snapshot(
         call,
         &scope,
@@ -689,9 +684,7 @@ async fn route_snapshot(
     call: &ToolCallContext<'_>,
     route: &NoteRoute,
 ) -> Result<(SpaceContext, NoteSnapshot), PortError> {
-    let scope = call
-        .narrow_project_scope(call.space(route.scope.clone())?)
-        .await?;
+    let scope = call.confined_space(route.scope.clone()).await?;
     let observed = snapshot(
         call,
         &scope,
@@ -712,7 +705,7 @@ fn preconditions(route: &NoteRoute) -> Preconditions {
 
 async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Value, PortError> {
     let route = route_for_delete(call, &input.note).await?;
-    let scope = call.space(route.scope.clone())?;
+    let scope = call.confined_space(route.scope.clone()).await?;
     let parent_id = if matches!(call.target, EgressTarget::InAppProvider { .. }) {
         metadata_snapshot(
             call,
@@ -914,9 +907,7 @@ async fn resolve_create_path_suffix(
     }
     // A historical alias is not a live child. Verify both the depth below
     // this project and the actual component names in one lookup.
-    let scope = &call
-        .narrow_project_scope(call.space(project.scope.clone())?)
-        .await?;
+    let scope = &call.confined_space(project.scope.clone()).await?;
     let project_id = &project.reference.folder_id;
     let prefix_live = call
         .registry
@@ -1186,7 +1177,7 @@ fn generated_slug(title: &str, note: &NoteId) -> String {
 async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Value, PortError> {
     let title = validated_title(&input.title)?;
     let (route, folder_page) = route_for_rename(call, &input.target.note, &title).await?;
-    let scope = call.space(route.scope.clone())?;
+    let scope = call.confined_space(route.scope.clone()).await?;
     // Trashing a cover clears the live binding. Replay the original command
     // after authorizing the current note, including when it is in the trash.
     let slug = if folder_page {

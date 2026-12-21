@@ -121,7 +121,7 @@ async fn review_note_scope(
     reviewer: &ToolCallContext<'_>,
     route: &NoteRoute,
 ) -> Result<SpaceContext, PortError> {
-    let scope = reviewer.space(route.scope.clone())?;
+    let scope = reviewer.confined_space(route.scope.clone()).await?;
     let current = corpus::note_in_space(reviewer, &scope, &route.note).await?;
     super::authorize_proposal_note_class(current.facts.class)?;
     authorize_note_write(&scope, &current.facts)?;
@@ -211,7 +211,7 @@ pub(in crate::mcp) async fn preview_proposal(
     let scope = if matches!(viewer.target, EgressTarget::ExternalMcp) {
         review_note_scope(viewer, route).await?
     } else {
-        viewer.space(route.scope.clone())?
+        viewer.confined_space(route.scope.clone()).await?
     };
     let before = snapshot(
         viewer,
@@ -1548,7 +1548,7 @@ pub(super) async fn resolve_destination(
     class: DocClass,
 ) -> Result<(FolderSnapshot, String), PortError> {
     let confined_provider = provider
-        .narrow_project_scope(provider_scope.clone())
+        .confine_scope(provider_scope.clone())
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
     let preflight_provider = confined_provider.with_preflight_taint();
@@ -1749,7 +1749,7 @@ async fn move_path(
     path: String,
 ) -> Result<(Option<FolderId>, String), PortError> {
     let confined = provider
-        .narrow_project_scope(scope.clone())
+        .confine_scope(scope.clone())
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
     let grant = confined
@@ -1796,6 +1796,7 @@ pub(in crate::mcp) async fn preflight_move(
 async fn observe_note_for_proposal(
     owner: &ToolCallContext<'_>,
     provider: &mut ToolCallContext<'_>,
+    target_scope: HistoryScope,
     note: &NoteId,
     expected: Option<&RevisionId>,
     read_document: bool,
@@ -1808,9 +1809,11 @@ async fn observe_note_for_proposal(
     ),
     PortError,
 > {
-    let (scope, catalog) = corpus::locate_note_preflight(owner, note).await?;
+    let scope = owner.confined_space(target_scope).await?;
+    let catalog = corpus::note_in_space_preflight(owner, &scope, note).await?;
     let provider_scope = provider
-        .space(scope.scope().clone())
+        .confined_space(scope.scope().clone())
+        .await
         .map_err(|err| provider.collapse_hidden(err))?;
     corpus::admit_provider_note_read(provider, &provider_scope, &catalog)
         .await
@@ -1900,6 +1903,7 @@ pub(in crate::mcp) async fn plan_proposal(
     tool: ToolName,
     arguments: Value,
     project: Option<super::ProjectRoute>,
+    note_scope: Option<HistoryScope>,
 ) -> Result<PreparedNoteAction, PortError> {
     Ok(match tool {
         ToolName::CreateNote | ToolName::CreateNotes => PreparedNoteAction::Create(
@@ -1915,9 +1919,11 @@ pub(in crate::mcp) async fn plan_proposal(
         ToolName::EditNote => {
             let input: EditInput = decode(arguments)?;
             input.validate()?;
+            let target_scope = note_scope.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             let (route, scope, before, _) = observe_note_for_proposal(
                 owner,
                 provider,
+                target_scope,
                 &input.note,
                 input.version_token.as_ref(),
                 true,
@@ -1940,14 +1946,24 @@ pub(in crate::mcp) async fn plan_proposal(
         }
         ToolName::DeleteNote => {
             let input: NoteInput = decode(arguments)?;
+            let target_scope = note_scope.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             let (route, _, _, _) =
-                observe_note_for_proposal(owner, provider, &input.note, None, false).await?;
+                observe_note_for_proposal(owner, provider, target_scope, &input.note, None, false)
+                    .await?;
             PreparedNoteAction::Delete { route }
         }
         ToolName::MoveNote => {
             let input: MoveInput = decode(arguments)?;
-            let (route, scope, _, before) =
-                observe_note_for_proposal(owner, provider, &input.target.note, None, false).await?;
+            let target_scope = note_scope.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            let (route, scope, _, before) = observe_note_for_proposal(
+                owner,
+                provider,
+                target_scope,
+                &input.target.note,
+                None,
+                false,
+            )
+            .await?;
             let before = before.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             if before.fixed_memory {
                 return Err(invalid(ValidationReason::InvalidState));
@@ -1955,7 +1971,8 @@ pub(in crate::mcp) async fn plan_proposal(
             let slug = note_slug(before.provenance.as_ref())?;
             let class = before.metadata.class();
             let provider_scope = provider
-                .space(route.scope.clone())
+                .confined_space(route.scope.clone())
+                .await
                 .map_err(|err| provider.collapse_hidden(err))?;
             let (base, path) =
                 move_path(provider, &provider_scope, clean_path(&input.to_folder)?).await?;
@@ -1979,8 +1996,16 @@ pub(in crate::mcp) async fn plan_proposal(
         ToolName::RenameNote => {
             let input: RenameInput = decode(arguments)?;
             let title = validated_title(&input.title)?;
-            let (route, _, _, before) =
-                observe_note_for_proposal(owner, provider, &input.target.note, None, false).await?;
+            let target_scope = note_scope.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+            let (route, _, _, before) = observe_note_for_proposal(
+                owner,
+                provider,
+                target_scope,
+                &input.target.note,
+                None,
+                false,
+            )
+            .await?;
             let before = before.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             let metadata = before
                 .provenance

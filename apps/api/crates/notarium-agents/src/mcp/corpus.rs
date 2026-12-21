@@ -69,36 +69,65 @@ pub(super) async fn locate_note_preflight(
     call: &ToolCallContext<'_>,
     id: &NoteId,
 ) -> Result<(SpaceContext, CatalogNote), PortError> {
-    let note = call
+    let candidates = call
         .registry
         .catalog
-        .locate_note(call.account(), id.clone())
+        .locate_notes(call.account(), id.clone())
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    if note.reference.note_id != *id || note.facts.space.id != note.reference.space_id {
-        return Err(invalid(ValidationReason::SourceMismatch));
+    let mut admitted = Vec::new();
+    for note in candidates {
+        if note.reference.note_id != *id || note.facts.space.id != note.reference.space_id {
+            return Err(invalid(ValidationReason::SourceMismatch));
+        }
+        if note.lifecycle != Lifecycle::Active || note.facts.class == DocClass::EncryptedNote {
+            continue;
+        }
+        if !call.auth.spaces().contains_key(&note.reference.space_id) {
+            continue;
+        }
+        if call.auth.can_view_resource(&note.facts).is_err() {
+            continue;
+        }
+        let scope = match session::space(call, &note.reference.space_id).await {
+            Ok(scope) => scope,
+            Err(err) if call.is_in_app() && hidden(&err) => continue,
+            Err(err) => return Err(err),
+        };
+        let selection = match admit_provider_note_read(call, &scope, &note).await {
+            Ok(selection) => selection,
+            Err(err) if call.is_in_app() && hidden(&err) => continue,
+            Err(err) => return Err(err),
+        };
+        let scope = if let Some(project) = selection.as_ref().and_then(|s| s.project_only.as_ref())
+        {
+            match scope.restrict_to_project(project) {
+                Ok(narrowed) => narrowed,
+                Err(err) if call.is_in_app() && hidden(&err.clone().into()) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            scope
+        };
+        admitted.push((scope, note));
     }
-    if note.lifecycle != Lifecycle::Active || note.facts.class == DocClass::EncryptedNote {
-        return Err(DomainError::ResourceNotFound.into());
+    match admitted.len() {
+        0 => Err(DomainError::ResourceNotFound.into()),
+        1 => Ok(admitted.into_iter().next().expect("checked single match")),
+        _ => {
+            if call.is_in_app() {
+                for (scope, note) in &admitted {
+                    let kind = if note.facts.class == DocClass::Skill {
+                        super::ForeignSpaceWitnessKind::Skill
+                    } else {
+                        super::ForeignSpaceWitnessKind::Metadata
+                    };
+                    call.witness_foreign_space_error(&scope.scope().space_id, kind)?;
+                }
+            }
+            Err(invalid(ValidationReason::ScopeMismatch))
+        }
     }
-    if !call.auth.spaces().contains_key(&note.reference.space_id) {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    call.auth
-        .can_view_resource(&note.facts)
-        .map_err(|err| call.collapse_hidden(err.into()))?;
-    let scope = session::space(call, &note.reference.space_id)
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
-    let selection = admit_provider_note_read(call, &scope, &note).await?;
-    let scope = if let Some(project) = selection.as_ref().and_then(|s| s.project_only.as_ref()) {
-        scope
-            .restrict_to_project(project)
-            .map_err(|err| call.collapse_hidden(err.into()))?
-    } else {
-        scope
-    };
-    Ok((scope, note))
 }
 
 pub(super) async fn admit_provider_note_read(
@@ -424,7 +453,7 @@ pub(super) async fn record_folder_origin(
     if !call.is_in_app() {
         return Ok(());
     }
-    let scope = narrowed_metadata_scope(call, scope).await?;
+    let scope = call.confine_scope(scope.clone()).await?;
     let proof = call
         .registry
         .catalog
@@ -537,30 +566,6 @@ pub(super) struct FolderMetadataProof {
     pub(super) visible_project_pin: Option<FolderId>,
 }
 
-async fn narrowed_metadata_scope(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-) -> Result<SpaceContext, PortError> {
-    if !call.is_in_app() {
-        return Ok(scope.clone());
-    }
-    let Some(selection) = call
-        .provider_selection(scope)
-        .await
-        .map_err(|err| call.collapse_hidden(err))?
-    else {
-        return Err(DomainError::ResourceNotFound.into());
-    };
-    if let Some(project) = &selection.project_only {
-        scope
-            .clone()
-            .restrict_to_project(project)
-            .map_err(|err| call.collapse_hidden(err.into()))
-    } else {
-        Ok(scope.clone())
-    }
-}
-
 async fn read_folder_disclosure(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -584,7 +589,7 @@ pub(super) async fn folder_metadata_proof(
     scope: &SpaceContext,
     folder: &FolderSnapshot,
 ) -> Result<FolderMetadataProof, PortError> {
-    let scope = narrowed_metadata_scope(call, scope).await?;
+    let scope = call.confine_scope(scope.clone()).await?;
     let proof = read_folder_disclosure(call, &scope, folder, &folder.reference).await?;
     let ProviderCurrentContent::Folder {
         reference,
@@ -755,6 +760,10 @@ async fn admit_folder_card(
         .map_err(|err| call.collapse_hidden(err.into()))?
         .to_owned();
     serde_json::from_str(&text).map_err(|_| invalid(ValidationReason::InvalidState))
+}
+
+pub(super) fn provider_hidden(error: &PortError) -> bool {
+    !matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) && hidden(error)
 }
 
 pub(super) fn hidden(error: &PortError) -> bool {
@@ -1052,7 +1061,7 @@ pub(super) async fn authorize_nearest_folder_write(
     path: &str,
     class: DocClass,
 ) -> Result<(FolderSnapshot, String), PortError> {
-    let confined_write = call.narrow_project_scope(write_scope.clone()).await?;
+    let confined_write = call.confine_scope(write_scope.clone()).await?;
     let (anchor, tail) = resolve_nearest_live_folder(call, &confined_write, base, path).await?;
     admit_folder_write(
         call,
