@@ -43,10 +43,7 @@ use crate::{
         FolderAncestryCache, FolderAncestryFacts, HistoricalFolderCache, LiveNoteFacts,
         RevisionAccess, combine_lifecycle,
     },
-    runtime::{
-        CanonicalStore, SpaceRecord, load_space_record, read_immutable_revision_tx,
-        validate_snapshot_cutoff_tx,
-    },
+    runtime::{CanonicalStore, SpaceRecord, load_space_record, validate_snapshot_cutoff_tx},
     sql_exec::BackendConn,
     writer::ChangePayloadDraft,
 };
@@ -1255,54 +1252,6 @@ impl CanonicalStore {
                                     continue;
                                 };
                                 page_taint.merge(change_taint);
-                            } else if with_provenance
-                                && change.lifecycle != Lifecycle::Purged
-                                && change.class
-                                    != Some(notarium_core::classes::DocClass::EncryptedNote)
-                                && let EntityId::Note(note) = &change.entity
-                            {
-                                let record = match read_immutable_revision_tx(
-                                    tx,
-                                    &after.scope,
-                                    "note",
-                                    note.as_str(),
-                                    last_seq,
-                                )
-                                .await
-                                {
-                                    Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                                        continue;
-                                    }
-                                    result => result?,
-                                };
-                                if let Some(record) = record
-                                    && record.revision_id == change.revision
-                                    && let RevisionMetadataPayload::Note(meta) =
-                                        record.metadata.payload
-                                {
-                                    let (_, ancestry) =
-                                        crate::domain::common::FolderAncestryCache::at_cut(
-                                            &after.scope,
-                                            last_seq,
-                                        )
-                                        .build_resource_facts_tx(
-                                            tx,
-                                            &space_rec.space,
-                                            &meta.parent_folder_id,
-                                            meta.doc_class,
-                                            meta.memory_slot.as_ref(),
-                                            Some(note.clone()),
-                                            false,
-                                        )
-                                        .await?;
-                                    change.provenance = Some(ancestry.note_provenance(
-                                        note,
-                                        &meta.slug,
-                                        meta.title,
-                                        record.actor_id,
-                                        meta.logical_updated_at.unwrap_or(record.created_at),
-                                    ));
-                                }
                             }
                             // Count only admitted results, including revisions read
                             // individually when they were absent from the preload.

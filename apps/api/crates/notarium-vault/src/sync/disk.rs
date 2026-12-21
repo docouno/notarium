@@ -2620,6 +2620,7 @@ impl Worker<'_> {
         for (previous, new) in common {
             let previous = previous.as_os_str().to_str().ok_or_else(invalid)?;
             let new = new.as_os_str().to_str().ok_or_else(invalid)?;
+            let old_under_current = new_prefix.join(previous);
             previous_prefix.push(previous);
             new_prefix.push(new);
             let folder = self
@@ -2630,6 +2631,8 @@ impl Worker<'_> {
             if folder.name != new {
                 if folder.name != previous
                     || self.vault.entry_kind_exact(&previous_prefix)?.is_some()
+                    || (old_under_current != previous_prefix
+                        && self.vault.entry_kind_exact(&old_under_current)?.is_some())
                     || self.vault.entry_kind(&new_prefix)? != Some(EntryKind::Directory)
                 {
                     return Err(invalid().into());

@@ -90,6 +90,7 @@ impl SearchIndexedNote {
         &mut self,
         tx: &mut BackendConn<'_>,
         space: &SpaceRecord,
+        live_folders: &FolderAncestryCache,
         head: &SearchHead,
         deferred: Option<&DeferredOrigin>,
         origins: &mut HistoricalFolderCache,
@@ -97,7 +98,14 @@ impl SearchIndexedNote {
         let is_head = self.document.revision() == &head.revision;
         if !is_head && let Some(origin) = deferred {
             let (facts, lifecycle) = origin
-                .load(tx, space, origins, self.document.class(), &self.note_id)
+                .load(
+                    tx,
+                    space,
+                    live_folders,
+                    origins,
+                    self.document.class(),
+                    &self.note_id,
+                )
                 .await?;
             self.document.bind_original(facts, lifecycle)?;
         }
@@ -243,7 +251,8 @@ impl CanonicalStore {
                     Box::pin(async move {
                         let space = active_space(tx, &scope).await?;
                         validate_snapshot_cutoff_tx(tx, &scope, Some(cutoff)).await?;
-                        let mut live = live_search_batch(tx, &space, &notes).await?;
+                        let mut folders = FolderAncestryCache::default();
+                        let mut live = live_search_batch(tx, &space, &notes, &mut folders).await?;
                         live.retain(|_, head| {
                             head.active && auth.can_view_resource(&head.facts).is_ok()
                         });
@@ -255,6 +264,7 @@ impl CanonicalStore {
                             cutoff,
                             &ids,
                             &live,
+                            &folders,
                             &auth,
                             &mut projected,
                         )
@@ -365,7 +375,9 @@ impl CanonicalStore {
                             unique_ids.push(target.note_id.clone());
                         }
                     }
-                    let mut live_visible = live_search_batch(tx, &space, &unique_ids).await?;
+                    let mut folders = FolderAncestryCache::default();
+                    let mut live_visible =
+                        live_search_batch(tx, &space, &unique_ids, &mut folders).await?;
                     live_visible.retain(|_, head| {
                         head.active && auth_for_tx.can_view_resource(&head.facts).is_ok()
                     });
@@ -392,6 +404,7 @@ impl CanonicalStore {
                             cutoff,
                             &note_ids,
                             &live_visible,
+                            &folders,
                             &auth_for_tx,
                             &mut projected_rows,
                         )
@@ -414,6 +427,7 @@ impl CanonicalStore {
                                 tx,
                                 &space,
                                 &target,
+                                &folders,
                                 &mut origins,
                                 &auth_for_tx,
                                 filter_cut,
@@ -510,7 +524,8 @@ impl CanonicalStore {
                         ids.push(key.clone());
                     }
                 }
-                let live = live_search_batch(tx, &space, &ids).await?;
+                let mut folders = FolderAncestryCache::default();
+                let live = live_search_batch(tx, &space, &ids, &mut folders).await?;
                 let mut origins = HistoricalFolderCache::default();
                 for (key, row) in &mut rows {
                     let Some(SearchTargetNote { note, deferred, .. }) = row else {
@@ -523,8 +538,15 @@ impl CanonicalStore {
                         *row = None;
                         continue;
                     };
-                    note.refresh_placement(tx, &space, head, deferred.as_ref(), &mut origins)
-                        .await?;
+                    note.refresh_placement(
+                        tx,
+                        &space,
+                        &folders,
+                        head,
+                        deferred.as_ref(),
+                        &mut origins,
+                    )
+                    .await?;
                     if note.document.revision() != &head.revision
                         && note.document.metadata().can_view(&auth).is_err()
                     {
@@ -721,12 +743,29 @@ impl CanonicalStore {
                         }
                         Notes::Selected(keys) => (keys, None),
                     };
-                    let live = live_search_batch(tx, &space, &keys).await?;
+                    let mut folders = FolderAncestryCache::default();
+                    let live = live_search_batch(tx, &space, &keys, &mut folders).await?;
                     let visible = live.keys().cloned().collect::<Vec<_>>();
                     let revisions = notes_at_batch(tx, &scope_for_tx, cutoff, &visible).await?;
-                    let folders = FolderAncestryCache::default();
                     let mut pending = Vec::with_capacity(revisions.len());
                     let mut origins = HistoricalFolderCache::default();
+                    let hist_parents: Vec<FolderId> = revisions
+                        .values()
+                        .filter(|rev| {
+                            rev.metadata.lifecycle == Lifecycle::Active
+                                && rev.metadata.doc_class != DocClass::EncryptedNote
+                        })
+                        .map(|rev| rev.metadata.parent_folder_id.clone())
+                        .collect();
+                    origins
+                        .preload_missing_tx(
+                            tx,
+                            &scope_for_tx.space_id,
+                            &folders,
+                            &hist_parents,
+                            cutoff,
+                        )
+                        .await?;
                     for revision in revisions.into_values() {
                         let meta = revision.metadata;
                         if meta.lifecycle != Lifecycle::Active
@@ -826,7 +865,8 @@ impl CanonicalStore {
                     if seed {
                         check_seed(tx, &space, cutoff).await?;
                     }
-                    let live = live_search_batch(tx, &space, &ids).await?;
+                    let mut folders = FolderAncestryCache::default();
+                    let live = live_search_batch(tx, &space, &ids, &mut folders).await?;
                     let mut origins = HistoricalFolderCache::default();
                     for (key, row) in &mut rows {
                         if let Some(note) = row {
@@ -834,6 +874,7 @@ impl CanonicalStore {
                                 note.refresh_placement(
                                     tx,
                                     &space,
+                                    &folders,
                                     head,
                                     deferred.get(key),
                                     &mut origins,
@@ -956,10 +997,12 @@ async fn list_note_keys_at_or_below_cutoff_tx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_exact_note(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     target: &SearchDocumentTarget,
+    folders: &FolderAncestryCache,
     origins: &mut HistoricalFolderCache,
     auth: &EngineAuthContext,
     filter_cut: Option<SpaceSeq>,
@@ -1015,14 +1058,13 @@ async fn load_exact_note(
         None if &revision == head => space.last_seq,
         None => recorded_at,
     };
-    let history = FolderAncestryCache::default();
     let (facts, ancestry) = origins
         .build_resource_facts_at_cut_tx(
             tx,
             &space.scope,
             &space.space,
             cutoff,
-            &history,
+            folders,
             &meta.parent_folder_id,
             meta.doc_class,
             meta.memory_slot.as_ref(),
@@ -1037,7 +1079,7 @@ async fn load_exact_note(
         .revision_access_tx(
             tx,
             space,
-            &history,
+            folders,
             cutoff,
             recorded_at,
             &revision == head,
@@ -1072,12 +1114,14 @@ async fn load_exact_note(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_projected_search_rows(
     tx: &mut BackendConn<'_>,
     space: &SpaceRecord,
     cutoff: SpaceSeq,
     notes: &[NoteId],
     live: &BTreeMap<NoteId, SearchHead>,
+    folders: &FolderAncestryCache,
     auth: &EngineAuthContext,
     rows: &mut BTreeMap<(SpaceSeq, NoteId), PendingNote>,
 ) -> Result<(), PortError> {
@@ -1100,8 +1144,17 @@ async fn load_projected_search_rows(
         )
     })
     .await?;
-    let folders = FolderAncestryCache::default();
     let mut origins = HistoricalFolderCache::default();
+    let hist_parents: Vec<FolderId> = revisions
+        .values()
+        .filter(|(meta, ..)| {
+            meta.lifecycle == Lifecycle::Active && meta.doc_class != DocClass::EncryptedNote
+        })
+        .map(|(meta, ..)| meta.parent_folder_id.clone())
+        .collect();
+    origins
+        .preload_missing_tx(tx, &space.scope.space_id, folders, &hist_parents, cutoff)
+        .await?;
     for (note_id, (meta, revision, actor, recorded_at)) in revisions {
         if meta.lifecycle != Lifecycle::Active || meta.doc_class == DocClass::EncryptedNote {
             continue;
@@ -1115,7 +1168,7 @@ async fn load_projected_search_rows(
                 &space.scope,
                 &space.space,
                 cutoff,
-                &folders,
+                folders,
                 &meta.parent_folder_id,
                 meta.doc_class,
                 meta.memory_slot.as_ref(),
@@ -1134,7 +1187,7 @@ async fn load_projected_search_rows(
             .revision_access_tx(
                 tx,
                 space,
-                &folders,
+                folders,
                 cutoff,
                 recorded_at,
                 revision == head.revision,
@@ -1310,9 +1363,12 @@ async fn projected_search_candidates_drop_carrier_fields_before_admission() {
         .with_read_tx(|tx| {
             Box::pin(async move {
                 let mut rows = BTreeMap::new();
-                let live = live_search_batch(tx, &space, &notes).await?;
-                load_projected_search_rows(tx, &space, cutoff, &notes, &live, &auth, &mut rows)
-                    .await?;
+                let mut folders = FolderAncestryCache::default();
+                let live = live_search_batch(tx, &space, &notes, &mut folders).await?;
+                load_projected_search_rows(
+                    tx, &space, cutoff, &notes, &live, &folders, &auth, &mut rows,
+                )
+                .await?;
                 Ok(rows)
             })
         })

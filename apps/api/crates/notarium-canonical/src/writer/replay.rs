@@ -36,6 +36,7 @@ pub(crate) enum ReplayResource {
     Move(NoteId, Option<FolderId>),
     MoveAt(NoteId),
     SpaceWideWrite,
+    EnsureFolder(FolderId),
     WriteFolder(Option<FolderId>),
     WriteFolderSubtree(FolderId),
     ReadLinkFolder(FolderId, NoteId),
@@ -672,13 +673,27 @@ impl CommandIdentitySpec {
         let has_placement = targets
             .iter()
             .any(|t| matches!(t, ReplayResource::CreateAt(..) | ReplayResource::MoveAt(_)));
+        let has_ensured = targets
+            .iter()
+            .any(|t| matches!(t, ReplayResource::EnsureFolder(_)));
+        if !has_placement && !has_ensured {
+            return Ok(());
+        }
+        let srec = load_space_record(tx, &scope.space_id).await?;
+        srec.scope.check(scope)?;
+        if has_ensured {
+            let stored: crate::domain::common::StoredCommittedFolderRefV1 =
+                crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
+            if stored.value.space_id != srec.space.id {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            authorize_folder_tx(tx, &srec, auth, &stored.value.folder_id, false, false).await?;
+        }
         if !has_placement {
             return Ok(());
         }
         let stored: crate::domain::common::StoredCommittedNotePlacementV1 =
             crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
-        let srec = load_space_record(tx, &scope.space_id).await?;
-        srec.scope.check(scope)?;
         let parent = &stored.value.parent;
         for target in targets {
             let (class, slot) = match target {
@@ -724,7 +739,6 @@ async fn authorize_folder_tx(
     require_active: bool,
 ) -> Result<(), PortError> {
     let ancestry = load_folder_ancestry_tx(tx, &srec.space.id, folder, require_active).await?;
-    let facts = ancestry.for_folder(&srec.space, folder_mutation_class(auth, &srec.space.id)?);
     if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -732,10 +746,36 @@ async fn authorize_folder_tx(
     if subtree && ancestry.project.as_ref() == Some(folder) {
         crate::domain::folders::authorize_project_space_write(auth, &srec.space)?;
     }
+    let facts = ancestry.for_folder(&srec.space, folder_mutation_class(auth, &srec.space.id)?);
     auth.authorize_direct_write(&facts, &facts)?;
     if subtree {
         crate::domain::folders::authorize_folder_subtree_tx(tx, srec, folder, auth, true).await?;
     }
+    Ok(())
+}
+
+async fn authorize_destination_tx(
+    tx: &mut BackendConn<'_>,
+    srec: &SpaceRecord,
+    auth: &EngineAuthContext,
+    parent: Option<&FolderId>,
+    class: DocClass,
+    memory_slot: Option<&notarium_core::ports::MemorySlotBinding>,
+) -> Result<(), PortError> {
+    let (facts, ancestry) = build_resource_facts_tx(
+        tx,
+        &srec.space,
+        parent.unwrap_or(&srec.root_folder_id),
+        class,
+        memory_slot,
+        None,
+        false,
+    )
+    .await?;
+    if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    auth.authorize_direct_write(&facts, &facts)?;
     Ok(())
 }
 
@@ -749,6 +789,10 @@ async fn authorize_resource(
     let note = match target {
         ReplayResource::SpaceWideWrite => {
             crate::domain::folders::authorize_project_space_write(auth, &srec.space)?;
+            return Ok(notarium_core::auth::PendingTaint::CLEAN);
+        }
+        ReplayResource::EnsureFolder(base) => {
+            authorize_folder_tx(tx, srec, auth, base, false, false).await?;
             return Ok(notarium_core::auth::PendingTaint::CLEAN);
         }
         ReplayResource::WriteFolder(folder) => {
@@ -797,22 +841,6 @@ async fn authorize_resource(
         return Err(DomainError::ResourceNotFound.into());
     }
     let head = load_note_head_row_opt_tx(tx, &srec.space.id, note).await?;
-    if let Some((parent, class)) = destination(target, head.as_ref().map(|h| h.doc_class)) {
-        let (facts, ancestry) = build_resource_facts_tx(
-            tx,
-            &srec.space,
-            parent.unwrap_or(&srec.root_folder_id),
-            class,
-            head.as_ref().and_then(|row| row.memory_slot.as_ref()),
-            None,
-            false,
-        )
-        .await?;
-        if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        auth.authorize_direct_write(&facts, &facts)?;
-    }
     if let Some(head) = head {
         let ancestry =
             load_folder_ancestry_tx(tx, &srec.space.id, &head.parent_folder_id, false).await?;
@@ -861,10 +889,17 @@ async fn authorize_resource(
         if !matches!(target, ReplayResource::Read(_)) {
             crate::catalog::abilities::check_ability_scope(&facts, &ancestry, ability_scope)?;
         }
+        if let Some((parent, class)) = destination(target, Some(head.doc_class)) {
+            authorize_destination_tx(tx, srec, auth, parent, class, head.memory_slot.as_ref())
+                .await?;
+        }
         Ok(taint)
     } else if ability_scope.is_some() || !matches!(target, ReplayResource::Create(..)) {
         Err(DomainError::ResourceNotFound.into())
     } else {
+        if let Some((parent, class)) = destination(target, None) {
+            authorize_destination_tx(tx, srec, auth, parent, class, None).await?;
+        }
         Ok(notarium_core::auth::PendingTaint::CLEAN)
     }
 }

@@ -43,6 +43,16 @@ impl Candidate {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(note: NoteId, score: f64) -> Self {
+        Self {
+            note,
+            score,
+            chunks: Vec::new(),
+            best_rank: 0,
+        }
+    }
+
     fn branch(&mut self, rank: usize) {
         self.score += 1.0 / (60.0 + rank as f64);
         self.best_rank = self.best_rank.min(rank);

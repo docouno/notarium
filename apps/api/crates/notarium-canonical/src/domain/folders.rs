@@ -191,9 +191,8 @@ pub(crate) fn authorize_project_management(
     auth: &EngineAuthContext,
     space: &Space,
 ) -> Result<(), PortError> {
-    auth.authorize_human_management()?;
-    authorize_project_space_write(auth, space)?;
     auth.authorize_space_owner(space)?;
+    auth.authorize_space_write(space)?;
     Ok(())
 }
 
@@ -217,14 +216,22 @@ async fn apply_change(
     change: FolderChange,
 ) -> Result<(PreviousAddress, FolderHeadRow), PortError> {
     let space = &live.space;
-    let class = folder_mutation_class(auth, &space.id)?;
-    match change {
+    let class = match change {
         FolderChange::Mark(_) | FolderChange::Archive(_) => {
-            authorize_project_management(auth, space)?
+            authorize_project_management(auth, space)?;
+            folder_mutation_class(auth, &space.id)?
         }
-        FolderChange::RenameProject(_) => authorize_project_space_write(auth, space)?,
-        _ => auth.authorize_space_write(space)?,
-    }
+        FolderChange::RenameProject(_) => {
+            auth.authorize_space_write(space)?;
+            let class = folder_mutation_class(auth, &space.id)?;
+            authorize_project_space_write(auth, space)?;
+            class
+        }
+        _ => {
+            auth.authorize_space_write(space)?;
+            folder_mutation_class(auth, &space.id)?
+        }
+    };
     let before = load_folder_head_row(tx, &space.id, folder).await?;
     let mut cache = FolderAncestryCache::default();
     cache.insert_preloaded_row(space.id.clone(), &before);
@@ -1224,6 +1231,9 @@ pub(crate) async fn set_folder_write_lock_impl(
                 }
                 let anc = load_folder_ancestry_tx(tx, &scope.space_id, &folder_cl, true).await?;
                 auth.can_view_folder(&live_space.space, anc.project.as_ref())?;
+                if folder_row.is_project {
+                    authorize_project_space_write(&auth, &live_space.space)?;
+                }
                 let strict_ancestor_locked = if let Some(parent_id) = &folder_row.parent_folder_id {
                     load_folder_ancestry_tx(tx, &scope.space_id, parent_id, true)
                         .await?
@@ -1451,7 +1461,7 @@ pub(crate) async fn authorize_folder_subtree_tx(
     if root_folder == &space.root_folder_id && grant.project_root.is_some() {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (locked, contains_project, nested_project, height): (i32, i32, i32, i32) = {
+    let (locked, contains_project, height): (i32, i32, i32) = {
         #[cfg(feature = "test-support")]
         let _timer = measurements::Guard::Folders.start();
         // A wide, unrelated branch must not multiply the work at each depth.
@@ -1468,7 +1478,7 @@ pub(crate) async fn authorize_folder_subtree_tx(
             .await)
         .map_err(|err| crate::runtime::pg_read_error("folder_subtree_lock", err))?
     };
-    if grant.project_root.is_some() && nested_project != 0 {
+    if grant.project_root.is_some() && contains_project != 0 {
         return Err(DomainError::ResourceNotFound.into());
     }
     if locked != 0 {

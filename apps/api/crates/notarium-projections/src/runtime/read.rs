@@ -1336,7 +1336,7 @@ impl ProjectionEngine {
             None
         };
         if project_listing {
-            query::exclude_service_and_covers(&index, &mut candidates)?;
+            query::exclude_service_and_active_covers(&index, query.lifecycle, &mut candidates)?;
         }
         let cover_note = if query.lifecycle.includes(Lifecycle::Active) {
             let candidate = entry_folder.and_then(|folder| folder.cover_note_id);
@@ -1366,10 +1366,12 @@ impl ProjectionEngine {
             .collect();
         // Folder mutations (including cover changes) require the full
         // projection cut. Exact text overlays retain its cover bitmap.
-        let overlay_covers = (project_listing && !state.overlay.is_empty())
-            .then(|| index.posting(&PostingKey::CoverNotes))
-            .transpose()
-            .map_err(super::checkpoint_error)?;
+        let overlay_covers = (project_listing
+            && query.lifecycle.includes(Lifecycle::Active)
+            && !state.overlay.is_empty())
+        .then(|| index.posting(&PostingKey::CoverNotes))
+        .transpose()
+        .map_err(super::checkpoint_error)?;
         let mut exact = BTreeMap::new();
         for (id, row) in &state.overlay {
             let location = &row.location;
@@ -1389,11 +1391,16 @@ impl ProjectionEngine {
                 }
                 None => query.recursive || entry == row.note.parent_folder_id,
             };
-            let listed = overlay_covers.as_ref().is_none_or(|covers| {
-                !covers.contains(*id)
-                    && location.note_partition(row.note.doc_class, row.note.memory_slot.as_ref())
-                        != NotePartition::SpaceService
-            });
+            let listed = if project_listing {
+                location.note_partition(row.note.doc_class, row.note.memory_slot.as_ref())
+                    != NotePartition::SpaceService
+                    && (effective != Lifecycle::Active
+                        || overlay_covers
+                            .as_ref()
+                            .is_none_or(|covers| !covers.contains(*id)))
+            } else {
+                true
+            };
             if folder_matches_cut
                 && live
                 && listed

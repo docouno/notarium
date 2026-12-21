@@ -2339,6 +2339,7 @@ pub(crate) async fn live_search_batch(
     tx: &mut BackendConn<'_>,
     space: &crate::SpaceRecord,
     notes: &[NoteId],
+    folders: &mut FolderAncestryCache,
 ) -> Result<BTreeMap<NoteId, SearchHead>, PortError> {
     if notes.is_empty() {
         return Ok(BTreeMap::new());
@@ -2350,7 +2351,6 @@ pub(crate) async fn live_search_batch(
         .cloned()
         .collect();
     let heads = load_note_heads_batch_tx(tx, &space.scope.space_id, &unfenced).await?;
-    let mut folders = FolderAncestryCache::default();
     let parent_folders: Vec<FolderId> = heads
         .values()
         .filter(|head| {
@@ -2463,6 +2463,7 @@ impl DeferredOrigin {
         &self,
         tx: &mut BackendConn<'_>,
         space: &crate::SpaceRecord,
+        live: &FolderAncestryCache,
         origins: &mut HistoricalFolderCache,
         class: DocClass,
         note: &NoteId,
@@ -2473,7 +2474,7 @@ impl DeferredOrigin {
                 &space.scope,
                 &space.space,
                 self.at,
-                &FolderAncestryCache::default(),
+                live,
                 &self.parent,
                 class,
                 self.slot.as_ref(),
@@ -2506,6 +2507,30 @@ impl RevisionAccess {
 }
 
 impl HistoricalFolderCache {
+    pub(crate) async fn preload_missing_tx(
+        &mut self,
+        tx: &mut BackendConn<'_>,
+        space_id: &SpaceId,
+        live: &FolderAncestryCache,
+        folder_ids: &[FolderId],
+        cutoff: SpaceSeq,
+    ) -> Result<(), PortError> {
+        let missing: Vec<FolderId> = folder_ids
+            .iter()
+            .filter(|folder| {
+                let key = (space_id.clone(), (*folder).clone());
+                !live.rows.contains_key(&key) && !self.other_branches.rows.contains_key(&key)
+            })
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            self.other_branches
+                .preload_until_tx(tx, space_id, &missing, cutoff.get() as i64)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_historical_rows(&self) -> bool {
         !self.intervals.is_empty()
     }

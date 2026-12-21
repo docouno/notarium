@@ -1560,6 +1560,8 @@ async fn authorize_create_at_placement(
                         &space,
                         &auth,
                         &destination,
+                        class,
+                        true,
                     )
                     .await?;
                 let (facts, _) = placement_facts_tx(
@@ -9303,8 +9305,14 @@ pub(crate) async fn hydrate_cards_impl(
                             if space.space.lifecycle != SpaceLifecycle::Active {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
-                            let heads =
-                                super::common::live_search_batch(tx, &space, &loaded_ids).await?;
+                            let mut folders = super::common::FolderAncestryCache::default();
+                            let heads = super::common::live_search_batch(
+                                tx,
+                                &space,
+                                &loaded_ids,
+                                &mut folders,
+                            )
+                            .await?;
                             let mut origins = super::common::HistoricalFolderCache::default();
                             for slot in &mut loaded_slots {
                                 let Some((id, plan, _)) = slot else { continue };
@@ -9318,7 +9326,14 @@ pub(crate) async fn hydrate_cards_impl(
                                     && let Some(origin) = &plan.deferred
                                 {
                                     let (facts, lifecycle) = origin
-                                        .load(tx, &space, &mut origins, plan.metadata.class(), id)
+                                        .load(
+                                            tx,
+                                            &space,
+                                            &folders,
+                                            &mut origins,
+                                            plan.metadata.class(),
+                                            id,
+                                        )
                                         .await?;
                                     plan.metadata.bind_original(facts, lifecycle)?;
                                 }
@@ -9445,6 +9460,8 @@ async fn ensure_fixed_memory_destination_stays_tx(
                 space,
                 auth,
                 destination,
+                head.doc_class,
+                false,
             )
             .await
             {
@@ -9554,8 +9571,15 @@ async fn read_active_note_for_mutation_tx(
                 source_anc
             } else {
                 let (destination, first_missing) =
-                    super::folder_paths::resolve_destination_preflight_tx(tx, &srec, auth, dest)
-                        .await?;
+                    super::folder_paths::resolve_destination_preflight_tx(
+                        tx,
+                        &srec,
+                        auth,
+                        dest,
+                        head.doc_class,
+                        false,
+                    )
+                    .await?;
                 authorize_note_destination_tx(
                     tx,
                     &srec,

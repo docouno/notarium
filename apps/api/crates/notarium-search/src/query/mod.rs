@@ -607,7 +607,7 @@ impl SearchEngine {
                 .await?;
             if delivery_lost.note_overflow
                 || (lost || delivery_lost.notes) && hits.len() < top_k
-                || (scoped && placement.folder.is_some() && delivery_lost.chats)
+                || delivery_lost.chats
                 || (pinned_project && !preflight_was_enabled && delivery_lost.head_advanced)
             {
                 // Never re-embed the query or reset the deadline or graph limits.
@@ -1205,27 +1205,28 @@ impl Eligible {
             && ctx
                 .auth()
                 .has_readonly_abilities_in_space(&cut.scope.space_id);
-        let note_root = root.filter(|pin| !includes_pins && Some(*pin) != query.folder.as_ref());
-        let scope_folders = [query.folder.as_ref(), note_root];
+        // StructuralSnapshot already confines folder_descendants/folder_subtree_set
+        // to the caller's project_root when an explicit subfolder is requested.
+        let scope_folder = query
+            .folder
+            .as_ref()
+            .or_else(|| root.filter(|_| !includes_pins));
         // 1. Validate pure caller-side filter syntax BEFORE probing target folder
         //    existence so malformed filters cannot act as a folder existence oracle.
         query
             .filter
             .validate_declared(&std::collections::BTreeMap::new())?;
-        // 2. Authorize target/project folders BEFORE Space-schema filter validation.
-        let mut folders: Option<BTreeSet<FolderId>> = None;
-        for folder in scope_folders.into_iter().flatten() {
-            let descendants: BTreeSet<_> = snapshot
-                .folder_descendants(folder)
-                .await?
-                .into_iter()
-                .collect();
-            if let Some(folders) = &mut folders {
-                folders.retain(|id| descendants.contains(id));
-            } else {
-                folders = Some(descendants);
-            }
-        }
+        // 2. Authorize target/project folder BEFORE Space-schema filter validation.
+        let folders: Option<BTreeSet<FolderId>> = match scope_folder {
+            Some(folder) => Some(
+                snapshot
+                    .folder_descendants(folder)
+                    .await?
+                    .into_iter()
+                    .collect(),
+            ),
+            None => None,
+        };
         // 3. Space-schema filter validation & exact note-set evaluation.
         // An explicit project subtree also bounds a Keeper with individually
         // pinned Space skills, including receipt rows not yet in the snapshot.
@@ -1262,7 +1263,7 @@ impl Eligible {
             }
             None => ordinals.clone(),
         };
-        for folder in scope_folders.into_iter().flatten() {
+        if let Some(folder) = scope_folder {
             let mask = dense_node_set_to_bitmap(
                 snapshot.folder_subtree_set(folder).await?,
                 cut.generation,

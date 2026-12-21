@@ -134,7 +134,7 @@ CREATE INDEX IF NOT EXISTS idx_folder_aliases_projection_seq
     ON folder_aliases (space_id, created_seq);
 
 CREATE INDEX IF NOT EXISTS idx_folder_aliases_parent_seq
-    ON folder_aliases (space_id, old_parent_folder_id, created_seq);
+    ON folder_aliases (space_id, old_parent_folder_id, created_seq, target_folder_id, old_slug_fold);
 
 CREATE TABLE IF NOT EXISTS project_aliases (
     space_id TEXT NOT NULL,

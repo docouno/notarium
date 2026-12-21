@@ -182,6 +182,20 @@ impl Record {
             .is_some_and(|issue| issue.kind == ReservedConflictKind::ExternalChange)
     }
 
+    fn is_uncertain(&self) -> bool {
+        self.conflict
+            .as_ref()
+            .is_some_and(|issue| issue.kind == ReservedConflictKind::PublicationUncertain)
+    }
+
+    fn flag_external_change(&mut self) -> bool {
+        if self.is_uncertain() {
+            return false;
+        }
+        self.flag(ReservedConflictKind::ExternalChange);
+        true
+    }
+
     fn can_replace_missing(&self) -> bool {
         self.conflict.as_ref().is_none_or(|issue| {
             matches!(
@@ -572,12 +586,6 @@ impl ReservedMaterials {
                     && record.pending.is_none()
                     && (record.conflict.is_none() || record.external_change())
             });
-            let desired_adopted = self.records.get(&desired_target).and_then(|record| {
-                (record.pending.is_none()
-                    && (record.conflict.is_none() || record.external_change()))
-                .then(|| record.current.clone())
-                .flatten()
-            });
             if desired_free {
                 let mut adopted_from = None;
                 for target in &stale {
@@ -625,7 +633,14 @@ impl ReservedMaterials {
                 if let Some(old_target) = adopted_from {
                     stale.retain(|target| target != &old_target);
                 }
-            } else if let Some(existing_published) = desired_adopted {
+            }
+            let desired_adopted = self.records.get(&desired_target).and_then(|record| {
+                (record.pending.is_none()
+                    && (record.conflict.is_none() || record.external_change()))
+                .then(|| record.current.clone())
+                .flatten()
+            });
+            if let Some(existing_published) = desired_adopted {
                 let mut cleared_targets = Vec::new();
                 for target in &stale {
                     let Some(prior) = self.records.get(target) else {
@@ -909,7 +924,11 @@ impl ReservedMaterials {
                 record.flag(ReservedConflictKind::ExternalChange)
             }
             Ok(_) => return Ok(()),
-            Err(error) if path_error(&error) => record.flag(ReservedConflictKind::ExternalChange),
+            Err(error) if path_error(&error) => {
+                if !record.flag_external_change() {
+                    return Ok(());
+                }
+            }
             Err(error) => return Err(error.into()),
         }
         self.save(record)
@@ -1031,14 +1050,11 @@ impl ReservedMaterials {
             return self.save(record);
         }
         let path = target.path().to_owned();
-        if desired.is_none() && vault.entry_kind_exact(&path)?.is_none() {
-            if record.current.take().is_some() || record.conflict.is_some() {
-                record.conflict = None;
-                self.save(record)?;
-            }
-            return Ok(());
-        }
-        let missing = vault.entry_kind(&path)?.is_none();
+        let missing = if desired.is_none() {
+            vault.entry_kind_exact(&path)?.is_none()
+        } else {
+            vault.entry_kind(&path)?.is_none()
+        };
         if missing
             && record.can_replace_missing()
             && let (Some(current), Some((desired, _))) = (&record.current, &desired)
@@ -1055,11 +1071,7 @@ impl ReservedMaterials {
             return Ok(());
         }
         if !vault.matches_stamp(&path, expected)? {
-            if record.conflict.as_ref().map(|c| c.kind)
-                != Some(ReservedConflictKind::PublicationUncertain)
-            {
-                record.flag(ReservedConflictKind::ExternalChange);
-            }
+            record.flag_external_change();
             self.path_error_targets.remove(target);
             return self.save(record);
         }
@@ -1556,9 +1568,10 @@ impl ReservedMaterials {
         match error {
             MaterialError::Io(error) if path_error(&error) => {
                 let mut record = self.record(target);
-                record.flag(ReservedConflictKind::ExternalChange);
-                self.save(record)?;
-                self.path_error_targets.insert(target.clone());
+                if record.flag_external_change() {
+                    self.save(record)?;
+                    self.path_error_targets.insert(target.clone());
+                }
                 Ok(())
             }
             error => Err(error),
@@ -5246,7 +5259,7 @@ mod tests {
             .unwrap();
         let rec2 = reopened
             .records
-            .get(&Target::Ability(note2, new2))
+            .get(&Target::Ability(note2.clone(), new2))
             .expect("desired record with PublicationUncertain");
         assert!(
             rec2.current.is_none(),
@@ -5257,5 +5270,39 @@ mod tests {
             Some(ReservedConflictKind::PublicationUncertain),
             "adoption must never overwrite PublicationUncertain"
         );
+
+        // Third check: a `path_error` (e.g. PermissionDenied on Unix) during
+        // `update_ability` / `observe_record` must NEVER downgrade
+        // `PublicationUncertain` to `ExternalChange`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let proj_dir = root.join("Proj");
+            let saved_mode = fs::metadata(&proj_dir).unwrap().permissions().mode();
+            fs::set_permissions(&proj_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let err_res = reopened.update_ability(
+                vault,
+                &note2,
+                Some((
+                    PathBuf::from("Proj/.abilities/guard.md"),
+                    RevisionId::from_bytes([89; 16]),
+                    b"---\nname: helper\n---\nBody\n".to_vec(),
+                )),
+            );
+            fs::set_permissions(&proj_dir, fs::Permissions::from_mode(saved_mode)).unwrap();
+            err_res.unwrap();
+            let rec2_after = reopened
+                .records
+                .get(&Target::Ability(
+                    note2,
+                    PathBuf::from("Proj/.abilities/guard.md"),
+                ))
+                .expect("desired record still present");
+            assert_eq!(
+                rec2_after.conflict.as_ref().map(|c| c.kind),
+                Some(ReservedConflictKind::PublicationUncertain),
+                "path_error must never downgrade PublicationUncertain to ExternalChange"
+            );
+        }
     }
 }

@@ -788,6 +788,13 @@ impl ControlCatalogPort for CanonicalStore {
     ) -> PortFuture<'_, Vec<AbilitySummary>> {
         Box::pin(abilities::ability_summaries(self, ctx, identities))
     }
+    fn locate_ability_summaries(
+        &self,
+        ctx: AccountContext,
+        note: NoteId,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        Box::pin(abilities::locate_ability_summaries(self, ctx, note))
+    }
     fn pin_schedule_abilities_checked(
         &self,
         ctx: AccountContext,

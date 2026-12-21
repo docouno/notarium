@@ -852,16 +852,17 @@ impl SearchEngine {
             }
             visibility_head = admission.head;
         };
-        // The extra match proves truncation. Losing it — or losing a hit whose
-        // byte-budget truncation stopped batch hydration early — requires a
-        // retry even if the whole requested page survived.
-        let lost_excerpt_truncated = hits
-            .iter()
-            .zip(&flags)
-            .any(|(item, ok)| !ok && item.excerpt_truncated);
+        // The extra match proves truncation. Losing it — or losing any hit
+        // when byte-budget truncation stopped batch hydration early — requires
+        // a retry even if the whole requested page survived, because an
+        // earlier lost hit may have consumed the bytes that truncated a later
+        // surviving hit.
+        let notes_lost = flags[..hits.len()].contains(&false);
+        let any_excerpt_truncated = hits.iter().any(|item| item.excerpt_truncated);
         let lost = DeliveryLoss {
-            notes: flags[..hits.len()].contains(&false),
-            note_overflow: flags.get(hits.len()) == Some(&false) || lost_excerpt_truncated,
+            notes: notes_lost,
+            note_overflow: flags.get(hits.len()) == Some(&false)
+                || (notes_lost && any_excerpt_truncated),
             chats: keys
                 .iter()
                 .any(|key| !chat_admission.entries.contains_key(key)),
@@ -1630,5 +1631,146 @@ mod pack_tests {
         );
         assert_eq!(hits[0].chunks.len(), 1);
         assert_eq!(hits[0].chunks[0].part().tokens(), 6);
+    }
+
+    #[test]
+    fn extract_hydrated_batch_separates_excerpt_truncation_and_overflow_note() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let space_id = SpaceId::from_bytes([7; 16]);
+        let space = Space {
+            id: space_id.clone(),
+            kind: SpaceKind::Personal,
+            lifecycle: SpaceLifecycle::Active,
+        };
+        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            PrincipalId::from_bytes([9; 16]),
+            GrantId::from_bytes([9; 16]),
+            BTreeMap::from([(
+                space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    write_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+            false,
+        ));
+        let make_pair = |tag: u8, body: &str| {
+            let note_id = NoteId::from_bytes([tag; 16]);
+            let rev = RevisionId::from_bytes([tag; 16]);
+            let digest = ContentDigest::from_bytes(*blake3::hash(body.as_bytes()).as_bytes());
+            let doc = ClassifiedDocument::from_canonical(
+                NoteRef {
+                    space_id: space_id.clone(),
+                    note_id: note_id.clone(),
+                },
+                rev,
+                ResourceFacts {
+                    space: space.clone(),
+                    class: DocClass::UserDoc,
+                    project: None,
+                    ancestor_folders: vec![],
+                    space_ability: false,
+                    folder_write_locked: false,
+                    note: Some(note_id.clone()),
+                },
+                Lifecycle::Active,
+                body.to_owned(),
+                digest,
+            )
+            .unwrap();
+            let card = NoteCard {
+                document: ClassEgressFence::search_metadata(doc.metadata(), &auth).unwrap(),
+                title: format!("T{tag}"),
+                path: format!("p{tag}"),
+                preview: String::new(),
+            };
+            let cand = Candidate::for_test(note_id.clone(), 10.0 - tag as f64);
+            (cand, card, note_id, Arc::new(doc))
+        };
+        let cancel = notarium_core::ports::Cancellation::default();
+        let budget = SearchBudget {
+            cancellation: &cancel,
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+
+        // Case 1: first hit fits completely; second hit overflows whole-note budget -> `overflow_note`.
+        let (c1, card1, id1, d1) = make_pair(1, "alpha one");
+        let (c2, card2, id2, d2) = make_pair(2, "alpha two extra bytes");
+        let tight = ("T1".len() + "p1".len() + "alpha one".len()) + 2;
+        let (hits, _, used, overflow, lost) = extract_hydrated_batch(
+            vec![(c1, card1)],
+            HashMap::from([(id1, d1)]),
+            None,
+            ChunkRelevance::new("alpha"),
+            &auth,
+            &space_id,
+            2,
+            0,
+            tight,
+            true,
+            budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!lost);
+        assert!(overflow.is_none());
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].3);
+
+        let (hits2, _, _, overflow2, lost2) = extract_hydrated_batch(
+            vec![(c2, card2)],
+            HashMap::from([(id2.clone(), d2)]),
+            None,
+            ChunkRelevance::new("alpha"),
+            &auth,
+            &space_id,
+            2,
+            used,
+            tight,
+            false,
+            budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!lost2);
+        assert!(hits2.is_empty());
+        assert_eq!(overflow2, Some(id2));
+
+        // Case 2: single multi-chunk hit whose second chunk exceeds `max_hydrated_excerpt_bytes`
+        // keeps chunk 1 and marks `excerpt_truncated = true` (no `overflow_note`).
+        let long_body = format!(
+            "# Section A\n\n{}\n\n# Section B\n\n{}\n",
+            "alpha ".repeat(120),
+            "alpha ".repeat(120)
+        );
+        let (c3, card3, id3, d3) = make_pair(3, &long_body);
+        let (hits3, _, _, overflow3, lost3) = extract_hydrated_batch(
+            vec![(c3, card3)],
+            HashMap::from([(id3, d3)]),
+            None,
+            ChunkRelevance::new("alpha"),
+            &auth,
+            &space_id,
+            4,
+            0,
+            800,
+            true,
+            budget,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!lost3);
+        assert!(overflow3.is_none());
+        assert_eq!(hits3.len(), 1);
+        assert!(
+            hits3[0].3,
+            "second chunk overflowing byte budget must set excerpt_truncated"
+        );
+        assert_eq!(hits3[0].2.len(), 1);
     }
 }

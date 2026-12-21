@@ -109,7 +109,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
                     .registry
                     .engine
                     .resolve_folder_path(
-                        call.space(ctx.scope().clone())?,
+                        call.refresh_space(&ctx)?.with_preflight_taint(),
                         snapshot.parent,
                         String::new(),
                     )

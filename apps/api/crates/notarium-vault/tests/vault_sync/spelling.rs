@@ -1006,3 +1006,117 @@ async fn encrypted_cover_successor_moves_off_index_and_cannot_create_empty_folde
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folder_spelling_reconcile_rejects_nested_collision_under_renamed_ancestor() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let (team, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([181; 16]),
+            parent: None,
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let (sub, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([182; 16]),
+            parent: Some(team.folder_id.clone()),
+            slug: "sub".into(),
+            display_name: "sub".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let doc1 = NoteId::from_bytes([183; 16]);
+    let doc2 = NoteId::from_bytes([184; 16]);
+    for (id, slug, key) in [(&doc1, "doc1", 183u8), (&doc2, "doc2", 184u8)] {
+        fixture
+            .store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, key),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: id.clone(),
+                        parent: Some(sub.folder_id.clone()),
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# {slug}\n"),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&fixture.root.join("team/sub/doc1.md")) == Some(doc1.clone())
+            && disk_id(&fixture.root.join("team/sub/doc2.md")) == Some(doc2.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Rename `team -> Team`, then create colliding `Team/Sub` and move ONLY `doc1.md`
+    // while leaving live `Team/sub/doc2.md` intact. `reconcile_folder_spelling` must
+    // NOT rename canonical `sub` to `Sub`.
+    fs::rename(fixture.root.join("team"), fixture.root.join("Team")).unwrap();
+    fs::create_dir(fixture.root.join("Team/Sub")).unwrap();
+    fs::rename(
+        fixture.root.join("Team/sub/doc1.md"),
+        fixture.root.join("Team/Sub/doc1.md"),
+    )
+    .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(8),
+        ready(&mut status, |state| !state.conflicts.is_empty()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("expected collision conflict: {:?}", status.borrow()));
+    assert!(
+        settled
+            .conflicts
+            .iter()
+            .any(|issue| issue.path.contains("Sub") || issue.path.contains("doc1")),
+        "colliding move to Team/Sub must raise a conflict: {settled:?}"
+    );
+    let sub_snap = fixture
+        .store
+        .resolve_folder_path(ctx.clone(), Some(sub.folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sub_snap.name, "sub",
+        "canonical folder `sub` must NOT be renamed to `Sub` while Team/sub still exists on disk"
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

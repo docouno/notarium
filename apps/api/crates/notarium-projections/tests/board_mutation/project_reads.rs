@@ -65,6 +65,10 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     Box::pin(folder_page_during_move(store, runtime)).await;
     Box::pin(rank_and_view_revisions(store, runtime)).await;
     Box::pin(lagging_cut_moved_ancestor(store, runtime)).await;
+    Box::pin(recursive_project_trash_listing_preserves_trashed_covers(
+        store, runtime,
+    ))
+    .await;
     Box::pin(project_listings(store, runtime)).await;
 }
 
@@ -1037,4 +1041,174 @@ async fn lagging_cut_moved_ancestor(store: &CanonicalStore, runtime: &ProjectorR
 
     let graph_nodes = lens(&engine, &pat, &outer).await;
     assert!(graph_nodes.is_empty());
+}
+
+async fn recursive_project_trash_listing_preserves_trashed_covers(
+    store: &CanonicalStore,
+    runtime: &ProjectorRuntime,
+) {
+    let (scope, owner) = open_space(store).await;
+    let project = folder(store, &owner, None, "trash-cov-proj", true)
+        .await
+        .unwrap();
+    let active_sub = folder(store, &owner, Some(project.clone()), "active-sub", false)
+        .await
+        .unwrap();
+    let trashed_sub = folder(store, &owner, Some(project.clone()), "trashed-sub", false)
+        .await
+        .unwrap();
+
+    let make_cover = |parent: FolderId| {
+        let id = NoteId::from_bytes(random_bytes());
+        let owner = owner.clone();
+        async move {
+            store
+                .create_note(
+                    owner.clone(),
+                    mutation(
+                        &owner,
+                        CreateNote {
+                            folder_page: true,
+                            note: id.clone(),
+                            parent: Some(parent),
+                            slug: "index".into(),
+                            class: DocClass::UserDoc,
+                            carrier: COVER.into(),
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            id
+        }
+    };
+    let proj_cover = make_cover(project.clone()).await;
+    let active_sub_cover = make_cover(active_sub).await;
+    let trashed_sub_cover = make_cover(trashed_sub.clone()).await;
+
+    let epoch = store
+        .read_space(&scope.space_id)
+        .await
+        .unwrap()
+        .active_epoch;
+    let trashed_sub_rev = store
+        .resolve_folder_path(owner.clone(), Some(trashed_sub.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    store
+        .set_folder_lifecycle(
+            &scope,
+            epoch,
+            &trashed_sub,
+            &trashed_sub_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            owner.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &scope).await;
+
+    let reader = runtime.engine().note_reads();
+    let list_with = |lifecycle: LifecycleMask| {
+        let mut q = listing(&project);
+        q.lifecycle = lifecycle;
+        q
+    };
+    let active = reader
+        .list_notes(
+            owner.clone(),
+            ReadRequest::Open {
+                query: list_with(LifecycleMask::Active),
+                causal: causal(),
+            },
+        )
+        .await
+        .unwrap();
+    let active_ids: BTreeSet<_> = active
+        .children
+        .items
+        .iter()
+        .map(|c| c.document.provenance().reference().note_id.clone())
+        .collect();
+    assert!(!active_ids.contains(&proj_cover));
+    assert!(!active_ids.contains(&active_sub_cover));
+    assert!(!active_ids.contains(&trashed_sub_cover));
+
+    for mask in [LifecycleMask::Trashed, LifecycleMask::ActiveAndTrashed] {
+        let listed = reader
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query: list_with(mask),
+                    causal: causal(),
+                },
+            )
+            .await
+            .unwrap();
+        let ids: BTreeSet<_> = listed
+            .children
+            .items
+            .iter()
+            .map(|c| c.document.provenance().reference().note_id.clone())
+            .collect();
+        assert!(
+            ids.contains(&trashed_sub_cover),
+            "trashed subfolder cover must remain visible under recursive project listing ({mask:?})"
+        );
+        assert!(
+            !ids.contains(&active_sub_cover),
+            "active subfolder cover must stay excluded from recursive project listing ({mask:?})"
+        );
+        assert!(
+            !ids.contains(&proj_cover),
+            "active project cover must stay excluded from recursive project listing ({mask:?})"
+        );
+    }
+
+    // Trashing the project folder itself must keep its cover visible under Trashed/ActiveAndTrashed.
+    let proj_rev = store
+        .resolve_folder_path(owner.clone(), Some(project.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    store
+        .set_folder_lifecycle(
+            &scope,
+            epoch,
+            &project,
+            &proj_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            owner.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+    sync(store, runtime, &scope).await;
+    for mask in [LifecycleMask::Trashed, LifecycleMask::ActiveAndTrashed] {
+        let listed = reader
+            .list_notes(
+                owner.clone(),
+                ReadRequest::Open {
+                    query: list_with(mask),
+                    causal: causal(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(listed.page.is_none());
+        let ids: BTreeSet<_> = listed
+            .children
+            .items
+            .iter()
+            .map(|c| c.document.provenance().reference().note_id.clone())
+            .collect();
+        assert!(
+            ids.contains(&proj_cover) && ids.contains(&trashed_sub_cover),
+            "trashed project cover and subfolder covers must appear in recursive trash listing ({mask:?}): {ids:?}"
+        );
+    }
 }

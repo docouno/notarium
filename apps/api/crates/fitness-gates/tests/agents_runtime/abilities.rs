@@ -2183,6 +2183,83 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         self_alias_link.err()
     );
 
+    // Idempotent `edit_ability(muted: true)` replay must survive trashing the
+    // owning project / `.abilities` directory (where `current_ability_scope`
+    // becomes `None` while `current_lifecycle() == Lifecycle::Trashed`).
+    let replay_proj_id = FolderId::from_bytes([240; 16]);
+    let shared_space_rec = fixture
+        .canonical
+        .read_space(&shared.history.space_id)
+        .await
+        .unwrap();
+    let (_, replay_proj_rev, _) = fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared.history.clone(),
+            active_epoch: shared_space_rec.active_epoch,
+            folder_id: replay_proj_id.clone(),
+            parent: None,
+            slug: "mute-replay-proj".into(),
+            display_name: "Mute Replay Proj".into(),
+            is_project: true,
+            project_slug: Some("mute-replay-proj".into()),
+            actor: admin_refreshed.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let replay_proj_handle = format!("{}/mute-replay-proj", shared.slug);
+    let replay_skill = call(
+        &fixture,
+        &admin_refreshed,
+        241,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "replay-muted-skill",
+            "description": "Skill muted before project trash",
+            "instructions": "Keep replay green",
+            "scope": { "kind": "project", "project": replay_proj_handle },
+        }),
+    )
+    .await
+    .unwrap();
+    let replay_skill_ref = replay_skill.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mute_args = json!({
+        "ref": replay_skill_ref,
+        "muted": true,
+    });
+    let muted_first = call(
+        &fixture,
+        &admin_refreshed,
+        242,
+        "edit_ability",
+        mute_args.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(muted_first.structured_content["muted"], json!(true));
+    fixture
+        .canonical
+        .set_folder_lifecycle(
+            &shared.history,
+            shared_space_rec.active_epoch,
+            &replay_proj_id,
+            &replay_proj_rev,
+            notarium_core::model::Lifecycle::Trashed,
+            admin_refreshed.auth().principal(),
+            None,
+        )
+        .await
+        .unwrap();
+    let muted_replay = call(&fixture, &admin_refreshed, 242, "edit_ability", mute_args)
+        .await
+        .expect("idempotent edit_ability(muted: true) replay must succeed after project trash");
+    assert_eq!(muted_replay.structured_content["muted"], json!(true));
+
     fixture
         .storage
         .clock

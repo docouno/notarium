@@ -477,6 +477,39 @@ pub trait ControlCatalogPort: Send + Sync {
             Ok(out)
         })
     }
+    /// Locate all readable note-backed abilities matching a bare `NoteId`
+    /// across the caller's `Skill`-readable Spaces in a single lookup.
+    fn locate_ability_summaries(
+        &self,
+        ctx: AccountContext,
+        note: NoteId,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for (space_id, grant) in ctx.auth().spaces() {
+                if !grant
+                    .read_classes
+                    .contains(&crate::classes::DocClass::Skill)
+                {
+                    continue;
+                }
+                let identity = AbilityIdentity::Note {
+                    note: NoteRef {
+                        space_id: space_id.clone(),
+                        note_id: note.clone(),
+                    },
+                };
+                match self.ability_summary(ctx.clone(), identity).await {
+                    Ok(summary) => out.push(summary),
+                    Err(PortError::Domain(
+                        crate::DomainError::ResourceNotFound | crate::DomainError::AccessDenied,
+                    )) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(out)
+        })
+    }
     /// Pin the target Space (and Instance Space when accessible) while checking
     /// `refs` against live catalog state and shadow precedence. Unlike
     /// `pin_schedule_abilities`, a role/skill mismatch, missing project root,

@@ -229,7 +229,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
     let mut commands = db
         .prepare(
             "SELECT s.space_id,c.first_seq,c.last_seq,c.command_kind,c.payload_id,
-                l.space_seq IS NOT NULL,p.codec,p.created_seq,p.erased_by_purge,p.effect_msgpack,c.command_id
+                l.space_seq IS NOT NULL,p.codec,p.created_seq,p.erased_by_purge,p.effect_msgpack,c.command_id,l.entity_type
          FROM change_commands c
          LEFT JOIN spaces s ON s.space_id=c.space_id AND s.history_incarnation=c.history_incarnation
              AND c.last_seq<=s.last_seq
@@ -249,6 +249,11 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
         let kind = sqlite_text(row, 3)?;
         sqlite_text(row, 10)?;
         if !row.get::<_, bool>(5).map_err(sql_error)? {
+            return Err(invalid_history());
+        }
+        if matches!(kind, "mark_project" | "create_folder")
+            && (first != last || sqlite_text(row, 11)? != "folder")
+        {
             return Err(invalid_history());
         }
         if let Some(payload) = sqlite_optional_text(row.get_ref(4).map_err(sql_error)?)? {

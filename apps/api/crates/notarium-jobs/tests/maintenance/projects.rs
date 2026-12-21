@@ -533,4 +533,45 @@ async fn reject_purged_binding(path: &Path, scratch: &Path, target: &RestoreTarg
         }),
     };
     reject_archive(target, purged, "purged note still bound").await;
+
+    // Parity between SQLite and PostgreSQL integrity validators: a `mark_project`
+    // command_kind attached to a non-folder event must be rejected on both drivers.
+    let bogus_mark = match target {
+        RestoreTarget::Local { .. } => {
+            change_sqlite_archive_unchecked(path, scratch, "canonical", |db| {
+                let sql = "UPDATE change_commands SET command_kind='mark_project'
+                           WHERE rowid = (
+                               SELECT c.rowid FROM change_commands c
+                               JOIN change_log l
+                                 ON l.space_id=c.space_id AND l.space_seq=c.last_seq
+                                AND l.command_id=c.command_id
+                               WHERE c.first_seq=c.last_seq AND l.entity_type='note'
+                               LIMIT 1
+                           )";
+                assert_eq!(db.execute(sql, []).unwrap(), 1);
+            })
+        }
+        RestoreTarget::Cloud(_) => repackage_database(path, "canonical", |spool| {
+            let mut note_cmd_id = None;
+            change_table(spool, "change_log", |rows| {
+                let et = column_index("change_log", "entity_type");
+                let cid = column_index("change_log", "command_id");
+                note_cmd_id = rows.iter().find_map(|r| match (&r[et], &r[cid]) {
+                    (Text(e), Text(c)) if e == "note" => Some(c.clone()),
+                    _ => None,
+                });
+            });
+            let note_cmd_id = note_cmd_id.expect("note change_log row");
+            change_table(spool, "change_commands", |rows| {
+                let cid = column_index("change_commands", "command_id");
+                let kind = column_index("change_commands", "command_kind");
+                let row = rows
+                    .iter_mut()
+                    .find(|r| matches!(&r[cid], Text(c) if *c == note_cmd_id))
+                    .unwrap();
+                row[kind] = Text("mark_project".into());
+            });
+        }),
+    };
+    reject_archive(target, bogus_mark, "mark_project on non-folder event").await;
 }

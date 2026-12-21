@@ -853,4 +853,41 @@ mod disclosure_tests {
             "overflow/unparseable disclosure must fail closed unconditionally"
         );
     }
+
+    #[test]
+    fn parse_logged_disclosure_requires_exact_v2_six_element_envelope() {
+        let project = FolderRef {
+            space_id: SpaceId::from_bytes([0x11; 16]),
+            folder_id: FolderId::from_bytes([0x22; 16]),
+        };
+        let valid_unconfined = serde_json::json!([2, 1, 2, 3, ["user-doc"], null]).to_string();
+        let parsed = parse_logged_disclosure(&valid_unconfined)
+            .expect("valid v2 6-element unconfined envelope must parse");
+        assert_eq!(parsed.0, BTreeSet::from([DocClass::UserDoc]));
+        assert_eq!(parsed.1, None);
+
+        let valid_confined =
+            serde_json::json!([2, 1, 2, 3, ["user-doc", "agent-memory"], project]).to_string();
+        let parsed = parse_logged_disclosure(&valid_confined)
+            .expect("valid v2 6-element confined envelope must parse");
+        assert_eq!(
+            parsed.0,
+            BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory])
+        );
+        assert_eq!(parsed.1, Some(project.clone()));
+
+        for malformed in [
+            serde_json::json!([2, 1, 2, 3, ["user-doc"]]).to_string(),
+            serde_json::json!([2, 1, 2, 3, ["user-doc"], null, "extra"]).to_string(),
+            serde_json::json!([1, 1, 2, 3, ["user-doc"], null]).to_string(),
+            serde_json::json!([3, 1, 2, 3, ["user-doc"], null]).to_string(),
+            serde_json::json!({"version": 2}).to_string(),
+            "not-json".to_owned(),
+        ] {
+            assert!(
+                parse_logged_disclosure(&malformed).is_none(),
+                "malformed policy_epochs must fail closed: {malformed}"
+            );
+        }
+    }
 }

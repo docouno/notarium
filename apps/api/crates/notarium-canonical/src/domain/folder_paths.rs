@@ -162,6 +162,7 @@ pub(super) async fn resolve(
                                 &parent,
                                 &components[idx..],
                                 &mut folders,
+                                false,
                             )
                             .await,
                         )?
@@ -215,6 +216,12 @@ pub(super) async fn list_children(
 ) -> Result<ChildFolders, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
+    if !auth.spaces().contains_key(&scope.space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let ChildFoldersRequest::Continue { cursor, .. } = &request {
+        scope.check(&cursor.scope)?;
+    }
     let (result, boundary) = store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
@@ -280,6 +287,11 @@ impl CanonicalStore {
     ) -> Result<ProjectBootstrapSnapshot, PortError> {
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
+        if reference.space_id != scope.space_id
+            || !auth.can_access_project(&reference.space_id, &reference.folder_id)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         let (result, boundary) = self
             .with_read_tx_budget(Some(&ctx.budget), |tx| {
                 Box::pin(async move {
@@ -843,14 +855,35 @@ async fn visible_prefix_tx(
     base: &FolderId,
     parts: &[(String, String)],
     folders: &mut FolderAncestryCache,
+    check_write_locked: bool,
 ) -> Result<Vec<FolderId>, PortError> {
     let folded: Vec<_> = parts.iter().map(|(_, key)| key.as_str()).collect();
     let space_id = &space.scope.space_id;
     let matched = resolve_active_prefix_tx(tx, space_id, base, &folded, folders).await?;
     // Both callers have authorized the base. An exact downward walk cannot
     // re-enter that same project after crossing a project or service boundary.
-    // Resolve the chain once, without caching a full path for every prefix.
-    if let Some(folder) = matched.last() {
+    // On write paths, inspect cached matched prefixes in order so a locked
+    // visible ancestor returns SpaceReadOnly instead of revealing a hidden child.
+    if check_write_locked {
+        let mut prev_write_locked = folders
+            .load_ancestry_tx(tx, space_id, base, true)
+            .await?
+            .write_locked;
+        for folder in &matched {
+            let ancestry = folders.load_ancestry_tx(tx, space_id, folder, true).await?;
+            if auth
+                .can_view_folder(&space.space, ancestry.project.as_ref())
+                .is_err()
+            {
+                return Err(if prev_write_locked {
+                    DomainError::SpaceReadOnly.into()
+                } else {
+                    DomainError::ResourceNotFound.into()
+                });
+            }
+            prev_write_locked = ancestry.write_locked;
+        }
+    } else if let Some(folder) = matched.last() {
         let ancestry = folders.load_ancestry_tx(tx, space_id, folder, true).await?;
         auth.can_view_folder(&space.space, ancestry.project.as_ref())?;
     }
@@ -1178,7 +1211,7 @@ pub(super) async fn ensure(
     )
     .with_policy(
         ctx.auth(),
-        ReplayPolicy::Documents(vec![ReplayResource::WriteFolder(Some(base.clone()))]),
+        ReplayPolicy::Documents(vec![ReplayResource::EnsureFolder(base.clone())]),
     );
     let replay = deadline
         .prepare(&budget, || {
@@ -1191,10 +1224,8 @@ pub(super) async fn ensure(
         })
         .await?;
     if let Some(replay) = replay {
-        ctx.budget.remaining = deadline.remaining(&budget)?;
-        let folder = verify_ensured_folder(store, &ctx, replay.value).await?;
         return Ok(notarium_core::ports::EnsuredFolder {
-            folder,
+            folder: replay.value,
             created: true,
         });
     }
@@ -1207,13 +1238,11 @@ pub(super) async fn ensure(
     }
     ctx.budget.remaining = deadline.remaining(&budget)?;
 
-    let executed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let intent = {
         let scope = space.scope.clone();
         let auth = ctx.auth().clone();
         let base = base.clone();
         let parts = parts.clone();
-        let executed_cl = std::sync::Arc::clone(&executed);
         PreparedWriteIntent {
             scope: space.scope.clone(),
             active_epoch: space.active_epoch,
@@ -1223,14 +1252,15 @@ pub(super) async fn ensure(
             required_semantic_cut: None,
             execute: Box::new(move |tx, item| {
                 Box::pin(async move {
-                    executed_cl.store(true, std::sync::atomic::Ordering::SeqCst);
                     let live = load_space_record(tx, &scope.space_id).await?;
                     live.scope.check(&scope)?;
                     auth.authorize_space_write(&live.space)?;
+                    let class = folder_mutation_class(&auth, &scope.space_id)?;
+                    preflight_ensure_suffix_base_tx(tx, &live, &auth, &base, &parts, class, false)
+                        .await?;
                     let (mut folder, existing_count) =
                         existing_prefix_tx(tx, &live, &auth, base.clone(), &parts, None).await?;
                     let missing = &parts[existing_count..];
-                    let class = folder_mutation_class(&auth, &scope.space_id)?;
                     let ancestry =
                         authorize_folder_write_tx(tx, &live, &auth, &folder, class).await?;
                     if missing.is_empty() {
@@ -1313,22 +1343,13 @@ pub(super) async fn ensure(
         }
     };
     match deadline
-        .submit::<StoredCommittedFolderRefV1>(store, &ctx.budget, intent)
+        .submit_with_replay::<StoredCommittedFolderRefV1>(store, &ctx.budget, intent)
         .await
     {
-        Ok(result) => {
-            let reference = result.value;
-            let folder = if !executed.load(std::sync::atomic::Ordering::SeqCst) {
-                ctx.budget.remaining = deadline.remaining(&budget)?;
-                verify_ensured_folder(store, &ctx, reference).await?
-            } else {
-                reference
-            };
-            Ok(notarium_core::ports::EnsuredFolder {
-                folder,
-                created: true,
-            })
-        }
+        Ok((result, _)) => Ok(notarium_core::ports::EnsuredFolder {
+            folder: result.value,
+            created: true,
+        }),
         Err(PortError::Domain(DomainError::PathConflict { .. })) => {
             ctx.budget.remaining = deadline.remaining(&budget)?;
             let folder = authorize_existing_folder_ensure(store, &ctx, &base, &parts)
@@ -1359,12 +1380,14 @@ async fn authorize_existing_folder_ensure(
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
                 auth.authorize_space_write(&space.space)?;
+                let class = folder_mutation_class(&auth, &scope.space_id)?;
+                preflight_ensure_suffix_base_tx(tx, &space, &auth, &base, &parts, class, false)
+                    .await?;
                 let (folder, matched) =
                     existing_prefix_tx(tx, &space, &auth, base, &parts, None).await?;
                 if matched != parts.len() {
                     return Ok(None);
                 }
-                let class = folder_mutation_class(&auth, &scope.space_id)?;
                 authorize_folder_write_tx(tx, &space, &auth, &folder, class).await?;
                 Ok(Some(FolderRef {
                     space_id: scope.space_id,
@@ -1375,38 +1398,69 @@ async fn authorize_existing_folder_ensure(
         .await
 }
 
-async fn verify_ensured_folder(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    reference: FolderRef,
-) -> Result<FolderRef, PortError> {
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
-    let (reference, pending_taint) = store
-        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                if reference.space_id != scope.space_id {
-                    return Err(DomainError::ResourceNotFound.into());
+fn can_create_missing_folder(
+    auth: &EngineAuthContext,
+    space_id: &notarium_core::ids::SpaceId,
+    note_class: DocClass,
+    base: &FolderId,
+    root: &FolderId,
+    parts: &[(String, String)],
+    is_create: bool,
+) -> bool {
+    if folder_mutation_class(auth, space_id).is_ok() {
+        return true;
+    }
+    note_class == DocClass::Skill
+        && parts.len() == 1
+        && (parts[0].1 == ABILITIES_FOLDER_SLUG
+            || (is_create
+                && base == root
+                && FolderName::classify(&parts[0].1) == FolderName::ProjectAbilities))
+        && auth.authorize_ability_mutation().is_ok()
+}
+
+async fn preflight_ensure_suffix_base_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    auth: &EngineAuthContext,
+    base: &FolderId,
+    parts: &[(String, String)],
+    write_class: DocClass,
+    is_create: bool,
+) -> Result<(), PortError> {
+    let base_ancestry =
+        super::common::load_folder_ancestry_tx(tx, &space.space.id, base, true).await?;
+    auth.can_view_folder(&space.space, base_ancestry.project.as_ref())?;
+    let base_facts = base_ancestry.for_folder(&space.space, write_class);
+    auth.authorize_direct_write(&base_facts, &base_facts)?;
+    if base_ancestry.ancestors.len().saturating_sub(1) + parts.len() > MAX_FOLDER_DEPTH {
+        return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
+    }
+    if base == &space.root_folder_id
+        && let Some((_, first)) = parts.first()
+    {
+        match FolderName::classify(first) {
+            FolderName::Notarium => {
+                return Err(DomainError::validation(ValidationReason::InvalidPathComponent).into());
+            }
+            FolderName::Abilities if !auth.can_access_space_wide(&space.space.id) => {
+                if !can_create_missing_folder(
+                    auth,
+                    &space.scope.space_id,
+                    write_class,
+                    base,
+                    &space.root_folder_id,
+                    parts,
+                    is_create,
+                ) {
+                    return Err(DomainError::SpaceReadOnly.into());
                 }
-                let mut folders = FolderAncestryCache::default();
-                let (_, snap_taint) = snapshot(
-                    tx,
-                    &space,
-                    &auth,
-                    &mut folders,
-                    &reference.folder_id,
-                    None,
-                    false,
-                )
-                .await?;
-                Ok((reference, snap_taint))
-            })
-        })
-        .await?;
-    pending_taint.commit(ctx.auth());
-    Ok(reference)
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn invalid_destination() -> PortError {
@@ -1444,7 +1498,7 @@ async fn existing_prefix_tx(
         step_taint.discard();
         vec![found.folder_id]
     } else {
-        visible_prefix_tx(tx, space, auth, &parent, parts, &mut folders).await?
+        visible_prefix_tx(tx, space, auth, &parent, parts, &mut folders, true).await?
     };
     if let Some(confirmation) = confirmation {
         for folder in &matched {
@@ -1650,13 +1704,33 @@ pub(super) async fn resolve_destination_preflight_tx(
     space: &SpaceRecord,
     auth: &EngineAuthContext,
     destination: &ResolvedNoteDestination,
+    note_class: DocClass,
+    is_create: bool,
 ) -> Result<(FolderId, Option<String>), PortError> {
     auth.authorize_space_write(&space.space)?;
     match destination {
         ResolvedNoteDestination::Existing(parent) => Ok((parent.clone(), None)),
         ResolvedNoteDestination::EnsureSuffix { base, parts, .. } => {
+            preflight_ensure_suffix_base_tx(tx, space, auth, base, parts, note_class, is_create)
+                .await?;
             let (nearest, existing_count) =
-                existing_prefix_tx(tx, space, auth, base.clone(), parts, None).await?;
+                match existing_prefix_tx(tx, space, auth, base.clone(), parts, None).await {
+                    Ok(prefix) => prefix,
+                    Err(PortError::Domain(DomainError::ResourceNotFound))
+                        if !can_create_missing_folder(
+                            auth,
+                            &space.scope.space_id,
+                            note_class,
+                            base,
+                            &space.root_folder_id,
+                            parts,
+                            is_create,
+                        ) =>
+                    {
+                        return Err(DomainError::SpaceReadOnly.into());
+                    }
+                    Err(err) => return Err(err),
+                };
             Ok((
                 nearest,
                 parts.get(existing_count).map(|(_, key)| key.clone()),
@@ -1687,8 +1761,28 @@ pub(super) async fn plan_note_destination_tx(
                 let (folder, count) = confirmed_prefix_tx(tx, space, auth, step, parts).await?;
                 (folder, count, Some(confirmation_marker(step)))
             } else {
+                preflight_ensure_suffix_base_tx(
+                    tx, space, auth, base, parts, note_class, is_create,
+                )
+                .await?;
                 let (folder, count) =
-                    existing_prefix_tx(tx, space, auth, base.clone(), parts, None).await?;
+                    match existing_prefix_tx(tx, space, auth, base.clone(), parts, None).await {
+                        Ok(prefix) => prefix,
+                        Err(PortError::Domain(DomainError::ResourceNotFound))
+                            if !can_create_missing_folder(
+                                auth,
+                                &space.scope.space_id,
+                                note_class,
+                                base,
+                                &space.root_folder_id,
+                                parts,
+                                is_create,
+                            ) =>
+                        {
+                            return Err(DomainError::SpaceReadOnly.into());
+                        }
+                        Err(err) => return Err(err),
+                    };
                 (folder, count, None)
             };
             (folder, parts[existing_count..].to_vec(), confirmation)

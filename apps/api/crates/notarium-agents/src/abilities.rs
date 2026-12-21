@@ -173,6 +173,14 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         }
     }
 
+    fn locate_ability_summaries(
+        &self,
+        ctx: AccountContext,
+        note: NoteId,
+    ) -> PortFuture<'_, Vec<AbilitySummary>> {
+        self.owned.locate_ability_summaries(ctx, note)
+    }
+
     fn ability_summaries(
         &self,
         ctx: AccountContext,

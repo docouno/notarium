@@ -204,19 +204,11 @@ impl DerivedStore {
             self.add_prefix_bound(&mut filter, &mut args, "norm_path_prefix", ">=", &lower);
             self.add_prefix_bound(&mut filter, &mut args, "norm_path_prefix", "<=", &upper);
         }
-        let sort_in_rust = project.is_some() || !path.is_empty();
-        let order = if sort_in_rust {
-            ""
-        } else {
-            "ORDER BY folder_id"
-        };
         let rows = self
-            .at_cut::<FolderIdentity>(scope, cut, filter, args, order)
+            .at_cut::<FolderIdentity>(scope, cut, filter, args, "")
             .await?;
         let mut ids: Vec<FolderId> = rows.into_iter().map(|row| row.folder_id).collect();
-        if sort_in_rust {
-            ids.sort_unstable();
-        }
+        ids.sort_unstable();
         Ok(ids)
     }
 
@@ -853,24 +845,29 @@ mod query_plan_tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch(&super::super::schema::sqlite_ddl())
             .unwrap();
-        let sql = "EXPLAIN QUERY PLAN SELECT folder_id FROM projected_folders
-            WHERE space_id = ? AND norm_path_prefix IS NOT NULL AND folder_id <> ?
-              AND norm_path_prefix >= ? AND norm_path_prefix < ?";
-        let mut stmt = db.prepare(sql).unwrap();
-        let mut rows = stmt.raw_query();
-        let mut plan = Vec::new();
-        while let Some(row) = rows.next().unwrap() {
-            plan.push(row.get::<_, String>(3).unwrap());
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT folder_id FROM projected_folders
+             WHERE space_id = ? AND norm_path_prefix IS NOT NULL AND folder_id <> ?",
+            "EXPLAIN QUERY PLAN SELECT folder_id FROM projected_folders
+             WHERE space_id = ? AND norm_path_prefix IS NOT NULL AND folder_id <> ?
+               AND norm_path_prefix >= ? AND norm_path_prefix < ?",
+        ] {
+            let mut stmt = db.prepare(sql).unwrap();
+            let mut rows = stmt.raw_query();
+            let mut plan = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                plan.push(row.get::<_, String>(3).unwrap());
+            }
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("COVERING INDEX projected_folder_paths")),
+                "{sql}\nplan={plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+                "{sql}\nplan={plan:?}"
+            );
         }
-        assert!(
-            plan.iter()
-                .any(|step| step.contains("COVERING INDEX projected_folder_paths")),
-            "{plan:?}"
-        );
-        assert!(
-            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
-            "{plan:?}"
-        );
 
         for sql in [
             "EXPLAIN QUERY PLAN SELECT folder_id FROM projected_folders

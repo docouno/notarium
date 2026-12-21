@@ -58,6 +58,241 @@ async fn project_mutations_on_both_drivers() {
             store.root_project(ctx.clone()).await.unwrap().name,
             "Team home"
         );
+
+        // Two-Phase Space Boundary Gate: static Space/project argument mismatches in
+        // `list_child_folders(Continue)` and `project_bootstrap_snapshot` must reject
+        // BEFORE staging `check_space_boundary` so cross-Space taint is never committed.
+        let mut dual_grants = ctx.auth().spaces().clone();
+        dual_grants.insert(
+            scope.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        );
+        let dual_human = EngineAuthContext::for_human(VerifiedHuman::attest(
+            ctx.auth().principal().clone(),
+            GrantId::from_bytes([195; 16]),
+            dual_grants.clone(),
+            false,
+        ));
+        let agent_auth = dual_human
+            .for_agent_run(
+                AgentRunId::from_bytes([195; 16]),
+                scope.space_id.clone(),
+                ChatAudience::Personal,
+                dual_grants,
+            )
+            .unwrap();
+        let agent_shared =
+            SpaceContext::new(agent_auth.clone(), shared.scope.clone(), ctx.budget.clone())
+                .unwrap();
+        let foreign_cursor = notarium_core::ports::ChildFoldersCursor {
+            scope: scope.clone(),
+            folder: root.clone(),
+            after: FolderId::from_bytes([1; 16]),
+            cut_seq: SpaceSeq::ZERO,
+            content: notarium_core::ports::ChildFolderContent::All,
+        };
+        assert_eq!(
+            store
+                .list_child_folders(
+                    agent_shared.clone(),
+                    notarium_core::ports::ChildFoldersRequest::Continue {
+                        cursor: foreign_cursor,
+                        limit: notarium_core::ports::PageLimit::new(10).unwrap(),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::ResourceNotFound)
+        );
+        assert!(
+            !agent_auth.taint().is_tainted(),
+            "foreign cursor mismatch in list_child_folders must not commit cross-Space taint"
+        );
+        assert_eq!(
+            store
+                .project_bootstrap_snapshot(
+                    agent_shared,
+                    FolderRef {
+                        space_id: scope.space_id.clone(),
+                        folder_id: root.clone(),
+                    },
+                    notarium_core::ports::PageLimit::new(10).unwrap(),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::ResourceNotFound)
+        );
+        assert!(
+            !agent_auth.taint().is_tainted(),
+            "foreign project ref in project_bootstrap_snapshot must not commit cross-Space taint"
+        );
+
+        // `mark_project` / `set_project_archived` error precedence (`authorize_space_owner`):
+        // Viewer on active Space -> AccessDenied; project-pinned Viewer -> ResourceNotFound;
+        // Editor on Archived Space -> AccessDenied; project-pinned Owner on Archived Space -> ResourceNotFound.
+        let root_rev_shared = get(&store, &ctx, &root).await.revision;
+        let make_role_ctx = |role: SpaceRole, pin: Option<FolderId>, tag: u8| {
+            let mut grants = ctx.auth().spaces().clone();
+            let g = grants.get_mut(&shared.scope.space_id).unwrap();
+            g.role = role;
+            g.project_root = pin;
+            let auth = EngineAuthContext::for_human(
+                VerifiedHuman::attest(
+                    ctx.auth().principal().clone(),
+                    GrantId::from_bytes([tag; 16]),
+                    grants,
+                    false,
+                )
+                .with_human_management(true),
+            );
+            SpaceContext::new(auth, shared.scope.clone(), ctx.budget.clone()).unwrap()
+        };
+        let viewer_active = make_role_ctx(SpaceRole::Viewer, None, 196);
+        let pinned_viewer_active = make_role_ctx(SpaceRole::Viewer, Some(root.clone()), 197);
+        assert_eq!(
+            store
+                .set_project_archived(
+                    viewer_active,
+                    next_mutation_rev(
+                        &shared.scope,
+                        ctx.auth().principal(),
+                        root_rev_shared.clone(),
+                        SetProjectArchived {
+                            folder: root.clone(),
+                            archived: true,
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::AccessDenied),
+            "Viewer calling set_project_archived on active Space must get AccessDenied, not SpaceReadOnly"
+        );
+        assert_eq!(
+            store
+                .set_project_archived(
+                    pinned_viewer_active,
+                    next_mutation_rev(
+                        &shared.scope,
+                        ctx.auth().principal(),
+                        root_rev_shared.clone(),
+                        SetProjectArchived {
+                            folder: root.clone(),
+                            archived: true,
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::ResourceNotFound),
+            "project-pinned Viewer calling set_project_archived must get ResourceNotFound, not SpaceReadOnly"
+        );
+        let archived_space = store
+            .create_space(CreateSpaceSpec {
+                space_id: sample_space_id(95),
+                incarnation: sample_incarnation(95),
+                root_folder_id: sample_folder_id(95),
+                slug: "shared-archived".into(),
+                kind: SpaceKind::Shared,
+                owner: ctx.auth().principal().clone(),
+                active_epoch: LeaseEpoch::new(1).unwrap(),
+                initial_last_seq: SpaceSeq::ZERO,
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        let archived_owner = owner_ctx(
+            &archived_space.scope,
+            ctx.auth().principal().clone(),
+            true,
+            true,
+        );
+        let archived_root_rev = get(&store, &archived_owner, &archived_space.root_folder_id)
+            .await
+            .revision;
+        store
+            .change_lifecycle(
+                ctx.budget.clone(),
+                notarium_core::receipt::AccountCommandIdentity {
+                    owner: ctx.auth().principal().clone(),
+                    actor: ctx.auth().principal().clone(),
+                    key: CommandKey::from_bytes([197; 16]),
+                    hash: ContentDigest::from_bytes([197; 32]),
+                    expected: notarium_core::ids::ControlRevision::ZERO,
+                },
+                archived_space.scope.clone(),
+                notarium_core::auth::SpaceLifecycle::Archived,
+            )
+            .await
+            .unwrap();
+        let archived_editor = {
+            let mut grants = archived_owner.auth().spaces().clone();
+            grants.get_mut(&archived_space.scope.space_id).unwrap().role = SpaceRole::Editor;
+            let auth = EngineAuthContext::for_human(
+                VerifiedHuman::attest(
+                    ctx.auth().principal().clone(),
+                    GrantId::from_bytes([198; 16]),
+                    grants,
+                    false,
+                )
+                .with_human_management(true),
+            );
+            SpaceContext::new(auth, archived_space.scope.clone(), ctx.budget.clone()).unwrap()
+        };
+        let archived_pinned_owner = {
+            let mut grants = archived_owner.auth().spaces().clone();
+            grants
+                .get_mut(&archived_space.scope.space_id)
+                .unwrap()
+                .project_root = Some(archived_space.root_folder_id.clone());
+            let auth = EngineAuthContext::for_human(
+                VerifiedHuman::attest(
+                    ctx.auth().principal().clone(),
+                    GrantId::from_bytes([199; 16]),
+                    grants,
+                    false,
+                )
+                .with_human_management(true),
+            );
+            SpaceContext::new(auth, archived_space.scope.clone(), ctx.budget.clone()).unwrap()
+        };
+        assert_eq!(
+            store
+                .mark_project(
+                    archived_editor,
+                    mark(
+                        &archived_owner,
+                        &archived_space.root_folder_id,
+                        archived_root_rev.clone(),
+                        "archived-edit",
+                    ),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::AccessDenied),
+            "Editor calling mark_project on Archived Space must get AccessDenied, not SpaceReadOnly"
+        );
+        assert_eq!(
+            store
+                .mark_project(
+                    archived_pinned_owner,
+                    mark(
+                        &archived_owner,
+                        &archived_space.root_folder_id,
+                        archived_root_rev,
+                        "archived-pin",
+                    ),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::ResourceNotFound),
+            "project-pinned Owner calling mark_project on Archived Space must get ResourceNotFound, not SpaceReadOnly"
+        );
         cut_and_fingerprint_regressions(&store, &ctx, &root).await;
         runtime.shutdown().await.unwrap();
     }
@@ -142,7 +377,10 @@ pub(super) async fn reject_instance(store: &CanonicalStore, ctx: &SpaceContext, 
     let result = store
         .mark_project(ctx.clone(), mark(ctx, root, initial.revision, "instance"))
         .await;
-    assert_validation_err(&result, ValidationReason::InvalidState);
+    assert!(
+        matches!(result, Err(PortError::Domain(DomainError::AccessDenied))),
+        "mark_project in Instance Space must fail AccessDenied per authorize_space_owner: {result:?}"
+    );
     let result = store
         .create_folder(CreateFolderSpec {
             is_project: true,
@@ -1804,6 +2042,169 @@ async fn cut_and_fingerprint_regressions(
             .unwrap_err(),
         PortError::Domain(DomainError::ResourceNotFound),
         "project-pinned move_folder must reject project root before scanning hidden classes"
+    );
+
+    // `set_folder_write_lock` on a non-root project root requires Space-wide authority:
+    // a project-pinned Editor (both full-class and UserDoc-only) must receive `ResourceNotFound`
+    // and MUST NOT unlock an owner-placed lock or probe hidden classes.
+    let nested_pin_all = {
+        let mut grants = ctx.auth().spaces().clone();
+        let grant = grants.get_mut(&scope.space_id).unwrap();
+        grant.role = SpaceRole::Editor;
+        grant.project_root = Some(nested.folder_id.clone());
+        let auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([191; 16]),
+            grants,
+            false,
+        ));
+        SpaceContext::new(auth, scope.clone(), ctx.budget.clone()).unwrap()
+    };
+    store
+        .set_folder_write_lock(ctx.clone(), nested.folder_id.clone(), true)
+        .await
+        .unwrap();
+    for (label, pinned) in [
+        ("full-class pin", &nested_pin_all),
+        ("userdoc-only pin", &userdoc_only_nested),
+    ] {
+        for lock_val in [false, true] {
+            assert_eq!(
+                store
+                    .set_folder_write_lock(pinned.clone(), nested.folder_id.clone(), lock_val)
+                    .await
+                    .unwrap_err(),
+                PortError::Domain(DomainError::ResourceNotFound),
+                "{label} set_folder_write_lock(nested, {lock_val}) must fail ResourceNotFound"
+            );
+        }
+    }
+    store
+        .set_folder_write_lock(ctx.clone(), nested.folder_id.clone(), false)
+        .await
+        .unwrap();
+
+    // `ensure_folder_path` replay must enforce write-locks on the ensured child folder
+    // atomically inside receipt authorization.
+    let ensure_req = next_mutation(
+        scope,
+        owner,
+        notarium_core::ports::EnsureFolderPath {
+            base: Some(nested.folder_id.clone()),
+            path: "ensured-parent/ensured-leaf".into(),
+        },
+    );
+    let ensured = store
+        .ensure_folder_path(ctx.clone(), ensure_req.clone())
+        .await
+        .unwrap();
+    assert!(ensured.created);
+    store
+        .set_folder_write_lock(ctx.clone(), ensured.folder.folder_id.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .ensure_folder_path(ctx.clone(), ensure_req.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::SpaceReadOnly),
+        "ensure_folder_path replay must reject a write-locked ensured folder"
+    );
+    store
+        .set_folder_write_lock(ctx.clone(), ensured.folder.folder_id.clone(), false)
+        .await
+        .unwrap();
+
+    // Side-effect-free existence-oracle closure on EnsureSuffix (`create_note_at` / `ensure_folder_path`):
+    // hidden nested project under `nested` must be indistinguishable from a nonexistent folder
+    // under unauthorized class, MAX_FOLDER_DEPTH overflow, and write-locked ancestor.
+    let (hidden_child, hidden_child_rev, _) = store
+        .create_folder(folder(ctx, 192, Some(&nested.folder_id), "secret-child"))
+        .await
+        .unwrap();
+    store
+        .mark_project(
+            ctx.clone(),
+            mark(
+                ctx,
+                &hidden_child.folder_id,
+                hidden_child_rev,
+                "secret-child",
+            ),
+        )
+        .await
+        .unwrap();
+    for suffix in ["secret-child", "no-such-child"] {
+        assert_eq!(
+            store
+                .create_note_at(
+                    userdoc_only_nested.clone(),
+                    next_mutation(
+                        scope,
+                        owner,
+                        notarium_core::ports::CreateNoteAt {
+                            note: sample_note_id(193),
+                            destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                                base: Some(nested.folder_id.clone()),
+                                suffix: suffix.into(),
+                            },
+                            slug: "probe-class".into(),
+                            class: DocClass::EncryptedNote,
+                            carrier: format!(
+                                "---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n"
+                            ),
+                            folder_page: false,
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::SpaceReadOnly),
+            "unauthorized class in create_note_at must return SpaceReadOnly before descending ({suffix})"
+        );
+    }
+    let deep_tail: String = (0..255).map(|_| "/a").collect();
+    for first in ["secret-child", "no-such-child"] {
+        let deep_path = format!("{first}{deep_tail}");
+        let err = store
+            .ensure_folder_path(
+                nested_pin_all.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    notarium_core::ports::EnsureFolderPath {
+                        base: Some(nested.folder_id.clone()),
+                        path: deep_path,
+                    },
+                ),
+            )
+            .await;
+        assert_validation_err(&err, ValidationReason::InvalidPathComponent);
+    }
+
+    // `move_note` replay with narrowed UserDoc-only grant on an EncryptedNote must authorize
+    // live `head` before destination (returning `ResourceNotFound`, not `SpaceReadOnly`).
+    let enc_move_req = next_mutation(
+        scope,
+        owner,
+        MoveNote {
+            note: sample_note_id(189),
+            parent: Some(nested.folder_id.clone()),
+            slug: "secret-in-nested".into(),
+        },
+    );
+    store
+        .move_note(ctx.clone(), enc_move_req.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .move_note(userdoc_only_nested.clone(), enc_move_req)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "narrowed UserDoc-only replay of move_note on EncryptedNote must return ResourceNotFound, not SpaceReadOnly"
     );
 
     // `move_note_to` must authorize the source note BEFORE planning the destination

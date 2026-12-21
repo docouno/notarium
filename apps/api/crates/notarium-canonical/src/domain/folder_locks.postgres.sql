@@ -13,6 +13,5 @@ WITH RECURSIVE subtree(folder_id, depth, locked, is_project) AS (
 )
 SELECT MAX(CASE WHEN depth = 0 AND $3 = 0 THEN 0 ELSE locked END),
        MAX(is_project),
-       MAX(CASE WHEN depth = 0 THEN 0 ELSE is_project END),
        MAX(depth)
 FROM subtree

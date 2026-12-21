@@ -476,6 +476,31 @@ pub(crate) fn exclude_service_and_covers(
         .map_err(index_failure)
 }
 
+pub(crate) fn exclude_service_and_active_covers(
+    index: &IndexView,
+    lifecycle: LifecycleMask,
+    rows: &mut Bitmap,
+) -> Result<(), PortError> {
+    exclude_space_service(index, rows)?;
+    match lifecycle {
+        LifecycleMask::Active => index
+            .andnot_posting_inplace(rows, &PostingKey::CoverNotes)
+            .map_err(index_failure)?,
+        LifecycleMask::Trashed => {}
+        LifecycleMask::ActiveAndTrashed => {
+            let mut active_covers = posting(index, &PostingKey::CoverNotes)?;
+            index
+                .and_posting_inplace(&mut active_covers, &PostingKey::Active)
+                .map_err(index_failure)?;
+            index
+                .andnot_posting_inplace(&mut active_covers, &PostingKey::TrashedSubtree)
+                .map_err(index_failure)?;
+            rows.andnot_inplace(&active_covers);
+        }
+    }
+    Ok(())
+}
+
 fn posting(index: &IndexView, key: &PostingKey) -> Result<Bitmap, PortError> {
     index.posting(key).map_err(index_failure)
 }

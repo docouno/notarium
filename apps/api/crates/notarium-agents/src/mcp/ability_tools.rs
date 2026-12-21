@@ -1774,38 +1774,21 @@ pub(super) async fn parse_explicit_identity_scoped(
             .map(|summary| ExplicitAbility::Loaded(Box::new(summary))));
         }
         let mut matched: Option<AbilitySummary> = None;
-        for (space_id, grant) in call.auth.spaces() {
-            if !grant.read_classes.contains(&DocClass::Skill) {
-                continue;
-            }
-            let identity = AbilityIdentity::Note {
-                note: NoteRef {
-                    space_id: space_id.clone(),
-                    note_id: note_id.clone(),
-                },
-            };
-            match call
-                .registry
-                .catalog
-                .ability_summary(call.account(), identity)
-                .await
-            {
-                Ok(summary)
-                    if match &summary.reference.scope {
-                        AbilityScope::Project(folder) => {
-                            allow_any_project || project.is_some_and(|p| p == folder)
-                        }
-                        AbilityScope::Space(_) | AbilityScope::Instance => true,
-                        AbilityScope::System => false,
-                    } =>
-                {
-                    if matched.replace(summary).is_some() {
-                        return Err(invalid(ValidationReason::ScopeMismatch));
-                    }
+        for summary in call
+            .registry
+            .catalog
+            .locate_ability_summaries(call.account(), note_id)
+            .await?
+        {
+            let scope_ok = match &summary.reference.scope {
+                AbilityScope::Project(folder) => {
+                    allow_any_project || project.is_some_and(|p| p == folder)
                 }
-                Ok(_) => {}
-                Err(err) if corpus::hidden(&err) => {}
-                Err(err) => return Err(err),
+                AbilityScope::Space(_) | AbilityScope::Instance => true,
+                AbilityScope::System => false,
+            };
+            if scope_ok && matched.replace(summary).is_some() {
+                return Err(invalid(ValidationReason::ScopeMismatch));
             }
         }
         return Ok(matched.map(|summary| ExplicitAbility::Loaded(Box::new(summary))));

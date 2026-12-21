@@ -770,7 +770,10 @@ async fn load_mute_only_metadata(
                 Err(err) => return Err(err),
             };
             if snapshot.current_ability_scope.as_ref() != Some(&version.scope) {
-                return Err(DomainError::ResourceNotFound.into());
+                if snapshot.document.metadata().current_lifecycle() == Lifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                return Ok((String::new(), None, Vec::new()));
             }
             let source = match snapshot.document.explicit_read(space_ctx.auth()) {
                 Ok(text) => text,
