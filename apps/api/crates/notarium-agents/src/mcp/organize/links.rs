@@ -394,7 +394,36 @@ async fn plan_link_located(
     let source = note.reference.note_id.clone();
     validate_single_link(&source, edge)?;
     corpus::admit_note_write(call, &scope, &note).await?;
-    super::super::note_tools::authorize_note_write(&scope, &note.facts)?;
+    if let Err(error) = super::super::note_tools::authorize_note_write(&scope, &note.facts) {
+        let check = provider.unwrap_or(call);
+        if check.is_in_app() {
+            let is_primary = check.auth.pinned_write_space() == Some(&scope.scope().space_id);
+            if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
+                if is_primary || provider.is_none() {
+                    let check_scope = check
+                        .confined_space(scope.scope().clone())
+                        .await
+                        .map_err(|err| check.collapse_hidden(err))?;
+                    corpus::record_note_origin_by_id(check, &check_scope, &source)
+                        .await
+                        .map_err(|err| check.collapse_hidden(err))?;
+                } else {
+                    check.record_skill_space_witness(&scope.scope().space_id)?;
+                }
+            } else if note.facts.class == DocClass::Profile
+                && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
+            {
+                let check_scope = check
+                    .confined_space(scope.scope().clone())
+                    .await
+                    .map_err(|err| check.collapse_hidden(err))?;
+                corpus::record_note_origin_by_id(check, &check_scope, &source)
+                    .await
+                    .map_err(|err| check.collapse_hidden(err))?;
+            }
+        }
+        return Err(error);
+    }
     let target = resolve(
         call,
         provider,
@@ -464,6 +493,9 @@ async fn plan_link_located(
                 .await
                 .map_err(|err| check.collapse_hidden(err))?;
             if self_claimed {
+                corpus::record_note_origin_by_id(check, &check_scope, &source)
+                    .await
+                    .map_err(|err| check.collapse_hidden(err))?;
                 return Err(invalid(ValidationReason::InvalidQuery));
             }
         }
@@ -1037,7 +1069,28 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
     let (scope, plan, committed) = match prepared {
         Ok(ok) => ok,
         Err(error) => {
+            let preserved_notes: Vec<_> = call
+                .observed_note_witnesses_since(&pre_commit)
+                .into_iter()
+                .filter(|witness| match &error {
+                    PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                        if diagnostic.reason == ValidationReason::InvalidQuery =>
+                    {
+                        true
+                    }
+                    PortError::Domain(DomainError::AbilityWriteForbidden) => {
+                        witness.class == DocClass::Skill
+                    }
+                    PortError::Domain(DomainError::SpaceReadOnly) => {
+                        witness.class == DocClass::Profile
+                    }
+                    _ => false,
+                })
+                .collect();
             call.rollback_egress(pre_commit);
+            for witness in preserved_notes {
+                call.record_note_witness(witness)?;
+            }
             return Err(error);
         }
     };
@@ -1060,6 +1113,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         *source_counts.entry(input.source.clone()).or_default() += 1;
     }
     let plan_checkpoint = call.egress_checkpoint();
+    let mut preserved_error_notes = Vec::new();
     for (index, input) in inputs.into_iter().enumerate() {
         let ordinal = u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
         let label = format!("link-route-{ordinal}");
@@ -1099,6 +1153,22 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         error.clone(),
                     )) =>
             {
+                let item_notes = call.observed_note_witnesses_since(&item_checkpoint);
+                for witness in item_notes {
+                    let keep = match &error {
+                        DomainError::ValidationFailed { diagnostic }
+                            if diagnostic.reason == ValidationReason::InvalidQuery =>
+                        {
+                            true
+                        }
+                        DomainError::AbilityWriteForbidden => witness.class == DocClass::Skill,
+                        DomainError::SpaceReadOnly => witness.class == DocClass::Profile,
+                        _ => false,
+                    };
+                    if keep {
+                        preserved_error_notes.push(witness);
+                    }
+                }
                 call.rollback_egress(item_checkpoint);
                 call.abort_tentative_key(call.command_key(&label, 0)).await;
                 results[index] = Some(json!({"index": index, "ok": false, "error": error.code()}));
@@ -1111,8 +1181,12 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     }
     // Roll back pre-commit planning target witnesses before executing batches:
     // committed items record fresh post-commit source and target witnesses in
-    // `render_batch`, while failed batches/items emit zero stale witnesses.
+    // `render_batch`, while failed batches/items emit zero stale target witnesses
+    // (preserving only confirmed self-claim content and class-error source witnesses).
     call.rollback_egress(plan_checkpoint);
+    for witness in preserved_error_notes {
+        call.record_note_witness(witness)?;
+    }
     for batch in batches.into_values() {
         let (scope, writer) = match async {
             let scope = call.confined_space(batch[0].plan.scope.clone()).await?;

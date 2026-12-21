@@ -19,9 +19,10 @@ use super::{
     VaultBinding, VaultFileStamp, VaultImport, VaultNote, VaultNoteHead, VaultObservation,
     VaultPath, VaultSchema,
     storage::{
-        active_binding_tx, check_actor, check_file, check_page, check_path, delete_observation_tx,
-        guarded_candidate_tx, observation_changed, observation_for_key_tx, observation_for_note_tx,
-        path_conflict, path_digest, require_binding_tx, upsert_indexed_observation_tx,
+        active_binding_tx, check_actor, check_file, check_page, check_path, check_write_actor,
+        delete_observation_tx, guarded_candidate_tx, observation_changed, observation_for_key_tx,
+        observation_for_note_tx, path_conflict, path_digest, require_binding_tx,
+        upsert_indexed_observation_tx,
     },
 };
 use crate::{
@@ -879,8 +880,17 @@ impl VaultWrite {
         store: &CanonicalStore,
         ctx: &SpaceContext,
     ) -> Result<(), PortError> {
+        let expected = self.binding.clone();
         store
-            .read_vault_state(ctx, &self.binding, |_, _| Box::pin(async { Ok(()) }))
+            .with_read_tx_budget(Some(&ctx.budget), |tx| {
+                let ctx = ctx.clone();
+                Box::pin(async move {
+                    let space = load_space_record(tx, &ctx.scope().space_id).await?;
+                    check_write_actor(ctx.auth(), ctx.scope(), &space)?;
+                    require_binding_tx(tx, &ctx, &space, &expected).await?;
+                    Ok(())
+                })
+            })
             .await
     }
 

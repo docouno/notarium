@@ -1,17 +1,30 @@
 #[allow(dead_code)]
+#[path = "support/provider.rs"]
+mod provider;
+#[allow(dead_code)]
 mod support;
-use notarium_control::service::{AuthenticationMode, ControlService};
+use notarium_control::{
+    outbound::{NetworkPolicy, OutboundTransport},
+    service::{
+        AuthenticationMode, ControlService,
+        provider::{ProviderConfig, ProviderService},
+    },
+};
 use notarium_core::{
     DomainError,
     auth::*,
-    classes::AbilityKind,
+    classes::{AbilityKind, DocClass},
     error::{PortError, ValidationReason},
     ids::*,
     model::*,
     ports::{control::*, *},
     receipt::AccountCommandIdentity,
 };
-use std::{collections::BTreeSet, sync::atomic::Ordering};
+use provider::*;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::Ordering},
+};
 use support::*;
 
 async fn identity(
@@ -523,8 +536,10 @@ async fn exercise(pg: bool) {
     ));
 
     Box::pin(exercise_shared_isolation_and_revoked_space(
+        &mut fixture,
         &service,
         &amb_ctx,
+        &personal,
         &amb_space.history,
         &amb_proj,
         &e_shared_a,
@@ -539,8 +554,10 @@ async fn exercise(pg: bool) {
 
 #[allow(clippy::too_many_arguments)]
 async fn exercise_shared_isolation_and_revoked_space(
-    service: &ControlService,
+    fixture: &mut Fixture,
+    service: &Arc<ControlService>,
     amb_ctx: &AccountContext,
+    personal_space: &SpaceId,
     amb_space_history: &HistoryScope,
     amb_proj: &FolderRef,
     e_shared_a: &AgentEpisode,
@@ -1056,31 +1073,125 @@ async fn exercise_shared_isolation_and_revoked_space(
     // `get_episode_by_name` pre-query guard: `InAppProvider` AgentRun, `Shared` AgentRun,
     // and zero-space narrowed callers must uniformly receive `ResourceNotFound` even for
     // an existing named episode (no `get_episode_by_name` name-existence oracle).
+    let keys = keyring(fixture).await;
+    let provider_svc = ProviderService::new(
+        service.clone(),
+        keys,
+        Arc::new(OutboundTransport::new(NetworkPolicy::default())),
+        Arc::new(NoEgress),
+        ProviderConfig::default(),
+    )
+    .unwrap();
+    let live_res_id = ProviderResourceId::from_bytes([0x95; 16]);
+    let live_model_id = ModelProfileId::from_bytes([0x95; 16]);
+    let c_res = provider_svc
+        .create_resource(
+            amb_ctx.clone(),
+            AccountMutation {
+                identity: identity(service, amb_ctx, 66).await,
+                input: ProviderResourceSpec {
+                    id: live_res_id.clone(),
+                    name: "ep-live-provider".into(),
+                    wire: ProviderWireKind::OpenaiCompatible,
+                    base_url: "https://provider.example/v1".into(),
+                    credential: None,
+                    headers: vec![],
+                    limits: ProviderLimits::default(),
+                    timeout_ms: 10_000,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    provider_svc
+        .put_model(
+            amb_ctx.clone(),
+            AccountMutation {
+                identity: identity(service, amb_ctx, 67).await,
+                input: PutProviderModel {
+                    resource: live_res_id.clone(),
+                    expected: c_res.value.revision,
+                    model: ProviderModelSpec {
+                        id: live_model_id.clone(),
+                        wire_name: "gpt-test".into(),
+                        kind: ProviderModelKind::Completion,
+                        accounting: TokenAccountingProfile::ConservativeModelCapV1,
+                        max_input_tokens: 8192,
+                        max_output_tokens: 1024,
+                        tools: true,
+                    },
+                    default: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let att = provider_svc
+        .request_attachment(
+            amb_ctx.clone(),
+            AccountMutation {
+                identity: identity(service, amb_ctx, 68).await,
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([0x95; 16]),
+                    expected: None,
+                    resource: live_res_id.clone(),
+                    resource_consent_epoch: c_res.value.consent_epoch + 1,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: amb_ctx.auth().principal().clone(),
+                        space: personal_space.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    if att.state != ProviderAttachmentState::Approved {
+        provider_svc
+            .approve_attachment(
+                amb_ctx.clone(),
+                AccountMutation {
+                    identity: identity(service, amb_ctx, 69).await,
+                    input: ApproveProviderAttachment {
+                        id: att.id,
+                        expected: att.revision,
+                        resource_consent_epoch: att.resource_consent_epoch,
+                        credential_consent_epoch: att.credential_consent_epoch,
+                        consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                            classes: BTreeSet::from([DocClass::UserDoc]),
+                        }),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
     let in_app_personal_run = amb_ctx
         .auth()
         .for_agent_run(
             AgentRunId::from_bytes([0x95; 16]),
-            amb_space_history.space_id.clone(),
+            personal_space.clone(),
             ChatAudience::Personal,
             amb_ctx.auth().spaces().clone(),
         )
         .unwrap()
         .for_in_app_provider(
             notarium_core::auth::InAppProviderScope {
-                provider: ProviderResourceId::from_bytes([0x95; 16]),
-                model: ModelProfileId::from_bytes([0x95; 16]),
-                primary_space: amb_space_history.space_id.clone(),
+                provider: live_res_id,
+                model: live_model_id,
+                primary_space: personal_space.clone(),
                 primary_project: None,
-                primary_classes: std::collections::BTreeSet::from([
-                    notarium_core::classes::DocClass::UserDoc,
-                ]),
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
             },
             std::collections::BTreeMap::from([(
-                amb_space_history.space_id.clone(),
+                personal_space.clone(),
                 notarium_core::auth::ProviderSpaceGrant {
-                    read_classes: std::collections::BTreeSet::from([
-                        notarium_core::classes::DocClass::UserDoc,
-                    ]),
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
                     project_root: None,
                 },
             )]),

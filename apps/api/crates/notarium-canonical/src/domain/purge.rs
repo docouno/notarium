@@ -633,7 +633,7 @@ async fn purge_note_inner(
             {
                 store.record_replayed_erasure(
                     &pending.scope,
-                    space_rec.active_epoch,
+                    pending.active_epoch,
                     pending.canonical_seq,
                     true,
                 );
@@ -860,7 +860,10 @@ pub(crate) async fn mint_and_purge_impl(
         ctx.auth(),
         crate::writer::replay::ReplayPolicy::Documents(vec![
             crate::writer::replay::ReplayResource::Write(request.input.old_note.clone()),
-            crate::writer::replay::ReplayResource::WriteUnpurged(request.input.new_note.clone()),
+            crate::writer::replay::ReplayResource::WriteUnpurgedClass(
+                request.input.new_note.clone(),
+                DocClass::EncryptedNote,
+            ),
         ]),
     );
 
@@ -913,7 +916,7 @@ pub(crate) async fn mint_and_purge_impl(
                 delivery_taint.merge(resume_taint);
                 store.record_replayed_erasure(
                     &pending.scope,
-                    space_rec.active_epoch,
+                    pending.active_epoch,
                     pending.canonical_seq,
                     true,
                 );
@@ -1332,7 +1335,7 @@ pub(crate) async fn mint_and_purge_impl(
             {
                 store.record_replayed_erasure(
                     &pending.scope,
-                    space_rec.active_epoch,
+                    pending.active_epoch,
                     pending.canonical_seq,
                     true,
                 );

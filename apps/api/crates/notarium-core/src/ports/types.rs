@@ -427,7 +427,9 @@ pub struct MemoryTargetSnapshot {
     pub resolved: ResolvedMemoryTarget,
     pub scope: HistoryScope,
     pub parent: FolderId,
-    /// None represents a target that has yet to be created.
+    /// `None` represents either a slot that has no active revision yet (not yet
+    /// created or undone by rollback) or a caller without `DocClass::AgentMemory`
+    /// read consent (which must use unconditional `MemoryWriteMode::CreateIfMissing`).
     pub revision: Option<RevisionId>,
 }
 #[derive(Clone, Debug)]

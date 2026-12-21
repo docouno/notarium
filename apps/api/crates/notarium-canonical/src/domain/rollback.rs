@@ -1675,17 +1675,7 @@ async fn authorize_zero_note_rollback_tx(
     auth: &EngineAuthContext,
 ) -> Result<(), PortError> {
     auth.can_view_folder(space, None)?;
-    let grant = auth
-        .spaces()
-        .get(&space.id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    let write_class = grant
-        .write_classes
-        .iter()
-        .copied()
-        .find(|class| *class != DocClass::Skill)
-        .or_else(|| grant.write_classes.iter().copied().next())
-        .ok_or(DomainError::SpaceReadOnly)?;
+    let write_class = auth.direct_write_probe_class(space)?;
     let rfacts = cache
         .load_ancestry_tx(tx, &space.id, root_folder_id, true)
         .await?

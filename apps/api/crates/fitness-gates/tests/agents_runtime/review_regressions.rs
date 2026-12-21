@@ -23534,3 +23534,393 @@ async fn check_ability_pagination(
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_in_app_provider_live_revalidation_and_error_witness_hardening() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_in_app_provider_live_revalidation_and_error_witness_hardening(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_in_app_provider_live_revalidation_and_error_witness_hardening() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    Box::pin(exercise_in_app_provider_live_revalidation_and_error_witness_hardening(true)).await;
+}
+
+async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(pg: bool) {
+    let fixture = RuntimeFixture::open_named(pg, "iap_reval_and_witness").await;
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let owner_id = human.auth().principal().clone();
+    let personal = fixture.personal_scope().await;
+    let personal_space_id = personal.scope().space_id.clone();
+
+    // Seed a UserDoc note, a Skill note, and a user AgentMemory slot.
+    let src_note = NoteId::from_bytes([0xE1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE1; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: src_note.clone(),
+                    parent: None,
+                    slug: "alpha-title".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Alpha Unique Title\n\nBody.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let skill_note = NoteId::from_bytes([0xE1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note_at(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE2; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    folder_page: false,
+                    note: skill_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: ".abilities".to_owned(),
+                    },
+                    class: DocClass::Skill,
+                    slug: "primary-skill".into(),
+                    carrier: "---\nkind: skill\nname: primary-skill\ndescription: Primary skill\n---\n# Body\n"
+                        .into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = super::runtime_ability_cases::loopback_provider_with_output(
+        &fixture, &human, &listener, 71, true, 1024,
+    )
+    .await;
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        74,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: personal_space_id.clone(),
+        },
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory, DocClass::Skill]),
+    )
+    .await;
+
+    let make_ctx = |auth: notarium_core::auth::EngineAuthContext, tag: u8| McpInvocationContext {
+        account: AccountContext::new(auth, budget()),
+        target: EgressTarget::InAppProvider {
+            provider: local.resource.id.clone(),
+            model: local.model.clone(),
+            primary_project: None,
+        },
+        request_key: CommandKey::from_bytes([0xE1, 9, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    };
+
+    let run_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+
+    // Create the user memory slot via remember_about_user.
+    let mem_created = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 1),
+            "remember_about_user",
+            json!({ "category": "preferences", "observation": "Prefers concise summaries." }),
+        )
+        .await
+        .expect("initial remember_about_user must succeed");
+    let mem_note_id = NoteId::parse(
+        mem_created.structured_content["noteId"]
+            .as_str()
+            .expect("remember_about_user must return noteId"),
+    )
+    .unwrap();
+
+    // 1. Direct link_many self-claimed authored wikilink (`toTitle` matches source title)
+    //    returns Ok with item error `invalid_query` AND preserves NoteEgressWitness(source).
+    let lm_self = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 2),
+            "link_many",
+            json!({
+                "links": [{
+                    "from": src_note,
+                    "relation": "references",
+                    "toTitle": "Alpha Unique Title",
+                }]
+            }),
+        )
+        .await
+        .expect("direct link_many self-claim must return structured per-item error");
+    assert_eq!(lm_self.structured_content["results"][0]["ok"], json!(false));
+    assert_eq!(
+        lm_self.structured_content["results"][0]["error"],
+        json!("validation_failed")
+    );
+    assert!(
+        lm_self
+            .egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == src_note),
+        "pg={pg}: self-claimed link_many must retain NoteEgressWitness(source), got {:?}",
+        lm_self.egress
+    );
+
+    // 2. Direct remember_about_user with stale versionToken fails RevisionConflict
+    //    AND records exact NoteEgressWitness(AgentMemory).
+    let (mem_conflict_err, mem_conflict_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 3),
+            "remember_about_user",
+            json!({
+                "category": "preferences",
+                "observation": "Stale token probe",
+                "versionToken": RevisionId::from_bytes([0xEE; 16]),
+            }),
+        )
+        .await
+        .err()
+        .expect("stale versionToken on remember_about_user must fail RevisionConflict");
+    assert!(matches!(
+        mem_conflict_err,
+        PortError::Domain(DomainError::RevisionConflict { .. })
+    ));
+    assert!(
+        mem_conflict_egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == mem_note_id && w.class == DocClass::AgentMemory),
+        "pg={pg}: remember_about_user RevisionConflict must record AgentMemory NoteEgressWitness, got {mem_conflict_egress:?}"
+    );
+
+    // 3. Direct move_note on fixed_memory fails InvalidState AND records AgentMemory witness.
+    let (move_mem_err, move_mem_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 4),
+            "move_note",
+            json!({ "ref": mem_note_id, "toFolder": "other" }),
+        )
+        .await
+        .err()
+        .expect("move_note on fixed memory slot must fail InvalidState");
+    assert!(matches!(
+        move_mem_err,
+        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidState
+    ));
+    assert!(
+        move_mem_egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == mem_note_id && w.class == DocClass::AgentMemory),
+        "pg={pg}: move_note on fixed memory must record AgentMemory NoteEgressWitness, got {move_mem_egress:?}"
+    );
+
+    // 4. Direct edit_note on primary Skill fails AbilityWriteForbidden AND records Skill witness.
+    let (skill_edit_err, skill_edit_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 5),
+            "edit_note",
+            json!({
+                "ref": skill_note,
+                "operation": "replace",
+                "content": "# Blocked\n",
+            }),
+        )
+        .await
+        .err()
+        .expect("direct edit_note on primary Skill must fail AbilityWriteForbidden");
+    assert!(matches!(
+        skill_edit_err,
+        PortError::Domain(DomainError::AbilityWriteForbidden)
+    ));
+    assert!(
+        skill_edit_egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == skill_note && w.class == DocClass::Skill),
+        "pg={pg}: direct edit_note on primary Skill must record Skill NoteEgressWitness, got {skill_edit_egress:?}"
+    );
+
+    // 5. Live InAppProvider consent revocation in ControlService::revalidate_inner:
+    //    build a stale InAppProvider EngineAuthContext carrying AgentMemory consent,
+    //    verify inspect_memory_target exposes revision while consent is active, then
+    //    revoke AgentMemory consent and confirm the same stale auth sees revision: None
+    //    and revalidate_auth strips AgentMemory from read_classes.
+    let stale_iap_auth = run_auth
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: local.resource.id.clone(),
+                model: local.model.clone(),
+                primary_space: personal_space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([
+                    DocClass::UserDoc,
+                    DocClass::AgentMemory,
+                    DocClass::Skill,
+                ]),
+            },
+            std::collections::BTreeMap::from([(
+                personal_space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([
+                        DocClass::UserDoc,
+                        DocClass::AgentMemory,
+                        DocClass::Skill,
+                    ]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let before_snap = fixture
+        .control
+        .inspect_memory_target(
+            AccountContext::new(stale_iap_auth.clone(), budget()),
+            MemoryTarget::User {
+                owner: owner_id.clone(),
+            },
+            "preferences".into(),
+        )
+        .await
+        .expect("inspect_memory_target must succeed before revocation");
+    assert!(
+        before_snap.revision.is_some(),
+        "pg={pg}: inspect_memory_target must expose live revision while AgentMemory consent is active"
+    );
+
+    // Narrow Personal attachment in-place to UserDoc-only consent (revoking AgentMemory).
+    let personal_att = local
+        .provider
+        .list_attachments(
+            human.clone(),
+            local.resource.id.clone(),
+            ControlPageRequest::new(100, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|att| {
+            att.target
+                == ProviderAttachmentTarget::Personal {
+                    owner: owner_id.clone(),
+                    space: personal_space_id.clone(),
+                }
+        })
+        .expect("personal attachment");
+    local
+        .provider
+        .request_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(&fixture, &human, 78).await,
+                input: RequestProviderAttachment {
+                    id: personal_att.id,
+                    expected: Some(personal_att.revision),
+                    resource: local.resource.id.clone(),
+                    resource_consent_epoch: local.resource.consent_epoch,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: personal_space_id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let after_snap = fixture
+        .control
+        .inspect_memory_target(
+            AccountContext::new(stale_iap_auth.clone(), budget()),
+            MemoryTarget::User {
+                owner: owner_id.clone(),
+            },
+            "preferences".into(),
+        )
+        .await
+        .expect(
+            "inspect_memory_target must succeed in blind mode after AgentMemory consent revocation",
+        );
+    assert!(
+        after_snap.revision.is_none(),
+        "pg={pg}: stale InAppProvider auth must see revision=None after AgentMemory consent revocation, got {:?}",
+        after_snap.revision
+    );
+
+    let plane = notarium_control::service::ControlPlane::new(local.provider.clone());
+    let revalidated = notarium_core::ports::ControlPort::revalidate_auth(
+        &plane,
+        AccountContext::new(stale_iap_auth, budget()),
+    )
+    .await
+    .expect("revalidate_auth must succeed with narrowed live provider consent");
+    let reval_grant = revalidated
+        .spaces()
+        .get(&personal_space_id)
+        .expect("personal space grant after revalidation");
+    assert!(
+        !reval_grant.read_classes.contains(&DocClass::AgentMemory)
+            && reval_grant.read_classes.contains(&DocClass::UserDoc),
+        "pg={pg}: revalidate_auth must strip revoked AgentMemory consent from read_classes, got {:?}",
+        reval_grant.read_classes
+    );
+
+    fixture.close().await;
+}

@@ -29,6 +29,7 @@ fn take_pending_bits(taint: notarium_core::auth::PendingTaint) -> u32 {
 pub(crate) enum ReplayResource {
     Write(NoteId),
     WriteUnpurged(NoteId),
+    WriteUnpurgedClass(NoteId, DocClass),
     Read(NoteId),
     View(NoteId),
     Create(NoteId, Option<FolderId>, DocClass),
@@ -422,8 +423,7 @@ impl CommandIdentitySpec {
                 folder_mutation_class(auth, &srec.space.id)?;
             }
             ReplayPolicy::RollbackRun(_) => {
-                auth.authorize_space_write(&srec.space)?;
-                authorize_space_write_classes_static(auth, &srec.space)?;
+                auth.authorize_direct_space_write(&srec.space)?;
             }
             ReplayPolicy::Memory {
                 target,
@@ -473,14 +473,8 @@ impl CommandIdentitySpec {
                 auth.authorize_job_write(&srec.space, kind.as_ref())?;
             }
             ReplayPolicy::Vault(targets, check) => {
-                crate::vault::check_actor(auth, scope, &srec)?;
-                let grant = auth
-                    .spaces()
-                    .get(&srec.space.id)
-                    .ok_or(DomainError::ResourceNotFound)?;
-                if grant.write_classes.is_empty() {
-                    return Err(DomainError::SpaceReadOnly.into());
-                }
+                crate::vault::check_write_actor(auth, scope, &srec)?;
+                authorize_static_resources(auth, &srec.space, targets)?;
                 if let VaultReplayCheck::Binding {
                     generation,
                     root_identity,
@@ -495,14 +489,13 @@ impl CommandIdentitySpec {
                     )
                     .await?;
                 }
-                authorize_static_resources(auth, &srec.space, targets)?;
             }
             ReplayPolicy::Documents(targets) | ReplayPolicy::Schema(targets) => {
                 auth.authorize_space_write(&srec.space)?;
                 if matches!(policy, ReplayPolicy::Schema(_)) {
                     authorize_schema_space(auth, &srec.space)?;
                 }
-                authorize_space_write_classes_static(auth, &srec.space)?;
+                auth.authorize_direct_space_write(&srec.space)?;
                 authorize_static_resources(auth, &srec.space, targets)?;
             }
         }
@@ -902,45 +895,11 @@ async fn authorize_destination_tx(
     Ok((facts, ancestry))
 }
 
-fn authorize_space_write_classes_static(
-    auth: &EngineAuthContext,
-    space: &Space,
-) -> Result<(), PortError> {
-    let grant = auth
-        .spaces()
-        .get(&space.id)
-        .ok_or(DomainError::ResourceNotFound)?;
-    if grant.write_classes.is_empty() {
-        return Err(DomainError::SpaceReadOnly.into());
-    }
-    if auth.in_app_provider().is_some()
-        && !grant
-            .write_classes
-            .iter()
-            .any(|class| grant.read_classes.contains(class))
-    {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    if space.kind == notarium_core::auth::SpaceKind::Instance {
-        if !grant.write_classes.contains(&DocClass::Skill) {
-            return Err(DomainError::SpaceReadOnly.into());
-        }
-        if !matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_)) {
-            auth.authorize_ability_mutation()?;
-        }
-    }
-    Ok(())
-}
-
 fn authorize_static_resources(
     auth: &EngineAuthContext,
     space: &Space,
     targets: &[ReplayResource],
 ) -> Result<(), PortError> {
-    let grant = auth
-        .spaces()
-        .get(&space.id)
-        .ok_or(DomainError::ResourceNotFound)?;
     for target in targets {
         match target {
             ReplayResource::SpaceWideWrite => {
@@ -952,24 +911,15 @@ fn authorize_static_resources(
             | ReplayResource::WriteFolderSubtree(_) => {
                 folder_mutation_class(auth, &space.id)?;
             }
-            ReplayResource::Create(_, _, class) | ReplayResource::CreateAt(_, class) => {
+            ReplayResource::Create(_, _, class)
+            | ReplayResource::CreateAt(_, class)
+            | ReplayResource::WriteUnpurgedClass(_, class) => {
                 if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
                     && *class == DocClass::Skill
                 {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                if auth.in_app_provider().is_some() && !grant.read_classes.contains(class) {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                if !grant.write_classes.contains(class)
-                    || (space.kind == notarium_core::auth::SpaceKind::Instance
-                        && *class != DocClass::Skill)
-                {
-                    return Err(DomainError::SpaceReadOnly.into());
-                }
-                if *class == DocClass::Skill {
-                    auth.authorize_ability_mutation()?;
-                }
+                auth.authorize_direct_class_write(space, *class, false)?;
             }
             ReplayResource::Write(_)
             | ReplayResource::WriteUnpurged(_)
@@ -1025,6 +975,7 @@ async fn authorize_resource(
         ReplayResource::Read(note)
         | ReplayResource::Write(note)
         | ReplayResource::WriteUnpurged(note)
+        | ReplayResource::WriteUnpurgedClass(note, _)
         | ReplayResource::Create(note, ..)
         | ReplayResource::CreateAt(note, _)
         | ReplayResource::Move(note, ..)
@@ -1034,6 +985,7 @@ async fn authorize_resource(
         target,
         ReplayResource::Read(_)
             | ReplayResource::WriteUnpurged(_)
+            | ReplayResource::WriteUnpurgedClass(..)
             | ReplayResource::Create(..)
             | ReplayResource::CreateAt(..)
             | ReplayResource::Move(..)
@@ -1119,6 +1071,7 @@ fn authorize_head(
         target,
         ReplayResource::Read(_)
             | ReplayResource::WriteUnpurged(_)
+            | ReplayResource::WriteUnpurgedClass(..)
             | ReplayResource::Create(..)
             | ReplayResource::CreateAt(..)
             | ReplayResource::Move(..)

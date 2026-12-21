@@ -254,16 +254,38 @@ pub(super) async fn handle(
     let category = resolved.category.clone();
     let note = resolved.note.clone();
     let identity = call.command_identity(&route.scope, "append_memory", 0);
+    let has_version_token = args.has_version_token();
     let mutation = args.into_input(route.target.clone()).into_mutation(
         resolved,
         identity,
         MemoryWriteMode::CreateIfMissing,
     )?;
-    let committed = call
+    let committed = match call
         .registry
         .engine
         .append_memory(call.corpus_writer(scope).await?, mutation)
-        .await?;
+        .await
+    {
+        Ok(committed) => committed,
+        Err(error) => {
+            if call.is_in_app()
+                && has_version_token
+                && matches!(
+                    error,
+                    PortError::Domain(DomainError::RevisionConflict { .. })
+                )
+            {
+                let provider_scope = call
+                    .confined_space(route.scope.clone())
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
+                corpus::record_note_origin_by_id(call, &provider_scope, &note.note_id)
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
+            }
+            return Err(error);
+        }
+    };
     call.mark_committed();
     const LABEL: &str = "notarium.mcp.memory-receipt.v1";
     route

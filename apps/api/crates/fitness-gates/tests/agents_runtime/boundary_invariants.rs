@@ -4613,7 +4613,9 @@ async fn exercise_authored_link_sec7_a_to_e(
             "pg={pg}: primary folderPage PathConflict must leave empty error egress, got {fp_egress:?}"
         );
 
-        // (b) Primary `edit_note` AbilityWriteForbidden on a Skill note leaves empty error egress
+        // (b) Primary `edit_note` AbilityWriteForbidden on a Skill note proves the note's
+        //     live `Skill` class to the provider, so it must record an exact `Skill`
+        //     `NoteEgressWitness` (without widening to Space-wide `space_metadata` or `skill_spaces`).
         let dup_skill_id = NoteId::from_bytes([0xEF, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
         let skill_write_run = human
             .auth()
@@ -4646,8 +4648,13 @@ async fn exercise_authored_link_sec7_a_to_e(
             "pg={pg}: edit_note on Skill note must fail AbilityWriteForbidden, got {ab_err:?}"
         );
         assert!(
-            ab_egress.is_empty(),
-            "pg={pg}: primary edit_note AbilityWriteForbidden must leave empty error egress, got {ab_egress:?}"
+            ab_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == dup_skill_id && w.class == DocClass::Skill)
+                && ab_egress.space_metadata.is_empty()
+                && ab_egress.skill_spaces.is_empty(),
+            "pg={pg}: primary edit_note AbilityWriteForbidden must record exact Skill NoteEgressWitness only, got {ab_egress:?}"
         );
 
         // (c) Primary `link` SpaceReadOnly on Viewer grant leaves empty error egress
@@ -5028,7 +5035,8 @@ async fn exercise_authored_link_sec7_a_to_e(
         );
 
         // Primary `edit_note` proposal failing on stale `versionToken` (`RevisionConflict`)
-        // before body inspection must not leak an exact `NoteEgressWitness`.
+        // proves the note's live existence/revision mismatch to the provider, so it
+        // must record the note's exact `NoteEgressWitness` without exposing body text.
         let (edit_prop_conflict, edit_prop_egress) = *local
             .registry
             .call_personal_tool_with_egress_for_test(
@@ -5053,8 +5061,11 @@ async fn exercise_authored_link_sec7_a_to_e(
             "pg={pg}: expected RevisionConflict on stale edit_note proposal, got {edit_prop_conflict:?}"
         );
         assert!(
-            edit_prop_egress.notes.is_empty(),
-            "pg={pg}: edit_note proposal RevisionConflict before body inspection must not emit NoteEgressWitness, got {edit_prop_egress:?}"
+            edit_prop_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == *src_id),
+            "pg={pg}: edit_note proposal RevisionConflict must record exact NoteEgressWitness for src_id, got {edit_prop_egress:?}"
         );
 
         let prop_thread_2 =

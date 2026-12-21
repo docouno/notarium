@@ -1473,6 +1473,11 @@ impl Room {
                             SessionClose::POLICY,
                         );
                     }
+                    if self.reap_peers() {
+                        self.carrier.last_writer_auth = None;
+                        self.carrier.last_writer_peer = None;
+                        self.checkpoint(&self.budget()).await?;
+                    }
                     return Ok(None);
                 }
             }
@@ -1509,7 +1514,6 @@ impl Room {
     async fn retry_authorized(&mut self, writes: Vec<PendingUpdate>) -> Result<(), PortError> {
         let facts = self.refresh_metadata(&self.budget()).await?;
         self.reconcile_peers(&facts).await?;
-        let mut evicted = false;
         for mut update in writes {
             let Some(peer) = self.peers.get(&update.peer) else {
                 continue;
@@ -1519,7 +1523,6 @@ impl Room {
             }
             if !is_authorized(&peer.ctx, peer.role, &facts) {
                 self.evict_peer_for_policy(peer);
-                evicted = true;
                 continue;
             }
             let staged = self
@@ -1561,14 +1564,13 @@ impl Room {
                 )) => {
                     if let Some(peer) = self.peers.get(&update.peer) {
                         self.evict_peer_for_policy(peer);
-                        evicted = true;
                     }
                     self.reset_staging(&[])?;
                 }
                 Err(error) => return Err(error),
             }
         }
-        if evicted && self.reap_peers() {
+        if self.reap_peers() {
             self.carrier.last_writer_auth = None;
             self.carrier.last_writer_peer = None;
             self.checkpoint(&self.budget()).await?;

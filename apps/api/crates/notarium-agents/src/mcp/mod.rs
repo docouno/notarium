@@ -695,8 +695,10 @@ impl ToolRegistry {
 
         let mut result = async {
             if let Some(binding) = &personal
-                && let proposals::ProposalDecision::Proposal { prebound_exceeded } =
-                    Box::pin(proposals::needs_proposal(&call, binding, &args)).await?
+                && let proposals::ProposalDecision::Proposal {
+                    prebound_exceeded,
+                    trigger_foreign_space,
+                } = Box::pin(proposals::needs_proposal(&call, binding, &args)).await?
             {
                 let draft = box_tool(|| {
                     proposals::prepare(
@@ -705,6 +707,7 @@ impl ToolRegistry {
                         &ctx.request_key,
                         args,
                         prebound_exceeded,
+                        trigger_foreign_space,
                     )
                 })
                 .await?;
@@ -1152,9 +1155,10 @@ impl<'a> ToolCallContext<'a> {
     }
 
     /// Fail-closed space confinement chokepoint: for `InAppProvider`, intersects
-    /// the Space's `read_classes` and `project_root` with live `provider_selection`
-    /// consent (never widening and never touching `write_classes`). For non-provider
-    /// callers, returns `scope` unchanged.
+    /// the Space's `read_classes` (which also narrows non-`AgentMemory` `write_classes`
+    /// via `reconcile_in_app_provider_infallible` while keeping blind `AgentMemory`
+    /// where granted) and `project_root` with live `provider_selection` consent.
+    /// For non-provider callers, returns `scope` unchanged.
     pub(super) async fn confine_scope(
         &self,
         scope: SpaceContext,
@@ -1919,16 +1923,36 @@ impl<'a> ToolCallContext<'a> {
             record(space_id, ForeignSpaceWitnessKind::Skill);
         }
         for note in guard.notes.difference(&checkpoint.notes) {
-            if note.class == notarium_core::classes::DocClass::Skill {
-                record(&note.reference.space_id, ForeignSpaceWitnessKind::Skill);
-            }
+            let kind = if note.class == notarium_core::classes::DocClass::Skill {
+                ForeignSpaceWitnessKind::Skill
+            } else {
+                ForeignSpaceWitnessKind::Metadata
+            };
+            record(&note.reference.space_id, kind);
         }
         for bucket in guard.note_buckets.difference(&checkpoint.note_buckets) {
-            if bucket.class == notarium_core::classes::DocClass::Skill {
-                record(&bucket.space_id, ForeignSpaceWitnessKind::Skill);
-            }
+            let kind = if bucket.class == notarium_core::classes::DocClass::Skill {
+                ForeignSpaceWitnessKind::Skill
+            } else {
+                ForeignSpaceWitnessKind::Metadata
+            };
+            record(&bucket.space_id, kind);
+        }
+        for folder in guard.folders.difference(&checkpoint.folders) {
+            record(
+                &folder.reference.space_id,
+                ForeignSpaceWitnessKind::Metadata,
+            );
         }
         spaces
+    }
+
+    pub(super) fn observed_note_witnesses_since(
+        &self,
+        checkpoint: &BranchEgressScope,
+    ) -> Vec<notarium_core::ports::NoteEgressWitness> {
+        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
+        guard.notes.difference(&checkpoint.notes).cloned().collect()
     }
 
     pub(super) fn observed_non_primary_skill_spaces_since(

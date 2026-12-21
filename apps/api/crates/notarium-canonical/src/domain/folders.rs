@@ -1596,32 +1596,35 @@ pub(crate) async fn authorize_folder_subtree_tx(
     // Other Space-only rows are at the root or in its protected .abilities
     // branch, where the folder authorization above already blocks the pin.
     let pinned = grant.project_root.is_some();
-    let all_classes_writable = grant.write_classes == DocClass::all();
+    let all_classes_writable =
+        grant.write_classes == DocClass::all() && auth.in_app_provider().is_none();
     if all_classes_writable && auth.has_cap(Cap::AbilityWrite) && !pinned {
         return Ok(subtree);
     }
-    let classes = subtree_classes_tx(
-        tx,
-        space_id,
-        root_folder,
-        grant.write_classes.contains(&DocClass::UserDoc),
-    )
-    .await?;
+    let can_write_user_docs = auth
+        .authorize_direct_class_write(&space.space, DocClass::UserDoc, false)
+        .is_ok();
+    let classes = subtree_classes_tx(tx, space_id, root_folder, can_write_user_docs).await?;
     if (pinned && classes.contains(&DocClass::Profile))
-        || classes.iter().any(|class| {
-            !grant.read_classes.contains(class) && !grant.write_classes.contains(class)
+        || classes.iter().any(|&class| {
+            matches!(
+                auth.authorize_direct_class_write(&space.space, class, true),
+                Err(DomainError::ResourceNotFound)
+            )
         })
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if classes
-        .iter()
-        .any(|class| !grant.write_classes.contains(class))
-    {
+    if classes.iter().any(|&class| {
+        matches!(
+            auth.authorize_direct_class_write(&space.space, class, true),
+            Err(DomainError::SpaceReadOnly)
+        )
+    }) {
         return Err(DomainError::SpaceReadOnly.into());
     }
-    if classes.contains(&DocClass::Skill) {
-        auth.authorize_ability_mutation()?;
+    for &class in &classes {
+        auth.authorize_direct_class_write(&space.space, class, true)?;
     }
     Ok(subtree)
 }

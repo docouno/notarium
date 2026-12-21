@@ -455,7 +455,10 @@ to another folder is rejected. Hard purge clears the slot fields and leaves
 the stable ID fenced against recreation. The purge fence records one bit
 indicating whether the note held project memory. This lets a retried purge
 check the current project grant without retaining the slot owner or category.
-Inspecting a memory category returns its current revision or observed absence.
+Inspecting a memory category returns its current revision when the caller holds
+`AgentMemory` read consent and an active slot exists, or `None` when the slot is
+absent/undone or the caller only holds blind `AgentMemory` write permission (in
+which case writes must use unconditional `CreateIfMissing`).
 Appending an observation can create the category and set its optional summary
 in the same canonical command. An append that omits the summary preserves it.
 After rollback undoes the creation of a category, the next observation starts

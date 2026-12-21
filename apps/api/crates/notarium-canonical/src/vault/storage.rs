@@ -142,6 +142,25 @@ pub(crate) fn check_actor(
     Ok(())
 }
 
+pub(crate) fn check_write_actor(
+    auth: &EngineAuthContext,
+    scope: &HistoryScope,
+    space: &SpaceRecord,
+) -> Result<(), PortError> {
+    check_actor(auth, scope, space)?;
+    let grant = auth
+        .spaces()
+        .get(&space.scope.space_id)
+        .ok_or(DomainError::ResourceNotFound)?;
+    if space.space.kind == notarium_core::auth::SpaceKind::Instance
+        || (!grant.write_classes.contains(&DocClass::UserDoc)
+            && !grant.write_classes.contains(&DocClass::EncryptedNote))
+    {
+        return Err(DomainError::SpaceReadOnly.into());
+    }
+    Ok(())
+}
+
 pub(super) fn path_digest(key: &str) -> ContentDigest {
     ContentDigest::from_bytes(*blake3::hash(key.as_bytes()).as_bytes())
 }

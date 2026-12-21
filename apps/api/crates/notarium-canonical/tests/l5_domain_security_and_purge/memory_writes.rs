@@ -1431,5 +1431,202 @@ async fn blind_provider_memory_ensure_suffix_and_chat_replay_hardening_sqlite() 
         PortError::Domain(DomainError::IdempotencyKeyReused)
     );
 
+    // 4) Folder subtree mutations over unconsented AgentMemory notes under blind InAppProvider
+    //    must fail closed with ResourceNotFound (move_folder, rename_folder, rename_project).
+    let (mem_proj, _, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: sample_folder_id(83),
+            parent: Some(root_folder.clone()),
+            slug: "mem-proj".into(),
+            display_name: "Mem Proj".into(),
+            is_project: true,
+            project_slug: Some("mem-proj".into()),
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let proj_slot = store
+        .inspect_memory_target(
+            AccountContext::new(human_ctx.auth().clone(), make_budget()),
+            MemoryTarget::Project {
+                folder: mem_proj.clone(),
+            },
+            "notes".into(),
+        )
+        .await
+        .unwrap();
+    store
+        .append_memory(
+            human_ctx.clone(),
+            command(
+                &human_ctx,
+                AppendMemory {
+                    target: proj_slot.resolved,
+                    text: "Project memory fact".into(),
+                    summary: None,
+                    mode: MemoryWriteMode::CreateIfMissing,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .move_folder(
+                iap_ctx.clone(),
+                command(
+                    &iap_ctx,
+                    MoveFolder {
+                        folder: mem_proj.folder_id.clone(),
+                        new_parent: Some(sub.folder_id.clone()),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        store
+            .rename_folder(
+                iap_ctx.clone(),
+                command(
+                    &iap_ctx,
+                    RenameFolder {
+                        folder: mem_proj.folder_id.clone(),
+                        name: "Mem-Proj".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        store
+            .rename_project(
+                iap_ctx.clone(),
+                command(
+                    &iap_ctx,
+                    RenameProject {
+                        folder: mem_proj.folder_id.clone(),
+                        project_slug: Some("renamed-mem-slug".into()),
+                        display_name: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+
+    // 5) Empty accept_batch / link_many enforce authorize_direct_space_write (rejecting
+    //    blind-memory-only InAppProvider and Instance Space callers without AbilityWrite).
+    let blind_only_spaces = BTreeMap::from([(
+        space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: BTreeSet::from([DocClass::Profile]),
+            write_classes: BTreeSet::from([DocClass::AgentMemory]),
+            project_root: None,
+        },
+    )]);
+    let blind_only_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0x84; 16]),
+        blind_only_spaces.clone(),
+        false,
+    ))
+    .for_agent_run(
+        sample_run_id(84),
+        space_id.clone(),
+        ChatAudience::Personal,
+        blind_only_spaces,
+    )
+    .unwrap()
+    .for_in_app_provider(
+        InAppProviderScope {
+            provider: ProviderResourceId::from_bytes([0x84; 16]),
+            model: ModelProfileId::from_bytes([0x85; 16]),
+            primary_space: space_id.clone(),
+            primary_project: None,
+            primary_classes: BTreeSet::from([DocClass::Profile]),
+        },
+        BTreeMap::from([(
+            space_id.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::Profile]),
+                project_root: None,
+            },
+        )]),
+    )
+    .unwrap();
+    let blind_only_ctx = SpaceContext::new(blind_only_auth, scope.clone(), make_budget()).unwrap();
+    assert_eq!(
+        store
+            .accept_batch(blind_only_ctx.clone(), AcceptBatch { items: Vec::new() },)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        store
+            .link_many(blind_only_ctx, LinkBatch { items: Vec::new() })
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+
+    // 6) mint_and_purge Phase-1 checks DocClass::EncryptedNote before probing command_receipts:
+    //    an InAppProvider reusing an existing idempotency key receives ResourceNotFound, not
+    //    IdempotencyKeyReused.
+    let reused_key_create = command(
+        &iap_ctx,
+        CreateNote {
+            folder_page: false,
+            note: sample_note_id(85),
+            parent: Some(root_folder.clone()),
+            slug: "seed-for-mint-probe".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Seed\n".into(),
+        },
+    );
+    let seeded = store
+        .create_note(iap_ctx.clone(), reused_key_create.clone())
+        .await
+        .unwrap();
+    let age_carrier = concat!(
+        "---\nclass: encrypted-note\ntitle: Probe\n---\n# Probe\n\n```age\n",
+        "-----BEGIN AGE ENCRYPTED FILE-----\n",
+        "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBURWlGMHlwcXIrYnB2Y3FY\n",
+        "TnlDVkpwTDdPdXdQZFZ3UEw3S1FFYkZET0NjCmhqYWJHWHdTTFE5YzNTNkx3Mmkr\n",
+        "UzJUdTJmaXdRSEhzbGJCTjZCNDFGTEUKLS0tIFd5SnA5Ri85Rk9aaDdnSmRoZXEy\n",
+        "V0lKY3dIZ1ljOE5JVmgzZGR3aHJjTmcK7s9ix86RtDMnTmjU8vkTTLdMW/73vqpS\n",
+        "yPC8DpksHoMx+2Y=\n",
+        "-----END AGE ENCRYPTED FILE-----\n",
+        "```\n",
+    );
+    let mint_probe = Mutation {
+        identity: reused_key_create.identity,
+        preconditions: Preconditions::default(),
+        input: MintAndPurge {
+            old_note: seeded.value.note,
+            new_note: sample_note_id(86),
+            expected_revision: seeded.value.revision,
+            new_slug: None,
+            encrypted_carrier: age_carrier.into(),
+        },
+    };
+    assert_eq!(
+        store
+            .mint_and_purge(iap_ctx.clone(), mint_probe)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+
     runtime.shutdown().await.unwrap();
 }

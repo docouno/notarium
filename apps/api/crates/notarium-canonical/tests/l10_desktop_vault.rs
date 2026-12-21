@@ -4431,3 +4431,137 @@ async fn move_vault_note_with_collab_interceptor_checks_vault_guard_and_watch_fe
 
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn vault_replay_policy_rejects_instance_space_and_non_vault_write_classes_before_receipt_lookup()
+ {
+    let root = TempDataRoot::new("vault-replay-phase1");
+    let config = CanonicalConfig::local_default(sample_installation_id(39), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let owner = sample_principal_id(39);
+
+    // 1. Instance Space must fail Phase 1 with SpaceReadOnly before binding/receipt lookup.
+    let inst_rec = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(39),
+            incarnation: sample_incarnation(39),
+            root_folder_id: sample_folder_id(39),
+            slug: "instance-vault-reject".into(),
+            kind: SpaceKind::Instance,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let inst_human = VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([39; 16]),
+        BTreeMap::from([(
+            inst_rec.scope.space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: DocClass::all(),
+                project_root: None,
+            },
+        )]),
+        true,
+    )
+    .with_human_management(true)
+    .with_credential(AuthenticatedCredential::TrustedNone);
+    let inst_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(inst_human),
+        inst_rec.scope.clone(),
+        CallBudget {
+            request: RequestId::from_bytes(random_bytes_16()),
+            cancellation: Default::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let dummy_binding = VaultBinding {
+        scope: inst_rec.scope.clone(),
+        generation: ContentDigest::from_bytes([1; 32]),
+        root_identity: ContentDigest::from_bytes([2; 32]),
+        cursor: SpaceSeq::ZERO,
+    };
+    let inst_err = store
+        .import_vault_note(
+            inst_ctx.clone(),
+            &dummy_binding,
+            mutation(&inst_ctx, candidate(39, None, "inst-note", "# Inst\n")),
+        )
+        .await;
+    assert!(
+        matches!(inst_err, Err(PortError::Domain(DomainError::SpaceReadOnly))),
+        "vault mutation on Instance Space must fail Phase 1 SpaceReadOnly before binding lookup, got {inst_err:?}"
+    );
+
+    // 2. Personal Space with a committed vault receipt under CommandKey K1, then retried
+    //    with a different hash by a caller whose write_classes exclude UserDoc and EncryptedNote:
+    //    must fail Phase 1 SpaceReadOnly (never IdempotencyKeyReused).
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([3; 32]),
+            ContentDigest::from_bytes([4; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let shared_key = CommandKey::from_bytes([0x39; 16]);
+    let mut first = mutation(&ctx, candidate(40, None, "vault-seed", "# Seed\n"));
+    first.identity.key = shared_key.clone();
+    store
+        .import_vault_note(ctx.clone(), &binding, first)
+        .await
+        .unwrap();
+
+    let restricted_human = VerifiedHuman::attest(
+        sample_principal_id(31),
+        GrantId::from_bytes([41; 16]),
+        BTreeMap::from([(
+            ctx.scope().space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: BTreeSet::from([DocClass::AgentMemory, DocClass::Profile]),
+                project_root: None,
+            },
+        )]),
+        true,
+    )
+    .with_human_management(true)
+    .with_credential(AuthenticatedCredential::TrustedNone);
+    let restricted_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(restricted_human),
+        ctx.scope().clone(),
+        CallBudget {
+            request: RequestId::from_bytes(random_bytes_16()),
+            cancellation: Default::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let mut conflict_probe = mutation(
+        &restricted_ctx,
+        candidate(41, None, "vault-other", "# Other\n"),
+    );
+    conflict_probe.identity.key = shared_key;
+    conflict_probe.identity.hash = ContentDigest::from_bytes([0x99; 32]);
+    let restricted_err = store
+        .import_vault_note(restricted_ctx, &binding, conflict_probe)
+        .await;
+    assert!(
+        matches!(
+            restricted_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "vault mutation without UserDoc/EncryptedNote write class must fail Phase 1 SpaceReadOnly before receipt lookup, got {restricted_err:?}"
+    );
+
+    runtime.shutdown().await.unwrap();
+}

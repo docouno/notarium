@@ -3509,7 +3509,12 @@ fn single_blocking_thread_export_completes_with_notes_and_out_of_line_chat_blobs
             .unwrap()
             .scope;
         let auth = control_service
-            .trusted_none(PerimeterAttestation::attest_checked(), budget())
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
             .await
             .unwrap();
         let ctx = SpaceContext::new(auth, scope.clone(), budget()).unwrap();
@@ -3528,6 +3533,41 @@ fn single_blocking_thread_export_completes_with_notes_and_out_of_line_chat_blobs
         // CAS chat body (> INLINE_MAX_BYTES) so export exercises both Blob and
         // Chat CAS streaming while competing for the sole Tokio blocking thread.
         let folder = store.read_space(&scope.space_id).await.unwrap().root_folder_id;
+        let root_before = store
+            .resolve_folder_path(ctx.clone(), Some(folder.clone()), String::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut mark_root = mutation(
+            &ctx,
+            MarkProject {
+                folder: folder.clone(),
+                project_slug: "root-export-proj".into(),
+                display_name: Some("Root Export Project".into()),
+            },
+        );
+        mark_root.preconditions.revision = Some(root_before.revision);
+        store.mark_project(ctx.clone(), mark_root).await.unwrap();
+        store
+            .create_note_at(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    CreateNoteAt {
+                        folder_page: false,
+                        note: NoteId::from_bytes(codec::ordered_id_16().unwrap()),
+                        destination: NoteDestination::EnsureSuffix {
+                            base: Some(folder.clone()),
+                            suffix: ".project-abilities".to_owned(),
+                        },
+                        class: notarium_core::classes::DocClass::Skill,
+                        slug: "root-skill".into(),
+                        carrier: SKILL_CARRIER.into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
         store
             .create_note(
                 ctx.clone(),
@@ -3643,6 +3683,13 @@ fn single_blocking_thread_export_completes_with_notes_and_out_of_line_chat_blobs
         let mut note_text = String::new();
         note_entry.read_to_string(&mut note_text).unwrap();
         assert!(note_text.contains("Body text."));
+        drop(note_entry);
+        let mut root_skill_entry = archive
+            .by_name(".project-abilities/root-skill.md")
+            .expect("exported root project ability under .project-abilities/");
+        let mut root_skill_text = String::new();
+        root_skill_entry.read_to_string(&mut root_skill_text).unwrap();
+        assert_eq!(root_skill_text, SKILL_CARRIER);
 
         drop(jobs);
         control.close().await;

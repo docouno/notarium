@@ -121,9 +121,6 @@ pub(super) async fn append(
     {
         return Ok(replayed.into_committed(true));
     }
-    if conditional && !crate::catalog::memory::can_read_memory(ctx.auth(), &ctx.scope().space_id) {
-        return Err(DomainError::ResourceNotFound.into());
-    }
     let can_retry = !conditional;
     let mut conflicts = 0;
     loop {

@@ -726,7 +726,19 @@ impl PeerGuard {
                 }
                 return;
             }
-            PeerState::Ending { .. } => return,
+            PeerState::Ending {
+                lease,
+                close: existing,
+                ..
+            } => {
+                if !self.credentials_valid(lease.as_ref())
+                    || (close.code == SessionClose::POLICY.code
+                        && existing.code != SessionClose::POLICY.code)
+                {
+                    self.close_locked(state, SessionClose::POLICY);
+                }
+                return;
+            }
             PeerState::Open(lease) => {
                 if !self.credentials_valid(lease.as_ref()) {
                     self.close_locked(state, SessionClose::POLICY);
@@ -1269,6 +1281,28 @@ mod tests {
         assert!(guard5.policy_closed());
         assert!(matches!(
             guard5.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        // Case 6: Ending(non-POLICY) followed by finish(..., POLICY) or revoked credentials
+        // immediately closes with POLICY and latches policy_closed.
+        let (guard6, _, _) = registration(None);
+        guard6.finish(Some(terminal_frame()), SessionClose::GOING_AWAY);
+        assert!(!guard6.policy_closed());
+        guard6.finish(Some(terminal_frame()), SessionClose::POLICY);
+        assert!(guard6.policy_closed());
+        assert!(matches!(
+            guard6.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        let (guard7, cancel7, _) = registration(None);
+        guard7.finish(Some(terminal_frame()), SessionClose::GOING_AWAY);
+        cancel7.cancel();
+        guard7.finish(Some(terminal_frame()), SessionClose::GOING_AWAY);
+        assert!(guard7.policy_closed());
+        assert!(matches!(
+            guard7.ending(),
             Some(Ending::Closed(SessionClose::POLICY))
         ));
     }

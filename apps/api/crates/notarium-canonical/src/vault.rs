@@ -59,7 +59,7 @@ pub use content::{
 pub use notarium_core::ports::VaultFileStamp;
 pub use storage::{MAX_RELATIVE_PATH_BYTES, validate_vault_path};
 pub(crate) use storage::{
-    active_binding_tx, check_actor, handoff_purged_note_tx, observation_changed,
+    active_binding_tx, check_write_actor, handoff_purged_note_tx, observation_changed,
     require_active_binding_tx, upsert_observation_tx,
 };
 

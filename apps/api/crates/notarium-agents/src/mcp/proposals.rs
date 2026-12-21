@@ -159,16 +159,29 @@ async fn admit_proposal_targets(
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
             if owner_note.facts.class == DocClass::Skill {
-                record_non_primary(
-                    touched_foreign,
-                    &scope.scope().space_id,
-                    super::ForeignSpaceWitnessKind::Skill,
-                );
+                if call.auth.pinned_write_space() == Some(&scope.scope().space_id) {
+                    corpus::record_note_origin_by_id(call, &scope, &note_id)
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
+                } else {
+                    record_non_primary(
+                        touched_foreign,
+                        &scope.scope().space_id,
+                        super::ForeignSpaceWitnessKind::Skill,
+                    );
+                }
+            } else if owner_note.facts.class == DocClass::Profile {
+                corpus::record_note_origin_by_id(call, &scope, &note_id)
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
             }
             note_tools::authorize_proposal_note_class(owner_note.facts.class)?;
             note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
             if call.tool == ToolName::MoveNote {
                 if owner_note.fixed_memory {
+                    corpus::record_note_origin_by_id(call, &scope, &note_id)
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
                     return Err(invalid(ValidationReason::InvalidState));
                 }
                 note_tools::preflight_move(
@@ -266,6 +279,7 @@ pub(super) async fn prepare(
     call_id: &CommandKey,
     args: Value,
     prebound_exceeded: bool,
+    trigger_foreign_space: Option<SpaceId>,
 ) -> Result<Draft, PortError> {
     personal_source(call, binding).await?;
     if prebound_exceeded {
@@ -285,6 +299,11 @@ pub(super) async fn prepare(
     // authority. Preserve every observed foreign Space witness (including
     // multi-Space `locate_notes` collisions) across rollback.
     let mut touched_foreign = std::collections::BTreeMap::new();
+    if let Some(space_id) = &trigger_foreign_space
+        && call.auth.pinned_write_space() != Some(space_id)
+    {
+        touched_foreign.insert(space_id.clone(), super::ForeignSpaceWitnessKind::Metadata);
+    }
     let checkpoint = call.egress_checkpoint();
     let admitted_target = match Box::pin(admit_proposal_targets(
         call,
@@ -297,6 +316,7 @@ pub(super) async fn prepare(
         Ok(target) => target,
         Err(error) => {
             let observed = call.observed_foreign_error_spaces_since(&checkpoint);
+            let observed_notes = call.observed_note_witnesses_since(&checkpoint);
             call.rollback_egress(checkpoint);
             if notarium_core::auth::PendingTaint::commits_on_error(&error) {
                 for (space_id, kind) in observed {
@@ -313,6 +333,30 @@ pub(super) async fn prepare(
                             *kind
                         };
                     call.witness_foreign_space_error(space_id, effective_kind)?;
+                }
+                // Preserve exact note witnesses on class/slot-discriminating
+                // rejections (primary `Skill`, `Profile`, `fixed_memory`) while
+                // keeping foreign `Skill` rejections Space-level (`skill_spaces` only).
+                for witness in observed_notes {
+                    let keep = match &error {
+                        PortError::Domain(DomainError::AbilityWriteForbidden) => {
+                            witness.class == DocClass::Skill
+                                && call.auth.pinned_write_space()
+                                    == Some(&witness.reference.space_id)
+                        }
+                        PortError::Domain(DomainError::SpaceReadOnly) => {
+                            witness.class == DocClass::Profile
+                        }
+                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                            if diagnostic.reason == ValidationReason::InvalidState =>
+                        {
+                            witness.class == DocClass::AgentMemory
+                        }
+                        _ => false,
+                    };
+                    if keep {
+                        call.record_note_witness(witness)?;
+                    }
                 }
             }
             return Err(error);
@@ -375,6 +419,24 @@ pub(super) async fn prepare(
                     .or_insert(super::ForeignSpaceWitnessKind::Metadata);
             }
         }
+        // If `needs_proposal` routed here because of an external Space that
+        // subsequently vanished before `plan_links` ran, preserve that foreign
+        // Space's error witness so the branch cannot drop it silently.
+        if let Some(space_id) = &trigger_foreign_space
+            && call.auth.pinned_write_space() != Some(space_id)
+            && !extra_foreign_spaces.contains_key(space_id)
+            && !call
+                .observed_foreign_error_spaces_since(&plan_checkpoint)
+                .contains_key(space_id)
+        {
+            call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Metadata)?;
+        }
+        // Never emit an untainted Draft (for example after a concurrent primary
+        // Space rename between `needs_proposal` and `admit_proposal_targets`):
+        // canonical `append_chat` rejects untainted proposals with InvalidState.
+        if !call.auth.taint().is_tainted() {
+            return Err(invalid(ValidationReason::ScopeMismatch));
+        }
         let id = proposal_id(&binding.thread, call_id, &action)?;
         let preview = if let ProposedAction::Notes(notes) = &action {
             Box::pin(note_tools::preview_proposal(call, notes)).await?
@@ -432,7 +494,43 @@ pub(super) async fn prepare(
             if notarium_core::auth::PendingTaint::commits_on_error(&error) {
                 let observed_foreign_spaces =
                     call.observed_foreign_error_spaces_since(&plan_checkpoint);
-                let keep_plan_egress = call.tool == ToolName::EditNote
+                let preserved_notes: Vec<_> = call
+                    .observed_note_witnesses_since(&plan_checkpoint)
+                    .into_iter()
+                    .filter(|witness| match &error {
+                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                            if diagnostic.reason == ValidationReason::InvalidQuery
+                                && matches!(call.tool, ToolName::Link | ToolName::LinkMany) =>
+                        {
+                            true
+                        }
+                        PortError::Domain(DomainError::AbilityWriteForbidden) => {
+                            witness.class == DocClass::Skill
+                                && call.auth.pinned_write_space()
+                                    == Some(&witness.reference.space_id)
+                        }
+                        PortError::Domain(DomainError::RevisionConflict { .. })
+                            if matches!(
+                                call.tool,
+                                ToolName::RememberAboutUser | ToolName::RememberAboutProject
+                            ) =>
+                        {
+                            true
+                        }
+                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                            if diagnostic.reason == ValidationReason::InvalidState
+                                && call.tool == ToolName::MoveNote =>
+                        {
+                            witness.class == DocClass::AgentMemory
+                        }
+                        PortError::Domain(DomainError::SpaceReadOnly) => {
+                            witness.class == DocClass::Profile
+                        }
+                        _ => false,
+                    })
+                    .collect();
+                let keep_plan_egress = (call.tool == ToolName::EditNote
+                    && !matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)))
                     || plan_completed
                     || (call.tool == ToolName::LinkMany && !plan_completed);
                 if !keep_plan_egress {
@@ -465,6 +563,9 @@ pub(super) async fn prepare(
                 }
                 for (space_id, kind) in &merged_foreign {
                     call.witness_foreign_space_error(space_id, *kind)?;
+                }
+                for witness in preserved_notes {
+                    call.record_note_witness(witness)?;
                 }
             } else {
                 call.rollback_egress(plan_checkpoint);
@@ -862,7 +963,10 @@ pub(super) fn reversible(tool: ToolName) -> bool {
 
 pub(super) enum ProposalDecision {
     Direct,
-    Proposal { prebound_exceeded: bool },
+    Proposal {
+        prebound_exceeded: bool,
+        trigger_foreign_space: Option<SpaceId>,
+    },
 }
 
 fn validate_reversible_input(tool: ToolName, args: &Value) -> Result<bool, PortError> {
@@ -921,13 +1025,17 @@ pub(super) async fn needs_proposal(
     // missing vs existing cross-space targets without tainting.
     let prebound_exceeded = validate_reversible_input(call.tool, args)?;
     if call.auth.taint().is_tainted() {
-        return Ok(ProposalDecision::Proposal { prebound_exceeded });
+        return Ok(ProposalDecision::Proposal {
+            prebound_exceeded,
+            trigger_foreign_space: None,
+        });
     }
     let pin = call
         .auth
         .pinned_write_space()
         .ok_or_else(|| invalid(ValidationReason::InvalidAuthority))?;
     let external = |space: &SpaceId| pin != space;
+    let mut trigger_foreign_space: Option<SpaceId> = None;
     let result = match call.tool {
         ToolName::CreateNote | ToolName::CreateNotes | ToolName::RememberAboutProject => {
             let project = args["project"]
@@ -963,7 +1071,14 @@ pub(super) async fn needs_proposal(
             };
             let note = reference(args, arg)?;
             match corpus::locate_note_preflight(call, &note).await {
-                Ok((scope, _)) => external(&scope.scope().space_id),
+                Ok((scope, _)) => {
+                    if external(&scope.scope().space_id) {
+                        trigger_foreign_space = Some(scope.scope().space_id.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
                 Err(error) if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) => {
                     let replayed_primary = if call.tool == ToolName::Link {
                         organize::has_journaled_direct_link_for_space(call, pin, &note).await?
@@ -1009,7 +1124,10 @@ pub(super) async fn needs_proposal(
                                                         .contains(&located.facts.class)
                                             });
                                 if writable {
-                                    return Ok(ProposalDecision::Proposal { prebound_exceeded });
+                                    return Ok(ProposalDecision::Proposal {
+                                        prebound_exceeded,
+                                        trigger_foreign_space: Some(scope.scope().space_id.clone()),
+                                    });
                                 }
                             }
                             Err(error) if corpus::hidden(&error) => (),
@@ -1032,7 +1150,10 @@ pub(super) async fn needs_proposal(
             }
             if let Some(error) = deferred_collision {
                 if call.auth.taint().is_tainted() {
-                    return Ok(ProposalDecision::Proposal { prebound_exceeded });
+                    return Ok(ProposalDecision::Proposal {
+                        prebound_exceeded,
+                        trigger_foreign_space: None,
+                    });
                 }
                 return Err(error);
             }
@@ -1041,7 +1162,10 @@ pub(super) async fn needs_proposal(
         _ => false,
     };
     if result || call.auth.taint().is_tainted() {
-        Ok(ProposalDecision::Proposal { prebound_exceeded })
+        Ok(ProposalDecision::Proposal {
+            prebound_exceeded,
+            trigger_foreign_space,
+        })
     } else {
         Ok(ProposalDecision::Direct)
     }
@@ -1155,6 +1279,15 @@ async fn plan_memory(
     if let Some(expected) = &input.version_token
         && current.revision.as_ref() != Some(expected)
     {
+        if current.revision.is_some() {
+            corpus::record_note_origin_by_id(
+                provider,
+                &provider_scope,
+                &current.resolved.note.note_id,
+            )
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
+        }
         return Err(memory_conflict(current.revision));
     }
     match &input.target {

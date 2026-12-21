@@ -3187,24 +3187,34 @@ pub(crate) async fn authorized_collision_revision_tx(
     Ok(Some(head.head_rev_id))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NoteIdPrecheck {
+    /// Neither `revision_purge_fences` nor `note_heads` contains `note` in this TX.
+    Available,
+    /// `note` is purge-fenced, purged, or unreadable to `auth` — defer the
+    /// `ResourceNotFound` rejection until after sibling/destination checks.
+    DeferredUnavailable,
+}
+
 /// Pre-descent collision check for unconfirmed `EnsureSuffix` creates:
 /// rejects ONLY when `note` already exists as a live unpurged note visible
 /// to `auth`, so a known visible collision cannot probe hidden/locked suffixes
 /// while hidden/purged IDs behave identically to fresh IDs before sibling checks.
+/// Returns `NoteIdPrecheck` so callers avoid repeating PK lookups in the same TX.
 pub(crate) async fn check_visible_note_id_collision_tx(
     tx: &mut BackendConn<'_>,
     space: &Space,
     auth: &notarium_core::auth::EngineAuthContext,
     note: &NoteId,
-) -> Result<(), PortError> {
+) -> Result<NoteIdPrecheck, PortError> {
     if crate::runtime::is_note_purge_fenced_tx(tx, &space.id, note.as_str()).await? {
-        return Ok(());
+        return Ok(NoteIdPrecheck::DeferredUnavailable);
     }
     let Some(head) = load_note_head_row_opt_tx(tx, &space.id, note).await? else {
-        return Ok(());
+        return Ok(NoteIdPrecheck::Available);
     };
     if head.lifecycle == Lifecycle::Purged {
-        return Ok(());
+        return Ok(NoteIdPrecheck::DeferredUnavailable);
     }
     let (facts, _) = match build_resource_facts_tx(
         tx,
@@ -3218,11 +3228,13 @@ pub(crate) async fn check_visible_note_id_collision_tx(
     .await
     {
         Ok(res) => res,
-        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(()),
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+            return Ok(NoteIdPrecheck::DeferredUnavailable);
+        }
         Err(err) => return Err(err),
     };
     if auth.can_view_resource(&facts).is_err() {
-        return Ok(());
+        return Ok(NoteIdPrecheck::DeferredUnavailable);
     }
     auth.authorize_direct_write(&facts, &facts)?;
     Err(DomainError::RevisionConflict {

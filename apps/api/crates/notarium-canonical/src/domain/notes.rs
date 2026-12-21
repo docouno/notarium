@@ -900,12 +900,14 @@ async fn prepare_create_note_tx(
             resolved,
             super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. }
         );
-    if unconfirmed_ensure {
+    let prechecked_note_id = if unconfirmed_ensure {
         if folder_page {
             super::folders::folder_mutation_class(auth, &space.scope.space_id)?;
         }
-        super::common::check_visible_note_id_collision_tx(tx, &space.space, auth, note).await?;
-    }
+        Some(super::common::check_visible_note_id_collision_tx(tx, &space.space, auth, note).await?)
+    } else {
+        None
+    };
     let planned = super::folder_paths::plan_note_destination_tx(
         tx,
         space,
@@ -988,7 +990,15 @@ async fn prepare_create_note_tx(
     if planned.missing.is_empty() {
         enforce_abilities_folder_note_cap_tx(tx, space, &anc, class, None).await?;
     }
-    super::common::check_new_note_id_available_tx(tx, &space.space, auth, note).await?;
+    match prechecked_note_id {
+        Some(super::common::NoteIdPrecheck::Available) => {}
+        Some(super::common::NoteIdPrecheck::DeferredUnavailable) => {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        None => {
+            super::common::check_new_note_id_available_tx(tx, &space.space, auth, note).await?;
+        }
+    }
     Ok(PreparedCreateNote {
         planned,
         binding,
@@ -4786,18 +4796,7 @@ pub(crate) async fn accept_batch_impl(
     space_rec.scope.check(ctx.scope())?;
 
     if request.items.is_empty() {
-        ctx.auth().authorize_space_write(&space_rec.space)?;
-        let grant = ctx
-            .auth()
-            .spaces()
-            .get(&space_rec.scope.space_id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if grant.read_classes.is_empty() {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        if grant.write_classes.is_empty() {
-            return Err(DomainError::SpaceReadOnly.into());
-        }
+        ctx.auth().authorize_direct_space_write(&space_rec.space)?;
         if let Some(effect) = ctx.canonical_effect() {
             effect.check()?;
         }
@@ -4830,25 +4829,9 @@ pub(crate) async fn accept_batch_impl(
 }
 
 fn can_write_batch_space(ctx: &SpaceContext, space: &crate::SpaceRecord) -> bool {
-    ctx.auth().authorize_space_write(&space.space).is_ok()
-        && ctx
-            .auth()
-            .spaces()
-            .get(&space.scope.space_id)
-            .is_some_and(|grant| {
-                !grant.write_classes.is_empty()
-                    && (ctx.auth().in_app_provider().is_none()
-                        || grant
-                            .write_classes
-                            .iter()
-                            .any(|class| grant.read_classes.contains(class)))
-                    && (space.space.kind != notarium_core::auth::SpaceKind::Instance
-                        || (grant.write_classes.contains(&DocClass::Skill)
-                            && (matches!(
-                                ctx.auth().kind(),
-                                notarium_core::auth::PrincipalKind::Keeper(_)
-                            ) || ctx.auth().authorize_ability_mutation().is_ok())))
-            })
+    ctx.auth()
+        .authorize_direct_space_write(&space.space)
+        .is_ok()
 }
 
 async fn prepare_batch_intents(
@@ -6002,18 +5985,7 @@ pub(crate) async fn link_many_impl(
         .await??;
     space.scope.check(ctx.scope())?;
     if request.items.is_empty() {
-        ctx.auth().authorize_space_write(&space.space)?;
-        let grant = ctx
-            .auth()
-            .spaces()
-            .get(&space.scope.space_id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if grant.read_classes.is_empty() {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        if grant.write_classes.is_empty() {
-            return Err(DomainError::SpaceReadOnly.into());
-        }
+        ctx.auth().authorize_direct_space_write(&space.space)?;
         if let Some(effect) = ctx.canonical_effect() {
             effect.check()?;
         }
@@ -7654,42 +7626,38 @@ pub(crate) async fn update_space_schema_impl(
         ]),
     );
 
-    if let Some(replayed) = deadline
+    let admission = ctx.clone();
+    let schema_note = request.input.schema_note.clone();
+    let destination = request.input.parent.clone();
+    let space_rec = match deadline
         .prepare(&ctx.budget, || {
-            try_replay_completed_receipt::<StoredCommittedSchemaRevV1>(
+            preflight_or_replay_tx::<StoredCommittedSchemaRevV1, _, _>(
                 store,
-                &space_rec.scope,
+                &ctx,
                 &idemp,
-                Some(&ctx.budget),
+                move |tx, srec| {
+                    Box::pin(async move {
+                        authorize_schema_placement_tx(
+                            tx,
+                            &srec,
+                            admission.auth(),
+                            &schema_note,
+                            destination.as_ref().unwrap_or(&srec.root_folder_id),
+                        )
+                        .await?;
+                        Ok(srec)
+                    })
+                },
             )
         })
         .await?
     {
-        deadline.remaining(&ctx.budget)?;
-        return Ok(replayed.into_committed(true));
-    }
-
-    let admission = ctx.clone();
-    let schema_note = request.input.schema_note.clone();
-    let destination = request.input.parent.clone();
-    let read_placement = || {
-        store.with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let srec = load_space_record(tx, &admission.scope().space_id).await?;
-                srec.scope.check(admission.scope())?;
-                authorize_schema_placement_tx(
-                    tx,
-                    &srec,
-                    admission.auth(),
-                    &schema_note,
-                    destination.as_ref().unwrap_or(&srec.root_folder_id),
-                )
-                .await?;
-                Ok(srec)
-            })
-        })
+        PreflightOrReplay::Replayed(replayed) => {
+            deadline.remaining(&ctx.budget)?;
+            return Ok(replayed.into_committed(true));
+        }
+        PreflightOrReplay::Proceed(srec) => srec,
     };
-    let space_rec = deadline.prepare(&ctx.budget, read_placement).await?;
 
     let ticket = deadline
         .prepare(&ctx.budget, || {
@@ -9871,20 +9839,18 @@ async fn authorize_note_destination_tx(
 
 async fn read_active_note_for_mutation_tx(
     tx: &mut BackendConn<'_>,
-    scope: &notarium_core::model::HistoryScope,
+    srec: crate::SpaceRecord,
     auth: &notarium_core::auth::EngineAuthContext,
     nid: &NoteId,
     prec: &Preconditions,
     access: &NoteMutationAccess,
     confirmed: Option<&ConfirmedChatStep>,
 ) -> Result<(crate::SpaceRecord, crate::domain::common::NoteHeadRow), PortError> {
-    let srec = load_space_record(tx, &scope.space_id).await?;
-    srec.scope.check(scope)?;
     auth.authorize_space_write(&srec.space)?;
-    if is_note_purge_fenced_tx(tx, &scope.space_id, nid.as_str()).await? {
+    if is_note_purge_fenced_tx(tx, &srec.scope.space_id, nid.as_str()).await? {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let head = load_note_head_row_tx(tx, &scope.space_id, nid).await?;
+    let head = load_note_head_row_tx(tx, &srec.scope.space_id, nid).await?;
     if head.lifecycle != Lifecycle::Active {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -9937,7 +9903,7 @@ async fn read_active_note_for_mutation_tx(
         }
         .into());
     }
-    check_collab_preconditions_tx(tx, &scope.space_id, nid, prec).await?;
+    check_collab_preconditions_tx(tx, &srec.scope.space_id, nid, prec).await?;
     Ok((srec, head))
 }
 
@@ -9958,11 +9924,11 @@ fn read_or_replay_active_note_for_mutation<'a>(
     let nid = note_id.clone();
     let prec = preconditions.clone();
     let confirmed = ctx.confirmed_chat_step().cloned();
-    preflight_or_replay_tx::<StoredCommittedNoteRevV1, _, _>(store, ctx, idemp, move |tx, _srec| {
+    preflight_or_replay_tx::<StoredCommittedNoteRevV1, _, _>(store, ctx, idemp, move |tx, srec| {
         Box::pin(async move {
             read_active_note_for_mutation_tx(
                 tx,
-                ctx_cl.scope(),
+                srec,
                 ctx_cl.auth(),
                 &nid,
                 &prec,
@@ -10005,9 +9971,11 @@ async fn read_active_note_for_mutation_with_vault(
                     vault.check(tx, &ctx_cl).await?;
                     vault.check_watch_fence()?;
                 }
+                let srec = load_space_record(tx, &ctx_cl.scope().space_id).await?;
+                srec.scope.check(ctx_cl.scope())?;
                 read_active_note_for_mutation_tx(
                     tx,
-                    ctx_cl.scope(),
+                    srec,
                     ctx_cl.auth(),
                     &nid,
                     &prec,

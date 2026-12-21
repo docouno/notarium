@@ -90,8 +90,9 @@ pub(in crate::service) struct LiveInAppProviderAdmission {
 
 /// Live provider consent check inside an already-open revalidated Control read
 /// transaction for `CanonicalEffect::AgentRuntimeWrite` under an `InAppProviderScope`.
-/// Returns narrowed readable classes, any live `project_only` boundary, minimum
-/// attachment expiry, and provider revocation selectors without touching `write_classes`.
+/// Returns narrowed readable classes (which callers apply via `restrict_read_classes`,
+/// also narrowing non-`AgentMemory` `write_classes` via `reconcile_in_app_provider_infallible`),
+/// any live `project_only` boundary, minimum attachment expiry, and revocation selectors.
 pub(in crate::service) async fn admit_in_app_provider_tx(
     tx: &mut Transaction,
     auth: &EngineAuthContext,
@@ -179,6 +180,324 @@ pub(in crate::service) async fn admit_in_app_provider_tx(
         expires_at_ms: admission.expires_at_ms,
         revocation_scope,
     })
+}
+
+/// Live `InAppProviderScope` revalidation inside `ControlService::revalidate_inner`.
+/// Re-checks provider resource status, active owner, credential consent epoch,
+/// completion model kind, and live non-expired attachments across every Space
+/// retained on `intersected`, failing closed on revocation, expiry, or empty
+/// consent intersection.
+pub(in crate::service) async fn revalidate_in_app_provider_tx(
+    tx: &mut Transaction,
+    owner: &UsersRow,
+    full_current: &EngineAuthContext,
+    intersected: &EngineAuthContext,
+    iap: &InAppProviderScope,
+    now: i64,
+) -> Result<EngineAuthContext, PortError> {
+    narrow_auth_for_provider_tx(
+        tx,
+        owner,
+        full_current.spaces().get(&iap.primary_space),
+        intersected,
+        &iap.provider,
+        &iap.model,
+        &iap.primary_space,
+        iap.primary_project.as_ref(),
+        now,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn narrow_auth_for_provider_tx(
+    tx: &mut Transaction,
+    owner: &UsersRow,
+    primary_grant_fallback: Option<&notarium_core::auth::SpaceGrant>,
+    auth: &EngineAuthContext,
+    resource_id: &ProviderResourceId,
+    model_id: &ModelProfileId,
+    primary_space: &SpaceId,
+    primary_project: Option<&FolderRef>,
+    now: i64,
+    is_revalidation: bool,
+) -> Result<EngineAuthContext, PortError> {
+    if !matches!(
+        auth.kind(),
+        PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+    ) || auth.is_proposal_read()
+    {
+        return Err(DomainError::AccessDenied.into());
+    }
+    if auth.is_instance_space(primary_space) {
+        return Err(unavailable());
+    }
+    let has_primary_in_auth = auth.spaces().contains_key(primary_space);
+    let primary_grant = auth
+        .spaces()
+        .get(primary_space)
+        .or(primary_grant_fallback)
+        .ok_or_else(unavailable)?;
+    if let Some(project) = primary_project
+        && primary_grant
+            .project_root
+            .as_ref()
+            .is_some_and(|root| root != &project.folder_id)
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let resource = resource_read(tx, resource_id.as_str())
+        .await
+        .map_err(unavailable_if_missing)?;
+    if resource.disabled_at.is_some() {
+        return Err(unavailable());
+    }
+    let owner_active = rows!(
+        tx,
+        (i64,),
+        fetch_one,
+        "SELECT count(*) FROM users WHERE user_id=$1 AND disabled_at IS NULL",
+        "SELECT count(*) FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";
+        &resource.owner_id
+    )?
+    .0;
+    if owner_active != 1 {
+        return Err(unavailable());
+    }
+    let credential = credential_for_selection(tx, &resource)
+        .await
+        .map_err(unavailable_if_missing)?;
+    let credential_epoch = credential.as_ref().map(|row| row.consent_epoch);
+    let loaded = model_info(
+        &model_read(tx, &resource.id, model_id.as_str())
+            .await
+            .map_err(unavailable_if_missing)?,
+    )?;
+    if loaded.model.kind != ProviderModelKind::Completion {
+        return Err(unavailable());
+    }
+    let effective_primary_project = primary_project
+        .map(|project| &project.folder_id)
+        .or(primary_grant.project_root.as_ref());
+    let mut candidate_spaces: Vec<String> = auth
+        .spaces()
+        .iter()
+        .filter(|(id, grant)| {
+            !auth.is_instance_space(id)
+                && (**id == *primary_space || grant.project_root.is_none() || !has_primary_in_auth)
+        })
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect();
+    if !has_primary_in_auth {
+        candidate_spaces.push(primary_space.as_str().to_owned());
+    }
+    let attachment_rows: Vec<ProviderAttachmentsRow> = if candidate_spaces.is_empty() {
+        Vec::new()
+    } else {
+        let max_rows = i64::try_from(candidate_spaces.len())
+            .unwrap_or(i64::MAX)
+            .saturating_mul(2)
+            .saturating_add(2)
+            .clamp(1, 65_536);
+        let primary_project_str = effective_primary_project.map(FolderId::as_str);
+        match tx {
+            Transaction::Sqlite(conn) => {
+                let encoded = serde_json::to_string(&candidate_spaces)
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                sqlx::query_as::<_, ProviderAttachmentsRow>(NARROW_AUTH_ATTACHMENTS_SQLITE)
+                    .bind(&resource.id)
+                    .bind(&encoded)
+                    .bind(resource.consent_epoch)
+                    .bind(credential_epoch)
+                    .bind(now)
+                    .bind(auth.principal().as_str())
+                    .bind(primary_space.as_str())
+                    .bind(primary_project_str)
+                    .bind(max_rows)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(crate::error::database_not_committed)?
+            }
+            Transaction::Postgres(conn) => {
+                sqlx::query_as::<_, ProviderAttachmentsRow>(NARROW_AUTH_ATTACHMENTS_PG)
+                    .bind(&resource.id)
+                    .bind(&candidate_spaces)
+                    .bind(resource.consent_epoch)
+                    .bind(credential_epoch)
+                    .bind(now)
+                    .bind(auth.principal().as_str())
+                    .bind(primary_space.as_str())
+                    .bind(primary_project_str)
+                    .bind(max_rows)
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(crate::error::database_not_committed)?
+            }
+        }
+    };
+    let mut personal_by_space: BTreeMap<SpaceId, BTreeSet<DocClass>> = BTreeMap::new();
+    let mut space_by_space: BTreeMap<SpaceId, BTreeSet<DocClass>> = BTreeMap::new();
+    let mut primary_project_classes: Option<BTreeSet<DocClass>> = None;
+    for row in attachment_rows {
+        let space_id = SpaceId::parse(&row.target_space)?;
+        let mut classes = parse_closed::<ProviderDisclosure>(&row.disclosure)?.classes;
+        classes.remove(&DocClass::EncryptedNote);
+        if classes.is_empty() {
+            continue;
+        }
+        match row.target_kind.as_str() {
+            "personal" => {
+                personal_by_space.insert(space_id, classes);
+            }
+            "space" => {
+                space_by_space.insert(space_id, classes);
+            }
+            "project"
+                if space_id == *primary_space
+                    && row.target_project.as_deref()
+                        == effective_primary_project.map(FolderId::as_str) =>
+            {
+                primary_project_classes = Some(classes);
+            }
+            _ => {}
+        }
+    }
+    let primary_attached = personal_by_space.contains_key(primary_space)
+        || space_by_space.contains_key(primary_space)
+        || primary_project_classes.is_some();
+    let shared_audience = auth.chat_audience() == Some(ChatAudience::Shared);
+    let mut spaces_to_evaluate: Vec<(&SpaceId, &notarium_core::auth::SpaceGrant)> =
+        auth.spaces().iter().collect();
+    if !has_primary_in_auth {
+        spaces_to_evaluate.push((primary_space, primary_grant));
+    }
+    let mut consented_spaces: BTreeMap<SpaceId, ProviderSpaceGrant> = BTreeMap::new();
+    for (space_id, grant) in spaces_to_evaluate {
+        if auth.is_instance_space(space_id)
+            || (*space_id != *primary_space && grant.project_root.is_some() && has_primary_in_auth)
+        {
+            continue;
+        }
+        let Some(mut personal_classes) = personal_by_space.remove(space_id) else {
+            continue;
+        };
+        if shared_audience {
+            personal_classes.remove(&DocClass::Profile);
+        }
+        if personal_classes.is_empty() {
+            continue;
+        }
+        if owner.personal_space_id.as_deref() == Some(space_id.as_str()) {
+            consented_spaces.insert(
+                space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: personal_classes,
+                    project_root: None,
+                },
+            );
+        } else {
+            personal_classes.remove(&DocClass::Profile);
+            if personal_classes.is_empty() {
+                continue;
+            }
+            let space_classes = space_by_space.remove(space_id);
+            let project_classes = if *space_id == *primary_space {
+                primary_project_classes.take()
+            } else {
+                None
+            };
+            let (shared_classes, project_root) = match (space_classes, project_classes) {
+                (Some(shared), None) => (shared, None),
+                (None, Some(shared)) => (shared, effective_primary_project.cloned()),
+                // Space-wide and project-scoped attachments are mutually exclusive;
+                // secondary Shared Spaces require Space-wide consent.
+                (Some(_), Some(_)) | (None, None) => continue,
+            };
+            let mut inter: BTreeSet<DocClass> = personal_classes
+                .intersection(&shared_classes)
+                .copied()
+                .collect();
+            inter.remove(&DocClass::EncryptedNote);
+            inter.remove(&DocClass::Profile);
+            if !inter.is_empty() {
+                consented_spaces.insert(
+                    space_id.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: inter,
+                        project_root,
+                    },
+                );
+            }
+        }
+    }
+    let primary_consent = consented_spaces.get(primary_space).ok_or_else(|| {
+        if !is_revalidation && (resource.owner_id == owner.user_id || primary_attached) {
+            PortError::from(DomainError::validation(
+                ValidationReason::ProviderConsentRequired,
+            ))
+        } else {
+            unavailable()
+        }
+    })?;
+    let primary_classes: BTreeSet<DocClass> = primary_consent
+        .read_classes
+        .intersection(&primary_grant.read_classes)
+        .copied()
+        .filter(|class| {
+            *class != DocClass::EncryptedNote && (!shared_audience || *class != DocClass::Profile)
+        })
+        .collect();
+    if primary_classes.is_empty() {
+        return Err(if is_revalidation {
+            unavailable()
+        } else {
+            DomainError::validation(ValidationReason::ProviderConsentRequired).into()
+        });
+    }
+    if !has_primary_in_auth {
+        // Locally pinned single secondary Space: validate live consent on that
+        // secondary Space (requiring Space-wide consent) and narrow read_classes.
+        let mut narrowed = auth.clone();
+        let secondary_ids: Vec<SpaceId> = narrowed
+            .spaces()
+            .keys()
+            .filter(|id| !narrowed.is_instance_space(id))
+            .cloned()
+            .collect();
+        if secondary_ids.is_empty() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        for sec_id in secondary_ids {
+            let sec_consent = consented_spaces.get(&sec_id).ok_or_else(|| {
+                if is_revalidation {
+                    unavailable()
+                } else {
+                    PortError::from(DomainError::validation(
+                        ValidationReason::ProviderConsentRequired,
+                    ))
+                }
+            })?;
+            if sec_consent.project_root.is_some() {
+                return Err(DomainError::AccessDenied.into());
+            }
+            narrowed = narrowed.restrict_read_classes(&sec_id, &sec_consent.read_classes)?;
+        }
+        return Ok(narrowed);
+    }
+    let primary_project = effective_primary_project.map(|folder_id| FolderRef {
+        space_id: primary_space.clone(),
+        folder_id: folder_id.clone(),
+    });
+    let scope = InAppProviderScope {
+        provider: resource_id.clone(),
+        model: model_id.clone(),
+        primary_space: primary_space.clone(),
+        primary_project,
+        primary_classes,
+    };
+    auth.for_in_app_provider(scope, consented_spaces)
+        .map_err(PortError::from)
 }
 
 /// Deterministic embedding target resolved for background search indexing.
@@ -1279,261 +1598,25 @@ impl ProviderService {
         let narrowed = budget
             .run(
                 Box::pin(async {
-                    if !matches!(
-                        auth.kind(),
-                        PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
-                    ) || auth.is_proposal_read()
-                    {
-                        return Err(DomainError::AccessDenied.into());
-                    }
-                    if auth.is_instance_space(&request.primary_space) {
-                        return Err(unavailable());
-                    }
-                    let primary_grant = auth
-                        .spaces()
-                        .get(&request.primary_space)
-                        .ok_or_else(unavailable)?;
-                    if let Some(project) = &request.primary_project
-                        && primary_grant
-                            .project_root
-                            .as_ref()
-                            .is_some_and(|root| root != &project.folder_id)
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
                     let now = self.control.clock.now_ms()?;
                     let owner = super::super::authority::user_read(
                         tx.inner_mut(),
                         auth.principal().as_str(),
                     )
                     .await?;
-                    let resource = resource_read(tx.inner_mut(), request.resource.as_str())
-                        .await
-                        .map_err(unavailable_if_missing)?;
-                    if resource.disabled_at.is_some() {
-                        return Err(unavailable());
-                    }
-                    let owner_active = rows!(
+                    narrow_auth_for_provider_tx(
                         tx.inner_mut(),
-                        (i64,),
-                        fetch_one,
-                        "SELECT count(*) FROM users WHERE user_id=$1 AND disabled_at IS NULL",
-                        "SELECT count(*) FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";
-                        &resource.owner_id
-                    )?
-                    .0;
-                    if owner_active != 1 {
-                        return Err(unavailable());
-                    }
-                    let credential = credential_for_selection(tx.inner_mut(), &resource)
-                        .await
-                        .map_err(unavailable_if_missing)?;
-                    let credential_epoch = credential.as_ref().map(|row| row.consent_epoch);
-                    let loaded = model_info(
-                        &model_read(tx.inner_mut(), &resource.id, request.model.as_str())
-                            .await
-                            .map_err(unavailable_if_missing)?,
-                    )?;
-                    if loaded.model.kind != ProviderModelKind::Completion {
-                        return Err(unavailable());
-                    }
-                    let effective_primary_project = request
-                        .primary_project
-                        .as_ref()
-                        .map(|project| &project.folder_id)
-                        .or(primary_grant.project_root.as_ref());
-                    let candidate_spaces: Vec<String> = auth
-                        .spaces()
-                        .iter()
-                        .filter(|(id, grant)| {
-                            !auth.is_instance_space(id)
-                                && (**id == request.primary_space || grant.project_root.is_none())
-                        })
-                        .map(|(id, _)| id.as_str().to_owned())
-                        .collect();
-                    let attachment_rows: Vec<ProviderAttachmentsRow> = if candidate_spaces.is_empty()
-                    {
-                        Vec::new()
-                    } else {
-                        let max_rows = i64::try_from(candidate_spaces.len())
-                            .unwrap_or(i64::MAX)
-                            .saturating_mul(2)
-                            .saturating_add(2)
-                            .clamp(1, 65_536);
-                        let primary_project_str = effective_primary_project.map(FolderId::as_str);
-                        match tx.inner_mut() {
-                            Transaction::Sqlite(conn) => {
-                                let encoded = serde_json::to_string(&candidate_spaces)
-                                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
-                                sqlx::query_as::<_, ProviderAttachmentsRow>(
-                                    NARROW_AUTH_ATTACHMENTS_SQLITE,
-                                )
-                                .bind(&resource.id)
-                                .bind(&encoded)
-                                .bind(resource.consent_epoch)
-                                .bind(credential_epoch)
-                                .bind(now)
-                                .bind(auth.principal().as_str())
-                                .bind(request.primary_space.as_str())
-                                .bind(primary_project_str)
-                                .bind(max_rows)
-                                .fetch_all(&mut **conn)
-                                .await
-                                .map_err(crate::error::database_not_committed)?
-                            }
-                            Transaction::Postgres(conn) => {
-                                sqlx::query_as::<_, ProviderAttachmentsRow>(
-                                    NARROW_AUTH_ATTACHMENTS_PG,
-                                )
-                                .bind(&resource.id)
-                                .bind(&candidate_spaces)
-                                .bind(resource.consent_epoch)
-                                .bind(credential_epoch)
-                                .bind(now)
-                                .bind(auth.principal().as_str())
-                                .bind(request.primary_space.as_str())
-                                .bind(primary_project_str)
-                                .bind(max_rows)
-                                .fetch_all(&mut **conn)
-                                .await
-                                .map_err(crate::error::database_not_committed)?
-                            }
-                        }
-                    };
-                    let mut personal_by_space: BTreeMap<SpaceId, BTreeSet<DocClass>> =
-                        BTreeMap::new();
-                    let mut space_by_space: BTreeMap<SpaceId, BTreeSet<DocClass>> = BTreeMap::new();
-                    let mut primary_project_classes: Option<BTreeSet<DocClass>> = None;
-                    for row in attachment_rows {
-                        let space_id = SpaceId::parse(&row.target_space)?;
-                        let mut classes = parse_closed::<ProviderDisclosure>(&row.disclosure)?.classes;
-                        classes.remove(&DocClass::EncryptedNote);
-                        if classes.is_empty() {
-                            continue;
-                        }
-                        match row.target_kind.as_str() {
-                            "personal" => {
-                                personal_by_space.insert(space_id, classes);
-                            }
-                            "space" => {
-                                space_by_space.insert(space_id, classes);
-                            }
-                            "project"
-                                if space_id == request.primary_space
-                                    && row.target_project.as_deref()
-                                        == effective_primary_project.map(FolderId::as_str) =>
-                            {
-                                primary_project_classes = Some(classes);
-                            }
-                            _ => {}
-                        }
-                    }
-                    let primary_attached = personal_by_space.contains_key(&request.primary_space)
-                        || space_by_space.contains_key(&request.primary_space)
-                        || primary_project_classes.is_some();
-                    let shared_audience = auth.chat_audience() == Some(ChatAudience::Shared);
-                    let mut consented_spaces: BTreeMap<SpaceId, ProviderSpaceGrant> =
-                        BTreeMap::new();
-                    for (space_id, grant) in auth.spaces() {
-                        if auth.is_instance_space(space_id)
-                            || (*space_id != request.primary_space && grant.project_root.is_some())
-                        {
-                            continue;
-                        }
-                        let Some(mut personal_classes) = personal_by_space.remove(space_id) else {
-                            continue;
-                        };
-                        if shared_audience {
-                            personal_classes.remove(&DocClass::Profile);
-                        }
-                        if personal_classes.is_empty() {
-                            continue;
-                        }
-                        if owner.personal_space_id.as_deref() == Some(space_id.as_str()) {
-                            consented_spaces.insert(
-                                space_id.clone(),
-                                ProviderSpaceGrant {
-                                    read_classes: personal_classes,
-                                    project_root: None,
-                                },
-                            );
-                        } else {
-                            personal_classes.remove(&DocClass::Profile);
-                            if personal_classes.is_empty() {
-                                continue;
-                            }
-                            let space_classes = space_by_space.remove(space_id);
-                            let project_classes = if *space_id == request.primary_space {
-                                primary_project_classes.take()
-                            } else {
-                                None
-                            };
-                            let (shared_classes, project_root) =
-                                match (space_classes, project_classes) {
-                                    (Some(shared), None) => (shared, None),
-                                    (None, Some(shared)) => (
-                                        shared,
-                                        effective_primary_project.cloned(),
-                                    ),
-                                    // Space-wide and project-scoped attachments are mutually exclusive;
-                                    // secondary Shared Spaces require Space-wide consent.
-                                    (Some(_), Some(_)) | (None, None) => continue,
-                                };
-                            let mut inter: BTreeSet<DocClass> = personal_classes
-                                .intersection(&shared_classes)
-                                .copied()
-                                .collect();
-                            inter.remove(&DocClass::EncryptedNote);
-                            inter.remove(&DocClass::Profile);
-                            if !inter.is_empty() {
-                                consented_spaces.insert(
-                                    space_id.clone(),
-                                    ProviderSpaceGrant {
-                                        read_classes: inter,
-                                        project_root,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    let primary_consent =
-                        consented_spaces.get(&request.primary_space).ok_or_else(|| {
-                            if resource.owner_id == owner.user_id || primary_attached {
-                                PortError::from(DomainError::validation(
-                                    ValidationReason::ProviderConsentRequired,
-                                ))
-                            } else {
-                                unavailable()
-                            }
-                        })?;
-                    let primary_classes: BTreeSet<DocClass> = primary_consent
-                        .read_classes
-                        .intersection(&primary_grant.read_classes)
-                        .copied()
-                        .filter(|class| {
-                            *class != DocClass::EncryptedNote
-                                && (!shared_audience || *class != DocClass::Profile)
-                        })
-                        .collect();
-                    if primary_classes.is_empty() {
-                        return Err(
-                            DomainError::validation(ValidationReason::ProviderConsentRequired)
-                                .into(),
-                        );
-                    }
-                    let primary_project = effective_primary_project.map(|folder_id| FolderRef {
-                        space_id: request.primary_space.clone(),
-                        folder_id: folder_id.clone(),
-                    });
-                    let scope = InAppProviderScope {
-                        provider: request.resource,
-                        model: request.model,
-                        primary_space: request.primary_space,
-                        primary_project,
-                        primary_classes,
-                    };
-                    auth.for_in_app_provider(scope, consented_spaces)
-                        .map_err(PortError::from)
+                        &owner,
+                        None,
+                        &auth,
+                        &request.resource,
+                        &request.model,
+                        &request.primary_space,
+                        request.primary_project.as_ref(),
+                        now,
+                        false,
+                    )
+                    .await
                 }),
                 CommitEffect::NotCommitted,
             )

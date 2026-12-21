@@ -226,7 +226,20 @@ impl ControlService {
                 allow_search_indexing,
             )
             .await?;
-        auth.intersect_current(&current).map_err(Into::into)
+        let intersected = auth.intersect_current(&current)?;
+        if let Some(iap) = intersected.in_app_provider().cloned() {
+            let now = self.clock.now_ms()?;
+            return super::provider::selection::revalidate_in_app_provider_tx(
+                tx,
+                &current_user,
+                &current,
+                &intersected,
+                &iap,
+                now,
+            )
+            .await;
+        }
+        Ok(intersected)
     }
     pub(super) async fn open_revalidated_read(
         &self,

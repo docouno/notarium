@@ -140,7 +140,15 @@ async fn observe_note_with_class(
         corpus::locate_note_preflight(call, note).await?
     };
     corpus::admit_note_write(call, &scope, &catalog).await?;
-    authorize_note_write(&scope, &catalog.facts)?;
+    if let Err(error) = authorize_note_write(&scope, &catalog.facts) {
+        if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden))
+            || (catalog.facts.class == DocClass::Profile
+                && matches!(error, PortError::Domain(DomainError::SpaceReadOnly)))
+        {
+            corpus::record_note_origin_by_id(call, &scope, note).await?;
+        }
+        return Err(error);
+    }
     let current = metadata_snapshot(
         call,
         &scope,
@@ -154,6 +162,7 @@ async fn observe_note_with_class(
     }
     let revision = current.metadata.revision().clone();
     if expected.is_some_and(|expected| expected != &revision) {
+        corpus::note_metadata(call, &scope, &current.metadata).await?;
         return Err(DomainError::RevisionConflict {
             current: revision,
             lineage: None,
@@ -418,6 +427,7 @@ async fn route_inner(
                 RoutePrecheck::None => DirectProof::None,
                 RoutePrecheck::Move { destination } => {
                     if current.fixed_memory {
+                        corpus::note_metadata(call, &scope, &current.metadata).await?;
                         return Err(invalid(ValidationReason::InvalidState));
                     }
                     let slug_digest =

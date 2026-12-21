@@ -43,7 +43,7 @@ use crate::{
             try_replay_completed_receipt,
         },
     },
-    runtime::{insert_revision_row, is_note_purge_fenced_tx, load_space_record},
+    runtime::{insert_revision_row, is_note_purge_fenced_tx},
     sql_exec::BackendConn,
     writer::{BatchEventDraft, ItemCommitArtifacts, PreparedWriteIntent, SemanticCutMismatchKind},
 };
@@ -833,81 +833,73 @@ pub(crate) async fn move_board_card_impl(
 ) -> Result<Committed<BoardMoveResult>, PortError> {
     let deadline = CommandDeadline::start(&ctx.budget, "board_move");
     let idemp = verify_board_move_request(&ctx, &request)?;
-    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    if let Some(replayed) = deadline
-        .wait(&ctx.budget, || {
-            try_replay_completed_receipt::<StoredCommittedBoardMoveV1>(
-                store,
-                ctx.scope(),
-                &idemp,
-                Some(&ctx.budget),
-            )
-        })
-        .await??
-    {
-        return Ok(replayed.into_committed(true));
-    }
-
-    let (board_authority, provider) = store.board_facts_provider()?;
 
     for attempt in 0..MAX_PLANNER_RETRIES {
         ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-        // Pre-read target note head & authorize direct write before live-room interception or CAS staging.
+        // Atomically check idempotency replay and pre-read/authorize the target note
+        // before live-room interception or CAS staging.
         let ctx_read = ctx.clone();
         let target_id = request.input.note.clone();
         let view_id = request.input.view.note.clone();
         let prec_read = request.preconditions.clone();
-        let target = store
-            .with_read_tx_budget(Some(&ctx.budget), |tx| {
-                Box::pin(async move {
-                    let srec = load_space_record(tx, &ctx_read.scope().space_id).await?;
-                    srec.scope.check(ctx_read.scope())?;
-                    ctx_read.auth().authorize_space_write(&srec.space)?;
-                    if is_note_purge_fenced_tx(tx, &srec.scope.space_id, target_id.as_str()).await?
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let head = load_note_head_row_tx(tx, &srec.scope.space_id, &target_id).await?;
-                    if head.lifecycle != Lifecycle::Active {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let (rfacts, _) = head
-                        .resource_facts_tx(tx, &srec.space, &srec.root_folder_id, true)
-                        .await?;
-                    ctx_read.auth().authorize_direct_write(&rfacts, &rfacts)?;
-                    let (_, preflight_view_taint) =
-                        authorized_view_head(tx, &srec.space, ctx_read.auth(), &view_id).await?;
-                    preflight_view_taint.discard();
-                    if prec_read
-                        .revision
-                        .as_ref()
-                        .is_some_and(|r| *r != head.head_rev_id)
-                    {
-                        return Err(DomainError::RevisionConflict {
-                            current: head.head_rev_id,
-                            lineage: None,
-                        }
-                        .into());
-                    }
-                    check_collab_preconditions_tx(tx, &srec.scope.space_id, &target_id, &prec_read)
-                        .await?;
-                    Ok((srec, head))
-                })
+        let (space_rec, base_head) = match deadline
+            .prepare(&ctx.budget, || {
+                super::notes::preflight_or_replay_tx::<StoredCommittedBoardMoveV1, _, _>(
+                    store,
+                    &ctx,
+                    &idemp,
+                    move |tx, srec| {
+                        Box::pin(async move {
+                            ctx_read.auth().authorize_space_write(&srec.space)?;
+                            if is_note_purge_fenced_tx(tx, &srec.scope.space_id, target_id.as_str())
+                                .await?
+                            {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            let head =
+                                load_note_head_row_tx(tx, &srec.scope.space_id, &target_id).await?;
+                            if head.lifecycle != Lifecycle::Active {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            let (rfacts, _) = head
+                                .resource_facts_tx(tx, &srec.space, &srec.root_folder_id, true)
+                                .await?;
+                            ctx_read.auth().authorize_direct_write(&rfacts, &rfacts)?;
+                            let (_, preflight_view_taint) =
+                                authorized_view_head(tx, &srec.space, ctx_read.auth(), &view_id)
+                                    .await?;
+                            preflight_view_taint.discard();
+                            if prec_read
+                                .revision
+                                .as_ref()
+                                .is_some_and(|r| *r != head.head_rev_id)
+                            {
+                                return Err(DomainError::RevisionConflict {
+                                    current: head.head_rev_id,
+                                    lineage: None,
+                                }
+                                .into());
+                            }
+                            check_collab_preconditions_tx(
+                                tx,
+                                &srec.scope.space_id,
+                                &target_id,
+                                &prec_read,
+                            )
+                            .await?;
+                            Ok((srec, head))
+                        })
+                    },
+                )
             })
-            .await;
-        let (space_rec, base_head) = match target {
-            Ok(target) => target,
-            Err(error @ PortError::Domain(DomainError::RevisionConflict { .. })) => {
-                if let Some(replayed) =
-                    replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp)
-                        .await?
-                {
-                    return Ok(replayed.into_committed(true));
-                }
-                return Err(error);
+            .await?
+        {
+            super::notes::PreflightOrReplay::Replayed(replayed) => {
+                return Ok(replayed.into_committed(true));
             }
-            Err(error) => return Err(error),
+            super::notes::PreflightOrReplay::Proceed(target) => target,
         };
+        let (board_authority, provider) = store.board_facts_provider()?;
         if base_head.head_rev_id != request.input.expected_note
             && let Some(replayed) =
                 replay_command::<StoredCommittedBoardMoveV1>(store, &ctx, deadline, &idemp).await?
