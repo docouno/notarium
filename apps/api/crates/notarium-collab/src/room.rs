@@ -1083,19 +1083,23 @@ impl Room {
         (JoinOutcome::Accepted, None)
     }
 
+    fn evict_peer_for_policy(&self, peer: &Peer) {
+        peer.outbound.guard.close(SessionClose::POLICY);
+        // Record directly on the room in case this peer had already
+        // been closed for a non-policy reason (e.g. SLOW_CONSUMER) and
+        // detached its hub registration before revocation was observed.
+        record_policy_eviction_inner(
+            &self.policy_eviction_requested,
+            &self.policy_eviction_settled,
+            &self.policy_evicted_scopes,
+            EvictedPeerScope::from_context(&peer.ctx),
+        );
+    }
+
     fn recheck_peer_access(&self, facts: &notarium_core::auth::ResourceFacts) {
         for peer in self.peers.values() {
             if !is_authorized(&peer.ctx, peer.role, facts) {
-                peer.outbound.guard.close(SessionClose::POLICY);
-                // Record directly on the room in case this peer had already
-                // been closed for a non-policy reason (e.g. SLOW_CONSUMER) and
-                // detached its hub registration before revocation was observed.
-                record_policy_eviction_inner(
-                    &self.policy_eviction_requested,
-                    &self.policy_eviction_settled,
-                    &self.policy_evicted_scopes,
-                    EvictedPeerScope::from_context(&peer.ctx),
-                );
+                self.evict_peer_for_policy(peer);
             }
         }
     }
@@ -1505,6 +1509,7 @@ impl Room {
     async fn retry_authorized(&mut self, writes: Vec<PendingUpdate>) -> Result<(), PortError> {
         let facts = self.refresh_metadata(&self.budget()).await?;
         self.reconcile_peers(&facts).await?;
+        let mut evicted = false;
         for mut update in writes {
             let Some(peer) = self.peers.get(&update.peer) else {
                 continue;
@@ -1513,7 +1518,8 @@ impl Room {
                 continue;
             }
             if !is_authorized(&peer.ctx, peer.role, &facts) {
-                peer.outbound.guard.close(SessionClose::POLICY);
+                self.evict_peer_for_policy(peer);
+                evicted = true;
                 continue;
             }
             let staged = self
@@ -1554,12 +1560,18 @@ impl Room {
                     | DomainError::ResourceNotFound,
                 )) => {
                     if let Some(peer) = self.peers.get(&update.peer) {
-                        peer.outbound.guard.close(SessionClose::POLICY);
+                        self.evict_peer_for_policy(peer);
+                        evicted = true;
                     }
                     self.reset_staging(&[])?;
                 }
                 Err(error) => return Err(error),
             }
+        }
+        if evicted && self.reap_peers() {
+            self.carrier.last_writer_auth = None;
+            self.carrier.last_writer_peer = None;
+            self.checkpoint(&self.budget()).await?;
         }
         Ok(())
     }

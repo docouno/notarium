@@ -60,8 +60,16 @@ pub(crate) enum ReplayPolicy {
     RollbackRun(AgentRunId),
     Schema(Vec<ReplayResource>),
     Vault(Vec<ReplayResource>, Box<VaultReplayCheck>),
-    Memory(ResolvedMemoryTarget),
-    Chat(ChatThreadId, Vec<NoteRef>, BoundaryTaint),
+    Memory {
+        target: ResolvedMemoryTarget,
+        conditional: bool,
+    },
+    Chat {
+        thread: ChatThreadId,
+        reads: Vec<NoteRef>,
+        boundary: BoundaryTaint,
+        creating: bool,
+    },
     Job(
         Option<JobId>,
         Vec<NoteId>,
@@ -196,7 +204,29 @@ impl UnboundCommand {
     ) -> CommandIdentitySpec {
         self.with_policy(
             auth,
-            ReplayPolicy::Chat(thread.clone(), reads, boundary.clone()),
+            ReplayPolicy::Chat {
+                thread: thread.clone(),
+                reads,
+                boundary: boundary.clone(),
+                creating: false,
+            },
+        )
+    }
+
+    pub(crate) fn for_create_chat(
+        self,
+        auth: &EngineAuthContext,
+        thread: &ChatThreadId,
+        boundary: &BoundaryTaint,
+    ) -> CommandIdentitySpec {
+        self.with_policy(
+            auth,
+            ReplayPolicy::Chat {
+                thread: thread.clone(),
+                reads: Vec::new(),
+                boundary: boundary.clone(),
+                creating: true,
+            },
         )
     }
 
@@ -255,7 +285,7 @@ impl CommandIdentitySpec {
         Ok(())
     }
 
-    pub(crate) async fn authorize_confirmed_chat_step(
+    async fn authorize_confirmed_chat_step(
         &self,
         tx: &mut BackendConn<'_>,
         scope: &HistoryScope,
@@ -289,8 +319,7 @@ impl CommandIdentitySpec {
         receipt: &super::StoredReceiptRow,
     ) -> Result<std::collections::BTreeSet<NoteId>, PortError> {
         let mut notes = std::collections::BTreeSet::new();
-        if receipt.command_hash == self.command_hash
-            && receipt.status == "completed"
+        if receipt.status == "completed"
             && self
                 .authority
                 .as_deref()
@@ -390,18 +419,16 @@ impl CommandIdentitySpec {
         match policy {
             ReplayPolicy::ManageProject(_) => {
                 crate::domain::folders::authorize_project_management(auth, &srec.space)?;
+                folder_mutation_class(auth, &srec.space.id)?;
             }
             ReplayPolicy::RollbackRun(_) => {
                 auth.authorize_space_write(&srec.space)?;
-                let grant = auth
-                    .spaces()
-                    .get(&srec.space.id)
-                    .ok_or(DomainError::ResourceNotFound)?;
-                if grant.write_classes.is_empty() {
-                    return Err(DomainError::SpaceReadOnly.into());
-                }
+                authorize_space_write_classes_static(auth, &srec.space)?;
             }
-            ReplayPolicy::Memory(target) => {
+            ReplayPolicy::Memory {
+                target,
+                conditional,
+            } => {
                 if target.note.space_id != srec.scope.space_id
                     || target.note.note_id
                         != crate::catalog::memory::fixed_note_id(&target.target, &target.category)?
@@ -430,7 +457,7 @@ impl CommandIdentitySpec {
                     .spaces()
                     .get(&srec.space.id)
                     .ok_or(DomainError::ResourceNotFound)?;
-                if auth.in_app_provider().is_none()
+                if (auth.in_app_provider().is_none() || *conditional)
                     && !grant.read_classes.contains(&DocClass::AgentMemory)
                 {
                     return Err(DomainError::ResourceNotFound.into());
@@ -439,7 +466,7 @@ impl CommandIdentitySpec {
                     return Err(DomainError::SpaceReadOnly.into());
                 }
             }
-            ReplayPolicy::Chat(..) => {
+            ReplayPolicy::Chat { .. } => {
                 crate::chats::authorize_chat_write_on_space(auth, &srec.space)?;
             }
             ReplayPolicy::Job(_, _, kind) => {
@@ -447,6 +474,13 @@ impl CommandIdentitySpec {
             }
             ReplayPolicy::Vault(targets, check) => {
                 crate::vault::check_actor(auth, scope, &srec)?;
+                let grant = auth
+                    .spaces()
+                    .get(&srec.space.id)
+                    .ok_or(DomainError::ResourceNotFound)?;
+                if grant.write_classes.is_empty() {
+                    return Err(DomainError::SpaceReadOnly.into());
+                }
                 if let VaultReplayCheck::Binding {
                     generation,
                     root_identity,
@@ -468,13 +502,7 @@ impl CommandIdentitySpec {
                 if matches!(policy, ReplayPolicy::Schema(_)) {
                     authorize_schema_space(auth, &srec.space)?;
                 }
-                let grant = auth
-                    .spaces()
-                    .get(&srec.space.id)
-                    .ok_or(DomainError::ResourceNotFound)?;
-                if grant.write_classes.is_empty() {
-                    return Err(DomainError::SpaceReadOnly.into());
-                }
+                authorize_space_write_classes_static(auth, &srec.space)?;
                 authorize_static_resources(auth, &srec.space, targets)?;
             }
         }
@@ -483,9 +511,9 @@ impl CommandIdentitySpec {
 
     /// Phase 2a: runs ONLY when a receipt exists for `(actor, key)` with a
     /// different `command_hash` (before returning `IdempotencyKeyReused`).
-    /// For `Chat`, verifies thread visibility and stages `thread_taint` so an
-    /// `IdempotencyKeyReused` error on a secret/external-tainted thread commits
-    /// the thread's taint and cannot probe an inaccessible thread.
+    /// For non-creating `Chat` commands, verifies thread visibility and stages
+    /// `thread_taint` so an `IdempotencyKeyReused` error on a secret/external-tainted
+    /// thread commits the thread's taint and cannot probe an inaccessible thread.
     pub(crate) async fn authorize_replay_mismatch_tx(
         &self,
         tx: &mut BackendConn<'_>,
@@ -493,7 +521,13 @@ impl CommandIdentitySpec {
     ) -> Result<(), PortError> {
         if let Some(ReplayAuthority {
             auth,
-            policy: ReplayPolicy::Chat(thread, _, boundary),
+            policy:
+                ReplayPolicy::Chat {
+                    thread,
+                    boundary,
+                    creating: false,
+                    ..
+                },
             ..
         }) = self.authority.as_deref()
         {
@@ -539,7 +573,7 @@ impl CommandIdentitySpec {
                 crate::domain::rollback::authorize_rollback_run_replay_tx(tx, srec, auth, run)
                     .await?;
             }
-            ReplayPolicy::Memory(target) => {
+            ReplayPolicy::Memory { target, .. } => {
                 let (_, head) =
                     crate::catalog::memory::authorized_slot(tx, auth, srec, target).await?;
                 if head.is_none_or(|head| head.lifecycle != notarium_core::model::Lifecycle::Active)
@@ -547,7 +581,12 @@ impl CommandIdentitySpec {
                     return Err(DomainError::ResourceNotFound.into());
                 }
             }
-            ReplayPolicy::Chat(thread, reads, boundary) => {
+            ReplayPolicy::Chat {
+                thread,
+                reads,
+                boundary,
+                ..
+            } => {
                 let (thread_taint, shared_or_group) =
                     crate::chats::authorize_chat_replay_tx(tx, &srec.space, auth, thread).await?;
                 let thread_bits = thread_taint.bits();
@@ -863,6 +902,36 @@ async fn authorize_destination_tx(
     Ok((facts, ancestry))
 }
 
+fn authorize_space_write_classes_static(
+    auth: &EngineAuthContext,
+    space: &Space,
+) -> Result<(), PortError> {
+    let grant = auth
+        .spaces()
+        .get(&space.id)
+        .ok_or(DomainError::ResourceNotFound)?;
+    if grant.write_classes.is_empty() {
+        return Err(DomainError::SpaceReadOnly.into());
+    }
+    if auth.in_app_provider().is_some()
+        && !grant
+            .write_classes
+            .iter()
+            .any(|class| grant.read_classes.contains(class))
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if space.kind == notarium_core::auth::SpaceKind::Instance {
+        if !grant.write_classes.contains(&DocClass::Skill) {
+            return Err(DomainError::SpaceReadOnly.into());
+        }
+        if !matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_)) {
+            auth.authorize_ability_mutation()?;
+        }
+    }
+    Ok(())
+}
+
 fn authorize_static_resources(
     auth: &EngineAuthContext,
     space: &Space,
@@ -887,6 +956,9 @@ fn authorize_static_resources(
                 if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
                     && *class == DocClass::Skill
                 {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                if auth.in_app_provider().is_some() && !grant.read_classes.contains(class) {
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 if !grant.write_classes.contains(class)

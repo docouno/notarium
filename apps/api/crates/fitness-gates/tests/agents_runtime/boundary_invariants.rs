@@ -9622,7 +9622,7 @@ async fn exercise_ability_egress_step_8(
         )
         .await
         .err()
-        .expect("transient locate_note failure in link_many proposal must fail");
+        .expect("transient locate_notes failure in link_many proposal must fail");
     assert!(
         matches!(lm_tr_err, PortError::Unavailable(_)),
         "pg={pg}: expected Unavailable on transient link_many failure, got {lm_tr_err:?}"

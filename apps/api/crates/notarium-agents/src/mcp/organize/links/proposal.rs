@@ -115,6 +115,7 @@ pub(in crate::mcp) async fn plan_links(
     provider: &ToolCallContext<'_>,
     name: ToolName,
     args: Value,
+    note_scope: Option<notarium_core::model::HistoryScope>,
 ) -> Result<
     (
         Vec<ProposalLink>,
@@ -156,9 +157,21 @@ pub(in crate::mcp) async fn plan_links(
         let attempted = async {
             let source = NoteId::parse(&link.source)?;
             super::validate_single_link(&source, &link.edge)?;
-            let (provider_scope, provider_note) = corpus::locate_note_preflight(provider, &source)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
+            let (provider_scope, provider_note) = if name == ToolName::Link {
+                let target_scope = note_scope
+                    .as_ref()
+                    .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                let provider_scope = provider.confined_space(target_scope.clone()).await?;
+                let provider_note =
+                    corpus::note_in_space_preflight(provider, &provider_scope, &source)
+                        .await
+                        .map_err(|err| provider.collapse_hidden(err))?;
+                (provider_scope, provider_note)
+            } else {
+                corpus::locate_note_preflight(provider, &source)
+                    .await
+                    .map_err(|err| provider.collapse_hidden(err))?
+            };
             let is_non_primary = provider
                 .auth
                 .pinned_write_space()

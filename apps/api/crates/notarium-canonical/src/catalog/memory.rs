@@ -154,7 +154,7 @@ pub(crate) async fn authorized_slot(
     } else {
         auth.can_view_resource(&facts)?;
     }
-    auth.authorize_direct_write(&facts, &facts)?;
+    auth.authorize_memory_slot_write(&facts, &facts)?;
     let note = &target.note.note_id;
     if crate::runtime::is_note_purge_fenced_tx(tx, &rec.scope.space_id, note.as_str()).await? {
         return Err(DomainError::ResourceNotFound.into());
@@ -180,6 +180,15 @@ pub(crate) async fn authorized_slot(
         }
     }
     Ok((parent, head))
+}
+
+pub(crate) fn can_read_memory(
+    auth: &notarium_core::auth::EngineAuthContext,
+    space_id: &SpaceId,
+) -> bool {
+    auth.spaces()
+        .get(space_id)
+        .is_some_and(|grant| grant.read_classes.contains(&DocClass::AgentMemory))
 }
 
 pub(super) async fn inspect(
@@ -211,9 +220,12 @@ pub(super) async fn inspect(
                     resolved,
                     scope: rec.scope,
                     parent,
-                    revision: head
-                        .filter(|head| head.lifecycle == Lifecycle::Active)
-                        .map(|head| head.head_rev_id),
+                    revision: if can_read_memory(&auth, &rec.space.id) {
+                        head.filter(|head| head.lifecycle == Lifecycle::Active)
+                            .map(|head| head.head_rev_id)
+                    } else {
+                        None
+                    },
                 })
             })
         })

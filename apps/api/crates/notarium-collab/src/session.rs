@@ -715,24 +715,34 @@ impl PeerGuard {
 
     fn finish(&self, final_frame: Option<Outgoing>, close: SessionClose) {
         let mut state = self.state();
-        let PeerState::Open(lease) = &*state else {
-            return;
-        };
-        let effective = self.resolve_close(lease.as_ref(), close);
-        if effective.code == SessionClose::POLICY.code {
-            self.policy_closed
-                .store(true, std::sync::atomic::Ordering::Release);
-            if close.code != SessionClose::POLICY.code {
-                self.close_locked(state, SessionClose::POLICY);
+        match &*state {
+            PeerState::Closed(existing) => {
+                if close.code == SessionClose::POLICY.code
+                    && existing.code != SessionClose::POLICY.code
+                {
+                    self.policy_closed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    *state = PeerState::Closed(SessionClose::POLICY);
+                }
                 return;
             }
+            PeerState::Ending { .. } => return,
+            PeerState::Open(lease) => {
+                if !self.credentials_valid(lease.as_ref()) {
+                    self.close_locked(state, SessionClose::POLICY);
+                    return;
+                }
+            }
         }
-        if let PeerState::Open(lease) = std::mem::replace(&mut *state, PeerState::Closed(effective))
-        {
+        if close.code == SessionClose::POLICY.code {
+            self.policy_closed
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let PeerState::Open(lease) = std::mem::replace(&mut *state, PeerState::Closed(close)) {
             *state = PeerState::Ending {
                 lease,
                 final_frame,
-                close: effective,
+                close,
             };
         }
         self.input_stopped.cancel();
@@ -765,7 +775,7 @@ impl PeerGuard {
             }
             Ok(()) => {
                 if last {
-                    let status = self.resolve_close(lease.as_ref(), *close);
+                    let status = *close;
                     self.close_locked(state, status);
                 }
                 true
@@ -1238,5 +1248,28 @@ mod tests {
         let (guard3, _, _) = registration(None);
         guard3.finish(Some(terminal_frame()), SessionClose::POLICY);
         assert!(guard3.policy_closed());
+        assert!(matches!(guard3.ending(), Some(Ending::Drain(Some(_)))));
+
+        // Case 4: finish with POLICY on revoked credentials immediately closes with POLICY
+        // instead of draining a final frame.
+        let (guard4, cancel4, _) = registration(None);
+        cancel4.cancel();
+        guard4.finish(Some(terminal_frame()), SessionClose::POLICY);
+        assert!(guard4.policy_closed());
+        assert!(matches!(
+            guard4.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        // Case 5: SLOW_CONSUMER close followed by finish(..., POLICY) upgrades and latches POLICY.
+        let (guard5, _, _) = registration(None);
+        guard5.close(SessionClose::SLOW_CONSUMER);
+        assert!(!guard5.policy_closed());
+        guard5.finish(Some(terminal_frame()), SessionClose::POLICY);
+        assert!(guard5.policy_closed());
+        assert!(matches!(
+            guard5.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
     }
 }

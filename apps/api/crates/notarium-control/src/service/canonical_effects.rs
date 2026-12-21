@@ -42,6 +42,8 @@ impl ControlService {
                     && authority.kind() == ctx.auth().kind() => {}
             CanonicalEffect::AgentRuntimeWrite
                 if authority.kind() == ctx.auth().kind()
+                    && authority.in_app_provider().is_some()
+                        == ctx.auth().in_app_provider().is_some()
                     && matches!(
                         authority.kind(),
                         PrincipalKind::Keeper(_) | PrincipalKind::AgentRun(_)
@@ -98,8 +100,10 @@ impl ControlService {
                         return Err(DomainError::AuthenticationFailed.into());
                     }
                     let live_provider = if effect == CanonicalEffect::AgentRuntimeWrite
-                        && let Some(iap) = auth.in_app_provider().cloned()
+                        && let (Some(auth_iap), Some(ctx_iap)) =
+                            (auth.in_app_provider(), ctx.auth().in_app_provider())
                     {
+                        let iap = auth_iap.intersect(ctx_iap)?;
                         let target_space = if auth.is_instance_space(target) {
                             Space {
                                 id: target.clone(),
@@ -149,8 +153,9 @@ impl ControlService {
         let mut provider_selectors = Vec::new();
         let mut live_expiry_ms = None;
         if let Some((provider_id, live)) = live_provider {
-            // Narrow ONLY `read_classes` and `project_root` — never `write_classes`
-            // so memory writes without `AgentMemory` read-consent stay permitted.
+            // Narrow read_classes (which also narrows non-AgentMemory write_classes
+            // via reconcile_in_app_provider_infallible while keeping blind AgentMemory
+            // writes where already granted) and enforce any live project_only boundary.
             auth = auth.restrict_read_classes(target, &live.allowed_classes)?;
             if let Some(required_project) = &live.project_only {
                 auth = auth.restrict_to_project(required_project)?;

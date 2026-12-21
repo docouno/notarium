@@ -556,13 +556,34 @@ async fn run_concurrent_load_pool_isolation_and_untainted_metadata(pg: bool) {
         )
         .unwrap();
     let provider_bound_claim_space =
-        SpaceContext::new(provider_bound_claim_auth, effect_scope, budget()).unwrap();
+        SpaceContext::new(provider_bound_claim_auth.clone(), effect_scope, budget()).unwrap();
     assert!(matches!(
         plane
             .fence_canonical_effect(
                 ctx.auth().clone(),
-                provider_bound_claim_space,
+                provider_bound_claim_space.clone(),
                 CanonicalEffect::ChatClaim,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    // Asymmetric InAppProvider pairing between authority and ctx on AgentRuntimeWrite must fail closed.
+    assert!(matches!(
+        plane
+            .fence_canonical_effect(
+                claim_run_auth.clone(),
+                provider_bound_claim_space,
+                CanonicalEffect::AgentRuntimeWrite,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AccessDenied))
+    ));
+    assert!(matches!(
+        plane
+            .fence_canonical_effect(
+                provider_bound_claim_auth,
+                claim_space.clone(),
+                CanonicalEffect::AgentRuntimeWrite,
             )
             .await,
         Err(PortError::Domain(DomainError::AccessDenied))

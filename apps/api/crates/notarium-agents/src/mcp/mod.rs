@@ -1093,82 +1093,23 @@ impl<'a> ToolCallContext<'a> {
         collapse_hidden_error(self.is_in_app(), error)
     }
 
-    pub(super) async fn try_narrowed_space(
-        &self,
-        scope: HistoryScope,
-    ) -> Result<Option<NarrowedSpace>, PortError> {
-        let ctx = match self.raw_space(scope) {
-            Ok(ctx) => ctx,
-            Err(error) if self.is_in_app() && corpus::hidden(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        self.narrowed_space(ctx).await
-    }
-
-    pub(super) async fn narrowed_space(
+    async fn confine_space_details(
         &self,
         mut scope: SpaceContext,
-    ) -> Result<Option<NarrowedSpace>, PortError> {
+    ) -> Result<NarrowedSpace, PortError> {
         if !self.is_in_app() {
-            return Ok(Some(NarrowedSpace {
+            return Ok(NarrowedSpace {
                 scope,
                 allowed_classes: None,
                 project_only: None,
-            }));
-        }
-        let selection = match self.provider_selection(&scope).await {
-            Ok(Some(selection)) => selection,
-            Ok(None) => return Ok(None),
-            Err(error) if corpus::hidden(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let allowed: std::collections::BTreeSet<notarium_core::classes::DocClass> = selection
-            .policy
-            .allowed_classes
-            .into_iter()
-            .filter(|class| *class != notarium_core::classes::DocClass::EncryptedNote)
-            .collect();
-        if allowed.is_empty() {
-            return Ok(None);
-        }
-        scope = match scope.restrict_read_classes(&allowed) {
-            Ok(narrowed) => narrowed,
-            Err(DomainError::ResourceNotFound) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        if let Some(required) = &selection.project_only {
-            scope = match scope.restrict_to_project(required) {
-                Ok(narrowed) => narrowed,
-                Err(DomainError::ResourceNotFound | DomainError::SpaceReadOnly) => {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error.into()),
-            };
-        }
-        Ok(Some(NarrowedSpace {
-            scope,
-            allowed_classes: Some(allowed),
-            project_only: selection.project_only,
-        }))
-    }
-
-    /// Fail-closed space confinement chokepoint: for `InAppProvider`, intersects
-    /// the Space's `read_classes` and `project_root` with live `provider_selection`
-    /// consent (never widening and never touching `write_classes`). For non-provider
-    /// callers, returns `scope` unchanged.
-    pub(super) async fn confine_scope(
-        &self,
-        mut scope: SpaceContext,
-    ) -> Result<SpaceContext, PortError> {
-        if !self.is_in_app() {
-            return Ok(scope);
+            });
         }
         let Some(selection) = self
             .provider_selection(&scope)
             .await
             .map_err(|err| self.collapse_hidden(err))?
         else {
-            return Ok(scope);
+            return Err(DomainError::ResourceNotFound.into());
         };
         let allowed: std::collections::BTreeSet<notarium_core::classes::DocClass> = selection
             .policy
@@ -1187,7 +1128,40 @@ impl<'a> ToolCallContext<'a> {
                 .restrict_to_project(required)
                 .map_err(|err| self.collapse_hidden(err.into()))?;
         }
-        Ok(scope)
+        Ok(NarrowedSpace {
+            scope,
+            allowed_classes: Some(allowed),
+            project_only: selection.project_only,
+        })
+    }
+
+    pub(super) async fn try_narrowed_space(
+        &self,
+        scope: HistoryScope,
+    ) -> Result<Option<NarrowedSpace>, PortError> {
+        let ctx = match self.raw_space(scope) {
+            Ok(ctx) => ctx,
+            Err(error) if self.is_in_app() && corpus::hidden(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match self.confine_space_details(ctx).await {
+            Ok(narrowed) => Ok(Some(narrowed)),
+            Err(error) if self.is_in_app() && corpus::hidden(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Fail-closed space confinement chokepoint: for `InAppProvider`, intersects
+    /// the Space's `read_classes` and `project_root` with live `provider_selection`
+    /// consent (never widening and never touching `write_classes`). For non-provider
+    /// callers, returns `scope` unchanged.
+    pub(super) async fn confine_scope(
+        &self,
+        scope: SpaceContext,
+    ) -> Result<SpaceContext, PortError> {
+        self.confine_space_details(scope)
+            .await
+            .map(|narrowed| narrowed.scope)
     }
 
     pub(super) async fn confined_space(

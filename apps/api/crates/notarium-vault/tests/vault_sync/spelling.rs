@@ -1402,8 +1402,18 @@ async fn third_casing_sibling_rejects_folder_spelling_reconcile() {
         )
     });
     assert!(
-        !settled.conflicts.is_empty(),
-        "expected conflict on 3rd-casing sibling: {settled:?}"
+        settled
+            .conflicts
+            .iter()
+            .any(|c| c.reason == notarium_vault::ConflictReason::NameCollision),
+        "expected NameCollision conflict on 3rd-casing sibling: {settled:?}"
+    );
+    assert!(
+        settled
+            .conflicts
+            .iter()
+            .all(|c| c.reason != notarium_vault::ConflictReason::UnsafePath),
+        "3rd-casing sibling must not be classified as UnsafePath: {settled:?}"
     );
     let team_snap = fixture
         .store

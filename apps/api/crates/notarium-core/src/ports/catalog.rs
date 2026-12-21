@@ -51,9 +51,16 @@ pub enum FolderWriteCheck {
 /// authorization and structural pipeline as the writer.
 #[derive(Clone, Debug)]
 pub enum FolderChangePreflight {
-    Move { new_parent: Option<FolderId> },
-    Rename { name: String },
-    RenameProject(RenameProject),
+    Move {
+        new_parent: Option<FolderId>,
+    },
+    Rename {
+        name: String,
+    },
+    RenameProject {
+        project_slug: Option<String>,
+        display_name: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

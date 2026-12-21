@@ -1724,3 +1724,71 @@ fn visible_keeper_log_excludes_space_group_personal_and_sibling_keeper_logs() {
         HitKey::Chat { thread, .. } if thread == &other_keeper_thread
     )));
 }
+
+#[test]
+fn asymmetric_fallback_trigger_and_limit_controls_relaxed_backfill() {
+    let scratch = TestDir::new();
+    let ids: Vec<NoteId> = (1..=6u8)
+        .map(|seed| NoteId::from_bytes([seed; 16]))
+        .collect();
+    let snapshot = Snapshot::new(ids.iter().cloned());
+    let index = LexicalIndex::create(&scratch.0).unwrap();
+    let mut dictionary = FolderDictionary::default();
+    let root = dictionary.insert(FolderId::from_bytes([1; 16])).unwrap();
+
+    // Two notes contain all three query terms (strict hits), four contain only one term (relaxed).
+    let docs: Vec<SearchContent> = vec![
+        note("alpha beta gamma strict one", 1, &snapshot.cut.scope),
+        note("alpha beta gamma strict two", 2, &snapshot.cut.scope),
+        note("alpha relaxed one", 3, &snapshot.cut.scope),
+        note("alpha relaxed two", 4, &snapshot.cut.scope),
+        note("beta relaxed three", 5, &snapshot.cut.scope),
+        note("gamma relaxed four", 6, &snapshot.cut.scope),
+    ];
+    let updates: Vec<Update<'_>> = docs
+        .iter()
+        .enumerate()
+        .map(|(idx, content)| Update::Note {
+            content,
+            title: if idx < 2 { "Strict" } else { "Relaxed" },
+            folder: root,
+        })
+        .collect();
+    index.apply(&WriterPool::default(), &updates).unwrap();
+
+    let filter = LexicalFilter::new(&snapshot, None, None, [DocClass::UserDoc], false);
+    let searcher = index.reader.searcher();
+    let overlay = OverlayHits::default();
+
+    // With fallback_trigger = 3 > 2 strict hits and fallback_limit = 5, backfill reaches 5 total.
+    let expanded = index
+        .search_with_overlay(
+            &searcher,
+            "alpha beta gamma",
+            &filter,
+            10,
+            3,
+            5,
+            false,
+            &overlay,
+        )
+        .unwrap();
+    assert_eq!(expanded.strict_len, 2);
+    assert_eq!(expanded.hits.len(), 5);
+
+    // With fallback_trigger = 2 <= 2 strict hits and fallback_limit = 5, fallback does not run.
+    let sufficient = index
+        .search_with_overlay(
+            &searcher,
+            "alpha beta gamma",
+            &filter,
+            10,
+            2,
+            5,
+            false,
+            &overlay,
+        )
+        .unwrap();
+    assert_eq!(sufficient.strict_len, 2);
+    assert_eq!(sufficient.hits.len(), 2);
+}

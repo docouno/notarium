@@ -758,7 +758,6 @@ async fn authorize_create_placement(
     ctx: &SpaceContext,
     parent: Option<notarium_core::ids::FolderId>,
     class: DocClass,
-    memory_slot: Option<MemorySlotBinding>,
 ) -> Result<crate::SpaceRecord, PortError> {
     let scope = ctx.scope().clone();
     let auth = ctx.auth().clone();
@@ -777,7 +776,7 @@ async fn authorize_create_placement(
                     &space.space,
                     parent.as_ref().unwrap_or(&space.root_folder_id),
                     class,
-                    memory_slot.as_ref(),
+                    None,
                     None,
                     true,
                 )?;
@@ -797,7 +796,7 @@ async fn authorize_create_placement(
                     &space.space,
                     parent.as_ref().unwrap_or(&space.root_folder_id),
                     class,
-                    memory_slot.as_ref(),
+                    None,
                     None,
                     true,
                 )
@@ -893,8 +892,9 @@ async fn prepare_create_note_tx(
         true,
     )
     .await?;
-    // For unconfirmed EnsureSuffix, check note-id collisions before descending
-    // into hidden or locked subfolders so a known collision cannot probe the suffix.
+    // For unconfirmed EnsureSuffix, check ONLY visible live note-id collisions
+    // before descending into hidden or locked subfolders so a known visible
+    // collision cannot probe the suffix without probing hidden or purged IDs.
     let unconfirmed_ensure = confirmed.is_none()
         && matches!(
             resolved,
@@ -904,7 +904,7 @@ async fn prepare_create_note_tx(
         if folder_page {
             super::folders::folder_mutation_class(auth, &space.scope.space_id)?;
         }
-        super::common::check_new_note_id_available_tx(tx, &space.space, auth, note).await?;
+        super::common::check_visible_note_id_collision_tx(tx, &space.space, auth, note).await?;
     }
     let planned = super::folder_paths::plan_note_destination_tx(
         tx,
@@ -948,7 +948,11 @@ async fn prepare_create_note_tx(
         None,
     )
     .await?;
-    auth.authorize_direct_write(&facts, &facts)?;
+    if slot.is_some() {
+        auth.authorize_memory_slot_write(&facts, &facts)?;
+    } else {
+        auth.authorize_direct_write(&facts, &facts)?;
+    }
     if planned.missing.is_empty() {
         check_ability_scope(&facts, &anc, expected_scope)?;
     }
@@ -984,9 +988,7 @@ async fn prepare_create_note_tx(
     if planned.missing.is_empty() {
         enforce_abilities_folder_note_cap_tx(tx, space, &anc, class, None).await?;
     }
-    if !unconfirmed_ensure {
-        super::common::check_new_note_id_available_tx(tx, &space.space, auth, note).await?;
-    }
+    super::common::check_new_note_id_available_tx(tx, &space.space, auth, note).await?;
     Ok(PreparedCreateNote {
         planned,
         binding,
@@ -1850,15 +1852,10 @@ pub(crate) async fn edit_note_impl(
                             .await?
                             {
                                 let crate::writer::StoredReceiptRow {
-                                    command_hash,
                                     status,
                                     response_blob,
                                     pending_taint,
                                 } = existing;
-                                if command_hash != idemp_p1.command_hash {
-                                    pending_taint.discard();
-                                    return Err(DomainError::IdempotencyKeyReused.into());
-                                }
                                 if status == "completed" {
                                     let decoded: StoredCommittedNoteRevV1 =
                                         match rmp_serde::from_slice(&response_blob) {
@@ -2324,7 +2321,11 @@ pub(crate) fn build_carrier_replacement_intent(
                 let (facts, anc) = head
                     .resource_facts_tx(tx, &item_ctx.space, &item_ctx.root_folder_id, true)
                     .await?;
-                auth.authorize_direct_write(&facts, &facts)?;
+                if command_kind == "append_memory" {
+                    auth.authorize_memory_slot_write(&facts, &facts)?;
+                } else {
+                    auth.authorize_direct_write(&facts, &facts)?;
+                }
                 check_confirmed_source(confirmed.as_deref(), &head, &facts)?;
                 check_ability_scope(&facts, &anc, preconditions.ability_scope.as_ref())?;
 
@@ -3251,14 +3252,12 @@ async fn prepare_move_before_pin_tx(
     )
     .await?;
     let verified_base = if head.memory_slot.is_some() {
+        if confirmed_dest.is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
         match resolved {
             super::folder_paths::ResolvedNoteDestination::Existing(parent)
                 if parent != &head.parent_folder_id =>
-            {
-                return Err(DomainError::validation(ValidationReason::InvalidState).into());
-            }
-            super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. }
-                if confirmed_dest.is_some() =>
             {
                 return Err(DomainError::validation(ValidationReason::InvalidState).into());
             }
@@ -4254,32 +4253,22 @@ pub(crate) async fn rename_note_impl(
             .map(notarium_syntax::patch::plan_digest),
     );
 
-    if let Some(replayed) = deadline
-        .wait(&ctx.budget, || {
-            try_replay_completed_receipt::<StoredCommittedNoteRevV1>(
-                store,
-                ctx.scope(),
-                &idemp,
-                Some(&ctx.budget),
-            )
-        })
-        .await??
-    {
-        return Ok(replayed.into_committed(true));
-    }
-
-    ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    let (mut space_rec, mut base_head) = deadline
-        .wait(&ctx.budget, || {
-            read_active_note_for_mutation(
+    let (mut space_rec, mut base_head) = match deadline
+        .prepare(&ctx.budget, || {
+            read_or_replay_active_note_for_mutation(
                 store,
                 &ctx,
+                &idemp,
                 &request.input.note,
                 &request.preconditions,
                 NoteMutationAccess::Current,
             )
         })
-        .await??;
+        .await?
+    {
+        PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+        PreflightOrReplay::Proceed(loaded) => loaded,
+    };
 
     let was_fenced = store
         .inner
@@ -4351,17 +4340,22 @@ pub(crate) async fn rename_note_impl(
                 .is_some()
         {
             ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-            let refreshed = deadline
-                .wait(&ctx.budget, || {
-                    read_active_note_for_mutation(
+            let refreshed = match deadline
+                .prepare(&ctx.budget, || {
+                    read_or_replay_active_note_for_mutation(
                         store,
                         &ctx,
+                        &idemp,
                         &request.input.note,
                         &request.preconditions,
                         NoteMutationAccess::Current,
                     )
                 })
-                .await??;
+                .await?
+            {
+                PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+                PreflightOrReplay::Proceed(loaded) => loaded,
+            };
             space_rec = refreshed.0;
             base_head = refreshed.1;
         }
@@ -4449,17 +4443,22 @@ pub(crate) async fn rename_note_impl(
                 .is_some()
         {
             ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-            let refreshed = deadline
-                .wait(&ctx.budget, || {
-                    read_active_note_for_mutation(
+            let refreshed = match deadline
+                .prepare(&ctx.budget, || {
+                    read_or_replay_active_note_for_mutation(
                         store,
                         &ctx,
+                        &idemp,
                         &request.input.note,
                         &request.preconditions,
                         NoteMutationAccess::Current,
                     )
                 })
-                .await??;
+                .await?
+            {
+                PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+                PreflightOrReplay::Proceed(loaded) => loaded,
+            };
             space_rec = refreshed.0;
             base_head = refreshed.1;
         }
@@ -4716,25 +4715,25 @@ struct PreparedBatchEdit {
 
 // Only find candidate receipts here. The writer checks the current authority, hash, and
 // status before returning a stored outcome at the item's position in the batch.
-async fn batch_receipt_hashes(
+async fn batch_receipt_keys(
     store: &CanonicalStore,
     ctx: &SpaceContext,
     keys: Vec<String>,
-) -> Result<HashMap<String, Vec<u8>>, PortError> {
+) -> Result<HashSet<String>, PortError> {
     if keys.is_empty() {
         return Ok(Default::default());
     }
     let scope = ctx.scope().clone();
     let actor = ctx.auth().principal().clone();
     store.with_read_tx_budget(Some(&ctx.budget), |tx| Box::pin(async move {
-        let rows: Vec<(String, Vec<u8>)> = match tx {
-            BackendConn::Sqlite(conn) => sqlx::query_as(
-                "SELECT idempotency_key,command_hash FROM command_receipts WHERE space_id=? AND history_incarnation=? AND actor_id=?
+        let rows: Vec<String> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_scalar(
+                "SELECT idempotency_key FROM command_receipts WHERE space_id=? AND history_incarnation=? AND actor_id=?
                  AND idempotency_key IN (SELECT value FROM json_each(?))",
             ).bind(scope.space_id.as_str()).bind(scope.incarnation.as_bytes().as_slice()).bind(actor.as_str())
              .bind(serde_json::to_string(&keys).map_err(|e| internal_not_committed("encode_batch_receipt_keys", e.to_string()))?).fetch_all(&mut **conn).await,
-            BackendConn::Postgres(conn) => sqlx::query_as(
-                "SELECT idempotency_key,command_hash FROM command_receipts WHERE space_id=$1 AND history_incarnation=$2 AND actor_id=$3
+            BackendConn::Postgres(conn) => sqlx::query_scalar(
+                "SELECT idempotency_key FROM command_receipts WHERE space_id=$1 AND history_incarnation=$2 AND actor_id=$3
                  AND idempotency_key=ANY($4)",
             ).bind(scope.space_id.as_str()).bind(scope.incarnation.as_bytes().as_slice()).bind(actor.as_str())
              .bind(&keys).fetch_all(&mut **conn).await,
@@ -4836,7 +4835,20 @@ fn can_write_batch_space(ctx: &SpaceContext, space: &crate::SpaceRecord) -> bool
             .auth()
             .spaces()
             .get(&space.scope.space_id)
-            .is_some_and(|grant| !grant.write_classes.is_empty())
+            .is_some_and(|grant| {
+                !grant.write_classes.is_empty()
+                    && (ctx.auth().in_app_provider().is_none()
+                        || grant
+                            .write_classes
+                            .iter()
+                            .any(|class| grant.read_classes.contains(class)))
+                    && (space.space.kind != notarium_core::auth::SpaceKind::Instance
+                        || (grant.write_classes.contains(&DocClass::Skill)
+                            && (matches!(
+                                ctx.auth().kind(),
+                                notarium_core::auth::PrincipalKind::Keeper(_)
+                            ) || ctx.auth().authorize_ability_mutation().is_ok())))
+            })
 }
 
 async fn prepare_batch_intents(
@@ -4859,16 +4871,16 @@ async fn prepare_batch_intents(
             .filter(|item| validate_batch_item(ctx, item).is_ok())
             .map(|item| item.identity.key.as_str().to_owned())
             .collect();
-        batch_receipt_hashes(store, ctx, keys).await?
+        batch_receipt_keys(store, ctx, keys).await?
     } else {
-        HashMap::new()
+        HashSet::new()
     };
     let mut sources = BatchEditSources::default();
     let mut edited_notes = BTreeSet::new();
     if space_write_ok {
         for item in &request.items {
             match &item.input {
-                BatchItem::Edit(edit) if !receipts.contains_key(item.identity.key.as_str()) => {
+                BatchItem::Edit(edit) if !receipts.contains(item.identity.key.as_str()) => {
                     sources
                         .bytes
                         .entry((edit.note.clone(), edit.plan.base_content_hash))
@@ -5062,7 +5074,7 @@ async fn prepare_batch_intents(
             }
         };
         if !space_write_ok
-            || receipts.contains_key(item_mut.identity.key.as_str())
+            || receipts.contains(item_mut.identity.key.as_str())
                 && matches!(
                     item_mut.input,
                     BatchItem::Create(_) | BatchItem::Edit(_) | BatchItem::Move(_)
@@ -5084,15 +5096,9 @@ async fn prepare_batch_intents(
                     let admitted = match placements.entry(placement) {
                         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                            authorize_create_placement(
-                                store,
-                                ctx,
-                                cr.parent.clone(),
-                                cr.class,
-                                None,
-                            )
-                            .await
-                            .map(|_| ()),
+                            authorize_create_placement(store, ctx, cr.parent.clone(), cr.class)
+                                .await
+                                .map(|_| ()),
                         ),
                     };
                     admitted.clone()?;
@@ -5710,23 +5716,51 @@ pub(crate) async fn link_impl(
     super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
     super::common::reject_schema_precondition(&request.preconditions)?;
     let (idemp, link_line) = prepare_link(&ctx, &request)?;
-    if let Some(replayed) = deadline
+    let (space_rec, base_head) = match deadline
         .prepare(&ctx.budget, || {
-            try_replay_completed_receipt::<StoredCommittedNoteRevV1>(
+            read_or_replay_active_note_for_mutation(
                 store,
-                ctx.scope(),
+                &ctx,
                 &idemp,
-                Some(&ctx.budget),
+                &request.input.source,
+                &request.preconditions,
+                NoteMutationAccess::Link(
+                    request.input.target.clone(),
+                    request.input.target_title.is_some(),
+                ),
             )
         })
         .await?
     {
-        return Ok(replayed.into_committed(true));
-    }
+        PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+        PreflightOrReplay::Proceed(loaded) => loaded,
+    };
 
     let intent = deadline
-        .prepare(&ctx.budget, || {
-            prepare_link_intent(store, &ctx, request, &link_line, idemp, deadline)
+        .prepare(&ctx.budget, || async {
+            let unstaged = finish_prepare_link_unstaged(
+                store, &ctx, space_rec, base_head, request, &link_line, idemp, None, deadline,
+            )
+            .await?;
+            let ticket = store
+                .stage_blob_for_batch(
+                    &unstaged.space_rec.scope,
+                    unstaged.space_rec.active_epoch,
+                    &unstaged.info.prepared_blob,
+                )
+                .await?;
+            Ok(build_link_item_intent(
+                store,
+                &unstaged.space_rec.scope,
+                unstaged.space_rec.active_epoch,
+                Some(unstaged.idemp),
+                ctx.auth().clone(),
+                unstaged.request.preconditions,
+                unstaged.request.input,
+                unstaged.base_digest,
+                unstaged.info,
+                ticket,
+            ))
         })
         .await?;
     let (stored, replayed) = deadline
@@ -5822,6 +5856,32 @@ async fn prepare_link_unstaged(
         ),
     )
     .await?;
+    finish_prepare_link_unstaged(
+        store,
+        ctx,
+        space_rec,
+        base_head,
+        request,
+        link_line,
+        idemp,
+        expected_epoch,
+        deadline,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_prepare_link_unstaged(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    space_rec: crate::runtime::SpaceRecord,
+    base_head: crate::domain::common::NoteHeadRow,
+    request: Mutation<Link>,
+    link_line: &str,
+    idemp: crate::writer::CommandIdentitySpec,
+    expected_epoch: Option<notarium_core::ids::LeaseEpoch>,
+    deadline: CommandDeadline,
+) -> Result<PreparedLinkUnstaged, PortError> {
     if expected_epoch.is_some_and(|epoch| epoch != space_rec.active_epoch) {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
@@ -5862,38 +5922,6 @@ async fn prepare_link_unstaged(
         base_digest,
         info,
     })
-}
-
-async fn prepare_link_intent(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    request: Mutation<Link>,
-    link_line: &str,
-    idemp: crate::writer::CommandIdentitySpec,
-    deadline: CommandDeadline,
-) -> Result<PreparedWriteIntent, PortError> {
-    let unstaged =
-        prepare_link_unstaged(store, ctx, request, link_line, idemp, None, deadline).await?;
-    let ticket = store
-        .stage_blob_for_batch(
-            &unstaged.space_rec.scope,
-            unstaged.space_rec.active_epoch,
-            &unstaged.info.prepared_blob,
-        )
-        .await?;
-
-    Ok(build_link_item_intent(
-        store,
-        &unstaged.space_rec.scope,
-        unstaged.space_rec.active_epoch,
-        Some(unstaged.idemp),
-        ctx.auth().clone(),
-        unstaged.request.preconditions,
-        unstaged.request.input,
-        unstaged.base_digest,
-        unstaged.info,
-        ticket,
-    ))
 }
 
 // Preserve the underlying diagnostic and error category. A failed item cannot speak
@@ -6002,10 +6030,10 @@ pub(crate) async fn link_many_impl(
             .map(|item| item.identity.key.as_str().to_owned())
             .collect();
         deadline
-            .wait(&budget, || batch_receipt_hashes(store, &ctx, keys))
+            .wait(&budget, || batch_receipt_keys(store, &ctx, keys))
             .await??
     } else {
-        HashMap::new()
+        HashSet::new()
     };
     deadline.remaining(&budget)?;
     let mut pending = request.items.into_iter().peekable();
@@ -6136,13 +6164,13 @@ async fn prepare_link_batch_item_unstaged(
     space: &crate::runtime::SpaceRecord,
     item: Mutation<Link>,
     space_write_ok: bool,
-    receipts: &HashMap<String, Vec<u8>>,
+    receipts: &HashSet<String>,
     deadline: CommandDeadline,
 ) -> Result<PreparedLinkBatchStep, PortError> {
     super::common::validate_confirmable_mutation_identity(ctx, &item.identity)?;
     super::common::reject_schema_precondition(&item.preconditions)?;
     let (spec, line) = prepare_link(ctx, &item)?;
-    if !space_write_ok || receipts.contains_key(item.identity.key.as_str()) {
+    if !space_write_ok || receipts.contains(item.identity.key.as_str()) {
         let mut replay = build_failing_item_intent(
             &space.scope,
             space.active_epoch,
@@ -9769,10 +9797,9 @@ async fn ensure_fixed_memory_destination_stays_tx(
     destination: &super::folder_paths::ResolvedNoteDestination,
     has_confirmed_step: bool,
 ) -> Result<(), PortError> {
-    let existing_dest = matches!(
-        destination,
-        super::folder_paths::ResolvedNoteDestination::Existing(_)
-    );
+    if has_confirmed_step {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
     let stays = match destination {
         super::folder_paths::ResolvedNoteDestination::Existing(parent) => {
             parent == &head.parent_folder_id
@@ -9800,7 +9827,7 @@ async fn ensure_fixed_memory_destination_stays_tx(
             }
         }
     };
-    if !stays || (!existing_dest && has_confirmed_step) {
+    if !stays {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
     Ok(())
@@ -9914,6 +9941,39 @@ async fn read_active_note_for_mutation_tx(
     Ok((srec, head))
 }
 
+type ActiveNoteMutationPreflight = PreflightOrReplay<
+    StoredCommittedNoteRevV1,
+    (crate::SpaceRecord, crate::domain::common::NoteHeadRow),
+>;
+
+fn read_or_replay_active_note_for_mutation<'a>(
+    store: &'a CanonicalStore,
+    ctx: &'a SpaceContext,
+    idemp: &'a crate::writer::CommandIdentitySpec,
+    note_id: &NoteId,
+    preconditions: &Preconditions,
+    access: NoteMutationAccess,
+) -> crate::BoxFuture<'a, Result<ActiveNoteMutationPreflight, PortError>> {
+    let ctx_cl = ctx.clone();
+    let nid = note_id.clone();
+    let prec = preconditions.clone();
+    let confirmed = ctx.confirmed_chat_step().cloned();
+    preflight_or_replay_tx::<StoredCommittedNoteRevV1, _, _>(store, ctx, idemp, move |tx, _srec| {
+        Box::pin(async move {
+            read_active_note_for_mutation_tx(
+                tx,
+                ctx_cl.scope(),
+                ctx_cl.auth(),
+                &nid,
+                &prec,
+                &access,
+                confirmed.as_deref(),
+            )
+            .await
+        })
+    })
+}
+
 async fn read_active_note_for_mutation(
     store: &CanonicalStore,
     ctx: &SpaceContext,
@@ -10010,15 +10070,10 @@ where
                             .await?
                     {
                         let crate::writer::StoredReceiptRow {
-                            command_hash,
                             status,
                             response_blob,
                             pending_taint,
                         } = existing;
-                        if command_hash != idemp_cl.command_hash {
-                            pending_taint.discard();
-                            return Err(DomainError::IdempotencyKeyReused.into());
-                        }
                         if status == "completed" {
                             return Ok(TxOutcome::Replayed(response_blob, pending_taint));
                         }
@@ -10125,15 +10180,10 @@ pub(crate) async fn read_space_and_receipt_staged<R: serde::de::DeserializeOwned
                     return Ok((srec, None));
                 };
                 let crate::writer::StoredReceiptRow {
-                    command_hash,
                     status,
                     response_blob,
                     pending_taint,
                 } = existing;
-                if command_hash != idemp_cl.command_hash {
-                    pending_taint.discard();
-                    return Err(DomainError::IdempotencyKeyReused.into());
-                }
                 if status == "completed" {
                     Ok((srec, Some((response_blob, pending_taint))))
                 } else {

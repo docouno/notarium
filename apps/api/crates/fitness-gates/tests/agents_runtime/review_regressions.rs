@@ -15803,7 +15803,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         reclassed.err()
     );
 
-    // Mid-call Space revocation after bare-`NoteId` `locate_note` in `parse_explicit_identity_scoped`:
+    // Mid-call Space revocation after bare-`NoteId` `locate_notes` in `parse_explicit_identity_scoped`:
     // without revocation, `delete_ability(ref: "<bare_note_id>")` by a Viewer of `shared_s` returns
     // `SpaceReadOnly`; when `shared_s` access is revoked before `revalidate_external_reads`,
     // `external_audit.resource_facts` must collapse the error to `ResourceNotFound`.
@@ -15908,7 +15908,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             bare_after_revoke,
             Err(PortError::Domain(DomainError::ResourceNotFound))
         ),
-        "pg={pg}: mid-call Space revocation after bare-NoteId locate_note must collapse SpaceReadOnly to ResourceNotFound, got {:?}",
+        "pg={pg}: mid-call Space revocation after bare-NoteId locate_notes must collapse SpaceReadOnly to ResourceNotFound, got {:?}",
         bare_after_revoke.err()
     );
 

@@ -159,7 +159,7 @@ async fn submit(
         execute: Box::new(move |tx, item| {
             Box::pin(async move {
                 let live = load_space_record(tx, &item.scope.space_id).await?;
-                let (before, after) =
+                let (before, after, _) =
                     apply_change(tx, &live, &auth, &folder, expected, request.input).await?;
                 let seq = item.alloc_next_seq()?;
                 commit_change(tx, &live, &auth, before, after, seq, kind, op).await
@@ -213,7 +213,7 @@ async fn apply_change(
     folder: &FolderId,
     expected: Option<RevisionId>,
     change: FolderChange,
-) -> Result<(PreviousAddress, FolderHeadRow), PortError> {
+) -> Result<(PreviousAddress, FolderHeadRow, bool), PortError> {
     let space = &live.space;
     // P1: Static caller authority before loading target rows.
     let class = match change {
@@ -294,6 +294,13 @@ async fn apply_change(
         slug_fold: after.slug_fold.clone(),
         project_slug_fold: after.project_slug_fold.clone(),
     };
+    let prev_display_name = after.display_name.clone();
+    let prev_project_slug = after.project_slug.clone();
+    let prev_root_name = after
+        .root_project_display_name
+        .as_deref()
+        .unwrap_or(&live.slug)
+        .to_owned();
     match change {
         FolderChange::Move(m) => {
             let dest = destination.as_ref().expect("authorized destination");
@@ -412,7 +419,16 @@ async fn apply_change(
             return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
         }
     }
-    Ok((prev, after))
+    let after_root_name = after
+        .root_project_display_name
+        .as_deref()
+        .unwrap_or(&live.slug);
+    let unchanged = after.parent_folder_id == prev.parent_folder_id
+        && after.slug == prev.slug
+        && after.display_name == prev_display_name
+        && after.project_slug == prev_project_slug
+        && (!after.is_root || after_root_name == prev_root_name);
+    Ok((prev, after, unchanged))
 }
 
 pub(crate) async fn preflight_folder_change_tx(
@@ -423,7 +439,6 @@ pub(crate) async fn preflight_folder_change_tx(
     expected: RevisionId,
     preflight: notarium_core::ports::FolderChangePreflight,
 ) -> Result<notarium_core::ports::FolderPreflightOutcome, PortError> {
-    let before_head = load_folder_head_row(tx, &live.space.id, folder).await.ok();
     let change = match preflight {
         notarium_core::ports::FolderChangePreflight::Move { new_parent } => {
             FolderChange::Move(MoveFolder {
@@ -437,27 +452,16 @@ pub(crate) async fn preflight_folder_change_tx(
                 name,
             })
         }
-        notarium_core::ports::FolderChangePreflight::RenameProject(request) => {
-            FolderChange::RenameProject(request)
-        }
+        notarium_core::ports::FolderChangePreflight::RenameProject {
+            project_slug,
+            display_name,
+        } => FolderChange::RenameProject(RenameProject {
+            folder: folder.clone(),
+            project_slug,
+            display_name,
+        }),
     };
-    let (_, after) = apply_change(tx, live, auth, folder, Some(expected), change).await?;
-    let Some(before) = before_head else {
-        return Ok(notarium_core::ports::FolderPreflightOutcome::WouldApply);
-    };
-    let before_root_name = before
-        .root_project_display_name
-        .as_deref()
-        .unwrap_or(&live.slug);
-    let after_root_name = after
-        .root_project_display_name
-        .as_deref()
-        .unwrap_or(&live.slug);
-    let unchanged = after.parent_folder_id == before.parent_folder_id
-        && after.slug == before.slug
-        && after.display_name == before.display_name
-        && after.project_slug == before.project_slug
-        && (!before.is_root || after_root_name == before_root_name);
+    let (_, _, unchanged) = apply_change(tx, live, auth, folder, Some(expected), change).await?;
     Ok(if unchanged {
         notarium_core::ports::FolderPreflightOutcome::Unchanged
     } else {

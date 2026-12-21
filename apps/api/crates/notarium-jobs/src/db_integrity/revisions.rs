@@ -647,25 +647,6 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
     {
         return Err(invalid_history());
     }
-    if db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM change_commands c
-              WHERE c.command_kind IN ('mark_project', 'create_folder')
-                AND (c.first_seq <> c.last_seq OR NOT EXISTS (
-                  SELECT 1 FROM change_log l
-                  WHERE l.space_id = c.space_id
-                    AND l.history_incarnation = c.history_incarnation
-                    AND l.space_seq = c.last_seq
-                    AND l.command_id = c.command_id
-                    AND l.entity_type = 'folder'
-                )))",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-        .map_err(sql_error)?
-    {
-        return Err(invalid_history());
-    }
     sqlite_schemas(db, cancellation)?;
     sqlite_note_heads(db, cancellation)?;
     sqlite_folder_tree_and_covers(db, cancellation)?;

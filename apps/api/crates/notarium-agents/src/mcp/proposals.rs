@@ -342,8 +342,10 @@ pub(super) async fn prepare(
     let draft_res: Result<Draft, PortError> = async {
         let action = match call.tool {
             ToolName::Link | ToolName::LinkMany => {
-                let (links, observed_spaces) =
-                    Box::pin(organize::plan_links(&planning, call, call.tool, args)).await?;
+                let (links, observed_spaces) = Box::pin(organize::plan_links(
+                    &planning, call, call.tool, args, note_scope,
+                ))
+                .await?;
                 for (space_id, kind) in observed_spaces {
                     extra_foreign_spaces
                         .entry(space_id)
@@ -428,8 +430,8 @@ pub(super) async fn prepare(
             // witnesses. Deduplicate Space-level error witnesses per Space using
             // monotonic kind promotion (`Metadata < Projects < Skill`).
             if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                let observed_skill_spaces =
-                    call.observed_non_primary_skill_spaces_since(&plan_checkpoint);
+                let observed_foreign_spaces =
+                    call.observed_foreign_error_spaces_since(&plan_checkpoint);
                 let keep_plan_egress = call.tool == ToolName::EditNote
                     || plan_completed
                     || (call.tool == ToolName::LinkMany && !plan_completed);
@@ -449,11 +451,17 @@ pub(super) async fn prepare(
                         .and_modify(|cur| *cur = (*cur).max(effective_kind))
                         .or_insert(effective_kind);
                 }
-                for skill_space in observed_skill_spaces {
+                for (space_id, kind) in observed_foreign_spaces {
+                    let effective_kind =
+                        if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
+                            kind.max(super::ForeignSpaceWitnessKind::Skill)
+                        } else {
+                            kind
+                        };
                     merged_foreign
-                        .entry(skill_space)
-                        .and_modify(|cur| *cur = (*cur).max(super::ForeignSpaceWitnessKind::Skill))
-                        .or_insert(super::ForeignSpaceWitnessKind::Skill);
+                        .entry(space_id)
+                        .and_modify(|cur| *cur = (*cur).max(effective_kind))
+                        .or_insert(effective_kind);
                 }
                 for (space_id, kind) in &merged_foreign {
                     call.witness_foreign_space_error(space_id, *kind)?;
@@ -975,6 +983,7 @@ pub(super) async fn needs_proposal(
             let items = args["links"]
                 .as_array()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
+            let mut deferred_collision: Option<PortError> = None;
             for item in items {
                 if !organize::is_valid_link_item(item) {
                     continue;
@@ -1009,8 +1018,23 @@ pub(super) async fn needs_proposal(
                     }
                     Ok(_) => (),
                     Err(error) if corpus::hidden(&error) => (),
+                    Err(error)
+                        if matches!(
+                            error,
+                            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                                if diagnostic.reason == ValidationReason::ScopeMismatch
+                        ) =>
+                    {
+                        deferred_collision.get_or_insert(error);
+                    }
                     Err(error) => return Err(error),
                 }
+            }
+            if let Some(error) = deferred_collision {
+                if call.auth.taint().is_tainted() {
+                    return Ok(ProposalDecision::Proposal { prebound_exceeded });
+                }
+                return Err(error);
             }
             false
         }

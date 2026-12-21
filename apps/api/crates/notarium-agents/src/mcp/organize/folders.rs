@@ -520,11 +520,10 @@ async fn plan(
                     scope.clone(),
                     source.reference.folder_id.clone(),
                     source.revision.clone(),
-                    FolderChangePreflight::RenameProject(RenameProject {
-                        folder: source.reference.folder_id.clone(),
+                    FolderChangePreflight::RenameProject {
                         project_slug: args.slug.clone(),
                         display_name: args.display_name.clone(),
-                    }),
+                    },
                 )
                 .await?;
             let operation = match outcome {

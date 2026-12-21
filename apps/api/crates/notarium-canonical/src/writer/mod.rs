@@ -4103,7 +4103,6 @@ async fn execute_single_item_in_savepoint(
 }
 
 pub(crate) struct StoredReceiptRow {
-    pub command_hash: ContentDigest,
     pub status: String,
     pub response_blob: Vec<u8>,
     pub pending_taint: notarium_core::auth::PendingTaint,
@@ -4250,17 +4249,15 @@ async fn lookup_active_command_receipt_tx(
         sanitized_blob
     };
 
-    if hash == idemp.command_hash
-        && let Err(err) = idemp
-            .authorize_replayed_outcome(tx, scope, &status, &effective_blob)
-            .await
+    if let Err(err) = idemp
+        .authorize_replayed_outcome(tx, scope, &status, &effective_blob)
+        .await
     {
         pending_taint.discard();
         return Err(err);
     }
 
     let mut receipt = StoredReceiptRow {
-        command_hash: hash,
         status,
         response_blob: effective_blob,
         pending_taint: notarium_core::auth::PendingTaint::CLEAN,

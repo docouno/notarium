@@ -792,7 +792,7 @@ Memory slots are keyed by user or exact project and a bounded lowercase category
 slug. User memory requires Space-wide authority in the owner's Personal Space.
 Root project memory shares its physical parent but has a distinct canonical
 binding and note ID. Control verifies `AgentMemory` write permission and asks
-canonical storage to resolve or create the slot. The resolved project slot
+canonical storage to inspect the slot (created on first `append_memory`). The resolved project slot
 must be a direct child of the target project with that exact project scope.
 Control stores no copy of note bodies.
 

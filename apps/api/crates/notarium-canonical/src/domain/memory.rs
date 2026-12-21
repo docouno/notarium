@@ -95,11 +95,19 @@ pub(super) async fn append(
         &input.summary,
         input.mode,
     ))?;
+    let conditional = input.mode != MemoryWriteMode::CreateIfMissing
+        || request.preconditions != Preconditions::default();
     let idempotency =
         derive_command_identity_spec(&ctx, &request.identity, "append_memory", &fingerprint)
             .with_preconditions(&request.preconditions)
             .with_confirmed_chat_step(&ctx, "append_memory")
-            .with_policy(ctx.auth(), ReplayPolicy::Memory(target.clone()));
+            .with_policy(
+                ctx.auth(),
+                ReplayPolicy::Memory {
+                    target: target.clone(),
+                    conditional,
+                },
+            );
     if let Some(replayed) = deadline
         .prepare(&budget, || {
             try_replay_completed_receipt::<StoredMemoryAppend>(
@@ -113,8 +121,10 @@ pub(super) async fn append(
     {
         return Ok(replayed.into_committed(true));
     }
-    let can_retry = input.mode == MemoryWriteMode::CreateIfMissing
-        && request.preconditions == Preconditions::default();
+    if conditional && !crate::catalog::memory::can_read_memory(ctx.auth(), &ctx.scope().space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let can_retry = !conditional;
     let mut conflicts = 0;
     loop {
         ctx.budget.remaining = deadline.remaining(&budget)?;
@@ -239,6 +249,19 @@ pub(super) async fn append(
                 if can_retry && conflicts < MAX_CONFLICT_RETRIES =>
             {
                 conflicts += 1;
+            }
+            Err(PortError::Domain(DomainError::RevisionConflict { .. }))
+                if can_retry
+                    && !crate::catalog::memory::can_read_memory(
+                        ctx.auth(),
+                        &ctx.scope().space_id,
+                    ) =>
+            {
+                return Err(crate::codec::unavailable_retryable(
+                    "memory_write_contention",
+                    "memory slot update contended; retry",
+                    std::time::Duration::from_millis(25),
+                ));
             }
             Err(error) => return Err(error),
         }

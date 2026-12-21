@@ -1348,6 +1348,40 @@ pub fn valid_chat_title(title: &str) -> bool {
     !title.trim().is_empty() && !title.contains('\0')
 }
 
+fn authorize_create_chat_static(
+    auth: &EngineAuthContext,
+    space: &Space,
+    input: &CreateChat,
+) -> Result<u32, PortError> {
+    let keeper = matches!(auth.kind(), PrincipalKind::Keeper(_)) || auth.keeper_log().is_some();
+    if (keeper || input.kind == ChatThreadKind::KeeperLog)
+        && (input.kind != ChatThreadKind::KeeperLog
+            || auth.keeper_log() != Some(&input.thread)
+            || auth
+                .spaces()
+                .get(&space.id)
+                .and_then(|grant| grant.project_root.as_ref())
+                != input.project_folder.as_ref())
+    {
+        return Err(DomainError::SpaceReadOnly.into());
+    }
+    auth.can_view_chat_thread(
+        space,
+        &input.thread,
+        input.kind,
+        &input.owner,
+        input.project_folder.as_ref(),
+        false,
+    )?;
+    let caller_taint_bits = auth.taint().bits();
+    if caller_taint_bits != 0
+        && (input.kind == ChatThreadKind::SpaceGroup || space.kind == SpaceKind::Shared)
+    {
+        return Err(DomainError::CrossSpaceTainted.into());
+    }
+    Ok(caller_taint_bits)
+}
+
 async fn create_chat_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -1369,8 +1403,10 @@ async fn create_chat_impl(
         })
         .await?;
     space_rec.scope.check(ctx.scope())?;
+    authorize_chat_write_on_space(ctx.auth(), &space_rec.space)?;
     forbid_agent_run_chat_mutation(ctx.auth())?;
     forbid_project_agent_run(ctx.auth(), &space_rec.space)?;
+    authorize_create_chat_static(ctx.auth(), &space_rec.space, &request.input)?;
 
     let mut fp = blake3::Hasher::new();
     fp.update(request.input.thread.as_str().as_bytes());
@@ -1391,7 +1427,7 @@ async fn create_chat_impl(
         "create_chat",
         fp.finalize().as_bytes(),
     )
-    .for_chat(ctx.auth(), &request.input.thread, Vec::new(), &boundary);
+    .for_create_chat(ctx.auth(), &request.input.thread, &boundary);
 
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
@@ -1412,36 +1448,8 @@ async fn create_chat_impl(
                 authorize_chat_write_on_space(&auth, &live_space.space)?;
                 forbid_agent_run_chat_mutation(&auth)?;
                 forbid_project_agent_run(&auth, &live_space.space)?;
-
-                let keeper =
-                    matches!(auth.kind(), PrincipalKind::Keeper(_)) || auth.keeper_log().is_some();
-                if (keeper || input.kind == ChatThreadKind::KeeperLog)
-                    && (input.kind != ChatThreadKind::KeeperLog
-                        || auth.keeper_log() != Some(&input.thread)
-                        || auth
-                            .spaces()
-                            .get(&scope.space_id)
-                            .and_then(|grant| grant.project_root.as_ref())
-                            != input.project_folder.as_ref())
-                {
-                    return Err(DomainError::SpaceReadOnly.into());
-                }
-                auth.can_view_chat_thread(
-                    &live_space.space,
-                    &input.thread,
-                    input.kind,
-                    &input.owner,
-                    input.project_folder.as_ref(),
-                    false,
-                )?;
-                let caller_taint_bits = auth.taint().bits();
-                let tainted = caller_taint_bits != 0;
-                if tainted
-                    && (input.kind == ChatThreadKind::SpaceGroup
-                        || live_space.space.kind == SpaceKind::Shared)
-                {
-                    return Err(DomainError::CrossSpaceTainted.into());
-                }
+                let caller_taint_bits =
+                    authorize_create_chat_static(&auth, &live_space.space, &input)?;
                 if let Some(existing) =
                     load_thread_head_opt_tx(tx, &scope.space_id, &input.thread).await?
                 {

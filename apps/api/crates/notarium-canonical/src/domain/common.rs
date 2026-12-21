@@ -3187,6 +3187,51 @@ pub(crate) async fn authorized_collision_revision_tx(
     Ok(Some(head.head_rev_id))
 }
 
+/// Pre-descent collision check for unconfirmed `EnsureSuffix` creates:
+/// rejects ONLY when `note` already exists as a live unpurged note visible
+/// to `auth`, so a known visible collision cannot probe hidden/locked suffixes
+/// while hidden/purged IDs behave identically to fresh IDs before sibling checks.
+pub(crate) async fn check_visible_note_id_collision_tx(
+    tx: &mut BackendConn<'_>,
+    space: &Space,
+    auth: &notarium_core::auth::EngineAuthContext,
+    note: &NoteId,
+) -> Result<(), PortError> {
+    if crate::runtime::is_note_purge_fenced_tx(tx, &space.id, note.as_str()).await? {
+        return Ok(());
+    }
+    let Some(head) = load_note_head_row_opt_tx(tx, &space.id, note).await? else {
+        return Ok(());
+    };
+    if head.lifecycle == Lifecycle::Purged {
+        return Ok(());
+    }
+    let (facts, _) = match build_resource_facts_tx(
+        tx,
+        space,
+        &head.parent_folder_id,
+        head.doc_class,
+        head.memory_slot.as_ref(),
+        Some(head.note_id.clone()),
+        false,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if auth.can_view_resource(&facts).is_err() {
+        return Ok(());
+    }
+    auth.authorize_direct_write(&facts, &facts)?;
+    Err(DomainError::RevisionConflict {
+        current: head.head_rev_id,
+        lineage: None,
+    }
+    .into())
+}
+
 pub(crate) async fn check_new_note_id_available_tx(
     tx: &mut BackendConn<'_>,
     space: &Space,

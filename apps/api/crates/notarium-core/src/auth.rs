@@ -1299,6 +1299,13 @@ impl EngineAuthContext {
                 }
             }
         }
+        // Narrow non-AgentMemory write_classes to match live read consent while
+        // preserving blind AgentMemory append rights where already granted.
+        for grant in next_spaces.values_mut() {
+            grant
+                .write_classes
+                .retain(|c| *c == DocClass::AgentMemory || grant.read_classes.contains(c));
+        }
         let primary_admits_skill = next_spaces
             .get(&effective.primary_space)
             .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill));
@@ -3061,16 +3068,40 @@ impl EngineAuthContext {
         before: &ResourceFacts,
         after: &ResourceFacts,
     ) -> DomainResult<()> {
+        self.authorize_direct_write_inner(before, after, false)
+    }
+
+    /// Authorize a write to a fixed `AgentMemory` slot (`append_memory`), where
+    /// an `InAppProvider` may hold blind `AgentMemory` write rights without
+    /// `AgentMemory` read consent.
+    pub fn authorize_memory_slot_write(
+        &self,
+        before: &ResourceFacts,
+        after: &ResourceFacts,
+    ) -> DomainResult<()> {
+        self.authorize_direct_write_inner(before, after, true)
+    }
+
+    fn authorize_direct_write_inner(
+        &self,
+        before: &ResourceFacts,
+        after: &ResourceFacts,
+        allow_blind_memory: bool,
+    ) -> DomainResult<()> {
         for resource in [before, after] {
             self.authorize_space_write(&resource.space)?;
             let grant = self
                 .spaces
                 .get(&resource.space.id)
                 .ok_or(DomainError::ResourceNotFound)?;
+            let missing_in_app_consent = self.in_app_provider.is_some()
+                && !(allow_blind_memory && resource.class == DocClass::AgentMemory)
+                && !grant.read_classes.contains(&resource.class);
             if !grant.allows_project(resource.project.as_ref())
                 || (matches!(self.kind, PrincipalKind::Keeper(_))
                     && resource.class == DocClass::Skill
                     && !self.has_pinned_ability(&resource.space.id, resource.note.as_ref()))
+                || missing_in_app_consent
                 || (resource.note.is_some()
                     && !grant.read_classes.contains(&resource.class)
                     && !grant.write_classes.contains(&resource.class))
@@ -3286,5 +3317,88 @@ mod keeper_narrowing_tests {
             ),
             Err(DomainError::ResourceNotFound)
         ));
+    }
+
+    #[test]
+    fn in_app_provider_revoking_read_consent_narrows_non_memory_writes_and_isolates_blind_memory() {
+        let (space_id, human) = sample_human();
+        let run = AgentRunId::from_bytes([0x61; 16]);
+        let agent = human
+            .for_agent_run(
+                run,
+                space_id.clone(),
+                ChatAudience::Personal,
+                human.spaces().clone(),
+            )
+            .expect("agent run");
+        // Provider consents ONLY to Profile reads (revoking UserDoc and omitting AgentMemory).
+        let iap = agent
+            .for_in_app_provider(
+                InAppProviderScope {
+                    provider: ProviderResourceId::from_bytes([0x62; 16]),
+                    model: ModelProfileId::from_bytes([0x63; 16]),
+                    primary_space: space_id.clone(),
+                    primary_project: None,
+                    primary_classes: BTreeSet::from([DocClass::Profile]),
+                },
+                BTreeMap::from([(
+                    space_id.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::Profile]),
+                        project_root: None,
+                    },
+                )]),
+            )
+            .expect("in-app provider");
+
+        let grant = iap.spaces().get(&space_id).expect("space grant");
+        assert!(grant.read_classes.contains(&DocClass::Profile));
+        assert!(!grant.read_classes.contains(&DocClass::UserDoc));
+        assert!(!grant.read_classes.contains(&DocClass::AgentMemory));
+        // Non-AgentMemory write_classes are narrowed to live read consent; blind AgentMemory stays.
+        assert!(!grant.write_classes.contains(&DocClass::UserDoc));
+        assert!(grant.write_classes.contains(&DocClass::Profile));
+        assert!(grant.write_classes.contains(&DocClass::AgentMemory));
+
+        let space = Space {
+            id: space_id.clone(),
+            kind: SpaceKind::Personal,
+            lifecycle: SpaceLifecycle::Active,
+        };
+        let make_facts = |class, note| ResourceFacts {
+            space: space.clone(),
+            class,
+            note,
+            ancestor_folders: vec![FolderId::from_bytes([0x64; 16])],
+            project: None,
+            space_ability: false,
+            folder_write_locked: false,
+        };
+        let user_doc = make_facts(DocClass::UserDoc, None);
+        let memory_slot = make_facts(DocClass::AgentMemory, None);
+        let memory_note = make_facts(DocClass::AgentMemory, Some(NoteId::from_bytes([0x65; 16])));
+
+        // Direct writes to revoked UserDoc or unconsented AgentMemory collapse to ResourceNotFound.
+        assert_eq!(
+            iap.authorize_direct_write(&user_doc, &user_doc),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert_eq!(
+            iap.authorize_direct_write(&memory_slot, &memory_slot),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert_eq!(
+            iap.authorize_direct_write(&memory_note, &memory_note),
+            Err(DomainError::ResourceNotFound)
+        );
+        // Only explicit memory-slot blind writes admit unconsented AgentMemory.
+        assert!(
+            iap.authorize_memory_slot_write(&memory_slot, &memory_slot)
+                .is_ok()
+        );
+        assert_eq!(
+            iap.authorize_memory_slot_write(&user_doc, &user_doc),
+            Err(DomainError::ResourceNotFound)
+        );
     }
 }

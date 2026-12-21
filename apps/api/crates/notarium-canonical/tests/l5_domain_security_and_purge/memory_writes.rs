@@ -1082,3 +1082,354 @@ async fn memory_slots_and_moving_boundaries_postgres() {
     assert_eq!(count, 3);
     fixtures.drop_pg_schema(&schema).await;
 }
+
+#[tokio::test]
+async fn blind_provider_memory_ensure_suffix_and_chat_replay_hardening_sqlite() {
+    use notarium_core::{
+        auth::{InAppProviderScope, ProviderSpaceGrant},
+        ids::{ChatThreadId, ModelProfileId, ProviderResourceId},
+        ports::{ChatPort, ChatThreadKind, CreateChat},
+    };
+
+    let root = TempDataRoot::new("blind-memory-and-replay");
+    let config = CanonicalConfig::local_default(sample_installation_id(77), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let owner = sample_principal_id(77);
+    let space_id = sample_space_id(77);
+    let root_folder = sample_folder_id(77);
+    let space_rec = store
+        .create_space(CreateSpaceSpec {
+            space_id: space_id.clone(),
+            incarnation: sample_incarnation(77),
+            root_folder_id: root_folder.clone(),
+            slug: "hardening".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let scope = space_rec.scope.clone();
+    let human_ctx = owner_ctx(&scope, owner.clone(), true, true);
+
+    // 1) InAppProvider without AgentMemory read consent can blind-write via
+    //    append_memory(CreateIfMissing), gets revision=None on inspect_memory_target, fails
+    //    ResourceNotFound on conditional append_memory and on direct rename/delete of the memory note.
+    let target = MemoryTarget::User {
+        owner: owner.clone(),
+    };
+    let human_slot = store
+        .inspect_memory_target(
+            AccountContext::new(human_ctx.auth().clone(), make_budget()),
+            target.clone(),
+            "prefs".into(),
+        )
+        .await
+        .unwrap();
+    let created_mem = store
+        .append_memory(
+            human_ctx.clone(),
+            command(
+                &human_ctx,
+                AppendMemory {
+                    target: human_slot.resolved.clone(),
+                    text: "Seeded human fact".into(),
+                    summary: None,
+                    mode: MemoryWriteMode::CreateIfMissing,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let iap_agent = human_ctx
+        .auth()
+        .for_agent_run(
+            sample_run_id(77),
+            space_id.clone(),
+            ChatAudience::Personal,
+            human_ctx.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0x77; 16]),
+                model: ModelProfileId::from_bytes([0x78; 16]),
+                primary_space: space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                space_id.clone(),
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let iap_ctx = SpaceContext::new(iap_agent.clone(), scope.clone(), make_budget()).unwrap();
+    let blind_inspect = store
+        .inspect_memory_target(
+            AccountContext::new(iap_agent.clone(), make_budget()),
+            target,
+            "prefs".into(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        blind_inspect.revision.is_none(),
+        "blind InAppProvider must not learn existing memory revision"
+    );
+    // Blind append succeeds.
+    store
+        .append_memory(
+            iap_ctx.clone(),
+            command(
+                &iap_ctx,
+                AppendMemory {
+                    target: blind_inspect.resolved.clone(),
+                    text: "Blind append fact".into(),
+                    summary: None,
+                    mode: MemoryWriteMode::CreateIfMissing,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    // Conditional modes and revision precondition fail closed with ResourceNotFound.
+    for mode in [
+        MemoryWriteMode::RequireAbsent,
+        MemoryWriteMode::RequireExisting,
+    ] {
+        assert_eq!(
+            store
+                .append_memory(
+                    iap_ctx.clone(),
+                    command(
+                        &iap_ctx,
+                        AppendMemory {
+                            target: blind_inspect.resolved.clone(),
+                            text: "Conditional probe".into(),
+                            summary: None,
+                            mode,
+                        },
+                    ),
+                )
+                .await
+                .unwrap_err(),
+            PortError::Domain(DomainError::ResourceNotFound)
+        );
+    }
+    let mut rev_prec = command(
+        &iap_ctx,
+        AppendMemory {
+            target: blind_inspect.resolved.clone(),
+            text: "Rev precondition probe".into(),
+            summary: None,
+            mode: MemoryWriteMode::CreateIfMissing,
+        },
+    );
+    rev_prec.preconditions.revision = Some(created_mem.value.revision.revision.clone());
+    assert_eq!(
+        store
+            .append_memory(iap_ctx.clone(), rev_prec)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    // Direct non-memory mutations on the AgentMemory note fail closed with ResourceNotFound.
+    assert_eq!(
+        store
+            .rename_note(
+                iap_ctx.clone(),
+                command(
+                    &iap_ctx,
+                    RenameNote {
+                        note: created_mem.value.revision.note.clone(),
+                        slug: "hijacked".into(),
+                        title: None,
+                        plan: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        store
+            .delete_note(
+                iap_ctx.clone(),
+                command(
+                    &iap_ctx,
+                    DeleteNote {
+                        note: created_mem.value.revision.note.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                ),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+
+    // 2) Unconfirmed EnsureSuffix with a purged NoteId returns PathConflict on a taken
+    //    sibling (no premature purged-id oracle), while a visible live NoteId still fails
+    //    RevisionConflict before descending.
+    let (sub, _, _) = store
+        .create_folder(CreateFolderSpec {
+            scope: scope.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            folder_id: sample_folder_id(78),
+            parent: Some(root_folder.clone()),
+            slug: "sub".into(),
+            display_name: "sub".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let live_note = sample_note_id(78);
+    let created_live = store
+        .create_note(
+            human_ctx.clone(),
+            command(
+                &human_ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: live_note.clone(),
+                    parent: Some(sub.folder_id.clone()),
+                    slug: "taken".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Taken\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let purged_note = sample_note_id(79);
+    store
+        .create_note(
+            human_ctx.clone(),
+            command(
+                &human_ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: purged_note.clone(),
+                    parent: Some(root_folder.clone()),
+                    slug: "ephemeral".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Ephemeral\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .delete_note(
+            human_ctx.clone(),
+            command(
+                &human_ctx,
+                DeleteNote {
+                    note: purged_note.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let purged_err = store
+        .create_note_at(
+            human_ctx.clone(),
+            command(
+                &human_ctx,
+                CreateNoteAt {
+                    note: purged_note,
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: "sub".into(),
+                    },
+                    slug: "taken".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Probe\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            purged_err,
+            PortError::Domain(DomainError::PathConflict { .. })
+        ),
+        "purged NoteId on taken EnsureSuffix sibling must report PathConflict, got {purged_err:?}"
+    );
+    let visible_err = store
+        .create_note_at(
+            human_ctx.clone(),
+            command(
+                &human_ctx,
+                CreateNoteAt {
+                    note: live_note,
+                    destination: NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: "sub".into(),
+                    },
+                    slug: "fresh-name".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Visible collision\n".into(),
+                    folder_page: false,
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            visible_err,
+            PortError::Domain(DomainError::RevisionConflict { ref current, .. })
+                if *current == created_live.value.revision
+        ),
+        "visible NoteId collision on unconfirmed EnsureSuffix must fail RevisionConflict, got {visible_err:?}"
+    );
+
+    // 3) create_chat with a fresh ChatThreadId reusing a completed idempotency key
+    //    must report IdempotencyKeyReused (not ResourceNotFound).
+    let thread_a = ChatThreadId::from_bytes([0x81; 16]);
+    let thread_b = ChatThreadId::from_bytes([0x82; 16]);
+    let create_a = command(
+        &human_ctx,
+        CreateChat {
+            thread: thread_a,
+            kind: ChatThreadKind::Personal,
+            owner: owner.clone(),
+            project_folder: None,
+            title: "First chat".into(),
+        },
+    );
+    store
+        .create_chat(human_ctx.clone(), create_a.clone())
+        .await
+        .unwrap();
+    let reused_b = Mutation {
+        input: CreateChat {
+            thread: thread_b,
+            ..create_a.input
+        },
+        ..create_a
+    };
+    assert_eq!(
+        store
+            .create_chat(human_ctx.clone(), reused_b)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::IdempotencyKeyReused)
+    );
+
+    runtime.shutdown().await.unwrap();
+}

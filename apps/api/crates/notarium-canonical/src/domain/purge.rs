@@ -723,7 +723,7 @@ async fn prepare_mint_and_purge_tx(
     tx: &mut BackendConn<'_>,
     space: &crate::SpaceRecord,
     auth: &notarium_core::auth::EngineAuthContext,
-    room_fences: Option<&super::RoomFenceTable>,
+    room_fences: &super::RoomFenceTable,
     input: &MintAndPurge,
     preconditions: &notarium_core::ports::Preconditions,
 ) -> Result<PreparedMintPlan, PortError> {
@@ -754,9 +754,7 @@ async fn prepare_mint_and_purge_tx(
     }
     check_collab_preconditions_tx(tx, &space.scope.space_id, &input.old_note, preconditions)
         .await?;
-    if let Some(room_fences) = room_fences
-        && is_note_room_active_tx(tx, room_fences, &space.scope, &input.old_note).await?
-    {
+    if is_note_room_active_tx(tx, room_fences, &space.scope, &input.old_note).await? {
         return Err(unavailable_retryable(
             "mint_and_purge_blocked_by_active_room",
             "cannot mint-and-purge note while live collaborative room is active",
@@ -889,7 +887,7 @@ pub(crate) async fn mint_and_purge_impl(
                     tx,
                     &space,
                     preflight.auth(),
-                    Some(&inner.room_fences),
+                    &inner.room_fences,
                     &preflight_input,
                     &preflight_prec,
                 )
@@ -993,7 +991,7 @@ pub(crate) async fn mint_and_purge_impl(
                     tx,
                     &live_space,
                     &auth,
-                    Some(&room_fences),
+                    &room_fences,
                     &input,
                     &preconditions,
                 )
@@ -2133,8 +2131,6 @@ async fn load_pending_purge_for_idempotency(
     }
     let scope_cl = scope.clone();
     let idemp_cl = idemp.clone();
-    let space_rec = store.read_space(&scope.space_id).await?;
-    space_rec.scope.check(scope)?;
 
     let loaded = store
         .with_read_tx(|tx| {
@@ -2222,7 +2218,7 @@ async fn load_pending_purge_for_idempotency(
                     PendingPurgeExecution {
                         purge_id,
                         scope: scope_cl,
-                        active_epoch: space_rec.active_epoch,
+                        active_epoch: srec.active_epoch,
                         actor_id: idemp_cl.actor.as_str().to_owned(),
                         idempotency_key: idemp_cl.command_key.as_str().to_owned(),
                         old_note_id,
@@ -2248,8 +2244,6 @@ async fn load_completed_receipt_for_idempotency(
 ) -> Result<Option<crate::writer::StoredReceiptRow>, PortError> {
     let scope_cl = scope.clone();
     let idemp_cl = idemp.clone();
-    let space_rec = store.read_space(&scope.space_id).await?;
-    space_rec.scope.check(scope)?;
     let inner = std::sync::Arc::clone(&store.inner);
     store
         .with_read_tx(|tx| {
@@ -2260,10 +2254,6 @@ async fn load_completed_receipt_for_idempotency(
                 else {
                     return Ok(None);
                 };
-                if receipt.command_hash != idemp_cl.command_hash {
-                    receipt.pending_taint.discard();
-                    return Err(DomainError::IdempotencyKeyReused.into());
-                }
                 if receipt.status == "completed" {
                     Ok(Some(receipt))
                 } else {
