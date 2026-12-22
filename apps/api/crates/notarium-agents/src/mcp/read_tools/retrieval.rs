@@ -58,6 +58,10 @@ impl SearchRecipient for Recipient<'_, '_> {
         self.project.is_some() || !matches!(self.call.target, EgressTarget::ExternalMcp)
     }
 
+    fn requires_steady_state_preflight(&self) -> bool {
+        !matches!(self.call.target, EgressTarget::ExternalMcp)
+    }
+
     fn admit<'a>(&'a self, card: &'a ClassifiedMetadata) -> PortFuture<'a, bool> {
         Box::pin(async move {
             if !matches_target(card, self.classes, self.project, self.scope.auth()) {

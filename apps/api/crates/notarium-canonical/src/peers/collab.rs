@@ -1665,6 +1665,7 @@ async fn settle_and_update_collab_session(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 &info.prepared_blob,
+                None,
             )
         })
         .await?;
@@ -2080,6 +2081,7 @@ impl RoomCarrierTransition {
                 Box::pin(async move {
                     let actor = actor;
                     let srec = load_space_record(tx, &scope.space_id).await?;
+                    srec.scope.check(&scope)?;
                     inner.check_writer_epoch(&scope.space_id, srec.active_epoch)?;
                     preflight
                         .check_before_staging_tx(tx, srec, &scope, &note, &actor, base.as_ref())

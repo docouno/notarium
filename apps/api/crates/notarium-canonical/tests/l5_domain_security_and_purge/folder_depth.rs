@@ -569,13 +569,13 @@ async fn wide_subtree_probes_children_by_parent_before_analyze() {
                 .unwrap()
                 .join("\n");
             assert!(
-                plan.contains("idx_note_heads_non_user_docs (space_id=? AND parent_folder_id=?)")
-                    && plan.contains(
-                        "idx_note_heads_parent_lifecycle (space_id=? AND parent_folder_id=?"
-                    )
-                    && plan.contains(
-                        "idx_folder_heads_parent_lifecycle (space_id=? AND parent_folder_id=?"
-                    ),
+                plan.contains(
+                    "idx_note_heads_non_user_docs (space_id=? AND parent_folder_id=? AND doc_class=?)"
+                ) && plan.contains(
+                    "idx_note_heads_parent_lifecycle (space_id=? AND parent_folder_id=?"
+                ) && plan.contains(
+                    "idx_folder_heads_parent_lifecycle (space_id=? AND parent_folder_id=?"
+                ),
                 "{phase} folder class probes:\n{plan}"
             );
             let mut comp_plan = conn

@@ -374,13 +374,15 @@ impl ClassifiedMetadata {
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
     }
-    pub fn in_folder(&self, folder: &FolderRef) -> bool {
-        self.reference.space_id == folder.space_id
-            && self
-                .facts
-                .current()
-                .ancestor_folders
-                .contains(&folder.folder_id)
+    /// True if `folder` lies within the caller's visible portion of the
+    /// note's current ancestor chain.
+    pub fn current_in_folder(&self, folder: &FolderRef, auth: &EngineAuthContext) -> bool {
+        if self.reference.space_id != folder.space_id {
+            return false;
+        }
+        let current = self.facts.current();
+        auth.visible_ancestor_count(&folder.space_id, &current.ancestor_folders)
+            .is_ok_and(|visible| current.ancestor_folders[..visible].contains(&folder.folder_id))
     }
     /// True if delivering this note's path discloses parents above its project.
     pub fn path_requires_space_wide(&self, auth: &EngineAuthContext) -> bool {
@@ -550,14 +552,6 @@ impl ClassifiedDocument {
     }
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
-    }
-    pub fn in_folder(&self, folder: &FolderRef) -> bool {
-        self.reference.space_id == folder.space_id
-            && self
-                .facts
-                .current()
-                .ancestor_folders
-                .contains(&folder.folder_id)
     }
     /// True if delivering this note's path discloses parents above its project.
     pub fn path_requires_space_wide(&self, auth: &EngineAuthContext) -> bool {
@@ -2168,4 +2162,82 @@ fn covers_revision_checks_placement_lifecycles() {
         .bind_original(facts_without_note, Lifecycle::Trashed)
         .unwrap();
     assert!(fresh_trashed_origin.covers_revision(&normalized));
+}
+
+#[cfg(test)]
+#[test]
+fn current_in_folder_hides_ancestors_above_pinned_project_root() {
+    use crate::auth::{EngineAuthContext, SpaceGrant, SpaceLifecycle, SpaceRole, VerifiedHuman};
+    use crate::ids::{GrantId, NoteId, PrincipalId};
+
+    let space_id = SpaceId::from_bytes([0x41; 16]);
+    let root_id = FolderId::from_bytes([0x42; 16]);
+    let parent_id = FolderId::from_bytes([0x43; 16]);
+    let project_id = FolderId::from_bytes([0x44; 16]);
+    let child_id = FolderId::from_bytes([0x45; 16]);
+    let note_id = NoteId::from_bytes([0x46; 16]);
+    let revision = RevisionId::from_bytes([0x47; 16]);
+
+    let space = Space {
+        id: space_id.clone(),
+        kind: SpaceKind::Shared,
+        lifecycle: SpaceLifecycle::Active,
+    };
+    let facts = ResourceFacts {
+        space,
+        class: DocClass::UserDoc,
+        project: Some(project_id.clone()),
+        ancestor_folders: vec![
+            child_id.clone(),
+            project_id.clone(),
+            parent_id.clone(),
+            root_id.clone(),
+        ],
+        space_ability: false,
+        folder_write_locked: false,
+        note: Some(note_id.clone()),
+    };
+    let meta = ClassifiedMetadata::from_canonical(
+        NoteRef {
+            space_id: space_id.clone(),
+            note_id,
+        },
+        revision,
+        facts,
+        Lifecycle::Active,
+        ContentDigest::from_bytes([0x49; 32]),
+    )
+    .unwrap();
+
+    let mut grants = std::collections::BTreeMap::new();
+    grants.insert(
+        space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+            write_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+            project_root: Some(project_id.clone()),
+        },
+    );
+    let pinned_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        PrincipalId::from_bytes([0x4a; 16]),
+        GrantId::from_bytes([0x4b; 16]),
+        grants,
+        false,
+    ));
+
+    let fref = |folder_id: FolderId| FolderRef {
+        space_id: space_id.clone(),
+        folder_id,
+    };
+    assert!(meta.current_in_folder(&fref(child_id), &pinned_auth));
+    assert!(meta.current_in_folder(&fref(project_id), &pinned_auth));
+    assert!(
+        !meta.current_in_folder(&fref(parent_id), &pinned_auth),
+        "ancestor above pinned project_root must not be disclosed"
+    );
+    assert!(
+        !meta.current_in_folder(&fref(root_id), &pinned_auth),
+        "space root above pinned project_root must not be disclosed"
+    );
 }

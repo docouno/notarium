@@ -953,6 +953,7 @@ impl CanonicalStore {
                     space.active_epoch,
                     &info.prepared_blob,
                     sql_budget,
+                    ctx.canonical_effect(),
                 );
                 IMPORT_BLOCKING.scope(blocking.clone(), staging)
             };

@@ -874,6 +874,40 @@ async fn check_move(
     let repeated = edit_here().await.unwrap();
     assert_eq!(repeated.structured_content, committed.structured_content);
 
+    // Unscoped `use_skill` under a project-pinned ExternalMcp grant MUST retain
+    // `grant.project_root` across slug (shadowing a same-named Instance skill),
+    // `note:` ref, and bare `NoteId` lookups.
+    create(
+        fixture,
+        71,
+        json!({
+            "kind": "skill",
+            "scope": {"kind": "instance"},
+            "name": "renamed-guide",
+            "instructions": "Instance shadow"
+        }),
+    )
+    .await;
+    for (req_key, selector) in [
+        (44, json!("renamed-guide")),
+        (45, skill["ref"].clone()),
+        (46, skill["noteId"].clone()),
+    ] {
+        let activated = call(
+            fixture,
+            &destination_only,
+            req_key,
+            "use_skill",
+            json!({"skill": selector}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            activated.structured_content["instructions"], "Changed in destination",
+            "unscoped use_skill({selector}) under project-pinned ExternalMcp must resolve pinned project skill"
+        );
+    }
+
     // Neither the project row nor its ability folder changes when an
     // ancestor is trashed. All three catalog paths must notice the change.
     let epoch = store

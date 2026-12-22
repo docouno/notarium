@@ -24598,8 +24598,8 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
     let (cn_err, cn_egress) = *local
         .registry
         .call_personal_tool_with_egress_for_test(
-            make_ctx(cn_run, 24),
-            cn_binding,
+            make_ctx(cn_run.clone(), 24),
+            cn_binding.clone(),
             "create_notes",
             json!({
                 "project": proj_handle,
@@ -24627,6 +24627,239 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
             .iter()
             .any(|f| f.reference.folder_id == proj_locked_sub),
         "pg={pg}: all-rejected create_notes proposal on locked folder must preserve FolderEgressWitness, got {cn_egress:?}"
+    );
+
+    // 4d-path-conflict-and-cursor-and-pinned-memory:
+    // (a) inspect_memory_target(User) under a read-only project-pinned grant returns ResourceNotFound;
+    // (b) ControlService::list_projects rejects tampered ProjectCursor.inner with CursorStale;
+    // (c) direct InAppProvider rename_project & create_note(folderPage) PathConflict emit witnesses;
+    // (d) tainted move_note proposal cover PathConflict preserves source NoteEgressWitness + dest FolderEgressWitness.
+    let mut viewer_pinned_spaces = human.auth().spaces().clone();
+    if let Some(grant) = viewer_pinned_spaces.get_mut(&personal_space_id) {
+        grant.role = notarium_core::auth::SpaceRole::Viewer;
+        grant.write_classes.clear();
+        grant.project_root = Some(skill_proj_id.clone());
+    }
+    let viewer_pinned_auth = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x31]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            viewer_pinned_spaces,
+        )
+        .unwrap();
+    let pinned_user_mem_err = fixture
+        .control
+        .inspect_memory_target(
+            AccountContext::new(viewer_pinned_auth, budget()),
+            MemoryTarget::User {
+                owner: owner_id.clone(),
+            },
+            "preferences".into(),
+        )
+        .await
+        .expect_err("project-pinned Viewer inspect_memory_target(User) must fail ResourceNotFound");
+    assert!(
+        matches!(
+            pinned_user_mem_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "pg={pg}: expected ResourceNotFound (not SpaceReadOnly) for project-pinned Viewer user memory, got {pinned_user_mem_err:?}"
+    );
+
+    let second_proj_id =
+        FolderId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x32]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: second_proj_id.clone(),
+            parent: None,
+            slug: "conflict-proj".into(),
+            display_name: "Conflict Proj".into(),
+            is_project: true,
+            project_slug: Some("conflict-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let second_proj_handle = format!("{}/conflict-proj", personal_rec.slug);
+
+    // ControlService::list_projects cursor binds `inner` into `scope`.
+    let ctrl_page1 = fixture
+        .control
+        .list_projects(
+            human.clone(),
+            ProjectVisibility::ActiveOnly,
+            ControlPageRequest::new(1, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    let raw_ctrl_cursor = ctrl_page1
+        .continuation
+        .clone()
+        .expect("two projects must produce a ControlService::list_projects continuation cursor");
+    let mut ctrl_cursor_json: serde_json::Value = serde_json::from_str(&raw_ctrl_cursor).unwrap();
+    ctrl_cursor_json["inner"] = json!("dGFtcGVyZWQ");
+    let tampered_ctrl_cursor = serde_json::to_string(&ctrl_cursor_json).unwrap();
+    let tampered_ctrl_err = fixture
+        .control
+        .list_projects(
+            human.clone(),
+            ProjectVisibility::ActiveOnly,
+            ControlPageRequest::new(1, Some(tampered_ctrl_cursor)).unwrap(),
+        )
+        .await
+        .expect_err("tampered ControlService::list_projects cursor inner must fail CursorStale");
+    assert!(
+        matches!(
+            tampered_ctrl_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::CursorStale
+        ),
+        "pg={pg}: expected CursorStale on tampered ProjectCursor inner, got {tampered_ctrl_err:?}"
+    );
+
+    // Direct InAppProvider rename_project PathConflict emits space_projects + folder witness.
+    let (rp_err, rp_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x33),
+            "rename_project",
+            json!({
+                "project": second_proj_handle,
+                "slug": "skill-proj",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_project slug collision must fail PathConflict");
+    assert!(
+        matches!(rp_err, PortError::Domain(DomainError::PathConflict { .. })),
+        "pg={pg}: expected PathConflict on rename_project collision, got {rp_err:?}"
+    );
+    assert!(
+        rp_egress.space_projects.contains(&personal_space_id)
+            && rp_egress
+                .folders
+                .iter()
+                .any(|f| f.reference.folder_id == second_proj_id),
+        "pg={pg}: rename_project PathConflict must emit space_projects and folder witness, got {rp_egress:?}"
+    );
+
+    // Direct InAppProvider create_note(folderPage: true) cover PathConflict emits folder witness.
+    let cover_created = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x34),
+            "create_note",
+            json!({
+                "project": second_proj_handle,
+                "title": "Cover One",
+                "body": "Initial cover",
+                "folderPage": true,
+            }),
+        )
+        .await
+        .expect("first folderPage create_note must succeed");
+    let cover_note_id = NoteId::parse(
+        cover_created.structured_content["noteId"]
+            .as_str()
+            .expect("cover noteId"),
+    )
+    .unwrap();
+    let (dup_cover_err, dup_cover_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x35),
+            "create_note",
+            json!({
+                "project": second_proj_handle,
+                "title": "Cover Two",
+                "body": "Duplicate cover",
+                "folderPage": true,
+            }),
+        )
+        .await
+        .err()
+        .expect("duplicate folderPage create_note must fail PathConflict");
+    assert!(
+        matches!(
+            dup_cover_err,
+            PortError::Domain(DomainError::PathConflict { .. })
+        ),
+        "pg={pg}: expected PathConflict on duplicate cover create_note, got {dup_cover_err:?}"
+    );
+    assert!(
+        dup_cover_egress
+            .folders
+            .iter()
+            .any(|f| f.reference.folder_id == second_proj_id),
+        "pg={pg}: create_note cover PathConflict must emit FolderEgressWitness, got {dup_cover_egress:?}"
+    );
+
+    // Tainted InAppProvider move_note proposal cover PathConflict preserves BOTH source note and dest folder witness.
+    fixture
+        .canonical
+        .create_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x36,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEF; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: true,
+                    note: NoteId::from_bytes([
+                        0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x37,
+                    ]),
+                    parent: Some(skill_proj_id.clone()),
+                    slug: "index".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Existing Skill Project Cover\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (mv_err, mv_egress) = *local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            make_ctx(cn_run.clone(), 0x38),
+            cn_binding.clone(),
+            "move_note",
+            json!({
+                "ref": cover_note_id,
+                "toFolder": "skill-proj",
+            }),
+        )
+        .await
+        .err()
+        .expect(
+            "tainted move_note proposal onto folder with existing cover must fail PathConflict",
+        );
+    assert!(
+        matches!(mv_err, PortError::Domain(DomainError::PathConflict { .. })),
+        "pg={pg}: expected PathConflict on move_note proposal cover collision, got {mv_err:?}"
+    );
+    assert!(
+        mv_egress
+            .notes
+            .iter()
+            .any(|n| n.reference.note_id == cover_note_id)
+            && mv_egress
+                .folders
+                .iter()
+                .any(|f| f.reference.folder_id == skill_proj_id),
+        "pg={pg}: move_note proposal PathConflict must preserve source NoteEgressWitness and dest FolderEgressWitness, got {mv_egress:?}"
     );
 
     // 4e. Secret-content-only run calling proposal `link_many` into a consented foreign

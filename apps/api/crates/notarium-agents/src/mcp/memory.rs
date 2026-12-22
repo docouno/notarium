@@ -110,7 +110,7 @@ impl MemoryArgs {
                     if matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
                         && let Some(scope) = &boundary_scope
                     {
-                        witness_memory_readonly(call, scope, scope, target, false).await?;
+                        witness_memory_readonly(call, scope, scope, target).await?;
                         return Err(error);
                     }
                     if corpus::provider_hidden(&error) {
@@ -210,15 +210,12 @@ pub(super) async fn witness_memory_readonly(
     witness_scope: &SpaceContext,
     write_scope: &SpaceContext,
     target: &MemoryTarget,
-    invalidate_cache: bool,
 ) -> Result<(), PortError> {
     if !witness_call.is_in_app() {
         return Ok(());
     }
     let space_id = &witness_scope.scope().space_id;
-    if invalidate_cache {
-        witness_call.invalidate_provider_selection(space_id);
-    }
+    witness_call.invalidate_provider_selection(space_id);
     let space = witness_call
         .registry
         .catalog
@@ -244,13 +241,8 @@ pub(super) async fn witness_memory_readonly(
                 .map_err(|err| witness_call.collapse_hidden(err))?;
         }
         MemoryTarget::User { .. } => {
-            let (root, _) =
-                corpus::resolve_nearest_live_folder(witness_call, witness_scope, None, "")
-                    .await
-                    .map_err(|err| witness_call.collapse_hidden(err))?;
-            corpus::record_folder_origin(witness_call, witness_scope, &root.reference)
-                .await
-                .map_err(|err| witness_call.collapse_hidden(err))?;
+            corpus::record_nearest_live_folder_origin(witness_call, witness_scope, None, "")
+                .await?;
         }
     }
     Ok(())
@@ -355,7 +347,6 @@ pub(super) async fn handle(
                             provider_scope,
                             provider_scope,
                             &route.target,
-                            true,
                         )
                         .await?;
                     }

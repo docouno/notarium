@@ -2556,16 +2556,17 @@ impl CanonicalStore {
                     .encode()?;
 
                     let is_proj_int: i32 = i32::from(spec.is_project);
+                    let project_marked_seq: Option<i64> = spec.is_project.then_some(next_seq_i64);
                     match tx {
                         BackendConn::Sqlite(conn) => {
                             sqlx::query(
                                 "INSERT INTO folder_heads (
                                     space_id, folder_id, parent_folder_id, is_root, slug, slug_fold,
                                     display_name, is_project, project_slug, project_slug_fold,
-                                    description, cover_note_id, write_lock_json, lifecycle_state,
+                                    project_marked_seq, description, cover_note_id, write_lock_json, lifecycle_state,
                                     rev_seq, head_rev_id, created_seq, updated_seq,
                                     updated_at_sec, updated_at_nsec
-                                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'active', ?, ?, ?, ?, ?, ?)",
+                                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 'active', ?, ?, ?, ?, ?, ?)",
                             )
                             .bind(spec.scope.space_id.as_str())
                             .bind(spec.folder_id.as_str())
@@ -2576,6 +2577,7 @@ impl CanonicalStore {
                             .bind(is_proj_int)
                             .bind(spec.project_slug.as_deref())
                             .bind(project_slug_fold.as_deref())
+                            .bind(project_marked_seq)
                             .bind(next_seq_i64)
                             .bind(rev_id.as_str())
                             .bind(next_seq_i64)
@@ -2593,10 +2595,10 @@ impl CanonicalStore {
                                 "INSERT INTO folder_heads (
                                     space_id, folder_id, parent_folder_id, is_root, slug, slug_fold,
                                     display_name, is_project, project_slug, project_slug_fold,
-                                    description, cover_note_id, write_lock_json, lifecycle_state,
+                                    project_marked_seq, description, cover_note_id, write_lock_json, lifecycle_state,
                                     rev_seq, head_rev_id, created_seq, updated_seq,
                                     updated_at_sec, updated_at_nsec
-                                ) VALUES ($1, $2, $3, 0, $4, $5, $6, $7, $8, $9, NULL, NULL, NULL, 'active', $10, $11, $10, $10, $12, $13)",
+                                ) VALUES ($1, $2, $3, 0, $4, $5, $6, $7, $8, $9, $10, NULL, NULL, NULL, 'active', $11, $12, $11, $11, $13, $14)",
                             )
                             .bind(spec.scope.space_id.as_str())
                             .bind(spec.folder_id.as_str())
@@ -2607,6 +2609,7 @@ impl CanonicalStore {
                             .bind(is_proj_int)
                             .bind(spec.project_slug.as_deref())
                             .bind(project_slug_fold.as_deref())
+                            .bind(project_marked_seq)
                             .bind(next_seq_i64)
                             .bind(rev_id.as_str())
                             .bind(sec)
@@ -4602,7 +4605,7 @@ mod seqlock_tests {
             .unwrap()
             .enter_write_op(&scope.space_id, 32);
         let first = store.prepare_blob(b"small").unwrap();
-        let stage = || store.stage_blob_for_batch(&scope, epoch, &first);
+        let stage = || store.stage_blob_for_batch(&scope, epoch, &first, None);
         let staging_count = || {
             std::fs::read_dir(dir.0.join("blobs/.staging"))
                 .unwrap()

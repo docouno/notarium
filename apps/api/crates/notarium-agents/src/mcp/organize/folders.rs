@@ -410,7 +410,7 @@ async fn witness_ability_write_forbidden(
         if let Some(meta) = abilities
             .iter()
             .filter_map(|item| item.metadata.as_ref())
-            .find(|meta| meta.in_folder(folder))
+            .find(|meta| meta.current_in_folder(folder, scope.auth()))
         {
             if let Err(err) = corpus::note_metadata(call, scope, meta).await {
                 return call.collapse_hidden(err);
@@ -491,6 +491,49 @@ async fn map_folder_error(
             }
             DomainError::SpaceReadOnly.into()
         }
+        PortError::Domain(DomainError::PathConflict { ref target }) => {
+            if invalidate_cache {
+                call.invalidate_provider_selection(&scope.scope().space_id);
+            }
+            if call.tool == ToolName::RenameProject {
+                let selection = match call.provider_selection(scope).await {
+                    Ok(selection) => selection,
+                    Err(err) => return call.collapse_hidden(err),
+                };
+                if selection
+                    .as_ref()
+                    .is_none_or(|sel| sel.project_only.is_some())
+                {
+                    return DomainError::ResourceNotFound.into();
+                }
+                if let Err(err) = call.record_space_projects_witness(&scope.scope().space_id) {
+                    return call.collapse_hidden(err);
+                }
+                if let Err(err) = corpus::record_folder_origin(call, scope, folder).await {
+                    return call.collapse_hidden(err);
+                }
+            } else if let Some(dest) = dest_folder {
+                if let Err(err) = corpus::record_folder_origin(call, scope, dest).await {
+                    return call.collapse_hidden(err);
+                }
+                if let Err(err) = corpus::record_folder_origin(call, scope, folder).await {
+                    return call.collapse_hidden(err);
+                }
+            } else if let Some(parent_id) = &target.parent {
+                let parent_ref = FolderRef {
+                    space_id: target.space_id.clone(),
+                    folder_id: parent_id.clone(),
+                };
+                if let Err(err) = corpus::record_folder_origin(call, scope, &parent_ref).await {
+                    return call.collapse_hidden(err);
+                }
+            } else if let Err(err) =
+                corpus::record_nearest_live_folder_origin(call, scope, None, "").await
+            {
+                return call.collapse_hidden(err);
+            }
+            error
+        }
         other => other,
     }
 }
@@ -534,27 +577,8 @@ async fn authorize_move_parent_direct_write(
     let class = scope
         .auth()
         .folder_mutation_class(&scope.scope().space_id)?;
-    let account = corpus::metadata_account(call, scope);
-    match call.registry.catalog.folder(account, target.clone()).await {
-        Ok(folder) => {
-            if folder.reference != target
-                || folder.space.id != scope.scope().space_id
-                || folder.lifecycle != notarium_core::model::Lifecycle::Active
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            let facts = notarium_core::auth::ResourceFacts {
-                space: folder.space,
-                class,
-                project: folder.project,
-                ancestor_folders: folder.ancestor_folders,
-                space_ability: false,
-                folder_write_locked: folder.write_locked,
-                note: None,
-            };
-            scope.auth().authorize_direct_write(&facts, &facts)?;
-            Ok(())
-        }
+    match corpus::authorize_active_folder_direct_write(call, scope, &target, class).await {
+        Ok(_) => Ok(()),
         Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed => {
             let live = call
                 .registry
@@ -1072,13 +1096,16 @@ pub(super) async fn handle(
         call.registry
             .catalog
             .authorize_folder_subtree_write(
-                fenced,
+                fenced.clone(),
                 folder.clone(),
                 FolderWriteCheck::Live(route.revision.clone()),
             )
             .await?;
         if let Some(parent) = unchanged_move_parent.as_ref() {
             authorize_move_parent_direct_write(call, &post_scope, parent, false).await?;
+        }
+        if let Some(effect) = fenced.canonical_effect() {
+            effect.check()?;
         }
         let current = snapshot_by_id(call, &scope, &folder).await?;
         if current.revision != route.revision {
@@ -1091,6 +1118,7 @@ pub(super) async fn handle(
         Ok::<_, PortError>(current)
     }
     .await;
+    drop(fenced);
     let current = match live_attempt {
         Ok(current) => current,
         Err(error)
@@ -1220,21 +1248,30 @@ async fn replay_folder_unchanged(
     if let Err(error) = call
         .registry
         .catalog
-        .authorize_folder_subtree_write(fenced, folder.clone(), FolderWriteCheck::Replay)
+        .authorize_folder_subtree_write(fenced.clone(), folder.clone(), FolderWriteCheck::Replay)
         .await
     {
+        drop(fenced);
         return Err(map_folder_error(call, &post_scope, &folder_ref, None, error, true).await);
     }
     if let Some(parent) = move_parent
         && let Err(error) =
             authorize_move_parent_direct_write(call, &post_scope, parent, true).await
     {
+        drop(fenced);
         let parent_ref = FolderRef {
             space_id: scope.scope().space_id.clone(),
             folder_id: parent.clone(),
         };
         return Err(map_folder_error(call, &post_scope, &parent_ref, None, error, true).await);
     }
+    if let Some(effect) = fenced.canonical_effect()
+        && let Err(error) = effect.check()
+    {
+        drop(fenced);
+        return Err(map_folder_error(call, &post_scope, &folder_ref, None, error, true).await);
+    }
+    drop(fenced);
     let Some(current) = current else {
         return if in_app {
             Ok(json!({"outcome":"unchanged"}))

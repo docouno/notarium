@@ -1805,7 +1805,7 @@ async fn project_heads_aliases_and_memory_slots_enforce_sql_constraints() {
     // Both Spaces can use the same project key. Reuse a 32-byte value for the
     // digest since these probes exercise only the relational constraints.
     let seed = "UPDATE folder_heads SET is_project=1, project_slug='con', project_slug_fold='con',
-                    project_archived=1, root_project_display_name='Home';
+                    project_archived=1, project_marked_seq=1, root_project_display_name='Home';
                 INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,
                     display_name,is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,
                     updated_at_sec,updated_at_nsec)
@@ -1826,6 +1826,9 @@ async fn project_heads_aliases_and_memory_slots_enforce_sql_constraints() {
     for sql in [
         "UPDATE folder_heads SET project_archived=2 WHERE is_root=1",
         "UPDATE folder_heads SET project_archived=1 WHERE is_project=0",
+        "UPDATE folder_heads SET project_marked_seq=0 WHERE is_project=1",
+        "UPDATE folder_heads SET project_marked_seq=NULL WHERE is_project=1",
+        "UPDATE folder_heads SET project_marked_seq=1 WHERE is_project=0",
         "UPDATE folder_heads SET root_project_display_name='Other' WHERE is_root=0",
         "UPDATE project_aliases SET created_seq=0",
         "UPDATE note_heads SET memory_slot_kind='space'",

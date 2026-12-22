@@ -1825,7 +1825,7 @@ async fn memory_targets(
     }
     assert!(matches!(
         call(fixture, &root, 64, "remember_about_user", user).await,
-        Err(PortError::Domain(DomainError::SpaceReadOnly))
+        Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
     assert!(matches!(
         call(

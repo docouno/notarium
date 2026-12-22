@@ -196,6 +196,48 @@ struct AbilityScanPlan {
     project: Option<FolderRef>,
 }
 
+/// Single source of truth for resolving an unscoped ability call's default
+/// non-instance Space and its optional project pin (`grant.project_root`).
+async fn resolve_default_ability_space(
+    call: &ToolCallContext<'_>,
+) -> Result<Option<(SpaceId, Option<FolderId>)>, PortError> {
+    let default_space = if let Some(pin) = call.auth.pinned_write_space() {
+        Some(pin.clone())
+    } else if !matches!(call.target, EgressTarget::ExternalMcp)
+        || call.auth.chat_audience() == Some(ChatAudience::Shared)
+        || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
+    {
+        None
+    } else if let Some(personal) = call
+        .registry
+        .control
+        .whoami(call.account())
+        .await?
+        .personal_space
+        .filter(|id| call.auth.spaces().contains_key(id))
+    {
+        Some(personal)
+    } else {
+        let mut non_instance = call
+            .auth
+            .spaces()
+            .iter()
+            .filter(|(id, _)| !call.auth.is_instance_space(id));
+        match (non_instance.next(), non_instance.next()) {
+            (Some((only, grant)), None) if grant.project_root.is_some() => Some(only.clone()),
+            _ => None,
+        }
+    };
+    Ok(default_space.map(|space_id| {
+        let project_root = call
+            .auth
+            .spaces()
+            .get(&space_id)
+            .and_then(|g| g.project_root.clone());
+        (space_id, project_root)
+    }))
+}
+
 /// Resolves the exact Space list, Space contexts, and bound `HistoryScope`s once
 /// so Page-1/Page-2 continuation validation and candidate collection operate over
 /// the identical set of Spaces without duplicate reads or swallowed errors.
@@ -205,7 +247,6 @@ async fn build_ability_scan_plan(
     system_only: bool,
     include_instance: bool,
 ) -> Result<AbilityScanPlan, PortError> {
-    let external = matches!(call.target, EgressTarget::ExternalMcp);
     let AbilityTargetScope {
         explicit_space_id,
         project,
@@ -231,33 +272,14 @@ async fn build_ability_scan_plan(
     }
 
     let mut resolved_default_space: Option<SpaceId> = None;
-    if target_spaces.is_empty() && explicit_space_id.is_none() {
-        let default_space = if !external
-            || call.auth.chat_audience() == Some(ChatAudience::Shared)
-            || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
-        {
-            call.auth.pinned_write_space().cloned()
-        } else if let Some(pin) = call.auth.pinned_write_space() {
-            Some(pin.clone())
-        } else {
-            call.registry
-                .control
-                .whoami(call.account())
-                .await?
-                .personal_space
-                .filter(|id| call.auth.spaces().contains_key(id))
-        };
-        if let Some(space_id) = default_space {
-            resolved_default_space = Some(space_id.clone());
-            if !system_only {
-                let project_root = call
-                    .auth
-                    .spaces()
-                    .get(&space_id)
-                    .and_then(|g| g.project_root.clone());
-                target_spaces.push((space_id.clone(), project_root));
-                bound_ids.insert(space_id);
-            }
+    if target_spaces.is_empty()
+        && explicit_space_id.is_none()
+        && let Some((space_id, project_root)) = resolve_default_ability_space(call).await?
+    {
+        resolved_default_space = Some(space_id.clone());
+        if !system_only {
+            target_spaces.push((space_id.clone(), project_root));
+            bound_ids.insert(space_id);
         }
     }
     let instance_space = if !system_only && include_instance {
@@ -846,7 +868,7 @@ async fn resolve_ability_target_scope(
         });
     }
 
-    let project = match (project_ref, admitted_project) {
+    let mut project = match (project_ref, admitted_project) {
         (Some(proj), _) => Some(proj.clone()),
         (_, Some((scope, slug))) => Some(
             session::resolve_project_in(call, &scope, slug)
@@ -855,6 +877,15 @@ async fn resolve_ability_target_scope(
         ),
         _ => session::selected_project_for_episode(call, explicit_project, loaded_episode).await?,
     };
+    if explicit_space.is_none()
+        && project.is_none()
+        && let Some((space_id, Some(folder_id))) = resolve_default_ability_space(call).await?
+    {
+        project = Some(FolderRef {
+            space_id,
+            folder_id,
+        });
+    }
     let explicit_space_id = match explicit_space {
         Some(sp) => {
             let resolved = session::resolve_space_for_project(call, sp, project.as_ref()).await?;
@@ -1271,28 +1302,21 @@ async fn list_with_project(
             }
         }
         if resolved_explicit_space.is_none() && !has_project_target {
-            let current_default = if !external
-                || call.auth.chat_audience() == Some(ChatAudience::Shared)
-                || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
-            {
-                call.auth.pinned_write_space().cloned()
-            } else if let Some(pin) = call.auth.pinned_write_space() {
-                Some(pin.clone())
-            } else {
-                call.registry
-                    .control
-                    .whoami(call.account())
-                    .await?
-                    .personal_space
-                    .filter(|id| call.auth.spaces().contains_key(id))
-            };
+            let current_default = resolve_default_ability_space(call).await?;
+            let current_default_space = current_default.as_ref().map(|(space_id, _)| space_id);
             if saved
                 .target_space
                 .as_ref()
                 .or(saved.default_space.as_ref())
-                .is_some_and(|prev| Some(prev) != current_default.as_ref())
+                .is_some_and(|prev| Some(prev) != current_default_space)
             {
                 return Err(DomainError::ResourceNotFound.into());
+            }
+            if current_default
+                .as_ref()
+                .is_some_and(|(_, root)| root.is_some())
+            {
+                has_project_target = true;
             }
         }
         if resolved_explicit_space != saved.explicit_space_id {

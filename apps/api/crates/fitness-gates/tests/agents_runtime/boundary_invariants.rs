@@ -4552,7 +4552,7 @@ async fn exercise_authored_link_sec7_a_to_e(
             .unwrap();
         let make_w_ctx = |auth: EngineAuthContext, tag: u8| authored_link_w_ctx(local, auth, tag);
         // (a) Primary `create_note` PathConflict (regular and `folderPage: true`)
-        //     emits empty error egress.
+        //     emits an exact destination `FolderEgressWitness` without widening.
         let (cn_err, cn_egress) = *local
             .registry
             .call_tool_with_egress_for_test(
@@ -4572,8 +4572,14 @@ async fn exercise_authored_link_sec7_a_to_e(
             "pg={pg}: duplicate create_note must fail PathConflict, got {cn_err:?}"
         );
         assert!(
-            cn_egress.is_empty(),
-            "pg={pg}: primary create_note PathConflict must leave empty error egress, got {cn_egress:?}"
+            cn_egress
+                .folders
+                .iter()
+                .any(|f| f.reference.folder_id == *proj_id)
+                && cn_egress.notes.is_empty()
+                && cn_egress.space_metadata.is_empty()
+                && cn_egress.skill_spaces.is_empty(),
+            "pg={pg}: primary create_note PathConflict must record exact destination FolderEgressWitness only, got {cn_egress:?}"
         );
         local
             .registry
@@ -4609,8 +4615,14 @@ async fn exercise_authored_link_sec7_a_to_e(
             "pg={pg}: duplicate folderPage create_note must fail PathConflict, got {fp_err:?}"
         );
         assert!(
-            fp_egress.is_empty(),
-            "pg={pg}: primary folderPage PathConflict must leave empty error egress, got {fp_egress:?}"
+            fp_egress
+                .folders
+                .iter()
+                .any(|f| f.reference.folder_id == *proj_id)
+                && fp_egress.notes.is_empty()
+                && fp_egress.space_metadata.is_empty()
+                && fp_egress.skill_spaces.is_empty(),
+            "pg={pg}: primary folderPage PathConflict must record exact destination FolderEgressWitness only, got {fp_egress:?}"
         );
 
         // (b) Primary `edit_note` AbilityWriteForbidden on a Skill note proves the note's
@@ -4700,7 +4712,7 @@ async fn exercise_authored_link_sec7_a_to_e(
             "pg={pg}: primary link SpaceReadOnly must leave empty error egress, got {lk_egress:?}"
         );
 
-        // (d) Primary `rename_folder` PathConflict leaves empty error egress
+        // (d) Primary `rename_folder` PathConflict records exact colliding parent FolderEgressWitness
         let fold_a = FolderId::from_bytes([0xD5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         let fold_b = FolderId::from_bytes([0xD5, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
         let pers_rec = fixture
@@ -4744,8 +4756,14 @@ async fn exercise_authored_link_sec7_a_to_e(
             "pg={pg}: colliding rename_folder must fail PathConflict, got {rf_err:?}"
         );
         assert!(
-            rf_egress.is_empty(),
-            "pg={pg}: primary rename_folder PathConflict must leave empty error egress, got {rf_egress:?}"
+            rf_egress
+                .folders
+                .iter()
+                .any(|f| f.reference.folder_id == pers_rec.root_folder_id)
+                && rf_egress.notes.is_empty()
+                && rf_egress.space_metadata.is_empty()
+                && rf_egress.skill_spaces.is_empty(),
+            "pg={pg}: primary rename_folder PathConflict must record colliding parent FolderEgressWitness only, got {rf_egress:?}"
         );
 
         // (e) Tainted Personal `InAppProvider` proposals for `remember_about_user`
@@ -4844,7 +4862,27 @@ async fn exercise_authored_link_sec7_a_to_e(
             if conflict {
                 let (error, egress) = *result.err().expect("another cover owns the destination");
                 assert_eq!(error, fp_err, "pg={pg}: {tool} must match direct creation");
-                assert!(egress.is_empty());
+                assert!(
+                    egress
+                        .folders
+                        .iter()
+                        .any(|f| f.reference.folder_id == *proj_id)
+                        && egress.space_metadata.is_empty()
+                        && egress.skill_spaces.is_empty(),
+                    "pg={pg}: {tool} cover PathConflict must witness destination folder without Space widening, got {egress:?}"
+                );
+                if tool == "move_note" {
+                    let cover_id = NoteId::parse(cover.as_str().unwrap()).unwrap();
+                    assert!(
+                        egress.notes.iter().any(|n| n.reference.note_id == cover_id),
+                        "pg={pg}: move_note cover PathConflict must preserve source NoteEgressWitness, got {egress:?}"
+                    );
+                } else {
+                    assert!(
+                        egress.notes.is_empty(),
+                        "pg={pg}: create_note cover PathConflict must not emit note witnesses, got {egress:?}"
+                    );
+                }
             } else {
                 let value = result.expect("same cover or missing child must be allowed");
                 assert_eq!(value.structured_content["outcome"], "approvalRequired");

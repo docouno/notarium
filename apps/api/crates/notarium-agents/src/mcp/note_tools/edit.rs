@@ -654,9 +654,10 @@ pub(super) async fn edit_note(
     if fresh_edit.is_none() {
         let scope = call.confined_space(route.scope.clone()).await?;
         let writer = call.corpus_writer(scope.clone()).await?;
+        let post_scope = call.post_write_scope(&writer)?;
         let replayed = match replay_edit(
             call,
-            writer.clone(),
+            writer,
             &route,
             call.command_identity(&route.scope, "edit_note", 0),
             digest,
@@ -666,8 +667,15 @@ pub(super) async fn edit_note(
         {
             Ok(replayed) => replayed,
             Err(error) => {
-                super::witness_commit_note_error(call, &writer, &route.note, &error, false, None)
-                    .await?;
+                super::witness_commit_note_error(
+                    call,
+                    &post_scope,
+                    &route.note,
+                    &error,
+                    false,
+                    None,
+                )
+                .await?;
                 return Err(error);
             }
         };
@@ -727,11 +735,12 @@ pub(super) async fn edit_note(
     let mut pre = preconditions(&route);
     pre.schema_revision = expected_schema_revision;
     let writer = call.corpus_writer(scope.clone()).await?;
+    let post_scope = call.post_write_scope(&writer)?;
     let committed = match call
         .registry
         .engine
         .edit_note(
-            writer.clone(),
+            writer,
             Mutation {
                 identity: call.command_identity(&route.scope, "edit_note", 0),
                 preconditions: pre,
@@ -745,7 +754,7 @@ pub(super) async fn edit_note(
     {
         Ok(committed) => committed,
         Err(error) => {
-            super::witness_commit_note_error(call, &writer, &route.note, &error, false, None)
+            super::witness_commit_note_error(call, &post_scope, &route.note, &error, false, None)
                 .await?;
             return Err(error);
         }

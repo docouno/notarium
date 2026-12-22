@@ -192,50 +192,71 @@ impl IndexView {
         if self.tags_bucketed() {
             return Ok(None);
         }
+        if limit == 0 || visible.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         // Borrow keys across layers until the final selection is byte-checked.
         const PREFIX: &[u8] = &[TAG_NAMESPACE];
-        let mut tags = std::collections::BTreeSet::<&str>::new();
-        let mut error = None;
-        let mut visit = |key: &'a [u8]| {
-            let Ok(tag) = std::str::from_utf8(&key[1..]) else {
-                error = Some(IndexError::Untrusted("invalid tag posting"));
-                return false;
-            };
-            if tags.len() == limit && tags.last().is_some_and(|last| tag >= *last) {
-                return false;
-            }
-            match self.ordinary_posting_in(key, visible) {
-                Ok(rows) if !rows.is_empty() => {
+        let mut tags = std::collections::BTreeSet::<&'a str>::new();
+        let base_owned;
+        let base_visible = if self.l0.all_replaced.is_empty() {
+            visible
+        } else {
+            base_owned = visible.andnot(&self.l0.all_replaced);
+            &base_owned
+        };
+        if !base_visible.is_empty() {
+            let mut error = None;
+            self.base.visit_posting_views(PREFIX, |key, view| {
+                let Ok(tag) = std::str::from_utf8(&key[1..]) else {
+                    error = Some(IndexError::Untrusted("invalid tag posting"));
+                    return false;
+                };
+                if tags.len() == limit && tags.last().is_some_and(|last| tag >= *last) {
+                    return false;
+                }
+                if view.and_cardinality(base_visible) > 0 {
                     tags.insert(tag);
                     if tags.len() > limit {
                         tags.pop_last();
                     }
                 }
-                Ok(_) => (),
-                Err(e) => {
-                    error = Some(e);
-                    return false;
-                }
+                true
+            })?;
+            if let Some(error) = error {
+                return Err(error);
             }
-            true
-        };
-        self.base.visit_posting_keys(PREFIX, &mut visit);
-        for layer in self.l0.iter_layers_newest_first() {
-            for key in layer
-                .postings
-                .range(PREFIX.to_vec()..)
-                .map(|(key, _)| key)
-                .take_while(|key| key.starts_with(PREFIX))
-            {
-                if !visit(key) {
+        }
+        if !self.l0.all_replaced.is_empty() {
+            let mut remaining_l0 = visible.and(&self.l0.all_replaced);
+            for layer in self.l0.iter_layers_newest_first() {
+                if remaining_l0.is_empty() {
                     break;
                 }
+                for (key, posting) in layer
+                    .postings
+                    .range::<[u8], _>((
+                        std::ops::Bound::Included(PREFIX),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|(key, _)| key.starts_with(PREFIX))
+                {
+                    let tag = std::str::from_utf8(&key[1..])
+                        .map_err(|_| IndexError::Untrusted("invalid tag posting"))?;
+                    if tags.len() == limit && tags.last().is_some_and(|last| tag >= *last) {
+                        break;
+                    }
+                    if !tags.contains(tag) && posting.and_cardinality(&remaining_l0) > 0 {
+                        tags.insert(tag);
+                        if tags.len() > limit {
+                            tags.pop_last();
+                        }
+                    }
+                }
+                remaining_l0.andnot_inplace(&layer.replaced);
             }
         }
-        match error {
-            Some(error) => Err(error),
-            None => Ok(Some(tags.into_iter().collect())),
-        }
+        Ok(Some(tags.into_iter().collect()))
     }
 
     pub fn posting(&self, key: &PostingKey) -> Result<Bitmap, IndexError> {

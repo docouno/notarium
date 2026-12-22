@@ -219,17 +219,17 @@ async fn apply_change(
     let class = match change {
         FolderChange::Mark(_) | FolderChange::Archive(_) => {
             authorize_project_management(auth, space)?;
-            folder_mutation_class(auth, &space.id)?
+            auth.folder_mutation_class(&space.id)?
         }
         FolderChange::RenameProject(_) => {
             auth.authorize_space_write(space)?;
-            let class = folder_mutation_class(auth, &space.id)?;
+            let class = auth.folder_mutation_class(&space.id)?;
             authorize_project_space_write(auth, space)?;
             class
         }
         _ => {
             auth.authorize_space_write(space)?;
-            folder_mutation_class(auth, &space.id)?
+            auth.folder_mutation_class(&space.id)?
         }
     };
     // P2: Direct target & destination visibility and write authority.
@@ -553,6 +553,7 @@ fn mark_skill_query(postgres: bool) -> &'static str {
             concat!(
                 "SELECT EXISTS(SELECT 1 FROM folder_heads AS f
                  WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.slug_fold=$3
+                   AND f.slug_fold IN ('.abilities', '.project-abilities')
                    AND f.lifecycle_state <> 'purged'
                    AND EXISTS(SELECT 1 FROM note_heads AS n ",
                 $index,
@@ -611,6 +612,88 @@ fn empty_ability_directory_ignores_unrelated_documents() {
             steps < 500,
             "ability probe took {steps} VM steps after {setup}"
         );
+        let explain = format!("EXPLAIN QUERY PLAN {}", mark_skill_query(false));
+        let mut plan_stmt = db.prepare(&explain).unwrap();
+        let plan: Vec<String> = plan_stmt
+            .query_map(
+                named_params! {"$1":"s", "$2":"t", "$3":".abilities"},
+                |row| row.get(3),
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("idx_folder_heads_reserved_ability_dirs")),
+            "mark_skill_query must use idx_folder_heads_reserved_ability_dirs after {setup}: {plan:#?}"
+        );
+    }
+}
+
+#[test]
+fn folder_classes_sql_uses_non_user_doc_index_and_detects_classes() {
+    use rusqlite::{Connection, params};
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO spaces VALUES('s',zeroblob(16),'f0','s','s','shared','owner','active',1,10000,0,'{}',0,0);
+         INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+             is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+         VALUES ('s','f0',NULL,1,'root','root','root',0,'active',1,'r',1,1,0,0),
+                ('s','sub','f0',0,'sub','sub','sub',0,'active',1,'r2',2,2,0,0);
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000)
+         INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+             head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,created_at_sec,
+             created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+         SELECT 's','u'||i,'sub','u'||i,'u'||i,'t','t','user-doc','r'||i,zeroblob(32),1,
+             'active',1,1,0,0,0,0,'a' FROM n;
+         INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+             head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,created_at_sec,
+             created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+         VALUES ('s','sk1','sub','sk1','sk1','s','s','skill','rsk',zeroblob(32),1,'trashed',1,1,0,0,0,0,'a'),
+                ('s','pr1','sub','pr1','pr1','p','p','profile','rpr',zeroblob(32),1,'active',1,1,0,0,0,0,'a');",
+    )
+    .unwrap();
+    let sql = include_str!("folder_classes.sqlite.sql");
+    for analyze in [false, true] {
+        if analyze {
+            db.execute_batch("ANALYZE").unwrap();
+        }
+        let mut stmt = db.prepare(sql).unwrap();
+        let mut classes: Vec<String> = stmt
+            .query_map(params!["s", "sub", true], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        classes.sort();
+        assert_eq!(classes, vec!["profile", "skill"]);
+
+        let mut all_classes: Vec<String> = stmt
+            .query_map(params!["s", "sub", false], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        all_classes.sort();
+        assert_eq!(all_classes, vec!["profile", "skill", "user-doc"]);
+
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut plan_stmt = db.prepare(&explain).unwrap();
+        let plan: Vec<String> = plan_stmt
+            .query_map(params!["s", "sub", true], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("idx_note_heads_non_user_docs")),
+            "analyze={analyze}: expected idx_note_heads_non_user_docs in plan: {plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("SCAN note_heads")),
+            "analyze={analyze}: unexpected table scan of note_heads: {plan:#?}"
+        );
     }
 }
 
@@ -625,6 +708,7 @@ async fn check_mark_ability_directory(
     let sql = if row.is_root {
         "SELECT EXISTS(SELECT 1 FROM folder_heads
             WHERE space_id=$1 AND parent_folder_id=$2 AND slug_fold=$3
+              AND slug_fold IN ('.abilities', '.project-abilities')
               AND lifecycle_state <> 'purged')"
     } else {
         mark_skill_query(tx.is_postgres())
@@ -793,6 +877,7 @@ async fn update_head(
         } else {
             sqlx::query(
                 "UPDATE folder_heads SET is_project=$1, project_archived=$2,
+                    project_marked_seq=CASE WHEN $1=1 THEN COALESCE(project_marked_seq, $8) ELSE NULL END,
                     root_project_display_name=$3, display_name=$4,
                     project_slug=$5, project_slug_fold=$6,
                     rev_seq=rev_seq+1, head_rev_id=$7, updated_seq=$8,
@@ -1322,7 +1407,7 @@ pub(crate) async fn set_folder_write_lock_impl(
             Box::pin(async move {
                 let live_space = load_space_record(tx, &scope.space_id).await?;
                 auth.authorize_space_write(&live_space.space)?;
-                let target_write_class = folder_mutation_class(&auth, &scope.space_id)?;
+                let target_write_class = auth.folder_mutation_class(&scope.space_id)?;
                 let folder_row = load_folder_head_row(tx, &scope.space_id, &folder_cl).await?;
                 if folder_row.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
@@ -1464,15 +1549,6 @@ pub(crate) async fn set_folder_write_lock_impl(
     deadline
         .submit_with_effect(store, &ctx.budget, intent, ctx.canonical_effect().cloned())
         .await
-}
-
-/// Memory and ability grants apply to those documents only. Neither grants authority
-/// to change the containing folder or its write lock.
-pub(crate) fn folder_mutation_class(
-    auth: &notarium_core::auth::EngineAuthContext,
-    space: &notarium_core::ids::SpaceId,
-) -> Result<DocClass, DomainError> {
-    auth.folder_mutation_class(space)
 }
 
 async fn is_folder_readable_tx(

@@ -1052,11 +1052,19 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             return Err(error);
         }
     };
+    let post_scope = match call.post_write_scope(&writer) {
+        Ok(post_scope) => post_scope,
+        Err(error) => {
+            drop(writer);
+            call.rollback_egress(pre_commit);
+            return Err(error);
+        }
+    };
     let committed = match if let Some(digest) = proof {
         call.registry
             .engine
             .replay_note_write(
-                writer.clone(),
+                writer,
                 plan.proof_mutation(identity, digest, plan.expected_revision.clone()),
             )
             .await
@@ -1064,7 +1072,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
     } else {
         call.registry
             .engine
-            .link(writer.clone(), plan.mutation(identity))
+            .link(writer, plan.mutation(identity))
             .await
     } {
         Ok(committed) => committed,
@@ -1072,7 +1080,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             call.rollback_egress(pre_commit);
             super::super::note_tools::witness_commit_note_error(
                 call,
-                &writer,
+                &post_scope,
                 &plan.source,
                 &error,
                 matches!(plan.target, Target::Authored { .. }),
@@ -1165,10 +1173,11 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         call.record_note_witness(witness)?;
     }
     for batch in batches.into_values() {
-        let (scope, writer) = match async {
+        let (scope, writer, post_scope) = match async {
             let scope = call.confined_space(batch[0].plan.scope.clone()).await?;
             let writer = call.corpus_writer(scope.clone()).await?;
-            Ok::<_, PortError>((scope, writer))
+            let post_scope = call.post_write_scope(&writer)?;
+            Ok::<_, PortError>((scope, writer, post_scope))
         }
         .await
         {
@@ -1262,7 +1271,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             match call
                 .registry
                 .engine
-                .link_many(writer.clone(), LinkBatch { items: mutations })
+                .link_many(writer, LinkBatch { items: mutations })
                 .await
             {
                 Ok(response) => {
@@ -1315,6 +1324,8 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     }
                 }
             }
+        } else {
+            drop(writer);
         }
         let items = outcomes
             .into_iter()
@@ -1356,7 +1367,12 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         for (index, source, authored, error) in failed_witnesses {
             let err = PortError::Domain(error);
             match super::super::note_tools::witness_commit_note_error(
-                call, &writer, &source, &err, authored, None,
+                call,
+                &post_scope,
+                &source,
+                &err,
+                authored,
+                None,
             )
             .await
             {

@@ -49,7 +49,7 @@ pub(super) async fn authorize_cover_folder_mutation_tx(
     folder: &FolderId,
     require_active: bool,
 ) -> Result<(), PortError> {
-    let class = super::folders::folder_mutation_class(auth, &space.id)?;
+    let class = auth.folder_mutation_class(&space.id)?;
     let facts = super::common::load_folder_ancestry_tx(tx, &space.id, folder, require_active)
         .await?
         .for_folder(space, class);

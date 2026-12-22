@@ -483,14 +483,18 @@ impl ControlCatalogPort for CanonicalStore {
         check: FolderWriteCheck,
     ) -> PortFuture<'_, ()> {
         Box::pin(async move {
+            if let Some(effect) = ctx.canonical_effect() {
+                effect.check()?;
+            }
+            let inner = std::sync::Arc::clone(&self.inner);
             let budget = ctx.budget.clone();
             self.with_read_tx_budget(Some(&budget), move |tx| {
                 Box::pin(async move {
                     let space = load_space_record(tx, &ctx.scope().space_id).await?;
                     ctx.check_current(&space.scope)?;
+                    inner.check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
                     ctx.auth().authorize_space_write(&space.space)?;
-                    let class =
-                        crate::domain::folders::folder_mutation_class(ctx.auth(), &space.space.id)?;
+                    let class = ctx.auth().folder_mutation_class(&space.space.id)?;
                     let anc = crate::domain::common::load_folder_ancestry_tx(
                         tx,
                         &space.space.id,
@@ -533,6 +537,9 @@ impl ControlCatalogPort for CanonicalStore {
                         true,
                     )
                     .await?;
+                    if let Some(effect) = ctx.canonical_effect() {
+                        effect.check()?;
+                    }
                     Ok(())
                 })
             })

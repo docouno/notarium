@@ -946,54 +946,62 @@ pub(super) async fn witness_folder_readonly_in_writable_space(
     Ok(())
 }
 
-pub(super) async fn witness_nearest_live_folder_readonly(
+pub(super) async fn record_nearest_live_folder_origin(
     call: &ToolCallContext<'_>,
-    fenced_scope: &SpaceContext,
+    scope: &SpaceContext,
     base: Option<FolderId>,
     suffix: &str,
-    invalidate_cache: bool,
 ) -> Result<(), PortError> {
     if !call.is_in_app() {
         return Ok(());
     }
-    if invalidate_cache {
-        call.invalidate_provider_selection(&fenced_scope.scope().space_id);
+    let (anchor, _) = resolve_nearest_live_folder(call, scope, base, suffix)
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    record_folder_origin(call, scope, &anchor.reference)
+        .await
+        .map_err(|err| call.collapse_hidden(err))
+}
+
+pub(super) async fn witness_nearest_live_folder_readonly(
+    call: &ToolCallContext<'_>,
+    post_scope: &SpaceContext,
+    base: Option<FolderId>,
+    suffix: &str,
+) -> Result<(), PortError> {
+    if !call.is_in_app() {
+        return Ok(());
     }
+    call.invalidate_provider_selection(&post_scope.scope().space_id);
     let space = call
         .registry
         .catalog
-        .space(call.budget(), fenced_scope.scope().space_id.clone())
+        .space(call.budget(), post_scope.scope().space_id.clone())
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    if fenced_scope
+    if post_scope
         .auth()
         .authorize_space_write(&space.space)
         .is_ok()
     {
-        let (anchor, _) = resolve_nearest_live_folder(call, fenced_scope, base, suffix)
-            .await
-            .map_err(|err| call.collapse_hidden(err))?;
-        record_folder_origin(call, fenced_scope, &anchor.reference)
-            .await
-            .map_err(|err| call.collapse_hidden(err))?;
+        record_nearest_live_folder_origin(call, post_scope, base, suffix).await?;
     }
     Ok(())
 }
 
-pub(super) async fn authorize_folder_direct_write_with_witness(
-    write_call: &ToolCallContext<'_>,
-    write_scope: &SpaceContext,
-    provider_ctx: Option<(&ToolCallContext<'_>, &SpaceContext)>,
+async fn load_active_folder_direct_write_facts(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
     target: &FolderRef,
     class: DocClass,
-) -> Result<CatalogFolder, PortError> {
-    let folder = write_call
+) -> Result<(CatalogFolder, notarium_core::auth::ResourceFacts), PortError> {
+    let folder = call
         .registry
         .catalog
-        .folder(write_call.account(), target.clone())
+        .folder(metadata_account(call, scope), target.clone())
         .await?;
     if folder.reference != *target
-        || folder.space.id != write_scope.scope().space_id
+        || folder.space.id != scope.scope().space_id
         || folder.lifecycle != Lifecycle::Active
     {
         return Err(DomainError::ResourceNotFound.into());
@@ -1007,6 +1015,29 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
         folder_write_locked: folder.write_locked,
         note: None,
     };
+    Ok((folder, facts))
+}
+
+pub(super) async fn authorize_active_folder_direct_write(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    target: &FolderRef,
+    class: DocClass,
+) -> Result<CatalogFolder, PortError> {
+    let (folder, facts) = load_active_folder_direct_write_facts(call, scope, target, class).await?;
+    scope.auth().authorize_direct_write(&facts, &facts)?;
+    Ok(folder)
+}
+
+pub(super) async fn authorize_folder_direct_write_with_witness(
+    write_call: &ToolCallContext<'_>,
+    write_scope: &SpaceContext,
+    provider_ctx: Option<(&ToolCallContext<'_>, &SpaceContext)>,
+    target: &FolderRef,
+    class: DocClass,
+) -> Result<CatalogFolder, PortError> {
+    let (folder, facts) =
+        load_active_folder_direct_write_facts(write_call, write_scope, target, class).await?;
     if let Err(error) = write_scope.auth().authorize_direct_write(&facts, &facts) {
         if matches!(error, DomainError::SpaceReadOnly) {
             let (witness_call, witness_scope) = provider_ctx.unwrap_or((write_call, write_scope));

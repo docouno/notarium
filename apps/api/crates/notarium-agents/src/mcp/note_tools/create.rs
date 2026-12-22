@@ -119,6 +119,24 @@ pub(super) fn check_cover_destination(
     Ok(())
 }
 
+pub(super) async fn check_cover_destination_with_witness(
+    witness_call: &ToolCallContext<'_>,
+    witness_scope: &SpaceContext,
+    anchor: &FolderSnapshot,
+    tail: &str,
+    moving: Option<&NoteId>,
+) -> Result<(), PortError> {
+    if let Err(error) = check_cover_destination(anchor, tail, moving) {
+        if matches!(error, PortError::Domain(DomainError::PathConflict { .. })) {
+            corpus::record_folder_origin(witness_call, witness_scope, &anchor.reference)
+                .await
+                .map_err(|err| witness_call.collapse_hidden(err))?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 async fn placement(
     call: &ToolCallContext<'_>,
     handle: &str,
@@ -147,7 +165,8 @@ async fn placement(
             .await?;
             if let Some(pre) = &precheck {
                 if pre.folder_page {
-                    check_cover_destination(&anchor, &tail, None)?;
+                    check_cover_destination_with_witness(call, &read_scope, &anchor, &tail, None)
+                        .await?;
                 }
                 for link in pre.links {
                     let _ = organize::resolve_target(
@@ -842,24 +861,32 @@ async fn execute(
         committed
     } else {
         let writer = call.corpus_writer(scope).await?;
-        replay_scope = writer.clone();
-        match call
-            .registry
-            .engine
-            .create_note_at(writer.clone(), write)
-            .await
-        {
+        let post_scope = call.post_write_scope(&writer)?;
+        replay_scope = post_scope.clone();
+        match call.registry.engine.create_note_at(writer, write).await {
             Ok(committed) => committed,
             Err(error) => {
-                if matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
-                    corpus::witness_nearest_live_folder_readonly(
-                        call,
-                        &writer,
-                        Some(project_id),
-                        &suffix,
-                        true,
-                    )
-                    .await?;
+                match &error {
+                    PortError::Domain(DomainError::SpaceReadOnly) => {
+                        corpus::witness_nearest_live_folder_readonly(
+                            call,
+                            &post_scope,
+                            Some(project_id),
+                            &suffix,
+                        )
+                        .await?;
+                    }
+                    PortError::Domain(DomainError::PathConflict { .. }) => {
+                        call.invalidate_provider_selection(&post_scope.scope().space_id);
+                        corpus::record_nearest_live_folder_origin(
+                            call,
+                            &post_scope,
+                            Some(project_id),
+                            &suffix,
+                        )
+                        .await?;
+                    }
+                    _ => {}
                 }
                 return Err(error);
             }
@@ -1345,7 +1372,9 @@ pub(super) async fn create_many(
                 }
             };
         let mut value = result(call, &placement, &draft.prepared, committed, draft.parent).await?;
-        if let Some(error) = link_error {
+        if let Some(error) = link_error
+            && value.get("noteId").is_some()
+        {
             value["linkError"] = json!(error);
         }
         value["index"] = json!(index);

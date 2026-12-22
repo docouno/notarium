@@ -187,7 +187,7 @@ impl SearchEngine {
             if let Some(folder) = &request.folder {
                 let _ = snapshot.enclosing_project(folder).await?;
             }
-            let _ = snapshot.filter_notes(&request.filter).await?;
+            snapshot.validate_filter(&request.filter).await?;
             return Ok(SearchResult {
                 hits: Vec::new(),
                 chat_hits: Vec::new(),
@@ -254,9 +254,13 @@ impl SearchEngine {
         };
         // The live projection fence checks folder and service membership
         // without an additional metadata query for a Space-wide reader, and
-        // for a project-pinned reader without a recipient when the projection
-        // cut matches the live canonical head (finish_hits rechecks on any move).
-        let preflight = recipient.is_some()
+        // for a project-pinned or placement-only recipient when the projection
+        // cut matches the live canonical head with no overlay (hydrate_notes
+        // and finish_hits recheck on any concurrent move).
+        let lagging_or_overlay = aligned.base_cut.projected_seq != aligned.cut.canonical_seq
+            || !aligned.overlay.is_empty();
+        let preflight = recipient
+            .is_some_and(|r| r.requires_steady_state_preflight() || lagging_or_overlay)
             || (pinned_project && aligned.base_cut.projected_seq != aligned.cut.canonical_seq);
         let mut admission = hydrate::NoteAdmission {
             placement,

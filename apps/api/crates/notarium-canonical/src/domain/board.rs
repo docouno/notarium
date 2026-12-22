@@ -1093,6 +1093,7 @@ pub(crate) async fn move_board_card_impl(
                         &space_rec.scope,
                         space_rec.active_epoch,
                         &info.prepared_blob,
+                        ctx.canonical_effect(),
                     )
                 })
                 .await??;
@@ -1185,7 +1186,7 @@ impl CanonicalStore {
         let prepared = if work.final_carrier == work.base_carrier {
             None
         } else {
-            Some(work.stage_carrier(self, &ctx.budget, deadline).await?)
+            Some(work.stage_carrier(self, &ctx, deadline).await?)
         };
         let intent = self.build_board_move_intent(
             &ctx,

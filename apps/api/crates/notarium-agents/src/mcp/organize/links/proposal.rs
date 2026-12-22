@@ -341,32 +341,6 @@ pub(in crate::mcp) async fn plan_links(
     Ok((planned, observed_non_primary_spaces))
 }
 
-fn unknown(error: PortError) -> PortError {
-    super::super::super::note_tools::batch_operational_error(
-        "notarium.confirmed-link-receipt.v1",
-        error,
-        true,
-    )
-}
-
-fn post_commit_link_error(error: PortError) -> PortError {
-    match unknown(error) {
-        PortError::Domain(domain) => PortError::Unavailable(
-            OperationalFailure::new(
-                derive_digest(
-                    "notarium.confirmed-link-receipt.v1",
-                    &[domain.code().as_bytes()],
-                ),
-                CommitEffect::Unknown,
-                RetryAdvice::RetrySameCommand,
-                true,
-            )
-            .expect("same-command retry has durable identity"),
-        ),
-        other => other,
-    }
-}
-
 pub(in crate::mcp) async fn describe_links(
     call: &ToolCallContext<'_>,
     plans: &[ProposalLink],
@@ -533,7 +507,10 @@ pub(in crate::mcp) async fn apply_links(
                         | DomainError::SpaceReadOnly
                         | DomainError::AbilityWriteForbidden,
                     ) => error,
-                    other => post_commit_link_error(other),
+                    other => super::super::super::note_tools::post_commit_error(
+                        "notarium.confirmed-link-receipt.v1",
+                        other,
+                    ),
                 };
                 let fresh = call
                     .registry

@@ -1538,10 +1538,12 @@ fn preview_keeps_changed_lines_and_final_newline_semantics() {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_destination(
     owner: &ToolCallContext<'_>,
     provider: &ToolCallContext<'_>,
-    scope: &SpaceContext,
+    anchor_scope: &SpaceContext,
+    write_scope: &SpaceContext,
     provider_scope: &SpaceContext,
     base: Option<FolderId>,
     path: &str,
@@ -1584,11 +1586,13 @@ pub(super) async fn resolve_destination(
     }
     super::authorize_proposal_note_class(class)?;
     // Load the full Space-relative ancestor chain strictly for the already
-    // provider-visible anchor ID without ever descending `tail` under `owner`.
-    let anchor = folder_base(owner, scope, &visible_anchor.reference.folder_id).await?;
+    // provider-visible anchor ID without ever descending `tail` under `owner`,
+    // then authorize direct write against the caller's target write scope so
+    // project-boundary checks precede write-lock checks.
+    let anchor = folder_base(owner, anchor_scope, &visible_anchor.reference.folder_id).await?;
     corpus::authorize_folder_direct_write_with_witness(
         owner,
-        scope,
+        write_scope,
         Some((provider, &confined_provider)),
         &anchor.reference,
         class,
@@ -1791,6 +1795,7 @@ pub(in crate::mcp) async fn preflight_move(
         owner,
         provider,
         owner_scope,
+        owner_scope,
         provider_scope,
         base,
         &path,
@@ -1989,11 +1994,26 @@ pub(in crate::mcp) async fn plan_proposal(
                 .map_err(|err| provider.collapse_hidden(err))?;
             let (base, path) =
                 move_path(provider, &provider_scope, clean_path(&input.to_folder)?).await?;
-            let (anchor, tail) =
-                resolve_destination(owner, provider, &scope, &provider_scope, base, &path, class)
-                    .await?;
+            let (anchor, tail) = resolve_destination(
+                owner,
+                provider,
+                &scope,
+                &scope,
+                &provider_scope,
+                base,
+                &path,
+                class,
+            )
+            .await?;
             if before.provenance.is_some_and(|meta| meta.folder_page) {
-                create::check_cover_destination(&anchor, &tail, Some(&route.note))?;
+                create::check_cover_destination_with_witness(
+                    provider,
+                    &provider_scope,
+                    &anchor,
+                    &tail,
+                    Some(&route.note),
+                )
+                .await?;
             }
             let destination = Destination::new(anchor, tail);
             corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
@@ -2085,6 +2105,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 None,
             )?;
             let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
+            let post_scope = owner.post_write_scope(&fenced)?;
             if let Some(committed) = super::edit::replay_edit(
                 owner,
                 fenced.clone(),
@@ -2097,9 +2118,10 @@ pub(in crate::mcp) async fn apply_proposal(
             )
             .await?
             {
+                drop(fenced);
                 super::verify_proposal_note_replay_write(
                     owner,
-                    &fenced,
+                    &post_scope,
                     &route.note,
                     false,
                     CausalBasis::Await(Default::default()),

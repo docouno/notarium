@@ -155,7 +155,7 @@ impl L0Delta {
             .chain(std::iter::once(&self.tip))
     }
 
-    fn seal_tip(&mut self) {
+    pub(super) fn seal_tip(&mut self) {
         if self.tip.is_empty() {
             return;
         }

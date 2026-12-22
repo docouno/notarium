@@ -938,3 +938,105 @@ fn andnot_posting_inplace_rejects_bucketed_tag() {
         .unwrap_err();
     assert!(matches!(err, IndexError::InvalidInput(_)));
 }
+
+#[test]
+fn visible_tags_merges_base_and_layered_l0_without_stale_tags() {
+    let scratch = Scratch::new();
+    let path = scratch.path(9, 1);
+    let folder = fixture_root();
+    let mut builder = FastIndexBuilder::default();
+    builder.add_folder(0, &folder, Lifecycle::Active).unwrap();
+    let fields = Fields::new();
+    let header = NoteSortHeader::new(
+        Timestamp::parse(EARLY).unwrap(),
+        Timestamp::parse(EARLY).unwrap(),
+        0,
+        DocClass::UserDoc,
+        Lifecycle::Active,
+    );
+    let n0 = note(0);
+    let n1 = note(1);
+    let n2 = note(2);
+    for (dense, id, tags) in [
+        (0u32, &n0, vec!["alpha".into(), "stale".into()]),
+        (1u32, &n1, vec!["beta".into(), "hidden".into()]),
+        (2u32, &n2, vec!["gamma".into()]),
+    ] {
+        builder
+            .add_note(IndexNote {
+                dense,
+                id,
+                header,
+                ancestors: &[0],
+                partition: NotePartition::UnassignedOrdinary,
+                trashed_ancestor: false,
+                fields: &fields,
+                tags: &tags,
+            })
+            .unwrap();
+    }
+    let (handle, _) = builder.publish(&path, identity(9, 1)).unwrap();
+    let maps = pool(1);
+
+    let mut delta = L0Delta::default();
+    // Layer 1 (older): note 0 moves from ["alpha", "stale"] -> ["mid_stale", "delta_old"].
+    delta
+        .replace_note(IndexNote {
+            dense: 0,
+            id: &n0,
+            header,
+            ancestors: &[0],
+            partition: NotePartition::UnassignedOrdinary,
+            trashed_ancestor: false,
+            fields: &fields,
+            tags: &["mid_stale".into(), "delta_old".into()],
+        })
+        .unwrap();
+    delta.seal_tip();
+    // Layer 2 (tip, newer): note 0 moves to ["aardvark", "omega"]; note 3 added with ["zeta"].
+    let n3 = note(3);
+    delta
+        .replace_note(IndexNote {
+            dense: 0,
+            id: &n0,
+            header,
+            ancestors: &[0],
+            partition: NotePartition::UnassignedOrdinary,
+            trashed_ancestor: false,
+            fields: &fields,
+            tags: &["aardvark".into(), "omega".into()],
+        })
+        .unwrap();
+    delta
+        .replace_note(IndexNote {
+            dense: 3,
+            id: &n3,
+            header,
+            ancestors: &[0],
+            partition: NotePartition::UnassignedOrdinary,
+            trashed_ancestor: false,
+            fields: &fields,
+            tags: &["zeta".into()],
+        })
+        .unwrap();
+
+    let view = IndexView::new(handle.open(&maps).unwrap(), Arc::new(delta));
+    // Visible set excludes note 1 ("beta", "hidden").
+    let mut visible = Bitmap::new();
+    visible.add(0);
+    visible.add(2);
+    visible.add(3);
+
+    assert_eq!(view.visible_tags(&visible, 0).unwrap(), Some(vec![]));
+    assert_eq!(view.visible_tags(&Bitmap::new(), 10).unwrap(), Some(vec![]));
+    assert_eq!(
+        view.visible_tags(&visible, 10).unwrap(),
+        Some(vec!["aardvark", "gamma", "omega", "zeta"]),
+        "stale base/older-L0 tags and invisible note tags must be excluded"
+    );
+    assert_eq!(
+        view.visible_tags(&visible, 2).unwrap(),
+        Some(vec!["aardvark", "gamma"]),
+        "limit must return lexicographically smallest visible tags across base and L0"
+    );
+}

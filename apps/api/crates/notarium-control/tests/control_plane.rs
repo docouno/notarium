@@ -125,7 +125,7 @@ async fn project_pages_and_memory(
     assert_ne!(slot.resolved.note, personal.resolved.note);
     assert!(matches!(
         inspect(pinned.clone(), user).await,
-        Err(PortError::Domain(DomainError::SpaceReadOnly))
+        Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
     assert!(matches!(
         inspect(pinned, MemoryTarget::Project { folder: child }).await,

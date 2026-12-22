@@ -259,7 +259,12 @@ pub(super) async fn submit(
         };
         let ticket = match deadline
             .prepare(&ctx.budget, || {
-                store.stage_blob_for_batch(&space.scope, space.active_epoch, &prepared)
+                store.stage_blob_for_batch(
+                    &space.scope,
+                    space.active_epoch,
+                    &prepared,
+                    ctx.canonical_effect(),
+                )
             })
             .await
         {

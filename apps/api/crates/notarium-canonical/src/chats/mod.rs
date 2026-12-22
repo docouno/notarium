@@ -2068,7 +2068,12 @@ async fn append_chat_impl(
             .await?;
         let ticket = deadline
             .prepare(&ctx.budget, || {
-                store.stage_blob_for_batch(&space_rec.scope, space_rec.active_epoch, &prepared)
+                store.stage_blob_for_batch(
+                    &space_rec.scope,
+                    space_rec.active_epoch,
+                    &prepared,
+                    ctx.canonical_effect(),
+                )
             })
             .await?;
         Some(ticket)

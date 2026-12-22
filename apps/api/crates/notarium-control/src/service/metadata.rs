@@ -154,16 +154,18 @@ impl ControlService {
             }
         };
         let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
-        current.auth().authorize_space_write_static(&space)?;
         let grant = current
             .auth()
             .spaces()
             .get(&space)
             .ok_or(DomainError::ResourceNotFound)?;
-        if (matches!(target, MemoryTarget::User { .. }) && grant.project_root.is_some())
-            || !grant
-                .write_classes
-                .contains(&notarium_core::classes::DocClass::AgentMemory)
+        if matches!(target, MemoryTarget::User { .. }) && grant.project_root.is_some() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        current.auth().authorize_space_write_static(&space)?;
+        if !grant
+            .write_classes
+            .contains(&notarium_core::classes::DocClass::AgentMemory)
         {
             return Err(DomainError::SpaceReadOnly.into());
         }
@@ -370,20 +372,27 @@ impl ControlService {
     ) -> Result<ControlPage<ProjectInfo>, PortError> {
         let budget = OperationBudget::new(ctx.budget.clone());
         let current = self.current_account(&ctx, &budget).await?;
-        let scope = digest(current.auth(), ("projects", visibility))?;
+        let cursor_scope = |space: &SpaceId, inner: Option<&str>| {
+            digest(
+                current.auth(),
+                ("projects-cursor-v2", visibility, space, inner),
+            )
+        };
         let cursor: Option<ProjectCursor> = page
             .continuation()
             .map(|value| {
                 serde_json::from_str(value).map_err(|_| invalid(ValidationReason::InvalidQuery))
             })
             .transpose()?;
-        if cursor.as_ref().is_some_and(|cursor| {
-            cursor.version != 1
-                || cursor.scope != scope
+        if let Some(cursor) = cursor.as_ref() {
+            let expected = cursor_scope(&cursor.space, cursor.inner.as_deref())?;
+            if cursor.version != 1
+                || cursor.scope != expected
                 || current.auth().is_instance_space(&cursor.space)
                 || !current.auth().spaces().contains_key(&cursor.space)
-        }) {
-            return Err(invalid(ValidationReason::CursorStale));
+            {
+                return Err(invalid(ValidationReason::CursorStale));
+            }
         }
         // Coalesce empty Spaces within one bounded call so callers scanning many
         // accessible Spaces do not repeat account revalidation on every empty Space.
@@ -428,10 +437,11 @@ impl ControlService {
         for idx in start_idx..spaces.len() {
             let remaining = target_limit.saturating_sub(items.len());
             if remaining == 0 {
+                let next_space = spaces[idx].clone();
                 next = Some(ProjectCursor {
                     version: 1,
-                    scope,
-                    space: spaces[idx].clone(),
+                    scope: cursor_scope(&next_space, None)?,
+                    space: next_space,
                     inner: None,
                 });
                 break;
@@ -453,12 +463,14 @@ impl ControlService {
                     }
                     checked_spaces += 1;
                     if checked_spaces >= MAX_SPACES_PER_CALL {
-                        next = spaces.get(idx + 1).map(|next_space| ProjectCursor {
-                            version: 1,
-                            scope,
-                            space: next_space.clone(),
-                            inner: None,
-                        });
+                        if let Some(next_space) = spaces.get(idx + 1).cloned() {
+                            next = Some(ProjectCursor {
+                                version: 1,
+                                scope: cursor_scope(&next_space, None)?,
+                                space: next_space,
+                                inner: None,
+                            });
+                        }
                         break;
                     }
                     continue;
@@ -487,12 +499,14 @@ impl ControlService {
                     }
                     checked_spaces += 1;
                     if checked_spaces >= MAX_SPACES_PER_CALL {
-                        next = spaces.get(idx + 1).map(|next_space| ProjectCursor {
-                            version: 1,
-                            scope,
-                            space: next_space.clone(),
-                            inner: None,
-                        });
+                        if let Some(next_space) = spaces.get(idx + 1).cloned() {
+                            next = Some(ProjectCursor {
+                                version: 1,
+                                scope: cursor_scope(&next_space, None)?,
+                                space: next_space,
+                                inner: None,
+                            });
+                        }
                         break;
                     }
                     continue;
@@ -526,21 +540,24 @@ impl ControlService {
             }
             checked_spaces += 1;
             if let Some(next_inner) = result.continuation {
+                let encoded = URL_SAFE_NO_PAD.encode(next_inner);
                 next = Some(ProjectCursor {
                     version: 1,
-                    scope,
+                    scope: cursor_scope(space, Some(&encoded))?,
                     space: space.clone(),
-                    inner: Some(URL_SAFE_NO_PAD.encode(next_inner)),
+                    inner: Some(encoded),
                 });
                 break;
             }
             if items.len() >= target_limit || checked_spaces >= MAX_SPACES_PER_CALL {
-                next = spaces.get(idx + 1).map(|next_space| ProjectCursor {
-                    version: 1,
-                    scope,
-                    space: next_space.clone(),
-                    inner: None,
-                });
+                if let Some(next_space) = spaces.get(idx + 1).cloned() {
+                    next = Some(ProjectCursor {
+                        version: 1,
+                        scope: cursor_scope(&next_space, None)?,
+                        space: next_space,
+                        inner: None,
+                    });
+                }
                 break;
             }
         }

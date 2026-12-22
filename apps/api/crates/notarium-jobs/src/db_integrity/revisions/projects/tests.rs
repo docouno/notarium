@@ -308,13 +308,14 @@ fn folder_tree_accepts_root_and_nested_projects_but_rejects_cycles_and_excess_de
     db.pragma_update(None, "foreign_keys", false).unwrap();
     let insert_folder = |id: &str, parent: Option<&str>, is_root: i64, is_project: i64| {
         let pslug = (is_project == 1).then_some(id);
+        let marked = (is_project == 1).then_some(1_i64);
         db.execute(
             "INSERT INTO folder_heads
                 (space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
-                 is_project,project_slug,project_slug_fold,lifecycle_state,rev_seq,head_rev_id,
+                 is_project,project_slug,project_slug_fold,project_marked_seq,lifecycle_state,rev_seq,head_rev_id,
                  created_seq,updated_seq,updated_at_sec,updated_at_nsec)
-             VALUES('s',?1,?2,?3,?1,?1,?1,?4,?5,?5,'active',0,'rev',0,0,0,0)",
-            rusqlite::params![id, parent, is_root, is_project, pslug],
+             VALUES('s',?1,?2,?3,?1,?1,?1,?4,?5,?5,?6,'active',0,'rev',0,0,0,0)",
+            rusqlite::params![id, parent, is_root, is_project, pslug, marked],
         )
         .unwrap();
     };
@@ -365,7 +366,7 @@ fn folder_tree_accepts_root_and_nested_projects_but_rejects_cycles_and_excess_de
         .unwrap();
 
     db.execute_batch(
-        "UPDATE folder_heads SET is_project=1,project_slug=folder_id,project_slug_fold=folder_id
+        "UPDATE folder_heads SET is_project=1,project_slug=folder_id,project_slug_fold=folder_id,project_marked_seq=1
          WHERE folder_id IN ('root','f002','f256');",
     )
     .unwrap();
@@ -456,14 +457,14 @@ fn service_folders() -> Connection {
     db.execute_batch(
         "INSERT INTO spaces VALUES('s',zeroblob(16),'root','s','s','personal','owner','active',1,0,0,'{}',0,0);
          INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
-             is_project,project_slug,project_slug_fold,lifecycle_state,rev_seq,head_rev_id,
+             is_project,project_slug,project_slug_fold,project_marked_seq,lifecycle_state,rev_seq,head_rev_id,
              created_seq,updated_seq,updated_at_sec,updated_at_nsec)
-         VALUES ('s','root',NULL,1,'root','root','/',1,'home','home','active',0,'rev',0,0,0,0),
-                ('s','team','root',0,'team','team','Team',0,NULL,NULL,'active',0,'rev',0,0,0,0),
-                ('s','subproject01','team',0,'docs','docs','Docs',1,'con','con','active',0,'rev',0,0,0,0),
-                ('s','directory001','root',0,'.abilities','.abilities','a',0,NULL,NULL,'active',0,'rev',0,0,0,0),
-                ('s','directory002','root',0,'.project-abilities','.project-abilities','b',0,NULL,NULL,'active',0,'rev',0,0,0,0),
-                ('s','directory003','subproject01',0,'.abilities','.abilities','c',0,NULL,NULL,'active',0,'rev',0,0,0,0);"
+         VALUES ('s','root',NULL,1,'root','root','/',1,'home','home',1,'active',0,'rev',0,0,0,0),
+                ('s','team','root',0,'team','team','Team',0,NULL,NULL,NULL,'active',0,'rev',0,0,0,0),
+                ('s','subproject01','team',0,'docs','docs','Docs',1,'con','con',1,'active',0,'rev',0,0,0,0),
+                ('s','directory001','root',0,'.abilities','.abilities','a',0,NULL,NULL,NULL,'active',0,'rev',0,0,0,0),
+                ('s','directory002','root',0,'.project-abilities','.project-abilities','b',0,NULL,NULL,NULL,'active',0,'rev',0,0,0,0),
+                ('s','directory003','subproject01',0,'.abilities','.abilities','c',0,NULL,NULL,NULL,'active',0,'rev',0,0,0,0);"
     ).unwrap();
     db
 }
@@ -478,10 +479,10 @@ fn projects_cannot_claim_instance_or_reserved_paths() {
     );
     for change in [
         "UPDATE spaces SET space_kind='instance'",
-        "UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL WHERE is_root=1",
-        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x' WHERE folder_id='directory001'",
-        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x' WHERE folder_id='directory002'",
-        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x' WHERE folder_id='directory003'",
+        "UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL,project_marked_seq=NULL WHERE is_root=1",
+        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x',project_marked_seq=1 WHERE folder_id='directory001'",
+        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x',project_marked_seq=1 WHERE folder_id='directory002'",
+        "UPDATE folder_heads SET is_project=1,project_slug='x',project_slug_fold='x',project_marked_seq=1 WHERE folder_id='directory003'",
         "UPDATE folder_heads SET parent_folder_id='directory001' WHERE folder_id='team'",
     ] {
         db.execute_batch("SAVEPOINT change").unwrap();
@@ -539,7 +540,7 @@ fn separate_ability_limits_use_active_skills_in_each_structural_directory() {
         .unwrap();
         check_both(&db, false, dir);
     }
-    db.execute_batch("UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL WHERE folder_id='subproject01'").unwrap();
+    db.execute_batch("UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL,project_marked_seq=NULL WHERE folder_id='subproject01'").unwrap();
     check_both(&db, true, "ordinary directory below an unmarked folder");
 }
 
@@ -557,7 +558,7 @@ fn project_memory_requires_a_project_even_when_the_parent_exists() {
     ).unwrap();
     check_both(&db, true, "project owns the slot");
     db.execute_batch(
-        "UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL
+        "UPDATE folder_heads SET is_project=0,project_slug=NULL,project_slug_fold=NULL,project_marked_seq=NULL
                       WHERE folder_id='subproject01'",
     )
     .unwrap();

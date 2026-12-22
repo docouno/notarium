@@ -178,15 +178,14 @@ pub(super) async fn append(
             None,
         )
         .await?;
-        if let Some(effect) = ctx.canonical_effect() {
-            effect.check()?;
-        }
-        store
-            .inner
-            .check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
         let ticket = deadline
             .prepare(&budget, || {
-                store.stage_blob_for_batch(&space.scope, space.active_epoch, &info.prepared_blob)
+                store.stage_blob_for_batch(
+                    &space.scope,
+                    space.active_epoch,
+                    &info.prepared_blob,
+                    ctx.canonical_effect(),
+                )
             })
             .await?;
 

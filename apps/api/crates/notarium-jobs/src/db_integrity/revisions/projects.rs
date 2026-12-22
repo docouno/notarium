@@ -131,7 +131,9 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
                 <> (SELECT count(*) FROM folder_heads)
             OR EXISTS (SELECT 1 FROM folder_heads
                        WHERE typeof(is_root)<>'integer' OR typeof(is_project)<>'integer'
-                          OR typeof(project_archived)<>'integer')",
+                          OR typeof(project_archived)<>'integer'
+                          OR (is_project=0 AND project_marked_seq IS NOT NULL)
+                          OR (is_project=1 AND (typeof(project_marked_seq)<>'integer' OR project_marked_seq < 1)))",
         params![
             MAX_FOLDER_DEPTH as i64,
             ABILITIES_FOLDER_SLUG,

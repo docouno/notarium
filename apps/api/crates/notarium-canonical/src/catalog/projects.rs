@@ -616,15 +616,25 @@ struct Cursor {
 
 // The root has no creation event. Other positions use the indexed event
 // sequence instead of including entity IDs in opaque account continuations.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ProjectPosition {
     Root,
     Created(i64),
 }
 
+fn cursor_scope(base_scope: &str, after: &ProjectPosition) -> Result<String, PortError> {
+    Ok(blake3::hash(&crate::codec::encode_msgpack(&(
+        "visible-projects-cursor-v1",
+        base_scope,
+        after,
+    ))?)
+    .to_hex()
+    .to_string())
+}
+
 fn continuation(
     page: &ControlPageRequest,
-    scope: &str,
+    base_scope: &str,
 ) -> Result<Option<ProjectPosition>, PortError> {
     page.continuation()
         .map(|raw| {
@@ -633,7 +643,7 @@ fn continuation(
                 return Err(stale().into());
             }
             let value: Cursor = serde_json::from_str(raw).map_err(|_| stale())?;
-            if value.scope != scope {
+            if value.scope != cursor_scope(base_scope, &value.after)? {
                 return Err(stale().into());
             }
             Ok(value.after)
@@ -696,7 +706,16 @@ pub(super) async fn list(
                     // this call we can seek past hidden candidates too, provided
                     // each short read sees the exact same history and sequence.
                     match opened {
-                        None => scan.seek(tx, &rec, continuation(&page, &scope)?).await?,
+                        None => {
+                            scan.seek(
+                                tx,
+                                ctx.auth(),
+                                &rec,
+                                visibility,
+                                continuation(&page, &scope)?,
+                            )
+                            .await?
+                        }
                         Some(previous) if previous != scope => {
                             return Err(
                                 DomainError::validation(ValidationReason::CursorStale).into()
@@ -716,9 +735,15 @@ pub(super) async fn list(
         }
         let continuation = scan
             .position
-            .map(|after| serde_json::to_string(&Cursor { scope, after }))
-            .transpose()
-            .map_err(|e| internal_not_committed("catalog_cursor", e.to_string()))?;
+            .map(|after| -> Result<String, PortError> {
+                let bound_scope = cursor_scope(&scope, &after)?;
+                serde_json::to_string(&Cursor {
+                    scope: bound_scope,
+                    after,
+                })
+                .map_err(|e| internal_not_committed("catalog_cursor", e.to_string()))
+            })
+            .transpose()?;
         return Ok(ControlPage {
             items: scan.items,
             continuation,
@@ -730,33 +755,57 @@ pub(super) async fn list(
 // continuation row even when every key is hidden. Order it after the last
 // eligible key so stopping early never skips an eligible project.
 macro_rules! list_project_keys {
-    ($id:literal) => {
+    ($index:literal, $id:literal, $archived_filter:literal, $limit_param:literal) => {
         concat!(
             "WITH page AS MATERIALIZED (
                 SELECT ",
             $id,
-            " AS id,created_seq,parent_folder_id FROM folder_heads
+            " AS id,created_seq,parent_folder_id FROM folder_heads",
+            $index,
+            "
                 WHERE space_id=$1 AND ",
             $id,
             ">$2
-                  AND lifecycle_state='active' AND is_project=1
-                  AND ($3=-1 OR project_archived=$3)
+                  AND lifecycle_state='active' AND is_project=1",
+            $archived_filter,
+            "
                 ORDER BY ",
             $id,
-            " LIMIT $4
+            " LIMIT ",
+            $limit_param,
+            "
             )
             SELECT id,created_seq,TRUE FROM page
             WHERE parent_folder_id IS NULL OR EXISTS (
                 SELECT 1 FROM folder_heads p WHERE p.space_id=$1
                   AND p.folder_id=page.parent_folder_id AND p.lifecycle_state='active')
             UNION ALL
-            SELECT MAX(id),0,FALSE FROM page HAVING COUNT(*)=$4
+            SELECT MAX(id),0,FALSE FROM page HAVING COUNT(*)=",
+            $limit_param,
+            "
             ORDER BY 1,3 DESC"
         )
     };
 }
-const LIST_PROJECTS_SQLITE: &str = list_project_keys!("folder_id");
-const LIST_PROJECTS_PG: &str = list_project_keys!("folder_id COLLATE \"C\"");
+const LIST_PROJECTS_ALL_SQLITE: &str = list_project_keys!(
+    " INDEXED BY idx_folder_heads_active_projects_id",
+    "folder_id",
+    "",
+    "$3"
+);
+const LIST_PROJECTS_ALL_PG: &str = list_project_keys!("", "folder_id COLLATE \"C\"", "", "$3");
+const LIST_PROJECTS_ARCHIVED_SQLITE: &str = list_project_keys!(
+    " INDEXED BY idx_folder_heads_active_projects_archived_id",
+    "folder_id",
+    " AND project_archived=$3",
+    "$4"
+);
+const LIST_PROJECTS_ARCHIVED_PG: &str = list_project_keys!(
+    "",
+    "folder_id COLLATE \"C\"",
+    " AND project_archived=$3",
+    "$4"
+);
 
 #[derive(sqlx::FromRow)]
 pub(super) struct ProjectHeader {
@@ -829,23 +878,66 @@ impl ProjectScan {
     async fn seek(
         &mut self,
         tx: &mut BackendConn<'_>,
+        auth: &EngineAuthContext,
         space: &SpaceRecord,
+        visibility: ProjectVisibility,
         after: Option<ProjectPosition>,
     ) -> Result<(), PortError> {
+        let stale = || DomainError::validation(ValidationReason::CursorStale);
         let id = &space.space.id;
-        self.key = match after {
-            Some(ProjectPosition::Root) => space.root_folder_id.to_string(),
-            Some(ProjectPosition::Created(seq)) => db!(
-                read tx,
-                sqlx::query_scalar("SELECT entity_id FROM change_log WHERE space_id=$1
-                    AND space_seq=$2 AND entity_type='folder' AND op_kind='create'"),
-                fetch_optional,
-                id.as_str(),
-                seq
-            )?
-            .ok_or_else(|| DomainError::validation(ValidationReason::CursorStale))?,
-            None => String::new(),
+        let Some(after) = after else {
+            self.key = String::new();
+            return Ok(());
         };
+        let archive: i32 = match visibility {
+            ProjectVisibility::ActiveOnly => 0,
+            ProjectVisibility::ArchivedOnly => 1,
+            ProjectVisibility::IncludeArchived => -1,
+        };
+        let (candidate, raw) = match after {
+            ProjectPosition::Root => (
+                space.root_folder_id.clone(),
+                space.root_folder_id.to_string(),
+            ),
+            ProjectPosition::Created(seq) => {
+                let raw: String = db!(
+                    read tx,
+                    sqlx::query_scalar(
+                        "SELECT entity_id FROM change_log WHERE space_id=$1
+                         AND space_seq=$2 AND entity_type='folder' AND op_kind='create'"
+                    ),
+                    fetch_optional,
+                    id.as_str(),
+                    seq
+                )?
+                .ok_or_else(stale)?;
+                (FolderId::parse(&raw).map_err(|_| stale())?, raw)
+            }
+        };
+        let live_project: Option<i32> = db!(
+            read tx,
+            sqlx::query_scalar(
+                "SELECT 1 FROM folder_heads
+                 WHERE space_id=$1 AND folder_id=$2 AND is_project=1
+                   AND lifecycle_state='active' AND ($3=-1 OR project_archived=$3)"
+            ),
+            fetch_optional,
+            id.as_str(),
+            candidate.as_str(),
+            archive
+        )?;
+        if live_project.is_none() {
+            return Err(stale().into());
+        }
+        let reachable = reachable_project_ids_tx(tx, space, std::slice::from_ref(&raw)).await?;
+        if !reachable.contains(&candidate)
+            || auth
+                .can_view_folder(&space.space, Some(&candidate))
+                .is_err()
+        {
+            return Err(stale().into());
+        }
+        self.key = raw;
         Ok(())
     }
 
@@ -895,11 +987,18 @@ impl ProjectScan {
                 pin.as_str(),
                 archive
             )?
+        } else if archive == -1 {
+            let sql = if tx.is_postgres() {
+                LIST_PROJECTS_ALL_PG
+            } else {
+                LIST_PROJECTS_ALL_SQLITE
+            };
+            db!(read tx, sqlx::query_as(sql), fetch_all, id.as_str(), &self.key, batch as i64)?
         } else {
             let sql = if tx.is_postgres() {
-                LIST_PROJECTS_PG
+                LIST_PROJECTS_ARCHIVED_PG
             } else {
-                LIST_PROJECTS_SQLITE
+                LIST_PROJECTS_ARCHIVED_SQLITE
             };
             db!(read tx, sqlx::query_as(sql), fetch_all, id.as_str(), &self.key, archive, batch as i64)?
         };
@@ -998,10 +1097,10 @@ fn shared_project_prefix_is_visited_once_per_catalog_batch() {
            UNION ALL SELECT 'project'||i, 'child'||i, 1 FROM n
          )
          INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,
-             slug,slug_fold,display_name,is_project,project_slug,project_slug_fold,
+             slug,slug_fold,display_name,is_project,project_slug,project_slug_fold,project_marked_seq,
              lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
          SELECT 's',id,parent,parent IS NULL,id,id,id,project,
-             CASE WHEN project THEN id END,CASE WHEN project THEN id END,
+             CASE WHEN project THEN id END,CASE WHEN project THEN id END,CASE WHEN project THEN 1 END,
              'active',1,'rev',0,0,0,0 FROM folders;",
     ).unwrap();
     let scan = || {
@@ -1055,7 +1154,7 @@ fn shared_project_prefix_is_visited_once_per_catalog_batch() {
         [],
     )
     .unwrap();
-    let mut list = db.prepare(LIST_PROJECTS_SQLITE).unwrap();
+    let mut list = db.prepare(LIST_PROJECTS_ARCHIVED_SQLITE).unwrap();
     let mut after = String::new();
     let mut pages = 0;
     let mut visible = Vec::new();
@@ -1115,7 +1214,7 @@ fn shared_project_prefix_is_visited_once_per_catalog_batch() {
     // The next three independent levels must not multiply the common prefix.
     db.execute_batch(
         "UPDATE folder_heads SET parent_folder_id='other'||(CAST(substr(folder_id,6) AS INTEGER)+5000),
-             is_project=1,project_slug=slug,project_slug_fold=slug_fold
+             is_project=1,project_slug=slug,project_slug_fold=slug_fold,project_marked_seq=1
          WHERE folder_id LIKE 'other%' AND CAST(substr(folder_id,6) AS INTEGER)<=4097;
         UPDATE folder_heads SET parent_folder_id='other'||(CAST(substr(folder_id,6) AS INTEGER)+5000)
          WHERE folder_id LIKE 'other%' AND CAST(substr(folder_id,6) AS INTEGER) BETWEEN 5001 AND 9097;
@@ -1134,7 +1233,7 @@ fn shared_project_prefix_is_visited_once_per_catalog_batch() {
     db.execute_batch(
         "UPDATE folder_heads SET lifecycle_state='trashed' WHERE folder_id='p1';
          UPDATE folder_heads SET parent_folder_id='other'||(CAST(substr(folder_id,6) AS INTEGER)+8192),
-             is_project=1,project_slug=slug,project_slug_fold=slug_fold
+             is_project=1,project_slug=slug,project_slug_fold=slug_fold,project_marked_seq=1
          WHERE folder_id LIKE 'other%' AND CAST(substr(folder_id,6) AS INTEGER)<=8192;
          UPDATE folder_heads SET parent_folder_id='other'||(CAST(substr(folder_id,6) AS INTEGER)+8192)
          WHERE folder_id LIKE 'other%' AND CAST(substr(folder_id,6) AS INTEGER) BETWEEN 8193 AND 16384;
@@ -1143,4 +1242,60 @@ fn shared_project_prefix_is_visited_once_per_catalog_batch() {
          ANALYZE;",
     ).unwrap();
     assert_eq!(scan(), ["visible"]);
+    for (label, sql, expected_index) in [
+        (
+            "archived-filtered",
+            LIST_PROJECTS_ARCHIVED_SQLITE,
+            "idx_folder_heads_active_projects_archived_id",
+        ),
+        (
+            "all-visibility",
+            LIST_PROJECTS_ALL_SQLITE,
+            "idx_folder_heads_active_projects_id",
+        ),
+    ] {
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = db.prepare(&explain).unwrap();
+        let lines: Vec<String> = if label == "archived-filtered" {
+            stmt.query_map(params!["s", "", 0, 16], |r| r.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        } else {
+            stmt.query_map(params!["s", "", 16], |r| r.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert!(
+            lines.iter().any(|line| line.contains(expected_index)),
+            "{label}: expected {expected_index} in plan: {lines:#?}"
+        );
+    }
+}
+
+#[test]
+fn cursor_scope_binds_after_position() {
+    let valid_pos = ProjectPosition::Created(42);
+    let base_scope = "base-scope-hash";
+    let valid_cursor = serde_json::to_string(&Cursor {
+        scope: cursor_scope(base_scope, &valid_pos).unwrap(),
+        after: valid_pos.clone(),
+    })
+    .unwrap();
+    let req = ControlPageRequest::new(10, Some(valid_cursor)).unwrap();
+    assert_eq!(continuation(&req, base_scope).unwrap(), Some(valid_pos));
+
+    // Tampering `after` while reusing the original cursor's `scope` digest MUST fail CursorStale.
+    let tampered_cursor = serde_json::to_string(&Cursor {
+        scope: cursor_scope(base_scope, &ProjectPosition::Created(42)).unwrap(),
+        after: ProjectPosition::Created(99),
+    })
+    .unwrap();
+    let tampered_req = ControlPageRequest::new(10, Some(tampered_cursor)).unwrap();
+    assert!(matches!(
+        continuation(&tampered_req, base_scope),
+        Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
 }

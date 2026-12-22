@@ -11,10 +11,7 @@ use notarium_core::{
 
 use super::CommandIdentitySpec;
 use crate::{
-    domain::{
-        common::{build_resource_facts_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx},
-        folders::folder_mutation_class,
-    },
+    domain::common::{build_resource_facts_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx},
     runtime::{SpaceRecord, load_space_record, taint::BoundaryTaint},
     sql_exec::BackendConn,
 };
@@ -420,7 +417,7 @@ impl CommandIdentitySpec {
         match policy {
             ReplayPolicy::ManageProject(_) => {
                 crate::domain::folders::authorize_project_management(auth, &srec.space)?;
-                folder_mutation_class(auth, &srec.space.id)?;
+                auth.folder_mutation_class(&srec.space.id)?;
             }
             ReplayPolicy::RollbackRun(_) => {
                 auth.authorize_direct_space_write(&srec.space)?;
@@ -847,7 +844,7 @@ async fn authorize_folder_tx(
     subtree: bool,
     require_active: bool,
 ) -> Result<(), PortError> {
-    let class = folder_mutation_class(auth, &srec.space.id)?;
+    let class = auth.folder_mutation_class(&srec.space.id)?;
     let ancestry = load_folder_ancestry_tx(tx, &srec.space.id, folder, require_active).await?;
     if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
         return Err(DomainError::ResourceNotFound.into());
@@ -903,13 +900,13 @@ fn authorize_static_resources(
     for target in targets {
         match target {
             ReplayResource::SpaceWideWrite => {
-                folder_mutation_class(auth, &space.id)?;
+                auth.folder_mutation_class(&space.id)?;
                 crate::domain::folders::authorize_project_space_write(auth, space)?;
             }
             ReplayResource::EnsureFolder(_)
             | ReplayResource::WriteFolder(_)
             | ReplayResource::WriteFolderSubtree(_) => {
-                folder_mutation_class(auth, &space.id)?;
+                auth.folder_mutation_class(&space.id)?;
             }
             ReplayResource::Create(_, _, class)
             | ReplayResource::CreateAt(_, class)

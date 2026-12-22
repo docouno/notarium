@@ -2016,7 +2016,9 @@ impl<'a> ToolCallContext<'a> {
                 witness.class == notarium_core::classes::DocClass::Skill
                     && self.auth.pinned_write_space() == Some(&witness.reference.space_id)
             }
-            PortError::Domain(DomainError::SpaceReadOnly) => true,
+            PortError::Domain(DomainError::SpaceReadOnly | DomainError::PathConflict { .. }) => {
+                true
+            }
             PortError::Domain(DomainError::RevisionConflict { .. }) => {
                 !matches!(self.tool, ToolName::Link | ToolName::LinkMany)
             }
@@ -2052,7 +2054,10 @@ impl<'a> ToolCallContext<'a> {
         checkpoint: &BranchEgressScope,
         error: &PortError,
     ) -> Vec<notarium_core::ports::FolderEgressWitness> {
-        if matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
+        if matches!(
+            error,
+            PortError::Domain(DomainError::SpaceReadOnly | DomainError::PathConflict { .. })
+        ) {
             self.observed_folder_witnesses_since(checkpoint)
         } else {
             Vec::new()

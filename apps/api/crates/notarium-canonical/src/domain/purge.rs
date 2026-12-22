@@ -964,7 +964,12 @@ pub(crate) async fn mint_and_purge_impl(
     }
     let staged_ticket = deadline
         .prepare(&ctx.budget, || {
-            store.stage_blob_for_batch(&space_rec.scope, space_rec.active_epoch, &prepared_blob)
+            store.stage_blob_for_batch(
+                &space_rec.scope,
+                space_rec.active_epoch,
+                &prepared_blob,
+                ctx.canonical_effect(),
+            )
         })
         .await?;
     let staged_bytes = staged_ticket.compressed_size;

@@ -449,6 +449,22 @@ impl<'a> Catalog<'a> {
             .take_while(move |key| key.starts_with(prefix))
     }
 
+    pub(super) fn with_prefix_frozen(
+        &self,
+        prefix: &'a [u8],
+    ) -> impl Iterator<Item = (&'a [u8], Option<FrozenSliceToken<'a>>)> + '_ {
+        (self.lower_bound(prefix)..self.count)
+            .map_while(|index| self.entry(index))
+            .take_while(move |(key, _)| key.starts_with(prefix))
+            .map(|(key, range)| {
+                let token = self.arena.get(range).and_then(|bytes| {
+                    (bytes.as_ptr().align_offset(Frozen::REQUIRED_ALIGNMENT) == 0)
+                        .then_some(FrozenSliceToken { bytes })
+                });
+                (key, token)
+            })
+    }
+
     pub(super) fn frozen(&self, key: &[u8]) -> Option<FrozenSliceToken<'a>> {
         let bytes = self.arena.get(self.lookup(key)?)?;
         if bytes.as_ptr().align_offset(Frozen::REQUIRED_ALIGNMENT) != 0 {

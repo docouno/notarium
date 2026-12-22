@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS folder_heads (
     project_slug TEXT,
     project_slug_fold TEXT,
     project_archived INTEGER NOT NULL DEFAULT 0 CHECK (project_archived IN (0, 1)),
+    project_marked_seq BIGINT,
     root_project_display_name TEXT,
     description TEXT,
     cover_note_id TEXT,
@@ -81,6 +82,10 @@ CREATE TABLE IF NOT EXISTS folder_heads (
         OR (is_project = 1 AND project_slug IS NOT NULL AND project_slug_fold IS NOT NULL)
     ),
     CHECK (is_project = 1 OR project_archived = 0),
+    CHECK (
+        (is_project = 0 AND project_marked_seq IS NULL)
+        OR (is_project = 1 AND project_marked_seq IS NOT NULL AND project_marked_seq >= 1)
+    ),
     CHECK (root_project_display_name IS NULL OR (is_root = 1 AND is_project = 1)),
     FOREIGN KEY (space_id) REFERENCES spaces (space_id),
     FOREIGN KEY (space_id, parent_folder_id) REFERENCES folder_heads (space_id, folder_id)
@@ -112,6 +117,14 @@ CREATE INDEX IF NOT EXISTS idx_folder_heads_cover
 CREATE INDEX IF NOT EXISTS idx_folder_heads_active_projects_id
     ON folder_heads (space_id, folder_id COLLATE "C")
     WHERE lifecycle_state = 'active' AND is_project = 1;
+
+CREATE INDEX IF NOT EXISTS idx_folder_heads_active_projects_archived_id
+    ON folder_heads (space_id, project_archived, folder_id COLLATE "C")
+    WHERE lifecycle_state = 'active' AND is_project = 1;
+
+CREATE INDEX IF NOT EXISTS idx_folder_heads_reserved_ability_dirs
+    ON folder_heads (space_id, parent_folder_id, slug_fold)
+    WHERE lifecycle_state <> 'purged' AND slug_fold IN ('.abilities', '.project-abilities');
 
 CREATE INDEX IF NOT EXISTS idx_folder_heads_parent_updated
     ON folder_heads (space_id, parent_folder_id, updated_seq);

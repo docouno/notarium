@@ -2924,4 +2924,82 @@ async fn cut_and_fingerprint_regressions(
         PortError::Domain(DomainError::ResourceNotFound),
         "ambiguous project alias spanning page 1 and page 2 must fail ResourceNotFound"
     );
+
+    // authorize_folder_subtree_write must enforce canonical_effect revocation.
+    struct FlagLease(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl notarium_core::ports::RevocationLease for FlagLease {
+        fn check(&self) -> Result<(), PortError> {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(DomainError::AccessDenied.into())
+            }
+        }
+    }
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cred_auth = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            ctx.auth().principal().clone(),
+            ctx.auth().grant().clone(),
+            ctx.auth().spaces().clone(),
+            false,
+        )
+        .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+    );
+    let cred_ctx =
+        SpaceContext::new(cred_auth.clone(), ctx.scope().clone(), ctx.budget.clone()).unwrap();
+    let account = notarium_core::ports::AccountContext::new(cred_auth, ctx.budget.clone());
+    let revoked_guard = notarium_core::ports::AuthorityGuard::new(
+        notarium_core::ports::Cancellation::default(),
+        None,
+        std::sync::Arc::new(FlagLease(std::sync::Arc::clone(&active))),
+    );
+    let revoked_ctx = cred_ctx
+        .with_canonical_effect(&account, revoked_guard)
+        .unwrap();
+    active.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        store
+            .authorize_folder_subtree_write(
+                revoked_ctx,
+                alias_folders[0].0.folder_id.clone(),
+                notarium_core::ports::FolderWriteCheck::Replay,
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AccessDenied),
+        "authorize_folder_subtree_write must fail closed when canonical_effect is revoked"
+    );
+
+    // CatalogPort::projects cursor must bind `after` into `scope` and reject
+    // tampered or stale cursors with CursorStale.
+    let first_page = store
+        .projects(
+            ctx.clone(),
+            notarium_core::ports::ProjectVisibility::ActiveOnly,
+            notarium_core::ports::ControlPageRequest::new(1, None).unwrap(),
+        )
+        .await
+        .unwrap();
+    let raw_cursor = first_page
+        .continuation
+        .clone()
+        .expect("multiple active projects must emit continuation cursor");
+    let mut parsed_cursor: serde_json::Value = serde_json::from_str(&raw_cursor).unwrap();
+    parsed_cursor["after"] = serde_json::json!({ "Created": 999_999 });
+    let tampered = serde_json::to_string(&parsed_cursor).unwrap();
+    assert!(
+        matches!(
+            store
+                .projects(
+                    ctx.clone(),
+                    notarium_core::ports::ProjectVisibility::ActiveOnly,
+                    notarium_core::ports::ControlPageRequest::new(1, Some(tampered)).unwrap(),
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::CursorStale
+        ),
+        "tampering `after` in CatalogPort::projects cursor must fail CursorStale"
+    );
 }

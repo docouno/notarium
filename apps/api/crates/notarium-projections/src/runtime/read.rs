@@ -3323,11 +3323,7 @@ impl Snapshot {
         }
     }
 
-    async fn filter_notes_bitmap(
-        &self,
-        filter: &FieldFilterAstV1,
-        exclude_space_service: bool,
-    ) -> Result<Option<(Bitmap, SpaceSeq)>, PortError> {
+    async fn validate_filter_live(&self, filter: &FieldFilterAstV1) -> Result<(), PortError> {
         let permit = self.read_live().await?;
         can_view_space_entry(&permit, &self.ctx, &self.published.root_folder_id, true)?;
         // Validate pure caller-side filter syntax before inspecting Space schema.
@@ -3338,7 +3334,15 @@ impl Snapshot {
             authorize_space_entry(&permit, &self.ctx, &self.published.root_folder_id, true)?;
             return Err(err.into());
         }
-        drop(permit);
+        Ok(())
+    }
+
+    async fn filter_notes_bitmap(
+        &self,
+        filter: &FieldFilterAstV1,
+        exclude_space_service: bool,
+    ) -> Result<Option<(Bitmap, SpaceSeq)>, PortError> {
+        self.validate_filter_live(filter).await?;
         let all = matches!(&filter.predicate, Predicate::All(terms) if terms.is_empty());
         if all && !exclude_space_service {
             return Ok(None);
@@ -3559,6 +3563,10 @@ impl StructuralSnapshot for Snapshot {
             })
             .await
         })
+    }
+
+    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
+        Box::pin(async move { self.within_request(self.validate_filter_live(filter)).await })
     }
 
     fn folder_subtree<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeIter<'a>> {

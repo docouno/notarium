@@ -25,6 +25,7 @@ use notarium_syntax::{
     unicode::PortableFilename,
 };
 use projects::{FolderTree, SlotColumns, check_folder_revision, check_note_revision};
+use rusqlite::OptionalExtension;
 
 fn invalid_history() -> PortError {
     invalid(ValidationReason::InvalidArchive)
@@ -718,8 +719,11 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         )
         .map_err(sql_error)?;
     // Stream idx_revisions_entity_vis_seq. Keep one folder's history at a time.
+    let mut folder_marked_seq = db
+        .prepare("SELECT project_marked_seq FROM folder_heads WHERE space_id=?1 AND folder_id=?2")
+        .map_err(sql_error)?;
     let mut coverage = projects::Coverage::default();
-    let mut previous_folder = None;
+    let mut previous_folder: Option<(Key, String, String)> = None;
     let mut history = ProjectHistory::default();
     let mut revision_count = 0;
     let mut rows = all.query([]).map_err(sql_error)?;
@@ -813,8 +817,22 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                     order.1,
                     row.get(21).map_err(sql_error)?,
                 )?;
-                let id = key(&[text(8)?, text(1)?]);
-                if previous_folder.replace(id) != Some(id) {
+                let space_text = text(8)?;
+                let folder_text = text(1)?;
+                let id = key(&[space_text, folder_text]);
+                if previous_folder.as_ref().map(|(k, _, _)| *k) != Some(id) {
+                    if let Some((_, prev_space, prev_folder)) =
+                        previous_folder.replace((id, space_text.to_owned(), folder_text.to_owned()))
+                    {
+                        let actual_marked: Option<i64> = folder_marked_seq
+                            .query_row(params![prev_space, prev_folder], |r| r.get(0))
+                            .optional()
+                            .map_err(sql_error)?
+                            .ok_or_else(invalid_history)?;
+                        if actual_marked != history.first_project.map(|(_, seq)| seq) {
+                            return Err(invalid_history());
+                        }
+                    }
                     history = ProjectHistory::default();
                 }
                 let first = history.observe(folder.is_project, order)?;
@@ -828,6 +846,16 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
                 }
             }
             _ => {}
+        }
+    }
+    if let Some((_, prev_space, prev_folder)) = previous_folder.take() {
+        let actual_marked: Option<i64> = folder_marked_seq
+            .query_row(params![prev_space, prev_folder], |r| r.get(0))
+            .optional()
+            .map_err(sql_error)?
+            .ok_or_else(invalid_history)?;
+        if actual_marked != history.first_project.map(|(_, seq)| seq) {
+            return Err(invalid_history());
         }
     }
     ranks::sqlite(db, cancellation)?;
@@ -1157,6 +1185,7 @@ struct PlacementChange {
 #[derive(Default)]
 struct Entity {
     project: Option<Box<ProjectHistory>>,
+    head_project_marked_seq: Option<i64>,
     head: Option<Key>,
     // A rollback revision witnesses the absence of a rank overlay.
     latest: Option<((i64, i64), Option<Key>)>,
@@ -2192,6 +2221,8 @@ impl Partition<'_> {
                         r.int(const { col("folder_heads", "updated_at_sec") })?,
                         r.int(const { col("folder_heads", "updated_at_nsec") })?,
                     )?;
+                    state.head_project_marked_seq =
+                        r.opt_int(const { col("folder_heads", "project_marked_seq") })?;
                     let fields = FolderFields {
                         lifecycle: r.text(const { col("folder_heads", "lifecycle_state") })?,
                         slug: r.text(const { col("folder_heads", "slug") })?,
@@ -2295,7 +2326,13 @@ impl Partition<'_> {
                 e.tie
                     || e.latest.is_none_or(|(_, expected)| e.head != expected)
                     || e.root && !e.at_zero
-                    || e.is_folder && e.folder_roots != 1
+                    || e.is_folder
+                        && (e.folder_roots != 1
+                            || e.project
+                                .as_deref()
+                                .and_then(|p| p.first_project)
+                                .map(|(_, seq)| seq)
+                                != e.head_project_marked_seq)
             })
         {
             return Err(invalid_history());
@@ -2894,6 +2931,8 @@ mod tests {
             row[const { col("folder_heads", "project_slug_fold") }] =
                 if is_project { Text(slug.into()) } else { Null };
             row[const { col("folder_heads", "project_archived") }] = Int(0);
+            row[const { col("folder_heads", "project_marked_seq") }] =
+                if is_project { Int(seq) } else { Null };
             row[const { col("folder_heads", "lifecycle_state") }] = Text("active".into());
             row[const { col("folder_heads", "rev_seq") }] = Int(seq);
             row[const { col("folder_heads", "head_rev_id") }] = Text(rev.as_str().into());

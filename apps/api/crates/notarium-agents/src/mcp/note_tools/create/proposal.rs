@@ -235,25 +235,22 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 owner,
                 provider,
                 &place.read_scope,
+                &place.write_scope,
                 &provider_scope,
                 Some(place.project.reference.folder_id.clone()),
                 &relative_path,
                 DocClass::UserDoc,
             )
             .await?;
-            // Store the anchor in the writer's original read scope so explicit
-            // links to other readable projects keep their authority. Creation
-            // itself must still stay inside the selected project.
-            corpus::authorize_folder_direct_write_with_witness(
-                owner,
-                &place.write_scope,
-                Some((provider, &provider_scope)),
-                &anchor.reference,
-                DocClass::UserDoc,
-            )
-            .await?;
             if draft.folder_page {
-                super::check_cover_destination(&anchor, &tail, None)?;
+                super::check_cover_destination_with_witness(
+                    provider,
+                    &provider_scope,
+                    &anchor,
+                    &tail,
+                    None,
+                )
+                .await?;
             }
             Ok::<_, PortError>((draft, Destination::new(anchor, tail)))
         }
@@ -401,7 +398,7 @@ async fn apply_one(
     )?;
     let bound = draft.destination.bind(scope.clone(), None)?;
     let leased = owner.fence_confirmed_effect(bound).await?;
-    let check_scope = leased.clone();
+    let check_scope = owner.post_write_scope(&leased)?;
     let checked_before = super::super::verify_proposal_note_replay_write(
         owner,
         &check_scope,

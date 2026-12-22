@@ -1137,7 +1137,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
     require_skill_write(call, &note.space_id)?;
     let space_ctx = session::space(call, &note.space_id).await?;
     space_ctx.scope().check(&saved.history)?;
-    let write_ctx = writer(call, space_ctx.scope()).await?;
+    let mut write_ctx = Some(writer(call, space_ctx.scope()).await?);
     let preconditions = version_preconditions(&saved.version);
     let identity = call.command_identity(space_ctx.scope(), "edit-ability-note", 0);
     // After a folder transfer the previous revision can belong to a different
@@ -1159,10 +1159,12 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 plan_digest: saved.plan_digest,
             }
         };
-        call.registry
+        let replay_ctx = write_ctx.as_ref().expect("write_ctx live").clone();
+        let revision = call
+            .registry
             .engine
             .replay_note_write(
-                write_ctx.clone(),
+                replay_ctx,
                 Mutation {
                     identity: identity.clone(),
                     preconditions: preconditions.clone(),
@@ -1170,7 +1172,13 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 },
             )
             .await?
-            .map(|result| result.value.revision)
+            .map(|result| result.value.revision);
+        if revision.is_some() {
+            // Release the fenced write lease immediately on replay hit so
+            // post-commit source/mute reads do not hold `RevocationLease`.
+            write_ctx.take();
+        }
+        revision
     } else {
         None
     };
@@ -1195,6 +1203,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
     let version_token = if let Some(revision) = committed {
         revision
     } else {
+        let write_ctx = write_ctx.take().expect("write_ctx live");
         let plan = build_edit_plan(
             &source,
             validated_name.as_deref(),

@@ -1791,6 +1791,22 @@ impl MappedFastIndex {
         self.catalog(false).with_prefix(prefix).all(visit)
     }
 
+    pub(crate) fn visit_posting_views<'a>(
+        &'a self,
+        prefix: &'a [u8],
+        mut visit: impl FnMut(&'a [u8], BitmapView<'a>) -> bool,
+    ) -> Result<bool, IndexError> {
+        for (key, token) in self.catalog(false).with_prefix_frozen(prefix) {
+            let view = token
+                .and_then(raw::frozen)
+                .ok_or(IndexError::Untrusted("invalid Frozen bitmap"))?;
+            if !visit(key, view) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn exact_integer(&self, key: &[u8], index: u32) -> Option<i128> {
         let records = self
             .directory

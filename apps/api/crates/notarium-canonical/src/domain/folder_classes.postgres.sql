@@ -1,4 +1,4 @@
-WITH RECURSIVE subtree(folder_id) AS (
+WITH RECURSIVE subtree(folder_id) AS MATERIALIZED (
     -- Seed the walk if UserDoc must be checked, or another class exists.
     -- Match the partial index order so empty Spaces use an index probe.
     SELECT $2::text WHERE NOT $3 OR (
@@ -15,13 +15,45 @@ WITH RECURSIVE subtree(folder_id) AS (
         OFFSET 0
     ) AS child
 )
-SELECT DISTINCT n.doc_class
-FROM subtree AS s CROSS JOIN LATERAL (
-    SELECT doc_class FROM note_heads
-    WHERE space_id = $1 AND parent_folder_id = s.folder_id
-      AND lifecycle_state <> 'purged' AND doc_class <> 'user-doc'
-    OFFSET 0
-) AS n
+SELECT 'encrypted-note' WHERE EXISTS (
+    SELECT 1 FROM subtree AS s CROSS JOIN LATERAL (
+        SELECT 1 FROM note_heads
+        WHERE space_id = $1 AND parent_folder_id = s.folder_id
+          AND doc_class = 'encrypted-note' AND doc_class <> 'user-doc'
+          AND lifecycle_state <> 'purged'
+        LIMIT 1
+    ) AS n
+)
+UNION ALL
+SELECT 'agent-memory' WHERE EXISTS (
+    SELECT 1 FROM subtree AS s CROSS JOIN LATERAL (
+        SELECT 1 FROM note_heads
+        WHERE space_id = $1 AND parent_folder_id = s.folder_id
+          AND doc_class = 'agent-memory' AND doc_class <> 'user-doc'
+          AND lifecycle_state <> 'purged'
+        LIMIT 1
+    ) AS n
+)
+UNION ALL
+SELECT 'skill' WHERE EXISTS (
+    SELECT 1 FROM subtree AS s CROSS JOIN LATERAL (
+        SELECT 1 FROM note_heads
+        WHERE space_id = $1 AND parent_folder_id = s.folder_id
+          AND doc_class = 'skill' AND doc_class <> 'user-doc'
+          AND lifecycle_state <> 'purged'
+        LIMIT 1
+    ) AS n
+)
+UNION ALL
+SELECT 'profile' WHERE EXISTS (
+    SELECT 1 FROM subtree AS s CROSS JOIN LATERAL (
+        SELECT 1 FROM note_heads
+        WHERE space_id = $1 AND parent_folder_id = s.folder_id
+          AND doc_class = 'profile' AND doc_class <> 'user-doc'
+          AND lifecycle_state <> 'purged'
+        LIMIT 1
+    ) AS n
+)
 UNION ALL
 SELECT 'user-doc' WHERE NOT $3 AND EXISTS (
     SELECT 1 FROM subtree AS s CROSS JOIN LATERAL (

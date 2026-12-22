@@ -266,7 +266,6 @@ async fn admit_proposal_targets(
                             &user_scope,
                             &planning_scope,
                             &target,
-                            false,
                         )
                         .await?;
                     }
@@ -1240,11 +1239,15 @@ async fn plan_memory(
         Err(error) => {
             if matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
                 let provider_scope = if let Some(project) = &project {
+                    provider.invalidate_provider_selection(&project.scope.space_id);
                     provider
                         .confined_space(project.scope.clone())
                         .await
                         .map_err(|err| provider.collapse_hidden(err))?
                 } else {
+                    if let Some(pin) = provider.auth.pinned_write_space() {
+                        provider.invalidate_provider_selection(pin);
+                    }
                     super::memory::admit_user_boundary(provider, input.version_token.is_some())
                         .await?
                 };
@@ -1254,7 +1257,6 @@ async fn plan_memory(
                     &provider_scope,
                     &owner_scope,
                     &input.target,
-                    false,
                 )
                 .await?;
             }

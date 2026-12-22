@@ -20,7 +20,6 @@ use crate::{
             build_resource_facts_tx,
         },
         folder_paths::try_insert_child,
-        folders::folder_mutation_class,
     },
     runtime::load_space_record,
     sql_exec::BackendConn,
@@ -191,7 +190,7 @@ impl CanonicalStore {
         let folded = vault_folder_key(name)?;
         let slug = name.to_owned();
         let deadline = CommandDeadline::start(&ctx.budget, "resolve_vault_folder");
-        let class = folder_mutation_class(ctx.auth(), &ctx.scope().space_id)?;
+        let class = ctx.auth().folder_mutation_class(&ctx.scope().space_id)?;
         let (space, folder, existing) = deadline
             .prepare(&ctx.budget, || {
                 self.with_read_tx_budget(Some(&ctx.budget), |tx| {

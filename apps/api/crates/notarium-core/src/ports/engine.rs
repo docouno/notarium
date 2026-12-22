@@ -364,6 +364,12 @@ pub trait SearchRecipient: Send + Sync {
     fn filters_notes(&self) -> bool {
         true
     }
+    /// True when `admit` enforces policy beyond the query's structural
+    /// placement and class filters, requiring canonical metadata preflight even
+    /// when the projection cut matches the live canonical head.
+    fn requires_steady_state_preflight(&self) -> bool {
+        self.filters_notes()
+    }
     fn admit<'a>(&'a self, card: &'a crate::classes::ClassifiedMetadata) -> PortFuture<'a, bool>;
     /// Additional context tokens charged by recall for a delivered chunk.
     fn framing_tokens(&self, _note: &NoteId, _first_chunk: bool) -> u32 {

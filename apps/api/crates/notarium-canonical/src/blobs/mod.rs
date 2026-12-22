@@ -1835,7 +1835,8 @@ impl crate::CanonicalStore {
         epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
     ) -> Result<StagedBlobTicket, PortError> {
-        self.stage_blob_for_batch(scope, epoch, prepared).await
+        self.stage_blob_for_batch(scope, epoch, prepared, None)
+            .await
     }
 
     /// Stages a prepared CAS payload for execution inside `WriteBatchActor`, deferring local
@@ -1845,8 +1846,9 @@ impl crate::CanonicalStore {
         scope: &HistoryScope,
         active_epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
+        effect: Option<&notarium_core::ports::AuthorityGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
-        self.stage_blob_for_batch_with_sql_budget(scope, active_epoch, prepared, None)
+        self.stage_blob_for_batch_with_sql_budget(scope, active_epoch, prepared, None, effect)
             .await
     }
 
@@ -1858,7 +1860,11 @@ impl crate::CanonicalStore {
         active_epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
         sql_budget: Option<&CallBudget>,
+        effect: Option<&notarium_core::ports::AuthorityGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
+        if let Some(effect) = effect {
+            effect.check()?;
+        }
         self.inner
             .check_writer_epoch(&scope.space_id, active_epoch)?;
         if prepared.codec != self.blob_codec() {

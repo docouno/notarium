@@ -5006,7 +5006,7 @@ mod tests {
             crate::blobs::PreparedBlobSource::prepare(b"expired-import", store.blob_codec())
                 .unwrap();
         let ticket = store
-            .stage_blob_for_batch(&rec.scope, rec.active_epoch, &payload)
+            .stage_blob_for_batch(&rec.scope, rec.active_epoch, &payload, None)
             .await
             .unwrap();
         let path = DataRoot::new(&root).blob(&rec.scope.space_id, ticket.publication_id());
@@ -5222,7 +5222,7 @@ mod tests {
             crate::blobs::PreparedBlobSource::prepare(b"revoked-blob-payload", store.blob_codec())
                 .unwrap();
         let staged_ticket = store
-            .stage_blob_for_batch(&rec.scope, epoch, &staged_payload)
+            .stage_blob_for_batch(&rec.scope, epoch, &staged_payload, None)
             .await
             .unwrap();
         let staged_pub_id = staged_ticket.publication_id().to_owned();
@@ -5385,7 +5385,7 @@ mod tests {
             crate::blobs::PreparedBlobSource::prepare(b"revoked-blob-payload", store.blob_codec())
                 .unwrap();
         let live_ticket = store
-            .stage_blob_for_batch(&rec.scope, epoch, &live_payload)
+            .stage_blob_for_batch(&rec.scope, epoch, &live_payload, None)
             .await
             .unwrap();
         let live_pub_id = live_ticket.publication_id().to_owned();
@@ -5434,7 +5434,7 @@ mod tests {
         )
         .unwrap();
         let orphan_ticket = store
-            .stage_blob_for_batch(&rec.scope, epoch, &orphan_payload)
+            .stage_blob_for_batch(&rec.scope, epoch, &orphan_payload, None)
             .await
             .unwrap();
         let orphan_pub_id = orphan_ticket.publication_id().to_owned();

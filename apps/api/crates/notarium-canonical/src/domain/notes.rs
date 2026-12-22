@@ -181,7 +181,7 @@ impl PreparedRoomCommand {
     pub async fn stage_carrier(
         &self,
         store: &CanonicalStore,
-        budget: &notarium_core::ports::CallBudget,
+        ctx: &SpaceContext,
         deadline: CommandDeadline,
     ) -> Result<(PreparedCarrierInfo, crate::blobs::StagedBlobTicket), PortError> {
         let header = enforce_room_frontmatter_unchanged_with_header(
@@ -191,7 +191,7 @@ impl PreparedRoomCommand {
         )?;
         let info = analyze_and_prepare_carrier_async(
             deadline,
-            budget,
+            &ctx.budget,
             &self.final_carrier,
             self.head.doc_class,
             &self.head.slug,
@@ -200,11 +200,12 @@ impl PreparedRoomCommand {
         )
         .await?;
         let ticket = deadline
-            .prepare(budget, || {
+            .prepare(&ctx.budget, || {
                 store.stage_blob_for_batch(
                     &self.space.scope,
                     self.space.active_epoch,
                     &info.prepared_blob,
+                    ctx.canonical_effect(),
                 )
             })
             .await?;
@@ -243,7 +244,7 @@ impl CanonicalStore {
             PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
             PreflightOrReplay::Proceed(work) => work,
         };
-        let (info, ticket) = work.stage_carrier(self, &ctx.budget, deadline).await?;
+        let (info, ticket) = work.stage_carrier(self, &ctx, deadline).await?;
         let intent = build_carrier_replacement_intent(
             self,
             &work.space.scope,
@@ -921,7 +922,7 @@ async fn prepare_create_note_tx(
         );
     let prechecked_note_id = if unconfirmed_ensure {
         if folder_page {
-            super::folders::folder_mutation_class(auth, &space.scope.space_id)?;
+            auth.folder_mutation_class(&space.scope.space_id)?;
         }
         Some(super::common::check_visible_note_id_collision_tx(tx, &space.space, auth, note).await?)
     } else {
@@ -978,7 +979,7 @@ async fn prepare_create_note_tx(
         check_ability_scope(&facts, &anc, expected_scope)?;
     }
     if folder_page {
-        let folder_class = super::folders::folder_mutation_class(auth, &space.scope.space_id)?;
+        let folder_class = auth.folder_mutation_class(&space.scope.space_id)?;
         let folder_facts =
             load_folder_ancestry_tx(tx, &space.scope.space_id, &planned.nearest_folder, true)
                 .await?
@@ -1148,6 +1149,7 @@ async fn create_note_inner(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 &info.prepared_blob,
+                ctx.canonical_effect(),
             )
         })
         .await??;
@@ -1779,6 +1781,7 @@ pub(crate) async fn create_note_at_impl(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 &info.prepared_blob,
+                ctx.canonical_effect(),
             )
         })
         .await??;
@@ -2137,6 +2140,7 @@ pub(crate) async fn edit_note_impl(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 &info.prepared_blob,
+                ctx.canonical_effect(),
             )
         })
         .await??;
@@ -4421,6 +4425,7 @@ pub(crate) async fn rename_note_impl(
                         &space_rec.scope,
                         space_rec.active_epoch,
                         &info.prepared_blob,
+                        ctx.canonical_effect(),
                     )
                 })
                 .await??;
@@ -4530,6 +4535,7 @@ pub(crate) async fn rename_note_impl(
                     &space_rec.scope,
                     space_rec.active_epoch,
                     &info.prepared_blob,
+                    ctx.canonical_effect(),
                 )
             })
             .await??;
@@ -5248,21 +5254,18 @@ async fn prepare_batch_intents(
         }
     }
     let mut staged_by_digest = std::collections::HashMap::new();
-    if !batch_blobs.is_empty() {
-        if let Some(effect) = ctx.canonical_effect() {
-            effect.check()?;
-        }
-        store
-            .inner
-            .check_writer_epoch(&space_rec.scope.space_id, space_rec.active_epoch)?;
-    }
     for blob in batch_blobs {
         if let std::collections::hash_map::Entry::Vacant(entry) =
             staged_by_digest.entry(blob.digest)
         {
             let ticket = deadline
                 .prepare(&ctx.budget, || {
-                    store.stage_blob_for_batch(&space_rec.scope, space_rec.active_epoch, blob)
+                    store.stage_blob_for_batch(
+                        &space_rec.scope,
+                        space_rec.active_epoch,
+                        blob,
+                        ctx.canonical_effect(),
+                    )
                 })
                 .await?;
             entry.insert(ticket);
@@ -5760,6 +5763,7 @@ pub(crate) async fn link_impl(
                     &unstaged.space_rec.scope,
                     unstaged.space_rec.active_epoch,
                     &unstaged.info.prepared_blob,
+                    ctx.canonical_effect(),
                 )
                 .await?;
             Ok(build_link_item_intent(
@@ -6096,25 +6100,18 @@ pub(crate) async fn link_many_impl(
             })
             .collect();
         let mut staged_tickets = HashMap::new();
-        if !blobs_to_stage.is_empty() {
-            let has_committed = outcomes.iter().any(has_commit_outcome);
-            if let Some(effect) = ctx.canonical_effect() {
-                effect
-                    .check()
-                    .map_err(|error| batch_error(error, has_committed))?;
-            }
-            store
-                .inner
-                .check_writer_epoch(&space.scope.space_id, space.active_epoch)
-                .map_err(|error| batch_error(error, has_committed))?;
-        }
         for blob in blobs_to_stage {
             if let std::collections::hash_map::Entry::Vacant(entry) =
                 staged_tickets.entry(blob.digest)
             {
                 let ticket = deadline
                     .wait(&budget, || {
-                        store.stage_blob_for_batch(&space.scope, space.active_epoch, blob)
+                        store.stage_blob_for_batch(
+                            &space.scope,
+                            space.active_epoch,
+                            blob,
+                            ctx.canonical_effect(),
+                        )
                     })
                     .await
                     .map_err(|error| batch_error(error, outcomes.iter().any(has_commit_outcome)))?
@@ -6912,7 +6909,7 @@ impl CanonicalStore {
                 Some(observation_plan_fingerprint(plan))
             }
         };
-        let (info, ticket) = work.stage_carrier(self, &ctx.budget, deadline).await?;
+        let (info, ticket) = work.stage_carrier(self, &ctx, deadline).await?;
         let intent = build_observation_intent(
             self,
             &ctx,
@@ -7194,6 +7191,7 @@ pub(crate) async fn accept_external_observation_with_vault(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 &info.prepared_blob,
+                ctx.canonical_effect(),
             )
         })
         .await??;
@@ -7705,6 +7703,7 @@ pub(crate) async fn update_space_schema_impl(
                 &space_rec.scope,
                 space_rec.active_epoch,
                 &info.prepared_blob,
+                ctx.canonical_effect(),
             )
         })
         .await?;
