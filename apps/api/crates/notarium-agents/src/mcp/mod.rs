@@ -1955,6 +1955,71 @@ impl<'a> ToolCallContext<'a> {
         guard.notes.difference(&checkpoint.notes).cloned().collect()
     }
 
+    /// Returns whether an already-recorded note witness should survive a
+    /// branch egress rollback when the operation fails with `error`.
+    ///
+    /// Foreign `DocClass::Skill` rejections stay Space-level (`skill_spaces`
+    /// only) rather than emitting exact note witnesses across Spaces. `Link` /
+    /// `LinkMany` handle commit-time source `RevisionConflict` witnesses
+    /// explicitly so pre-commit target witnesses are never preserved.
+    pub(super) fn should_preserve_error_note_witness(
+        &self,
+        witness: &notarium_core::ports::NoteEgressWitness,
+        error: &PortError,
+    ) -> bool {
+        match error {
+            PortError::Domain(DomainError::AbilityWriteForbidden) => {
+                witness.class == notarium_core::classes::DocClass::Skill
+                    && self.auth.pinned_write_space() == Some(&witness.reference.space_id)
+            }
+            PortError::Domain(DomainError::SpaceReadOnly) => true,
+            PortError::Domain(DomainError::RevisionConflict { .. }) => {
+                !matches!(self.tool, ToolName::Link | ToolName::LinkMany)
+            }
+            PortError::Domain(DomainError::ValidationFailed { diagnostic }) => {
+                match diagnostic.reason {
+                    ValidationReason::InvalidState => {
+                        witness.class == notarium_core::classes::DocClass::AgentMemory
+                    }
+                    ValidationReason::InvalidQuery => {
+                        matches!(self.tool, ToolName::Link | ToolName::LinkMany)
+                    }
+                    ValidationReason::InvalidPathComponent => self.tool == ToolName::RenameNote,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn preserved_error_note_witnesses_since(
+        &self,
+        checkpoint: &BranchEgressScope,
+        error: &PortError,
+    ) -> Vec<notarium_core::ports::NoteEgressWitness> {
+        self.observed_note_witnesses_since(checkpoint)
+            .into_iter()
+            .filter(|witness| self.should_preserve_error_note_witness(witness, error))
+            .collect()
+    }
+
+    pub(super) fn rollback_egress_preserving_error_notes(
+        &self,
+        checkpoint: BranchEgressScope,
+        error: &PortError,
+    ) -> Result<(), PortError> {
+        let preserved = if notarium_core::auth::PendingTaint::commits_on_error(error) {
+            self.preserved_error_note_witnesses_since(&checkpoint, error)
+        } else {
+            Vec::new()
+        };
+        self.rollback_egress(checkpoint);
+        for witness in preserved {
+            self.record_note_witness(witness)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn observed_non_primary_skill_spaces_since(
         &self,
         checkpoint: &BranchEgressScope,

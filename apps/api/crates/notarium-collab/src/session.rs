@@ -653,14 +653,22 @@ impl PeerGuard {
 
     fn open(&self) -> Result<MutexGuard<'_, PeerState>, SessionClosed> {
         let state = self.state();
-        let PeerState::Open(lease) = &*state else {
-            return Err(SessionClosed);
-        };
-        if self.credentials_valid(lease.as_ref()) {
-            return Ok(state);
+        match &*state {
+            PeerState::Open(lease) => {
+                if self.credentials_valid(lease.as_ref()) {
+                    return Ok(state);
+                }
+                self.close_locked(state, SessionClose::POLICY);
+                Err(SessionClosed)
+            }
+            PeerState::Ending { lease, .. } => {
+                if !self.credentials_valid(lease.as_ref()) {
+                    self.close_locked(state, SessionClose::POLICY);
+                }
+                Err(SessionClosed)
+            }
+            PeerState::Closed(_) => Err(SessionClosed),
         }
-        self.close_locked(state, SessionClose::POLICY);
-        Err(SessionClosed)
     }
 
     pub(crate) fn stopped(&self) -> &Cancellation {
@@ -706,8 +714,20 @@ impl PeerGuard {
                     *state = PeerState::Closed(SessionClose::POLICY);
                 }
             }
-            PeerState::Open(lease) | PeerState::Ending { lease, .. } => {
+            PeerState::Open(lease) => {
                 let effective = self.resolve_close(lease.as_ref(), close);
+                self.close_locked(state, effective);
+            }
+            PeerState::Ending {
+                lease,
+                close: existing,
+                ..
+            } => {
+                let effective = if existing.code == SessionClose::POLICY.code {
+                    SessionClose::POLICY
+                } else {
+                    self.resolve_close(lease.as_ref(), close)
+                };
                 self.close_locked(state, effective);
             }
         }
@@ -763,9 +783,18 @@ impl PeerGuard {
     }
 
     fn ending(&self) -> Option<Ending> {
-        match &*self.state() {
+        let state = self.state();
+        match &*state {
             PeerState::Open(_) => None,
-            PeerState::Ending { final_frame, .. } => Some(Ending::Drain(final_frame.clone())),
+            PeerState::Ending {
+                lease, final_frame, ..
+            } => {
+                if !self.credentials_valid(lease.as_ref()) {
+                    self.close_locked(state, SessionClose::POLICY);
+                    return Some(Ending::Closed(SessionClose::POLICY));
+                }
+                Some(Ending::Drain(final_frame.clone()))
+            }
             PeerState::Closed(close) => Some(Ending::Closed(*close)),
         }
     }
@@ -782,7 +811,12 @@ impl PeerGuard {
         };
         match result {
             Err(status) => {
-                self.close_locked(state, status);
+                let effective = if close.code == SessionClose::POLICY.code {
+                    SessionClose::POLICY
+                } else {
+                    status
+                };
+                self.close_locked(state, effective);
                 false
             }
             Ok(()) => {
@@ -1303,6 +1337,36 @@ mod tests {
         assert!(guard7.policy_closed());
         assert!(matches!(
             guard7.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        // Case 8: Ending(GOING_AWAY) with revoked credentials escalates to POLICY on check()/ending().
+        let (guard8, cancel8, _) = registration(None);
+        guard8.finish(Some(terminal_frame()), SessionClose::GOING_AWAY);
+        cancel8.cancel();
+        assert!(guard8.check().is_err());
+        assert!(guard8.policy_closed());
+        assert!(matches!(
+            guard8.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+
+        let (guard9, cancel9, _) = registration(None);
+        guard9.finish(Some(terminal_frame()), SessionClose::GOING_AWAY);
+        cancel9.cancel();
+        assert!(matches!(
+            guard9.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+        assert!(guard9.policy_closed());
+
+        // Case 9: Ending(POLICY) never downgrades to non-POLICY on close(GOING_AWAY).
+        let (guard10, _, _) = registration(None);
+        guard10.finish(Some(terminal_frame()), SessionClose::POLICY);
+        guard10.close(SessionClose::GOING_AWAY);
+        assert!(guard10.policy_closed());
+        assert!(matches!(
+            guard10.ending(),
             Some(Ending::Closed(SessionClose::POLICY))
         ));
     }

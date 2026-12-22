@@ -495,8 +495,8 @@ impl CommandIdentitySpec {
                 if matches!(policy, ReplayPolicy::Schema(_)) {
                     authorize_schema_space(auth, &srec.space)?;
                 }
-                auth.authorize_direct_space_write(&srec.space)?;
                 authorize_static_resources(auth, &srec.space, targets)?;
+                auth.authorize_direct_space_write(&srec.space)?;
             }
         }
         Ok(srec)

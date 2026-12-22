@@ -270,12 +270,33 @@ impl ProviderService {
             .find(|user| user.user_id == snapshot.resource.owner_id && user.disabled_at.is_none())
             .ok_or_else(selection::unavailable)?;
         let auth = if allow_search_indexing {
+            let mut target_spaces: Vec<SpaceId> = Vec::new();
+            if let Some(primary) = primary {
+                target_spaces.push(primary.space.id.clone());
+            }
+            for item in current {
+                if let Some(space) = item.space()
+                    && !target_spaces.contains(&space.id)
+                {
+                    target_spaces.push(space.id.clone());
+                }
+            }
             self.control
-                .revalidate_for_embedding(tx, ctx.auth(), keeper)
+                .revalidate_for_embedding_scope(
+                    tx,
+                    ctx.auth(),
+                    keeper,
+                    selection::ProviderRevalidationScope::Spaces(&target_spaces),
+                )
                 .await?
         } else {
             self.control
-                .revalidate_with_keeper(tx, ctx.auth(), keeper)
+                .revalidate_with_keeper_scope(
+                    tx,
+                    ctx.auth(),
+                    keeper,
+                    selection::ProviderRevalidationScope::PrimaryOnly,
+                )
                 .await?
         };
         if auth.is_proposal_read() {

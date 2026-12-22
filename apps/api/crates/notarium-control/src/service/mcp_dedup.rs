@@ -24,8 +24,13 @@ impl ControlService {
         validate_dedup_key(&key)?;
         let caller = key.caller.as_ref().map(|id| id.as_str());
         let budget = OperationBudget::new(ctx.budget.clone());
-        let (mut rtx, auth) = self
-            .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+        let (mut rtx, auth, _) = self
+            .open_revalidated_read_with_provider_scope(
+                &budget,
+                &ctx.budget.request,
+                ctx.auth(),
+                super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+            )
             .await?;
         let fast = budget
             .run(
@@ -104,7 +109,12 @@ impl ControlService {
             .run(
                 async {
                     let auth = self
-                        .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
+                        .revalidate_with_keeper_scope(
+                            tx.inner_mut(),
+                            ctx.auth(),
+                            keeper.as_ref(),
+                            super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+                        )
                         .await?;
                     if !dedup_actor_allowed(&auth, &key.actor) {
                         return Err(DomainError::AccessDenied.into());
@@ -200,7 +210,12 @@ impl ControlService {
             .run(
                 async {
                     let auth = self
-                        .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
+                        .revalidate_with_keeper_scope(
+                            tx.inner_mut(),
+                            ctx.auth(),
+                            keeper.as_ref(),
+                            super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+                        )
                         .await?;
                     if !dedup_actor_allowed(&auth, &record.key.actor) {
                         return Err(DomainError::AccessDenied.into());

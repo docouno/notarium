@@ -1605,14 +1605,12 @@ pub(crate) async fn authorize_folder_subtree_tx(
         .authorize_direct_class_write(&space.space, DocClass::UserDoc, false)
         .is_ok();
     let classes = subtree_classes_tx(tx, space_id, root_folder, can_write_user_docs).await?;
-    if (pinned && classes.contains(&DocClass::Profile))
-        || classes.iter().any(|&class| {
-            matches!(
-                auth.authorize_direct_class_write(&space.space, class, true),
-                Err(DomainError::ResourceNotFound)
-            )
-        })
-    {
+    if classes.iter().any(|&class| {
+        matches!(
+            auth.authorize_direct_class_write(&space.space, class, true),
+            Err(DomainError::ResourceNotFound)
+        )
+    }) {
         return Err(DomainError::ResourceNotFound.into());
     }
     if classes.iter().any(|&class| {

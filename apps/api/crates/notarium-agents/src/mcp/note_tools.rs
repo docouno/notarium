@@ -140,15 +140,8 @@ async fn observe_note_with_class(
         corpus::locate_note_preflight(call, note).await?
     };
     corpus::admit_note_write(call, &scope, &catalog).await?;
-    if let Err(error) = authorize_note_write(&scope, &catalog.facts) {
-        if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden))
-            || (catalog.facts.class == DocClass::Profile
-                && matches!(error, PortError::Domain(DomainError::SpaceReadOnly)))
-        {
-            corpus::record_note_origin_by_id(call, &scope, note).await?;
-        }
-        return Err(error);
-    }
+    authorize_note_write_with_witness(&scope, &catalog.facts, false, call, &scope, note, None)
+        .await?;
     let current = metadata_snapshot(
         call,
         &scope,
@@ -198,6 +191,160 @@ pub(in crate::mcp) fn authorize_note_write(
         return Err(DomainError::AbilityWriteForbidden.into());
     }
     scope.auth().authorize_direct_write(facts, facts)?;
+    Ok(())
+}
+
+/// Authorize a note write and, when it fails with a note-discriminating error
+/// (`AbilityWriteForbidden`, or `SpaceReadOnly` inside a Space the caller can
+/// otherwise write to), record the corresponding `InAppProvider` egress
+/// witness before returning the error.
+pub(in crate::mcp) async fn authorize_note_write_with_witness(
+    write_scope: &SpaceContext,
+    facts: &ResourceFacts,
+    proposal_class_check: bool,
+    provider: &ToolCallContext<'_>,
+    provider_scope: &SpaceContext,
+    note: &NoteId,
+    known_metadata: Option<&notarium_core::classes::ClassifiedMetadata>,
+) -> Result<(), PortError> {
+    let check = || -> Result<(), PortError> {
+        if proposal_class_check {
+            authorize_proposal_note_class(facts.class)?;
+        }
+        authorize_note_write(write_scope, facts)?;
+        if let Some(meta) = known_metadata {
+            if proposal_class_check {
+                authorize_proposal_note_class(meta.class())?;
+                authorize_proposal_note_class(meta.current_class())?;
+            }
+            authorize_metadata_note_write(write_scope, meta)?;
+        }
+        Ok(())
+    };
+    let Err(error) = check() else {
+        return Ok(());
+    };
+    witness_note_write_rejection(
+        provider,
+        provider_scope,
+        note,
+        known_metadata,
+        write_scope
+            .auth()
+            .authorize_space_write(&facts.space)
+            .is_ok(),
+        &error,
+    )
+    .await?;
+    Err(error)
+}
+
+pub(in crate::mcp) async fn witness_note_write_rejection(
+    provider: &ToolCallContext<'_>,
+    provider_scope: &SpaceContext,
+    note: &NoteId,
+    known_metadata: Option<&notarium_core::classes::ClassifiedMetadata>,
+    space_writable: bool,
+    error: &PortError,
+) -> Result<(), PortError> {
+    if !provider.is_in_app() {
+        return Ok(());
+    }
+    let is_primary = provider.auth.pinned_write_space() == Some(&provider_scope.scope().space_id);
+    match error {
+        PortError::Domain(DomainError::AbilityWriteForbidden) => {
+            if is_primary {
+                record_known_or_id_note_witness(provider, provider_scope, note, known_metadata)
+                    .await?;
+            } else {
+                provider.record_skill_space_witness(&provider_scope.scope().space_id)?;
+            }
+        }
+        PortError::Domain(DomainError::SpaceReadOnly) if space_writable => {
+            record_known_or_id_note_witness(provider, provider_scope, note, known_metadata).await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn record_known_or_id_note_witness(
+    provider: &ToolCallContext<'_>,
+    provider_scope: &SpaceContext,
+    note: &NoteId,
+    known_metadata: Option<&notarium_core::classes::ClassifiedMetadata>,
+) -> Result<(), PortError> {
+    if let Some(meta) = known_metadata {
+        corpus::note_metadata(provider, provider_scope, meta)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))
+    } else {
+        corpus::record_note_origin_by_id(provider, provider_scope, note)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))
+    }
+}
+
+/// Record an exact `InAppProvider` source-note egress witness when a canonical
+/// commit fails with a source-discriminating domain error (`RevisionConflict`,
+/// `AbilityWriteForbidden`, per-note `SpaceReadOnly` in a writable Space, or
+/// authored-wikilink self-claim `InvalidQuery`).
+pub(in crate::mcp) async fn witness_commit_note_error(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &NoteId,
+    error: &PortError,
+    authored_link_self_claim: bool,
+    require_source_readonly: bool,
+) -> Result<(), PortError> {
+    if !call.is_in_app() {
+        return Ok(());
+    }
+    match error {
+        PortError::Domain(DomainError::RevisionConflict { .. })
+        | PortError::Domain(DomainError::AbilityWriteForbidden) => {
+            corpus::record_note_origin_by_id(call, scope, note)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+        }
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if authored_link_self_claim && diagnostic.reason == ValidationReason::InvalidQuery =>
+        {
+            corpus::record_note_origin_by_id(call, scope, note)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+        }
+        PortError::Domain(DomainError::SpaceReadOnly) => {
+            let observed = call
+                .registry
+                .engine
+                .get_note_metadata(
+                    scope.with_preflight_taint(),
+                    GetNote {
+                        note: note.clone(),
+                        revision: None,
+                        causal: CausalBasis::Await(Default::default()),
+                    },
+                )
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+            let space_writable = observed
+                .metadata
+                .authorize_current_space_write(scope.auth())
+                .is_ok();
+            let source_readonly = !require_source_readonly
+                || matches!(
+                    authorize_metadata_note_write(scope, &observed.metadata),
+                    Err(PortError::Domain(DomainError::SpaceReadOnly))
+                );
+            if space_writable && source_readonly {
+                corpus::note_metadata(call, scope, &observed.metadata)
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -482,6 +629,7 @@ async fn route_inner(
                     if !metadata.folder_page
                         && notarium_syntax::unicode::lookup_key(&slug) == "index"
                     {
+                        corpus::note_metadata(call, &scope, &current.metadata).await?;
                         return Err(invalid(ValidationReason::InvalidPathComponent));
                     }
                     DirectProof::Rename {
@@ -556,7 +704,16 @@ async fn route_inner(
         match corpus::note_in_space(call, &scope, &route.note).await {
             Ok(catalog) => {
                 corpus::admit_note_write(call, &scope, &catalog).await?;
-                authorize_note_write(&scope, &catalog.facts)?;
+                authorize_note_write_with_witness(
+                    &scope,
+                    &catalog.facts,
+                    false,
+                    call,
+                    &scope,
+                    &route.note,
+                    None,
+                )
+                .await?;
             }
             Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {
                 let observed = metadata_snapshot(
@@ -571,7 +728,22 @@ async fn route_inner(
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 corpus::admit_note_metadata_write(call, &scope, &observed.metadata).await?;
-                authorize_metadata_note_write(&scope, &observed.metadata)?;
+                if let Err(error) = authorize_metadata_note_write(&scope, &observed.metadata) {
+                    let space_writable = observed
+                        .metadata
+                        .authorize_current_space_write(scope.auth())
+                        .is_ok();
+                    witness_note_write_rejection(
+                        call,
+                        &scope,
+                        &route.note,
+                        Some(&observed.metadata),
+                        space_writable,
+                        &error,
+                    )
+                    .await?;
+                    return Err(error);
+                }
                 trashed_replay = true;
             }
             Err(error) => return Err(error),
@@ -738,11 +910,18 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
             disposition: DeleteDisposition::Trash,
         },
     };
-    let committed = call
+    let committed = match call
         .registry
         .engine
         .delete_note(call.corpus_writer(scope.clone()).await?, command)
-        .await?;
+        .await
+    {
+        Ok(committed) => committed,
+        Err(error) => {
+            witness_commit_note_error(call, &scope, &route.note, &error, false, false).await?;
+            return Err(error);
+        }
+    };
     call.mark_committed();
     if let Some(parent_id) = parent_id {
         let parent_ref = FolderRef {
@@ -1101,7 +1280,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         return Err(DomainError::ResourceNotFound.into());
     }
     let slug = note_slug(before.provenance.as_ref())?;
-    let committed = call
+    let committed = match call
         .registry
         .engine
         .move_note_to(
@@ -1116,7 +1295,14 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                 },
             },
         )
-        .await?;
+        .await
+    {
+        Ok(committed) => committed,
+        Err(error) => {
+            witness_commit_note_error(call, &scope, &route.note, &error, false, true).await?;
+            return Err(error);
+        }
+    };
     call.mark_committed();
     let committed = Committed {
         value: committed.value.note_revision(),
@@ -1195,7 +1381,7 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
     } else {
         generated_slug(&title, &route.note)
     };
-    let committed = call
+    let committed = match call
         .registry
         .engine
         .rename_note(
@@ -1211,7 +1397,14 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
                 },
             },
         )
-        .await?;
+        .await
+    {
+        Ok(committed) => committed,
+        Err(error) => {
+            witness_commit_note_error(call, &scope, &route.note, &error, false, false).await?;
+            return Err(error);
+        }
+    };
     call.mark_committed();
     receipt_result(call, scope, &route.note, committed, "renamed").await
 }

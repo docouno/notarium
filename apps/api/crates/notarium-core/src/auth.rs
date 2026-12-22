@@ -1493,7 +1493,10 @@ impl EngineAuthContext {
     /// Monotonically narrow one Space grant's readable document classes (never widens).
     /// Under `InAppProvider`, `reconcile_in_app_provider_infallible` also narrows
     /// non-`AgentMemory` `write_classes` to live read consent while preserving blind
-    /// `AgentMemory` append rights where already granted.
+    /// `AgentMemory` append rights where already granted. If narrowing empties
+    /// `read_classes`, the Space grant is removed from `spaces` while still returning
+    /// `Ok` (callers that require the Space to remain admitted must verify membership,
+    /// as `SpaceContext::restrict_read_classes` does).
     pub fn restrict_read_classes(
         &self,
         space: &SpaceId,
@@ -1523,6 +1526,78 @@ impl EngineAuthContext {
             narrowed.spaces_narrowed = true;
             narrowed.ability_write =
                 self.ability_write && Self::has_writable_space(&narrowed.spaces);
+        }
+        Ok(narrowed)
+    }
+
+    /// Monotonically revalidate an already-derived `InAppProvider` context whose
+    /// `primary_space` is absent from `self.spaces` (for example, after
+    /// `restrict_to_space` or `restrict_to_project` onto a secondary Space).
+    /// Intersects `in_app_provider.primary_classes` with `live_primary_classes`,
+    /// narrows retained non-`Instance` Spaces against `consented_spaces`, and fails
+    /// closed with `ProviderConsentRequired` if `primary_classes` becomes empty or
+    /// no non-`Instance` Space survives consent narrowing.
+    pub fn revalidate_secondary_in_app_provider(
+        &self,
+        live_primary_classes: &BTreeSet<DocClass>,
+        primary_project_only: bool,
+        consented_spaces: &BTreeMap<SpaceId, ProviderSpaceGrant>,
+    ) -> DomainResult<Self> {
+        let existing = self
+            .in_app_provider
+            .as_deref()
+            .ok_or(DomainError::AccessDenied)?;
+        let next_primary: BTreeSet<DocClass> = existing
+            .primary_classes
+            .intersection(live_primary_classes)
+            .copied()
+            .collect();
+        if next_primary.is_empty() {
+            return Err(DomainError::validation(
+                ValidationReason::ProviderConsentRequired,
+            ));
+        }
+        let before_len = self.spaces.len();
+        let mut next_spaces = BTreeMap::new();
+        for (space_id, grant) in &self.spaces {
+            if self.is_instance_space(space_id) {
+                next_spaces.insert(space_id.clone(), grant.clone());
+                continue;
+            }
+            let Some(consent) = consented_spaces.get(space_id) else {
+                continue;
+            };
+            let mut narrowed_grant = grant.clone();
+            narrowed_grant
+                .read_classes
+                .retain(|class| consent.read_classes.contains(class));
+            if !narrowed_grant.read_classes.is_empty() {
+                next_spaces.insert(space_id.clone(), narrowed_grant);
+            }
+        }
+        let mut next_iap = existing.clone();
+        next_iap.primary_classes = next_primary;
+        let mut narrowed = Self {
+            spaces: next_spaces,
+            in_app_provider: Some(Box::new(next_iap)),
+            ..self.clone()
+        };
+        if primary_project_only && let Some(keeper) = narrowed.keeper.as_deref_mut() {
+            keeper.readonly_abilities_in_project_only = true;
+        }
+        narrowed.reconcile_in_app_provider_infallible(true);
+        narrowed.normalize(false);
+        if narrowed.spaces.len() < before_len {
+            narrowed.spaces_narrowed = true;
+        }
+        let has_non_instance = narrowed
+            .spaces
+            .keys()
+            .any(|space_id| !narrowed.is_instance_space(space_id));
+        if !has_non_instance {
+            return Err(DomainError::validation(
+                ValidationReason::ProviderConsentRequired,
+            ));
         }
         Ok(narrowed)
     }
@@ -2558,15 +2633,18 @@ impl EngineAuthContext {
         }
         if let Some(class) = grant.write_classes.iter().copied().find(|class| {
             !matches!(class, DocClass::AgentMemory | DocClass::Skill)
+                && (grant.project_root.is_none() || *class != DocClass::Profile)
                 && grant.read_classes.contains(class)
         }) {
             return Ok(class);
         }
-        if grant
-            .write_classes
-            .iter()
-            .any(|class| !matches!(class, DocClass::AgentMemory | DocClass::Skill))
-        {
+        if grant.write_classes.iter().any(|class| {
+            !matches!(class, DocClass::AgentMemory | DocClass::Skill)
+                && (grant.project_root.is_none() || *class != DocClass::Profile)
+        }) {
+            return Err(DomainError::ResourceNotFound);
+        }
+        if grant.project_root.is_some() && grant.write_classes.contains(&DocClass::Profile) {
             return Err(DomainError::ResourceNotFound);
         }
         Err(DomainError::SpaceReadOnly)
@@ -3067,41 +3145,21 @@ impl EngineAuthContext {
     }
 
     /// Static Space-level direct-write admission (excluding blind `AgentMemory`
-    /// slot appends): requires writable Space role, at least one writable class
-    /// (and under `InAppProvider`, at least one class in `write_classes ∩ read_classes`),
-    /// and on `SpaceKind::Instance` requires `DocClass::Skill` write plus ability
-    /// mutation authority.
+    /// slot appends): equivalent to `self.direct_write_probe_class(space).is_ok()`,
+    /// i.e. at least one class in `grant.write_classes` passes
+    /// `authorize_direct_class_write(space, class, false)` (requiring
+    /// `Cap::AbilityWrite` whenever `DocClass::Skill` is the sole writable class,
+    /// on both `SpaceKind::Instance` and non-`Instance` Spaces).
     pub fn authorize_direct_space_write(&self, space: &Space) -> DomainResult<()> {
-        self.authorize_space_write(space)?;
-        let grant = self
-            .spaces
-            .get(&space.id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if grant.write_classes.is_empty() {
-            return Err(DomainError::SpaceReadOnly);
-        }
-        if self.in_app_provider.is_some()
-            && !grant
-                .write_classes
-                .iter()
-                .any(|class| grant.read_classes.contains(class))
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        if space.kind == SpaceKind::Instance {
-            if !grant.write_classes.contains(&DocClass::Skill) {
-                return Err(DomainError::SpaceReadOnly);
-            }
-            self.authorize_ability_mutation()?;
-        }
-        Ok(())
+        self.direct_write_probe_class(space).map(|_| ())
     }
 
     /// Static class-level direct-write admission (excluding blind `AgentMemory`
     /// slot appends). When `existing_resource` is true (existing note or subtree
     /// scan), a class absent from both `read_classes` and `write_classes` collapses
     /// to `ResourceNotFound`. Under `InAppProvider`, any class absent from live
-    /// `read_classes` collapses to `ResourceNotFound`.
+    /// `read_classes` collapses to `ResourceNotFound`. Under a `project_root` pin,
+    /// Space-service `DocClass::Profile` collapses to `ResourceNotFound`.
     pub fn authorize_direct_class_write(
         &self,
         space: &Space,
@@ -3114,6 +3172,7 @@ impl EngineAuthContext {
             .get(&space.id)
             .ok_or(DomainError::ResourceNotFound)?;
         if (self.in_app_provider.is_some() && !grant.read_classes.contains(&class))
+            || (grant.project_root.is_some() && class == DocClass::Profile)
             || (existing_resource
                 && !grant.read_classes.contains(&class)
                 && !grant.write_classes.contains(&class))
@@ -3132,31 +3191,42 @@ impl EngineAuthContext {
     }
 
     /// Choose a representative directly-writable `DocClass` for Space-level
-    /// folder/root probes (such as zero-note rollbacks), preferring non-`Skill`
-    /// classes on non-`Instance` Spaces and respecting `InAppProvider` live read
-    /// consent so blind `AgentMemory` is never picked over a consented class.
+    /// folder/root probes (such as zero-note rollbacks), strictly equivalent to
+    /// `∃ c ∈ grant.write_classes: authorize_direct_class_write(space, c, false).is_ok()`.
+    /// Prefers non-`Skill` classes on non-`Instance` Spaces and respects
+    /// `InAppProvider` live read consent so blind `AgentMemory` is never picked
+    /// over a consented class.
     pub fn direct_write_probe_class(&self, space: &Space) -> DomainResult<DocClass> {
-        self.authorize_direct_space_write(space)?;
-        if space.kind == SpaceKind::Instance {
-            return Ok(DocClass::Skill);
-        }
+        self.authorize_space_write(space)?;
         let grant = self
             .spaces
             .get(&space.id)
             .ok_or(DomainError::ResourceNotFound)?;
-        let eligible =
-            |class: &DocClass| self.in_app_provider.is_none() || grant.read_classes.contains(class);
-        grant
-            .write_classes
-            .iter()
-            .copied()
-            .find(|class| *class != DocClass::Skill && eligible(class))
-            .or_else(|| grant.write_classes.iter().copied().find(eligible))
-            .ok_or(if self.in_app_provider.is_some() {
-                DomainError::ResourceNotFound
-            } else {
-                DomainError::SpaceReadOnly
-            })
+        if grant.write_classes.is_empty() {
+            return Err(DomainError::SpaceReadOnly);
+        }
+        let mut saw_ability_forbidden = false;
+        let mut saw_not_found = false;
+        let mut skill_ok = false;
+        for &class in &grant.write_classes {
+            match self.authorize_direct_class_write(space, class, false) {
+                Ok(()) if class != DocClass::Skill => return Ok(class),
+                Ok(()) => skill_ok = true,
+                Err(DomainError::AbilityWriteForbidden) => saw_ability_forbidden = true,
+                Err(DomainError::ResourceNotFound) => saw_not_found = true,
+                Err(_) => {}
+            }
+        }
+        if skill_ok {
+            return Ok(DocClass::Skill);
+        }
+        if saw_ability_forbidden {
+            return Err(DomainError::AbilityWriteForbidden);
+        }
+        if saw_not_found {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Err(DomainError::SpaceReadOnly)
     }
 
     /// Authorize a direct (non-blind-memory) write from `before` to `after`.
@@ -3173,15 +3243,13 @@ impl EngineAuthContext {
 
     /// Authorize a write to a fixed `AgentMemory` slot (`append_memory`), where
     /// an `InAppProvider` may hold blind `AgentMemory` write rights without
-    /// `AgentMemory` read consent. Rejects non-`AgentMemory` resources.
+    /// `AgentMemory` read consent. Rejects non-`AgentMemory` resources after
+    /// verifying Space and project membership.
     pub fn authorize_memory_slot_write(
         &self,
         before: &ResourceFacts,
         after: &ResourceFacts,
     ) -> DomainResult<()> {
-        if before.class != DocClass::AgentMemory || after.class != DocClass::AgentMemory {
-            return Err(DomainError::validation(ValidationReason::ClassMismatch));
-        }
         self.authorize_direct_write_inner(before, after, true)
     }
 
@@ -3204,16 +3272,10 @@ impl EngineAuthContext {
             {
                 return Err(DomainError::ResourceNotFound);
             }
-            if !(allow_blind_memory && resource.class == DocClass::AgentMemory) {
-                self.authorize_direct_class_write(
-                    &resource.space,
-                    resource.class,
-                    resource.note.is_some(),
-                )?;
-                if resource.folder_write_locked {
-                    return Err(DomainError::SpaceReadOnly);
+            if allow_blind_memory {
+                if resource.class != DocClass::AgentMemory {
+                    return Err(DomainError::validation(ValidationReason::ClassMismatch));
                 }
-            } else {
                 if resource.note.is_some()
                     && !grant.read_classes.contains(&resource.class)
                     && !grant.write_classes.contains(&resource.class)
@@ -3224,6 +3286,15 @@ impl EngineAuthContext {
                     || !grant.write_classes.contains(&resource.class)
                     || resource.space.kind == SpaceKind::Instance
                 {
+                    return Err(DomainError::SpaceReadOnly);
+                }
+            } else {
+                self.authorize_direct_class_write(
+                    &resource.space,
+                    resource.class,
+                    resource.note.is_some(),
+                )?;
+                if resource.folder_write_locked {
                     return Err(DomainError::SpaceReadOnly);
                 }
             }
@@ -3530,6 +3601,69 @@ mod keeper_narrowing_tests {
         assert!(
             iap.authorize_direct_class_write(&space, DocClass::Profile, true)
                 .is_ok()
+        );
+
+        // Skill-only non-Instance grant without Cap::AbilityWrite has zero directly-writable
+        // classes and must fail AbilityWriteForbidden in authorize_direct_space_write and
+        // direct_write_probe_class.
+        let skill_only_iap = agent
+            .for_in_app_provider(
+                InAppProviderScope {
+                    provider: ProviderResourceId::from_bytes([0x66; 16]),
+                    model: ModelProfileId::from_bytes([0x67; 16]),
+                    primary_space: space_id.clone(),
+                    primary_project: None,
+                    primary_classes: BTreeSet::from([DocClass::Skill]),
+                },
+                BTreeMap::from([(
+                    space_id.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::Skill]),
+                        project_root: None,
+                    },
+                )]),
+            )
+            .expect("skill-only in-app provider");
+        assert_eq!(
+            skill_only_iap.authorize_direct_space_write(&space),
+            Err(DomainError::AbilityWriteForbidden)
+        );
+        assert_eq!(
+            skill_only_iap.direct_write_probe_class(&space),
+            Err(DomainError::AbilityWriteForbidden)
+        );
+
+        // Project-pinned Profile-only grant has zero directly-writable classes inside the
+        // project and must fail ResourceNotFound in folder_mutation_class and space/class checks.
+        let proj_id = FolderId::from_bytes([0x68; 16]);
+        let pinned_profile_spaces = BTreeMap::from([(
+            space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: BTreeSet::from([DocClass::Profile]),
+                write_classes: BTreeSet::from([DocClass::Profile]),
+                project_root: Some(proj_id),
+            },
+        )]);
+        let pinned_profile_auth = human
+            .for_agent_run(
+                AgentRunId::from_bytes([0x69; 16]),
+                space_id.clone(),
+                ChatAudience::Personal,
+                pinned_profile_spaces,
+            )
+            .expect("pinned profile agent run");
+        assert_eq!(
+            pinned_profile_auth.folder_mutation_class(&space_id),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert_eq!(
+            pinned_profile_auth.authorize_direct_space_write(&space),
+            Err(DomainError::ResourceNotFound)
+        );
+        assert_eq!(
+            pinned_profile_auth.authorize_direct_class_write(&space, DocClass::Profile, false),
+            Err(DomainError::ResourceNotFound)
         );
     }
 }

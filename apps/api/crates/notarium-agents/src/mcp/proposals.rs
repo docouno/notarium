@@ -158,25 +158,16 @@ async fn admit_proposal_targets(
             corpus::admit_provider_note_read(call, &scope, &owner_note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
-            if owner_note.facts.class == DocClass::Skill {
-                if call.auth.pinned_write_space() == Some(&scope.scope().space_id) {
-                    corpus::record_note_origin_by_id(call, &scope, &note_id)
-                        .await
-                        .map_err(|err| call.collapse_hidden(err))?;
-                } else {
-                    record_non_primary(
-                        touched_foreign,
-                        &scope.scope().space_id,
-                        super::ForeignSpaceWitnessKind::Skill,
-                    );
-                }
-            } else if owner_note.facts.class == DocClass::Profile {
-                corpus::record_note_origin_by_id(call, &scope, &note_id)
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
-            }
-            note_tools::authorize_proposal_note_class(owner_note.facts.class)?;
-            note_tools::authorize_note_write(&owner_scope, &owner_note.facts)?;
+            note_tools::authorize_note_write_with_witness(
+                &owner_scope,
+                &owner_note.facts,
+                true,
+                call,
+                &scope,
+                &note_id,
+                None,
+            )
+            .await?;
             if call.tool == ToolName::MoveNote {
                 if owner_note.fixed_memory {
                     corpus::record_note_origin_by_id(call, &scope, &note_id)
@@ -316,7 +307,11 @@ pub(super) async fn prepare(
         Ok(target) => target,
         Err(error) => {
             let observed = call.observed_foreign_error_spaces_since(&checkpoint);
-            let observed_notes = call.observed_note_witnesses_since(&checkpoint);
+            let preserved_notes = if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                call.preserved_error_note_witnesses_since(&checkpoint, &error)
+            } else {
+                Vec::new()
+            };
             call.rollback_egress(checkpoint);
             if notarium_core::auth::PendingTaint::commits_on_error(&error) {
                 for (space_id, kind) in observed {
@@ -334,29 +329,8 @@ pub(super) async fn prepare(
                         };
                     call.witness_foreign_space_error(space_id, effective_kind)?;
                 }
-                // Preserve exact note witnesses on class/slot-discriminating
-                // rejections (primary `Skill`, `Profile`, `fixed_memory`) while
-                // keeping foreign `Skill` rejections Space-level (`skill_spaces` only).
-                for witness in observed_notes {
-                    let keep = match &error {
-                        PortError::Domain(DomainError::AbilityWriteForbidden) => {
-                            witness.class == DocClass::Skill
-                                && call.auth.pinned_write_space()
-                                    == Some(&witness.reference.space_id)
-                        }
-                        PortError::Domain(DomainError::SpaceReadOnly) => {
-                            witness.class == DocClass::Profile
-                        }
-                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                            if diagnostic.reason == ValidationReason::InvalidState =>
-                        {
-                            witness.class == DocClass::AgentMemory
-                        }
-                        _ => false,
-                    };
-                    if keep {
-                        call.record_note_witness(witness)?;
-                    }
+                for witness in preserved_notes {
+                    call.record_note_witness(witness)?;
                 }
             }
             return Err(error);
@@ -419,15 +393,24 @@ pub(super) async fn prepare(
                     .or_insert(super::ForeignSpaceWitnessKind::Metadata);
             }
         }
+        let observed_plan_foreign = call.observed_foreign_error_spaces_since(&plan_checkpoint);
+        if extra_foreign_spaces
+            .keys()
+            .chain(observed_plan_foreign.keys())
+            .any(|space_id| {
+                call.auth.pinned_write_space() != Some(space_id)
+                    && !call.auth.is_instance_space(space_id)
+            })
+        {
+            call.auth.taint().mark_external_read();
+        }
         // If `needs_proposal` routed here because of an external Space that
         // subsequently vanished before `plan_links` ran, preserve that foreign
         // Space's error witness so the branch cannot drop it silently.
         if let Some(space_id) = &trigger_foreign_space
             && call.auth.pinned_write_space() != Some(space_id)
             && !extra_foreign_spaces.contains_key(space_id)
-            && !call
-                .observed_foreign_error_spaces_since(&plan_checkpoint)
-                .contains_key(space_id)
+            && !observed_plan_foreign.contains_key(space_id)
         {
             call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Metadata)?;
         }
@@ -494,41 +477,8 @@ pub(super) async fn prepare(
             if notarium_core::auth::PendingTaint::commits_on_error(&error) {
                 let observed_foreign_spaces =
                     call.observed_foreign_error_spaces_since(&plan_checkpoint);
-                let preserved_notes: Vec<_> = call
-                    .observed_note_witnesses_since(&plan_checkpoint)
-                    .into_iter()
-                    .filter(|witness| match &error {
-                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                            if diagnostic.reason == ValidationReason::InvalidQuery
-                                && matches!(call.tool, ToolName::Link | ToolName::LinkMany) =>
-                        {
-                            true
-                        }
-                        PortError::Domain(DomainError::AbilityWriteForbidden) => {
-                            witness.class == DocClass::Skill
-                                && call.auth.pinned_write_space()
-                                    == Some(&witness.reference.space_id)
-                        }
-                        PortError::Domain(DomainError::RevisionConflict { .. })
-                            if matches!(
-                                call.tool,
-                                ToolName::RememberAboutUser | ToolName::RememberAboutProject
-                            ) =>
-                        {
-                            true
-                        }
-                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                            if diagnostic.reason == ValidationReason::InvalidState
-                                && call.tool == ToolName::MoveNote =>
-                        {
-                            witness.class == DocClass::AgentMemory
-                        }
-                        PortError::Domain(DomainError::SpaceReadOnly) => {
-                            witness.class == DocClass::Profile
-                        }
-                        _ => false,
-                    })
-                    .collect();
+                let preserved_notes =
+                    call.preserved_error_note_witnesses_since(&plan_checkpoint, &error);
                 let keep_plan_egress = (call.tool == ToolName::EditNote
                     && !matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)))
                     || plan_completed

@@ -897,13 +897,13 @@ async fn sqlite_hot_control_queries_use_indexes_before_and_after_analyze() {
             .join("\n");
         assert!(
             joined_narrow.contains("USING INDEX attachment_personal")
-                && (joined_narrow.contains("USING INDEX attachment_space")
-                    || joined_narrow.contains("USING INDEX attachment_target"))
+                && joined_narrow.contains("USING INDEX attachment_space")
                 && joined_narrow.contains("USING INDEX attachment_project")
+                && !joined_narrow.contains("USING INDEX attachment_target")
                 && !joined_narrow.contains("SCAN provider_attachments")
                 && !joined_narrow.contains("SCAN pa")
                 && !joined_narrow.contains("TEMP B-TREE"),
-            "{phase} narrow_auth_attachments must seek exact indexes on all 3 UNION ALL arms with zero scans/temp B-trees, got:\n{joined_narrow}"
+            "{phase} narrow_auth_attachments must seek exact unique partial indexes on all 3 UNION ALL arms with zero scans/temp B-trees, got:\n{joined_narrow}"
         );
 
         // 21. list_agent_calls (tuple seek on `agent_call_owner`, zero TEMP B-TREE / SCAN)

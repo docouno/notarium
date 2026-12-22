@@ -1678,20 +1678,18 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
     let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
     let encrypted =
         format!("---\nclass: encrypted-note\n---\n\n\x60\x60\x60age\n{armor}\x60\x60\x60\n");
+    let mint_cmd = mutation(
+        &ctx,
+        MintAndPurge {
+            old_note: original.value.note.clone(),
+            expected_revision: original.value.revision,
+            new_note: new_note.clone(),
+            new_slug: Some("different-canonical-name".into()),
+            encrypted_carrier: encrypted.clone(),
+        },
+    );
     let converted = store
-        .mint_and_purge(
-            ctx.clone(),
-            mutation(
-                &ctx,
-                MintAndPurge {
-                    old_note: original.value.note.clone(),
-                    expected_revision: original.value.revision,
-                    new_note: new_note.clone(),
-                    new_slug: Some("different-canonical-name".into()),
-                    encrypted_carrier: encrypted.clone(),
-                },
-            ),
-        )
+        .mint_and_purge(ctx.clone(), mint_cmd.clone())
         .await
         .unwrap();
     assert!(
@@ -1719,7 +1717,7 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
 
     let stamp_after = VaultObservation {
         note: new_note.clone(),
-        revision: converted.value.new_note.revision,
+        revision: converted.value.new_note.revision.clone(),
         path: stamp_before.path,
         file: stamp(&encrypted, 41),
         carrier_digest: notarium_syntax::content_digest(&encrypted),
@@ -1750,6 +1748,41 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
             .await
             .unwrap()
     );
+
+    // Advance the PG16 Space writer lease on a peer runtime so `store` holds a
+    // locally-stale writer epoch; replaying the completed mint_and_purge on the
+    // stale runtime must fail closed with InvalidAuthority while the new lease
+    // holder replays cleanly.
+    let (peer_store, peer_runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
+    let next_epoch = LeaseEpoch::new(2).unwrap();
+    peer_store
+        .advance_space_lease(
+            &maintenance_ctx(ServicePurpose::Revocation),
+            ctx.scope(),
+            next_epoch,
+        )
+        .await
+        .unwrap();
+    let stale_err = store
+        .mint_and_purge(ctx.clone(), mint_cmd.clone())
+        .await
+        .expect_err("stale writer epoch must not replay completed mint_and_purge");
+    assert!(
+        matches!(
+            stale_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ),
+        "expected InvalidAuthority on stale-epoch mint_and_purge replay, got {stale_err:?}"
+    );
+    let peer_replay = peer_store
+        .mint_and_purge(ctx.clone(), mint_cmd)
+        .await
+        .expect("new writer lease holder must replay completed mint_and_purge");
+    assert!(peer_replay.replayed);
+    assert_eq!(peer_replay.value.new_note, converted.value.new_note);
+
+    peer_runtime.shutdown().await.unwrap();
     runtime.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
 }
@@ -4550,10 +4583,10 @@ async fn vault_replay_policy_rejects_instance_space_and_non_vault_write_classes_
         &restricted_ctx,
         candidate(41, None, "vault-other", "# Other\n"),
     );
-    conflict_probe.identity.key = shared_key;
+    conflict_probe.identity.key = shared_key.clone();
     conflict_probe.identity.hash = ContentDigest::from_bytes([0x99; 32]);
     let restricted_err = store
-        .import_vault_note(restricted_ctx, &binding, conflict_probe)
+        .import_vault_note(restricted_ctx.clone(), &binding, conflict_probe)
         .await;
     assert!(
         matches!(
@@ -4561,6 +4594,125 @@ async fn vault_replay_policy_rejects_instance_space_and_non_vault_write_classes_
             Err(PortError::Domain(DomainError::SpaceReadOnly))
         ),
         "vault mutation without UserDoc/EncryptedNote write class must fail Phase 1 SpaceReadOnly before receipt lookup, got {restricted_err:?}"
+    );
+
+    // 3. UserDoc-only caller importing DocClass::EncryptedNote with BOTH a stale
+    //    VaultBinding generation and a conflicting CommandKey must fail SpaceReadOnly
+    //    before binding generation or receipt lookup.
+    let user_doc_only_human = VerifiedHuman::attest(
+        sample_principal_id(31),
+        GrantId::from_bytes([42; 16]),
+        BTreeMap::from([(
+            ctx.scope().space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Owner,
+                read_classes: DocClass::all(),
+                write_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        )]),
+        true,
+    )
+    .with_human_management(true)
+    .with_credential(AuthenticatedCredential::TrustedNone);
+    let user_doc_only_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(user_doc_only_human),
+        ctx.scope().clone(),
+        CallBudget {
+            request: RequestId::from_bytes(random_bytes_16()),
+            cancellation: Default::default(),
+            remaining: Duration::from_secs(10),
+        },
+    )
+    .unwrap();
+    let stale_binding = VaultBinding {
+        generation: ContentDigest::from_bytes([0xEE; 32]),
+        ..binding.clone()
+    };
+    let mut enc_import = candidate(42, None, "vault-enc", "# Enc\n");
+    enc_import.create.class = DocClass::EncryptedNote;
+    let mut enc_mut = mutation(&user_doc_only_ctx, enc_import);
+    enc_mut.identity.key = shared_key.clone();
+    enc_mut.identity.hash = ContentDigest::from_bytes([0x98; 32]);
+    let enc_err = store
+        .import_vault_note(user_doc_only_ctx, &stale_binding, enc_mut)
+        .await;
+    assert!(
+        matches!(enc_err, Err(PortError::Domain(DomainError::SpaceReadOnly))),
+        "UserDoc-only caller importing EncryptedNote must fail SpaceReadOnly before binding/receipt check, got {enc_err:?}"
+    );
+
+    // 4. Direct ReplayPolicy::Vault exercise via commit_intercepted_external_observation(..., Some(vault_commit))
+    //    on SpaceKind::Instance and on {AgentMemory, Profile} write_classes with conflicting CommandKey.
+    let dummy_settlement = RoomCommandSettlement {
+        owner_id: "room-owner".into(),
+        expected_lease: LeaseEpoch::new(1).unwrap(),
+        expected_lineage: notarium_core::ids::LineageEpoch::new(1).unwrap(),
+        expected_base_rev: RevisionId::from_bytes([0x43; 16]),
+        final_carrier: "# Obs\n".into(),
+        yrs_snapshot: vec![1, 0],
+        compacted_through_update_seq: Some(0),
+    };
+    let inst_obs = ExternalObservation {
+        note: sample_note_id(43),
+        base_revision: RevisionId::from_bytes([0x43; 16]),
+        observed_digest: notarium_syntax::content_digest("# Obs\n"),
+        disk_identity: ContentDigest::from_bytes([0x43; 32]),
+        content: ObservedContent::Carrier("# Obs\n".into()),
+    };
+    let inst_vault_commit = VaultObservationCommit {
+        prior: ContentDigest::from_bytes([0x43; 32]),
+        observed: stamp("# Obs\n", 43),
+        claimed_note: false,
+    };
+    let inst_obs_err = store
+        .commit_intercepted_external_observation(
+            inst_ctx.clone(),
+            CommandIdentity {
+                scope: inst_ctx.scope().clone(),
+                actor: owner.clone(),
+                key: CommandKey::from_bytes([0x43; 16]),
+                hash: ContentDigest::from_bytes([0x43; 32]),
+            },
+            notarium_core::ports::Preconditions::default(),
+            inst_obs.clone(),
+            dummy_settlement.clone(),
+            Some(inst_vault_commit),
+        )
+        .await;
+    assert!(
+        matches!(
+            inst_obs_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "commit_intercepted_external_observation with vault_commit on Instance Space must fail SpaceReadOnly, got {inst_obs_err:?}"
+    );
+    let restricted_vault_commit = VaultObservationCommit {
+        prior: ContentDigest::from_bytes([0x44; 32]),
+        observed: stamp("# Obs\n", 44),
+        claimed_note: false,
+    };
+    let restricted_obs_err = store
+        .commit_intercepted_external_observation(
+            restricted_ctx.clone(),
+            CommandIdentity {
+                scope: restricted_ctx.scope().clone(),
+                actor: sample_principal_id(31),
+                key: shared_key,
+                hash: ContentDigest::from_bytes([0x97; 32]),
+            },
+            notarium_core::ports::Preconditions::default(),
+            inst_obs,
+            dummy_settlement,
+            Some(restricted_vault_commit),
+        )
+        .await;
+    assert!(
+        matches!(
+            restricted_obs_err,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "commit_intercepted_external_observation with vault_commit and non-vault write_classes must fail Phase 1 SpaceReadOnly before receipt lookup, got {restricted_obs_err:?}"
     );
 
     runtime.shutdown().await.unwrap();

@@ -197,30 +197,21 @@ pub(in crate::mcp) async fn plan_links(
             corpus::admit_provider_note_read(provider, &provider_scope, &source_note)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            if source_note.facts.class == DocClass::Skill {
-                if is_non_primary {
-                    item_non_primary_space = Some((
-                        provider_scope.scope().space_id.clone(),
-                        super::super::super::ForeignSpaceWitnessKind::Skill,
-                    ));
-                    provider.record_skill_space_witness(&provider_scope.scope().space_id)?;
-                } else {
-                    corpus::record_note_origin_by_id(provider, &provider_scope, &source)
-                        .await
-                        .map_err(|err| provider.collapse_hidden(err))?;
-                }
-            } else if source_note.facts.class == DocClass::Profile {
-                corpus::record_note_origin_by_id(provider, &provider_scope, &source)
-                    .await
-                    .map_err(|err| provider.collapse_hidden(err))?;
+            if is_non_primary && source_note.facts.class == DocClass::Skill {
+                item_non_primary_space = Some((
+                    provider_scope.scope().space_id.clone(),
+                    super::super::super::ForeignSpaceWitnessKind::Skill,
+                ));
             }
-            super::super::super::note_tools::authorize_proposal_note_class(
-                source_note.facts.class,
-            )?;
-            super::super::super::note_tools::authorize_note_write(&scope, &source_note.facts)?;
-            let plan =
-                plan_link_located(call, Some(provider), scope, source_note, &link.edge, true)
-                    .await?;
+            let plan = plan_link_located(
+                call,
+                Some((provider, &provider_scope)),
+                scope,
+                source_note,
+                &link.edge,
+                true,
+            )
+            .await?;
             let revision = plan
                 .expected_revision
                 .clone()
@@ -278,24 +269,10 @@ pub(in crate::mcp) async fn plan_links(
             {
                 let item_observed_spaces =
                     provider.observed_foreign_error_spaces_since(&item_checkpoint);
-                let item_error_notes: Vec<_> = provider
-                    .observed_note_witnesses_since(&item_checkpoint)
-                    .into_iter()
-                    .filter(|witness| match &error {
-                        DomainError::ValidationFailed { diagnostic }
-                            if diagnostic.reason == ValidationReason::InvalidQuery =>
-                        {
-                            true
-                        }
-                        DomainError::AbilityWriteForbidden => {
-                            witness.class == DocClass::Skill
-                                && provider.auth.pinned_write_space()
-                                    == Some(&witness.reference.space_id)
-                        }
-                        DomainError::SpaceReadOnly => witness.class == DocClass::Profile,
-                        _ => false,
-                    })
-                    .collect();
+                let item_error_notes = provider.preserved_error_note_witnesses_since(
+                    &item_checkpoint,
+                    &PortError::Domain(error.clone()),
+                );
                 provider.rollback_egress(item_checkpoint);
                 let mut item_witnesses = std::collections::BTreeMap::new();
                 if let Some((space_id, kind)) = item_non_primary_space {
@@ -327,26 +304,8 @@ pub(in crate::mcp) async fn plan_links(
             Err(error) => {
                 let observed_spaces =
                     provider.observed_foreign_error_spaces_since(&plan_checkpoint);
-                let item_error_notes: Vec<_> = provider
-                    .observed_note_witnesses_since(&item_checkpoint)
-                    .into_iter()
-                    .filter(|witness| match &error {
-                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                            if diagnostic.reason == ValidationReason::InvalidQuery =>
-                        {
-                            true
-                        }
-                        PortError::Domain(DomainError::AbilityWriteForbidden) => {
-                            witness.class == DocClass::Skill
-                                && provider.auth.pinned_write_space()
-                                    == Some(&witness.reference.space_id)
-                        }
-                        PortError::Domain(DomainError::SpaceReadOnly) => {
-                            witness.class == DocClass::Profile
-                        }
-                        _ => false,
-                    })
-                    .collect();
+                let item_error_notes =
+                    provider.preserved_error_note_witnesses_since(&item_checkpoint, &error);
                 provider.rollback_egress(plan_checkpoint);
                 if notarium_core::auth::PendingTaint::commits_on_error(&error) {
                     if let Some((space_id, kind)) = item_non_primary_space {

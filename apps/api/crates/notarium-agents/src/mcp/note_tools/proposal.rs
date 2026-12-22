@@ -1860,57 +1860,25 @@ async fn observe_note_for_proposal(
         )
     };
     corpus::admit_note_write(owner, &scope, &catalog).await?;
-    let record_error_witness = async || -> Result<(), PortError> {
-        if let Some(doc) = &doc_snap {
-            corpus::note_metadata(provider, &provider_scope, &doc.document.metadata())
-                .await
-                .map_err(|err| provider.collapse_hidden(err))
-        } else if let Some(meta) = &meta_snap {
-            corpus::note_metadata(provider, &provider_scope, &meta.metadata)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))
-        } else {
-            corpus::record_note_origin_by_id(provider, &provider_scope, note)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))
-        }
-    };
-    let check_write_access = || -> Result<(), PortError> {
-        super::authorize_proposal_note_class(catalog.facts.class)?;
-        authorize_note_write(&scope, &catalog.facts)?;
-        if let Some(doc) = &doc_snap {
-            let meta = doc.document.metadata();
-            super::authorize_proposal_note_class(meta.class())?;
-            super::authorize_proposal_note_class(meta.current_class())?;
-            authorize_metadata_note_write(&scope, &meta)?;
-        } else if let Some(meta) = &meta_snap {
-            super::authorize_proposal_note_class(meta.metadata.class())?;
-            super::authorize_proposal_note_class(meta.metadata.current_class())?;
-            authorize_metadata_note_write(&scope, &meta.metadata)?;
-        }
-        Ok(())
-    };
-    if let Err(error) = check_write_access() {
-        let is_primary =
-            provider.auth.pinned_write_space() == Some(&provider_scope.scope().space_id);
-        let is_profile = catalog.facts.class == DocClass::Profile
-            || doc_snap.as_ref().is_some_and(|d| {
-                d.document.metadata().class() == DocClass::Profile
-                    || d.document.metadata().current_class() == DocClass::Profile
-            })
-            || meta_snap.as_ref().is_some_and(|m| {
-                m.metadata.class() == DocClass::Profile
-                    || m.metadata.current_class() == DocClass::Profile
-            });
-        if (is_primary && matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)))
-            || (is_profile && matches!(error, PortError::Domain(DomainError::SpaceReadOnly)))
-        {
-            record_error_witness().await?;
-        }
-        return Err(error);
-    }
+    let doc_meta = doc_snap.as_ref().map(|d| d.document.metadata());
+    let current_meta = doc_meta
+        .as_ref()
+        .or_else(|| meta_snap.as_ref().map(|m| &m.metadata))
+        .expect("either doc_snap or meta_snap is always loaded");
+    super::authorize_note_write_with_witness(
+        &scope,
+        &catalog.facts,
+        true,
+        provider,
+        &provider_scope,
+        note,
+        Some(current_meta),
+    )
+    .await?;
     if expected.is_some_and(|expected| expected != &revision) {
-        record_error_witness().await?;
+        corpus::note_metadata(provider, &provider_scope, current_meta)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
         return Err(DomainError::RevisionConflict {
             current: revision,
             lineage: None,
@@ -1922,7 +1890,7 @@ async fn observe_note_for_proposal(
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
     } else {
-        corpus::record_note_origin_by_id(provider, &provider_scope, note)
+        corpus::note_metadata(provider, &provider_scope, current_meta)
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
     }

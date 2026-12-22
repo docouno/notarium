@@ -579,6 +579,7 @@ impl CanonicalStore {
         check_file(&request.input.file)?;
         let guard = VaultWrite {
             binding: binding.clone(),
+            import_class: Some(request.input.create.class),
             watch_fence: None,
             change: VaultChange::Import {
                 note: request.input.create.note.clone(),
@@ -633,6 +634,7 @@ impl CanonicalStore {
             request,
             Some(Box::new(VaultWrite {
                 binding: binding.clone(),
+                import_class: None,
                 watch_fence: Some(fence),
                 change: VaultChange::Move {
                     expected,
@@ -667,6 +669,7 @@ impl CanonicalStore {
             request,
             Some(Box::new(VaultWrite {
                 binding: binding.clone(),
+                import_class: None,
                 watch_fence: Some(fence),
                 change: VaultChange::Trash { expected },
             })),
@@ -694,6 +697,7 @@ impl CanonicalStore {
         let claimed_note = claimed.is_some();
         let guard = VaultWrite {
             binding: binding.clone(),
+            import_class: None,
             change: VaultChange::Edit {
                 expected,
                 observed: observed.clone(),
@@ -754,6 +758,7 @@ type WatchFence = Arc<dyn Fn() -> bool + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct VaultWrite {
     binding: VaultBinding,
+    import_class: Option<DocClass>,
     change: VaultChange,
     watch_fence: Option<WatchFence>,
 }
@@ -831,7 +836,7 @@ impl VaultWrite {
         input: &ExternalObservation,
         commit: &VaultObservationCommit,
     ) -> Result<(VaultBinding, VaultObservation), PortError> {
-        check_actor(ctx.auth(), ctx.scope(), space)?;
+        check_write_actor(ctx.auth(), ctx.scope(), space)?;
         check_file(&commit.observed)?;
         if input.disk_identity != commit.observed.identity {
             return Err(observation_changed());
@@ -845,6 +850,7 @@ impl VaultWrite {
             .ok_or_else(observation_changed)?;
         let current = Self {
             binding: binding.clone(),
+            import_class: None,
             change: VaultChange::Edit {
                 expected: expected.clone(),
                 observed: commit.observed.clone(),
@@ -881,12 +887,17 @@ impl VaultWrite {
         ctx: &SpaceContext,
     ) -> Result<(), PortError> {
         let expected = self.binding.clone();
+        let import_class = self.import_class;
         store
             .with_read_tx_budget(Some(&ctx.budget), |tx| {
                 let ctx = ctx.clone();
                 Box::pin(async move {
                     let space = load_space_record(tx, &ctx.scope().space_id).await?;
                     check_write_actor(ctx.auth(), ctx.scope(), &space)?;
+                    if let Some(class) = import_class {
+                        ctx.auth()
+                            .authorize_direct_class_write(&space.space, class, false)?;
+                    }
                     require_binding_tx(tx, &ctx, &space, &expected).await?;
                     Ok(())
                 })

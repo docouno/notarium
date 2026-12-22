@@ -1580,6 +1580,39 @@ async fn blind_provider_memory_ensure_suffix_and_chat_replay_hardening_sqlite() 
         PortError::Domain(DomainError::ResourceNotFound)
     );
 
+    // 5b) Skill-only non-Instance grant without Cap::AbilityWrite must fail
+    //     AbilityWriteForbidden on empty accept_batch / link_many.
+    let skill_only_spaces = BTreeMap::from([(
+        space_id.clone(),
+        SpaceGrant {
+            role: SpaceRole::Editor,
+            read_classes: BTreeSet::from([DocClass::Skill]),
+            write_classes: BTreeSet::from([DocClass::Skill]),
+            project_root: None,
+        },
+    )]);
+    let skill_only_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0x87; 16]),
+        skill_only_spaces,
+        false,
+    ));
+    let skill_only_ctx = SpaceContext::new(skill_only_auth, scope.clone(), make_budget()).unwrap();
+    assert_eq!(
+        store
+            .accept_batch(skill_only_ctx.clone(), AcceptBatch { items: Vec::new() })
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AbilityWriteForbidden)
+    );
+    assert_eq!(
+        store
+            .link_many(skill_only_ctx, LinkBatch { items: Vec::new() })
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AbilityWriteForbidden)
+    );
+
     // 6) mint_and_purge Phase-1 checks DocClass::EncryptedNote before probing command_receipts:
     //    an InAppProvider reusing an existing idempotency key receives ResourceNotFound, not
     //    IdempotencyKeyReused.

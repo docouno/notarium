@@ -14,7 +14,12 @@ impl ControlService {
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
         budget.run(async{
-            let auth=self.revalidate_with_keeper(tx.inner_mut(),ctx.auth(),keeper.as_ref()).await?;
+            let provider_scope = if request.episode.is_some() {
+                super::super::provider::selection::ProviderRevalidationScope::All
+            } else {
+                super::super::provider::selection::ProviderRevalidationScope::PrimaryOnly
+            };
+            let auth=self.revalidate_with_keeper_scope(tx.inner_mut(),ctx.auth(),keeper.as_ref(),provider_scope).await?;
             let existing=rows!(tx.inner_mut(),AgentCallsRow,fetch_optional,"SELECT * FROM agent_calls WHERE call_id=$1","SELECT * FROM v1_control.agent_calls WHERE call_id=$1 FOR UPDATE";request.call.as_str())?;
             if let Some(existing)=existing {
                 if existing.owner_id!=auth.principal().as_str() || existing.fingerprint!=fingerprint.as_bytes(){return Err(DomainError::IdempotencyKeyReused.into());}return Ok(());
@@ -452,7 +457,12 @@ impl ControlService {
             .run(
                 async {
                     let auth = self
-                        .revalidate_with_keeper(tx.inner_mut(), ctx.auth(), keeper.as_ref())
+                        .revalidate_with_keeper_scope(
+                            tx.inner_mut(),
+                            ctx.auth(),
+                            keeper.as_ref(),
+                            super::super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+                        )
                         .await?;
                     if ctx.auth().is_external_principal() {
                         ctx.auth().check_external_read_not_narrowed(&auth)?;

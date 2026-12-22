@@ -645,7 +645,7 @@ async fn purge_note_inner(
                 pending_taint.commit(ctx.auth());
                 return Ok(stored.into_committed(true));
             }
-            if let Some(receipt) = deadline
+            if let Some((receipt, completed_epoch)) = deadline
                 .prepare(&ctx.budget, || {
                     load_completed_receipt_for_idempotency(store, &space_rec.scope, &idemp)
                 })
@@ -658,7 +658,7 @@ async fn purge_note_inner(
                 let committed = stored.into_committed(true);
                 store.record_replayed_erasure(
                     committed.receipt.scope(),
-                    space_rec.active_epoch,
+                    completed_epoch,
                     committed.receipt.seq(),
                     true,
                 );
@@ -880,11 +880,12 @@ pub(crate) async fn mint_and_purge_impl(
             Box::pin(async move {
                 let space = load_space_record(tx, &preflight.scope().space_id).await?;
                 space.scope.check(preflight.scope())?;
+                inner.check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
                 if let Some(receipt) =
                     crate::writer::lookup_command_receipt_tx(&inner, tx, &space.scope, &check_id)
                         .await?
                 {
-                    return Ok(Some(receipt));
+                    return Ok(Some((receipt, space.active_epoch)));
                 }
                 prepare_mint_and_purge_tx(
                     tx,
@@ -900,7 +901,7 @@ pub(crate) async fn mint_and_purge_impl(
         })
     };
     let existing = deadline.prepare(&ctx.budget, read_existing).await?;
-    if let Some(mut receipt) = existing {
+    if let Some((mut receipt, mut receipt_epoch)) = existing {
         if receipt.status != "completed" {
             let mut delivery_taint = receipt.pending_taint;
             if let Some((pending, _, resume_taint)) = deadline
@@ -922,7 +923,7 @@ pub(crate) async fn mint_and_purge_impl(
                 );
                 finish_committed_purge(store, &pending, &ctx.budget, &deadline).await?;
                 receipt.pending_taint = delivery_taint;
-            } else if let Some(completed) = deadline
+            } else if let Some((completed, completed_epoch)) = deadline
                 .prepare(&ctx.budget, || {
                     load_completed_receipt_for_idempotency(store, &space_rec.scope, &idemp)
                 })
@@ -934,6 +935,7 @@ pub(crate) async fn mint_and_purge_impl(
             {
                 delivery_taint.discard();
                 receipt = completed;
+                receipt_epoch = completed_epoch;
             } else {
                 delivery_taint.discard();
                 return Err(unknown_commit_outcome(
@@ -950,7 +952,7 @@ pub(crate) async fn mint_and_purge_impl(
         if receipt.status == "completed" {
             store.record_replayed_erasure(
                 committed.receipt.scope(),
-                space_rec.active_epoch,
+                receipt_epoch,
                 committed.receipt.seq(),
                 true,
             );
@@ -1347,7 +1349,7 @@ pub(crate) async fn mint_and_purge_impl(
                 pending_taint.commit(ctx.auth());
                 return Ok(stored.into_committed(true));
             }
-            if let Some(receipt) = deadline
+            if let Some((receipt, completed_epoch)) = deadline
                 .prepare(&ctx.budget, || {
                     load_completed_receipt_for_idempotency(store, &space_rec.scope, &idemp)
                 })
@@ -1360,7 +1362,7 @@ pub(crate) async fn mint_and_purge_impl(
                 let committed = stored.into_committed(true);
                 store.record_replayed_erasure(
                     committed.receipt.scope(),
-                    space_rec.active_epoch,
+                    completed_epoch,
                     committed.receipt.seq(),
                     true,
                 );
@@ -1401,6 +1403,9 @@ async fn drive_pending_purge_steps_2_and_3(
 ) -> Result<(), PortError> {
     store
         .inner
+        .check_writer_epoch(&exec.scope.space_id, exec.active_epoch)?;
+    store
+        .inner
         .room_fences
         .remove_note(&exec.scope.space_id, &exec.old_note_id);
 
@@ -1410,14 +1415,20 @@ async fn drive_pending_purge_steps_2_and_3(
             .drive_retirement_to_completion(&exec.scope, exec.active_epoch, ret_id)
             .await
         {
-            let _ = record_pending_purge_safe_error(
-                store,
-                &exec.scope,
-                exec.active_epoch,
-                &exec.purge_id,
-                "cas_retirement_step_failed",
-            )
-            .await;
+            if !matches!(
+                err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::InvalidAuthority
+            ) {
+                let _ = record_pending_purge_safe_error(
+                    store,
+                    &exec.scope,
+                    exec.active_epoch,
+                    &exec.purge_id,
+                    "cas_retirement_step_failed",
+                )
+                .await;
+            }
             return Err(err);
         }
     }
@@ -2134,6 +2145,7 @@ async fn load_pending_purge_for_idempotency(
     }
     let scope_cl = scope.clone();
     let idemp_cl = idemp.clone();
+    let inner = std::sync::Arc::clone(&store.inner);
 
     let loaded = store
         .with_read_tx(|tx| {
@@ -2141,6 +2153,7 @@ async fn load_pending_purge_for_idempotency(
                 let srec = idemp_cl
                     .authorize_pre_lookup_tx(tx, &scope_cl, false)
                     .await?;
+                inner.check_writer_epoch(&srec.scope.space_id, srec.active_epoch)?;
                 let raw: Option<RawLookupPendingPurgeRow> = match tx {
                     BackendConn::Sqlite(conn) => {
                         let row = sqlx::query(
@@ -2244,13 +2257,16 @@ async fn load_completed_receipt_for_idempotency(
     store: &CanonicalStore,
     scope: &HistoryScope,
     idemp: &CommandIdentitySpec,
-) -> Result<Option<crate::writer::StoredReceiptRow>, PortError> {
+) -> Result<Option<(crate::writer::StoredReceiptRow, LeaseEpoch)>, PortError> {
     let scope_cl = scope.clone();
     let idemp_cl = idemp.clone();
     let inner = std::sync::Arc::clone(&store.inner);
     store
         .with_read_tx(|tx| {
             Box::pin(async move {
+                let srec = load_space_record(tx, &scope_cl.space_id).await?;
+                srec.scope.check(&scope_cl)?;
+                inner.check_writer_epoch(&srec.scope.space_id, srec.active_epoch)?;
                 let Some(receipt) =
                     crate::writer::lookup_command_receipt_tx(&inner, tx, &scope_cl, &idemp_cl)
                         .await?
@@ -2258,7 +2274,7 @@ async fn load_completed_receipt_for_idempotency(
                     return Ok(None);
                 };
                 if receipt.status == "completed" {
-                    Ok(Some(receipt))
+                    Ok(Some((receipt, srec.active_epoch)))
                 } else {
                     receipt.pending_taint.discard();
                     Ok(None)
@@ -2303,12 +2319,15 @@ async fn mark_pending_purge_cas_retired(
     epoch: LeaseEpoch,
     purge_id: &str,
 ) -> Result<(), PortError> {
+    store.inner.check_writer_epoch(&scope.space_id, epoch)?;
     let scope_cl = scope.clone();
     let purge_cl = purge_id.to_owned();
+    let inner = std::sync::Arc::clone(&store.inner);
     let now_ms = now_unix_ms()?;
     store
         .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
+                inner.check_writer_epoch(&scope_cl.space_id, epoch)?;
                 crate::blobs::lock_and_check_space_tx(tx, &scope_cl, epoch).await?;
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -2356,15 +2375,18 @@ async fn mark_pending_purge_completed_tx(
     actor_id: &str,
     idempotency_key: &str,
 ) -> Result<(), PortError> {
+    store.inner.check_writer_epoch(&scope.space_id, epoch)?;
     let scope_cl = scope.clone();
     let purge_cl = purge_id.to_owned();
     let actor_cl = actor_id.to_owned();
     let key_cl = idempotency_key.to_owned();
+    let inner = std::sync::Arc::clone(&store.inner);
     let now_ms = now_unix_ms()?;
 
     store
         .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
+                inner.check_writer_epoch(&scope_cl.space_id, epoch)?;
                 crate::blobs::lock_and_check_space_tx(tx, &scope_cl, epoch).await?;
                 match tx {
                     BackendConn::Sqlite(conn) => {
@@ -2445,14 +2467,17 @@ async fn record_pending_purge_safe_error(
     purge_id: &str,
     safe_error_code: &str,
 ) -> Result<(), PortError> {
+    store.inner.check_writer_epoch(&scope.space_id, epoch)?;
     let scope_cl = scope.clone();
     let purge_cl = purge_id.to_owned();
     let err_cl = safe_error_code.to_owned();
+    let inner = std::sync::Arc::clone(&store.inner);
     let now_ms = now_unix_ms()?;
 
     store
         .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
+                inner.check_writer_epoch(&scope_cl.space_id, epoch)?;
                 crate::blobs::lock_and_check_space_tx(tx, &scope_cl, epoch).await?;
                 match tx {
                     BackendConn::Sqlite(conn) => {

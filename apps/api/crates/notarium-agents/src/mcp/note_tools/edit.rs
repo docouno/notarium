@@ -717,7 +717,7 @@ pub(super) async fn edit_note(
     };
     let mut pre = preconditions(&route);
     pre.schema_revision = expected_schema_revision;
-    let committed = call
+    let committed = match call
         .registry
         .engine
         .edit_note(
@@ -731,7 +731,15 @@ pub(super) async fn edit_note(
                 },
             },
         )
-        .await?;
+        .await
+    {
+        Ok(committed) => committed,
+        Err(error) => {
+            super::witness_commit_note_error(call, &scope, &route.note, &error, false, false)
+                .await?;
+            return Err(error);
+        }
+    };
     call.mark_committed();
     receipt_result(call, scope, &route.note, committed, "edited").await
 }

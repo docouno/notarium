@@ -1,10 +1,11 @@
 use super::ControlService;
-use crate::store::{lease::OperationBudget, statements::rows};
+use crate::store::lease::OperationBudget;
 use notarium_core::{
     DomainError,
-    auth::{EngineAuthContext, PrincipalKind, Space, SpaceKind, SpaceLifecycle, SpaceRole},
+    auth::{EngineAuthContext, PrincipalKind, SpaceRole},
     classes::DocClass,
     error::{CommitEffect, PortError, ValidationReason},
+    ids::SpaceId,
     ports::{
         AccountContext, AuthorityGuard, BearerScope, CanonicalEffect, MaintenanceContext,
         RevocationSelector, ServiceAuthority, ServicePurpose, SpaceContext, VersionedSelector,
@@ -76,6 +77,7 @@ impl ControlService {
         let spaces: Vec<_> = std::iter::once(target)
             .chain(source.map(|scope| &scope.space_id))
             .collect();
+        let reval_spaces: Vec<SpaceId> = spaces.iter().map(|s| (*s).clone()).collect();
         // Verify pre-existing scope before touching Control SQL.
         let _ = authority.selectors_for_revocation(spaces.iter().copied())?;
         let budget = OperationBudget::new(ctx.budget.clone());
@@ -83,11 +85,17 @@ impl ControlService {
         // Revalidate live SQL authority (and live InAppProvider consent when
         // writing from an in-app provider run) inside ONE read snapshot so
         // Space membership, credential expiry, provider consent, and revocation
-        // selector versions come from the same commit point.
-        let (mut tx, mut auth) = self
-            .open_revalidated_read(&budget, &request, &authority)
+        // selector versions come from the same commit point without duplicate
+        // provider/attachment queries.
+        let (mut tx, mut auth, reval_facts) = self
+            .open_revalidated_read_with_provider_scope(
+                &budget,
+                &request,
+                &authority,
+                super::provider::selection::ProviderRevalidationScope::Spaces(&reval_spaces),
+            )
             .await?;
-        let (now_ms, cred_expiry, live_provider) = budget
+        let (now_ms, cred_expiry) = budget
             .run(
                 async {
                     let now_ms = self.clock.now_ms()?;
@@ -99,50 +107,7 @@ impl ControlService {
                     if cred_expiry.is_some_and(|exp| exp <= now_ms) {
                         return Err(DomainError::AuthenticationFailed.into());
                     }
-                    let live_provider = if effect == CanonicalEffect::AgentRuntimeWrite
-                        && let (Some(auth_iap), Some(ctx_iap)) =
-                            (auth.in_app_provider(), ctx.auth().in_app_provider())
-                    {
-                        let iap = auth_iap.intersect(ctx_iap)?;
-                        let target_space = if auth.is_instance_space(target) {
-                            Space {
-                                id: target.clone(),
-                                kind: SpaceKind::Instance,
-                                lifecycle: SpaceLifecycle::Active,
-                            }
-                        } else {
-                            let is_personal = rows!(
-                                tx.inner_mut(),
-                                (i64,),
-                                fetch_one,
-                                "SELECT count(*) FROM users WHERE personal_space_id=$1",
-                                "SELECT count(*) FROM v1_control.users WHERE personal_space_id=$1";
-                                target.as_str()
-                            )?
-                            .0 > 0;
-                            Space {
-                                id: target.clone(),
-                                kind: if is_personal {
-                                    SpaceKind::Personal
-                                } else {
-                                    SpaceKind::Shared
-                                },
-                                lifecycle: SpaceLifecycle::Active,
-                            }
-                        };
-                        let admitted = super::provider::selection::admit_in_app_provider_tx(
-                            tx.inner_mut(),
-                            &auth,
-                            &iap,
-                            &target_space,
-                            now_ms,
-                        )
-                        .await?;
-                        Some((iap.provider, admitted))
-                    } else {
-                        None
-                    };
-                    Ok::<_, PortError>((now_ms, cred_expiry, live_provider))
+                    Ok::<_, PortError>((now_ms, cred_expiry))
                 },
                 CommitEffect::NotCommitted,
             )
@@ -152,16 +117,48 @@ impl ControlService {
             .await?;
         let mut provider_selectors = Vec::new();
         let mut live_expiry_ms = None;
-        if let Some((provider_id, live)) = live_provider {
+        if effect == CanonicalEffect::AgentRuntimeWrite
+            && let (Some(auth_iap), Some(ctx_iap)) =
+                (auth.in_app_provider(), ctx.auth().in_app_provider())
+        {
+            let iap = auth_iap.intersect(ctx_iap)?;
+            if auth.is_instance_space(target) {
+                return Err(DomainError::AccessDenied.into());
+            }
+            let facts = reval_facts.ok_or_else(super::provider::selection::unavailable)?;
+            let space_policy = facts
+                .spaces
+                .get(target)
+                .ok_or_else(super::provider::selection::unavailable)?;
+            let Some(grant) = auth.spaces().get(target) else {
+                return Err(DomainError::ResourceNotFound.into());
+            };
+            let mut allowed_classes = space_policy.allowed_classes.clone();
+            if target == &iap.primary_space {
+                allowed_classes.retain(|class| {
+                    iap.primary_classes.contains(class) && grant.read_classes.contains(class)
+                });
+            } else {
+                if space_policy.project_only.is_some() || grant.project_root.is_some() {
+                    return Err(DomainError::AccessDenied.into());
+                }
+                allowed_classes.retain(|class| grant.read_classes.contains(class));
+            }
+            if allowed_classes.is_empty() {
+                return Err(DomainError::validation(
+                    notarium_core::error::ValidationReason::ProviderConsentRequired,
+                )
+                .into());
+            }
             // Narrow read_classes (which also narrows non-AgentMemory write_classes
             // via reconcile_in_app_provider_infallible while keeping blind AgentMemory
             // writes where already granted) and enforce any live project_only boundary.
-            auth = auth.restrict_read_classes(target, &live.allowed_classes)?;
-            if let Some(required_project) = &live.project_only {
+            auth = auth.restrict_read_classes(target, &allowed_classes)?;
+            if let Some(required_project) = &space_policy.project_only {
                 auth = auth.restrict_to_project(required_project)?;
             }
-            live_expiry_ms = live.expires_at_ms;
-            provider_selectors = live.revocation_scope.selectors(&provider_id);
+            live_expiry_ms = space_policy.expires_at_ms;
+            provider_selectors = facts.revocation_scope.selectors(&iap.provider);
         }
         let expiry_ms = [cred_expiry, live_expiry_ms].into_iter().flatten().min();
         let expires_at = if let Some(exp) = expiry_ms {

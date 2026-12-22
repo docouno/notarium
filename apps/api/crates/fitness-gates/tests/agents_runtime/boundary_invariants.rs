@@ -5604,8 +5604,15 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             "pg={pg}: expected RevisionConflict on direct link engine failure, got {link_fail_err:?}"
         );
         assert!(
-            link_fail_egress.is_empty(),
-            "pg={pg}: failed direct link must roll back pre-commit target witness, got {link_fail_egress:?}"
+            link_fail_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == *src_id)
+                && !link_fail_egress
+                    .notes
+                    .iter()
+                    .any(|w| w.reference.note_id == emphasis_target),
+            "pg={pg}: failed direct link RevisionConflict must roll back pre-commit target witness while witnessing src_id, got {link_fail_egress:?}"
         );
         // Direct `link_many` where item 0 succeeds and item 1 passes planning
         // (witnessing `emphasis_target`) then fails inside `engine.link_many`

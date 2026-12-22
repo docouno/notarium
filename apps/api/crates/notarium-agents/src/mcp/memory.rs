@@ -254,7 +254,6 @@ pub(super) async fn handle(
     let category = resolved.category.clone();
     let note = resolved.note.clone();
     let identity = call.command_identity(&route.scope, "append_memory", 0);
-    let has_version_token = args.has_version_token();
     let mutation = args.into_input(route.target.clone()).into_mutation(
         resolved,
         identity,
@@ -269,7 +268,6 @@ pub(super) async fn handle(
         Ok(committed) => committed,
         Err(error) => {
             if call.is_in_app()
-                && has_version_token
                 && matches!(
                     error,
                     PortError::Domain(DomainError::RevisionConflict { .. })

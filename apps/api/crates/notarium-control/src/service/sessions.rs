@@ -172,15 +172,35 @@ impl ControlService {
         auth: &EngineAuthContext,
         keeper: Option<&super::schedules::PrecheckedKeeper>,
     ) -> Result<EngineAuthContext, PortError> {
-        self.revalidate_inner(tx, auth, keeper, true, false).await
+        self.revalidate_with_keeper_scope(
+            tx,
+            auth,
+            keeper,
+            super::provider::selection::ProviderRevalidationScope::All,
+        )
+        .await
     }
-    pub(super) async fn revalidate_for_embedding(
+    pub(super) async fn revalidate_with_keeper_scope(
         &self,
         tx: &mut Transaction,
         auth: &EngineAuthContext,
         keeper: Option<&super::schedules::PrecheckedKeeper>,
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
     ) -> Result<EngineAuthContext, PortError> {
-        self.revalidate_inner(tx, auth, keeper, true, true).await
+        self.revalidate_inner(tx, auth, keeper, true, false, provider_scope)
+            .await
+            .map(|(auth, _, _)| auth)
+    }
+    pub(super) async fn revalidate_for_embedding_scope(
+        &self,
+        tx: &mut Transaction,
+        auth: &EngineAuthContext,
+        keeper: Option<&super::schedules::PrecheckedKeeper>,
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
+    ) -> Result<EngineAuthContext, PortError> {
+        self.revalidate_inner(tx, auth, keeper, true, true, provider_scope)
+            .await
+            .map(|(auth, _, _)| auth)
     }
     pub(super) async fn revalidate_read(
         &self,
@@ -195,7 +215,16 @@ impl ControlService {
         auth: &EngineAuthContext,
         keeper: Option<&super::schedules::PrecheckedKeeper>,
     ) -> Result<EngineAuthContext, PortError> {
-        self.revalidate_inner(tx, auth, keeper, false, false).await
+        self.revalidate_inner(
+            tx,
+            auth,
+            keeper,
+            false,
+            false,
+            super::provider::selection::ProviderRevalidationScope::All,
+        )
+        .await
+        .map(|(auth, _, _)| auth)
     }
     async fn revalidate_inner(
         &self,
@@ -204,7 +233,15 @@ impl ControlService {
         keeper: Option<&super::schedules::PrecheckedKeeper>,
         lock: bool,
         allow_search_indexing: bool,
-    ) -> Result<EngineAuthContext, PortError> {
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
+    ) -> Result<
+        (
+            EngineAuthContext,
+            UsersRow,
+            Option<super::provider::selection::RevalidatedProviderFacts>,
+        ),
+        PortError,
+    > {
         if !allow_search_indexing {
             self.reject_search_indexing(auth)?;
         }
@@ -229,17 +266,19 @@ impl ControlService {
         let intersected = auth.intersect_current(&current)?;
         if let Some(iap) = intersected.in_app_provider().cloned() {
             let now = self.clock.now_ms()?;
-            return super::provider::selection::revalidate_in_app_provider_tx(
+            let (narrowed, facts) = super::provider::selection::revalidate_in_app_provider_tx(
                 tx,
                 &current_user,
                 &current,
                 &intersected,
                 &iap,
+                provider_scope,
                 now,
             )
-            .await;
+            .await?;
+            return Ok((narrowed, current_user, Some(facts)));
         }
-        Ok(intersected)
+        Ok((intersected, current_user, None))
     }
     pub(super) async fn open_revalidated_read(
         &self,
@@ -247,10 +286,52 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
     ) -> Result<(crate::store::ReadTransaction, EngineAuthContext), PortError> {
-        let (rtx, revalidated, _) = self
-            .open_revalidated_read_inner(budget, request, auth, false)
+        let (rtx, revalidated, _, _, _) = self
+            .open_revalidated_read_inner(
+                budget,
+                request,
+                auth,
+                false,
+                super::provider::selection::ProviderRevalidationScope::All,
+            )
             .await?;
         Ok((rtx, revalidated))
+    }
+    pub(super) async fn open_revalidated_read_with_provider_scope(
+        &self,
+        budget: &OperationBudget,
+        request: &RequestId,
+        auth: &EngineAuthContext,
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
+    ) -> Result<
+        (
+            crate::store::ReadTransaction,
+            EngineAuthContext,
+            Option<super::provider::selection::RevalidatedProviderFacts>,
+        ),
+        PortError,
+    > {
+        let (rtx, revalidated, _, _, facts) = self
+            .open_revalidated_read_inner(budget, request, auth, false, provider_scope)
+            .await?;
+        Ok((rtx, revalidated, facts))
+    }
+    pub(super) async fn open_revalidated_read_with_user(
+        &self,
+        budget: &OperationBudget,
+        request: &RequestId,
+        auth: &EngineAuthContext,
+    ) -> Result<(crate::store::ReadTransaction, EngineAuthContext, UsersRow), PortError> {
+        let (rtx, revalidated, _, user, _) = self
+            .open_revalidated_read_inner(
+                budget,
+                request,
+                auth,
+                false,
+                super::provider::selection::ProviderRevalidationScope::All,
+            )
+            .await?;
+        Ok((rtx, revalidated, user))
     }
     pub(super) async fn open_revalidated_read_for_search_indexing(
         &self,
@@ -258,8 +339,14 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
     ) -> Result<(crate::store::ReadTransaction, EngineAuthContext), PortError> {
-        let (rtx, revalidated, _) = self
-            .open_revalidated_read_inner(budget, request, auth, true)
+        let (rtx, revalidated, _, _, _) = self
+            .open_revalidated_read_inner(
+                budget,
+                request,
+                auth,
+                true,
+                super::provider::selection::ProviderRevalidationScope::All,
+            )
             .await?;
         Ok((rtx, revalidated))
     }
@@ -277,8 +364,16 @@ impl ControlService {
         ),
         PortError,
     > {
-        self.open_revalidated_read_inner(budget, request, auth, allow_search_indexing)
-            .await
+        let (rtx, revalidated, keeper, _, _) = self
+            .open_revalidated_read_inner(
+                budget,
+                request,
+                auth,
+                allow_search_indexing,
+                super::provider::selection::ProviderRevalidationScope::All,
+            )
+            .await?;
+        Ok((rtx, revalidated, keeper))
     }
     async fn open_revalidated_read_inner(
         &self,
@@ -286,11 +381,14 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
         allow_search_indexing: bool,
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
     ) -> Result<
         (
             crate::store::ReadTransaction,
             EngineAuthContext,
             Option<super::schedules::PrecheckedKeeper>,
+            UsersRow,
+            Option<super::provider::selection::RevalidatedProviderFacts>,
         ),
         PortError,
     > {
@@ -307,12 +405,15 @@ impl ControlService {
                     keeper.as_ref(),
                     false,
                     allow_search_indexing,
+                    provider_scope,
                 ),
                 CommitEffect::NotCommitted,
             )
             .await
         {
-            Ok(revalidated) => Ok((rtx, revalidated, keeper)),
+            Ok((revalidated, current_user, facts)) => {
+                Ok((rtx, revalidated, keeper, current_user, facts))
+            }
             Err(err) => {
                 let _ = rtx.finish().await;
                 Err(err)

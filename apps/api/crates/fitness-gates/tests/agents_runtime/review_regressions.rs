@@ -23792,6 +23792,304 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
         "pg={pg}: direct edit_note on primary Skill must record Skill NoteEgressWitness, got {skill_edit_egress:?}"
     );
 
+    // 4b. Direct rename_note with title "index" on a non-folder-page note fails
+    //     InvalidPathComponent AND records exact NoteEgressWitness for src_note.
+    let (rename_idx_err, rename_idx_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 6),
+            "rename_note",
+            json!({ "ref": src_note, "title": "index" }),
+        )
+        .await
+        .err()
+        .expect("direct rename_note to 'index' must fail InvalidPathComponent");
+    assert!(matches!(
+        rename_idx_err,
+        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+            if diagnostic.reason == ValidationReason::InvalidPathComponent
+    ));
+    assert!(
+        rename_idx_egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == src_note),
+        "pg={pg}: rename_note(title='index') must record NoteEgressWitness(src_note), got {rename_idx_egress:?}"
+    );
+
+    // 4c. Direct rename_folder (case-only rename) on `.abilities` containing a Skill note
+    //     fails AbilityWriteForbidden AND records Space-level skill_spaces witness.
+    let (folder_ab_err, folder_ab_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 7),
+            "rename_folder",
+            json!({ "folder": ".abilities", "name": ".Abilities" }),
+        )
+        .await
+        .err()
+        .expect("rename_folder on .abilities containing Skill must fail AbilityWriteForbidden");
+    assert!(
+        matches!(
+            folder_ab_err,
+            PortError::Domain(DomainError::AbilityWriteForbidden)
+        ),
+        "pg={pg}: expected AbilityWriteForbidden on .abilities rename_folder, got {folder_ab_err:?}"
+    );
+    assert!(
+        folder_ab_egress.skill_spaces.contains(&personal_space_id),
+        "pg={pg}: rename_folder AbilityWriteForbidden must record skill_spaces witness, got {folder_ab_egress:?}"
+    );
+
+    // 4d. Per-note SpaceReadOnly (note inside a write-locked folder in a writable Space)
+    //     records exact NoteEgressWitness for the rejected note.
+    let locked_note = NoteId::from_bytes([0xE1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_note_at(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE4; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    folder_page: false,
+                    note: locked_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: None,
+                        suffix: "locked-branch".to_owned(),
+                    },
+                    class: DocClass::UserDoc,
+                    slug: "locked-note".into(),
+                    carrier: "# Locked Note\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let locked_folder = fixture
+        .canonical
+        .resolve_folder_path(personal.clone(), None, "locked-branch".into())
+        .await
+        .unwrap()
+        .expect("locked-branch folder");
+    fixture
+        .canonical
+        .set_folder_write_lock(
+            personal.clone(),
+            locked_folder.reference.folder_id.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+    let (locked_ro_err, locked_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 8),
+            "edit_note",
+            json!({
+                "ref": locked_note,
+                "operation": "replace",
+                "content": "# Cannot edit\n",
+            }),
+        )
+        .await
+        .err()
+        .expect("edit_note on note in write-locked folder must fail SpaceReadOnly");
+    assert!(matches!(
+        locked_ro_err,
+        PortError::Domain(DomainError::SpaceReadOnly)
+    ));
+    assert!(
+        locked_ro_egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == locked_note),
+        "pg={pg}: per-note SpaceReadOnly in writable Space must record NoteEgressWitness, got {locked_ro_egress:?}"
+    );
+
+    // 4e. Secret-content-only run calling proposal `link_many` into a consented foreign
+    //     Shared Space must stage and commit `TAINT_EXTERNAL_SPACE` (`has_external_read()`).
+    let shared_space_card = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(&fixture, &human, 75).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xE1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                    kind: SpaceKind::Shared,
+                    name: "Foreign Reval Shared".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let shared_space_id = shared_space_card.history.space_id.clone();
+    let human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let shared_scope = SpaceContext::new(
+        human.auth().clone(),
+        shared_space_card.history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let foreign_note = NoteId::from_bytes([0xE1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    fixture
+        .canonical
+        .create_note(
+            shared_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared_scope.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE5; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: foreign_note.clone(),
+                    parent: None,
+                    slug: "foreign-note".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Foreign Note\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        76,
+        ProviderAttachmentTarget::Space(shared_space_id.clone()),
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    )
+    .await;
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human,
+        &local,
+        77,
+        ProviderAttachmentTarget::Personal {
+            owner: owner_id.clone(),
+            space: shared_space_id.clone(),
+        },
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+    )
+    .await;
+    let secret_thread =
+        ChatThreadId::from_bytes([0xE1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_chat(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateChat {
+                    thread: secret_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: owner_id.clone(),
+                    project_folder: None,
+                    title: "Secret link_many foreign taint".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let secret_run_id = AgentRunId::from_bytes([0xE1, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+    let secret_run = human
+        .auth()
+        .for_agent_run(
+            secret_run_id.clone(),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap();
+    fixture
+        .canonical
+        .claim_active_run(
+            SpaceContext::new(secret_run.clone(), personal.scope().clone(), budget()).unwrap(),
+            notarium_core::ports::ClaimChatRun {
+                thread: secret_thread.clone(),
+                run: secret_run_id,
+                expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    secret_run
+        .taint()
+        .mark_bits(notarium_core::auth::TAINT_SECRET_CONTENT);
+    assert!(
+        !secret_run.taint().has_external_read(),
+        "pg={pg}: secret-only run must start without TAINT_EXTERNAL_SPACE"
+    );
+    let secret_binding = notarium_agents::mcp::PersonalToolInvocation {
+        source: personal.scope().clone(),
+        thread: secret_thread,
+        leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+        owner: human.clone(),
+    };
+    let lm_foreign = local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            make_ctx(secret_run.clone(), 9),
+            secret_binding,
+            "link_many",
+            json!({
+                "links": [{
+                    "from": foreign_note,
+                    "relation": "references",
+                    "toTitle": "External Target",
+                }]
+            }),
+        )
+        .await
+        .expect(
+            "secret-only run link_many into consented foreign Space must return proposal draft",
+        );
+    assert_eq!(
+        lm_foreign.structured_content["outcome"],
+        json!("approvalRequired")
+    );
+    assert!(
+        secret_run.taint().has_external_read(),
+        "pg={pg}: secret-only link_many proposal targeting foreign Space must set TAINT_EXTERNAL_SPACE"
+    );
+
     // 5. Live InAppProvider consent revocation in ControlService::revalidate_inner:
     //    build a stale InAppProvider EngineAuthContext carrying AgentMemory consent,
     //    verify inspect_memory_target exposes revision while consent is active, then
@@ -23864,7 +24162,7 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
         .request_attachment(
             human.clone(),
             AccountMutation {
-                identity: super::runtime_ability_cases::identity(&fixture, &human, 78).await,
+                identity: super::runtime_ability_cases::identity(&fixture, &human, 88).await,
                 input: RequestProviderAttachment {
                     id: personal_att.id,
                     expected: Some(personal_att.revision),
@@ -23907,7 +24205,7 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
     let plane = notarium_control::service::ControlPlane::new(local.provider.clone());
     let revalidated = notarium_core::ports::ControlPort::revalidate_auth(
         &plane,
-        AccountContext::new(stale_iap_auth, budget()),
+        AccountContext::new(stale_iap_auth.clone(), budget()),
     )
     .await
     .expect("revalidate_auth must succeed with narrowed live provider consent");
@@ -23920,6 +24218,123 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
             && reval_grant.read_classes.contains(&DocClass::UserDoc),
         "pg={pg}: revalidate_auth must strip revoked AgentMemory consent from read_classes, got {:?}",
         reval_grant.read_classes
+    );
+
+    // 5b. Secondary-only narrowed auth (`!has_primary_in_auth` via `restrict_to_space`)
+    //     must intersect `iap.primary_classes` against live primary consent and fail
+    //     closed with Provider(Unavailable) when live primary consent becomes disjoint.
+    let stale_multi_iap = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: local.resource.id.clone(),
+                model: local.model.clone(),
+                primary_space: personal_space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+            },
+            std::collections::BTreeMap::from([
+                (
+                    personal_space_id.clone(),
+                    notarium_core::auth::ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    shared_space_id.clone(),
+                    notarium_core::auth::ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                        project_root: None,
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+    let sec_only_iap = stale_multi_iap
+        .restrict_to_space(&shared_space_id)
+        .expect("restrict_to_space on consented secondary Shared Space");
+    let sec_reval = notarium_core::ports::ControlPort::revalidate_auth(
+        &plane,
+        AccountContext::new(sec_only_iap.clone(), budget()),
+    )
+    .await
+    .expect("secondary-only revalidate_auth must succeed when UserDoc overlaps live primary");
+    let sec_iap = sec_reval
+        .in_app_provider()
+        .expect("revalidated secondary-only auth retains InAppProviderScope");
+    assert_eq!(
+        sec_iap.primary_classes,
+        BTreeSet::from([DocClass::UserDoc]),
+        "pg={pg}: secondary-only revalidate_auth must narrow primary_classes to live intersection"
+    );
+
+    // Swap live Personal attachment to Skill-only (disjoint from sec_only_iap.primary_classes).
+    let personal_att2 = local
+        .provider
+        .list_attachments(
+            human.clone(),
+            local.resource.id.clone(),
+            ControlPageRequest::new(100, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|att| {
+            att.target
+                == ProviderAttachmentTarget::Personal {
+                    owner: owner_id.clone(),
+                    space: personal_space_id.clone(),
+                }
+        })
+        .expect("personal attachment");
+    local
+        .provider
+        .request_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(&fixture, &human, 91).await,
+                input: RequestProviderAttachment {
+                    id: personal_att2.id,
+                    expected: Some(personal_att2.revision),
+                    resource: local.resource.id.clone(),
+                    resource_consent_epoch: local.resource.consent_epoch,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: personal_space_id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::Skill]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let sec_disjoint_err = notarium_core::ports::ControlPort::revalidate_auth(
+        &plane,
+        AccountContext::new(sec_only_iap, budget()),
+    )
+    .await
+    .expect_err("secondary-only revalidate_auth must fail closed on disjoint primary classes");
+    assert!(
+        matches!(
+            sec_disjoint_err,
+            PortError::Domain(DomainError::Provider {
+                error: notarium_core::ports::ProviderErrorCode::Unavailable
+            })
+        ),
+        "pg={pg}: disjoint live primary classes on secondary-only auth must fail Provider(Unavailable), got {sec_disjoint_err:?}"
     );
 
     fixture.close().await;

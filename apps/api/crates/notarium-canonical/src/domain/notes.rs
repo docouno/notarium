@@ -6661,28 +6661,71 @@ async fn verify_observation_replay(
     }
 }
 
-async fn current_observation_head(
+async fn preflight_or_replay_observation_head(
     store: &CanonicalStore,
     ctx: &mut SpaceContext,
     request: &Mutation<ExternalObservation>,
+    idemp: &crate::writer::CommandIdentitySpec,
     vault: Option<&VaultWrite>,
     deadline: &super::common::CommandDeadline,
-) -> Result<(crate::SpaceRecord, super::common::NoteHeadRow), PortError> {
+) -> Result<
+    PreflightOrReplay<ExternalObservationResult, (crate::SpaceRecord, super::common::NoteHeadRow)>,
+    PortError,
+> {
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    let result = deadline
+    let ctx_pf = ctx.clone();
+    let note_pf = request.input.note.clone();
+    let prec_pf = request.preconditions.clone();
+    let confirmed_pf = ctx.confirmed_chat_step().cloned();
+    let vault_pf = vault.cloned();
+    let outcome = deadline
         .wait(&ctx.budget, || {
-            read_active_note_for_mutation_with_vault(
+            preflight_or_replay_tx::<StoredExternalObsOutcomeV1, _, _>(
                 store,
                 ctx,
-                &request.input.note,
-                &request.preconditions,
-                NoteMutationAccess::Current,
-                vault,
+                idemp,
+                move |tx, live_space| {
+                    Box::pin(async move {
+                        if let Some(vault) = &vault_pf {
+                            vault.check(tx, &ctx_pf).await?;
+                            vault.check_watch_fence()?;
+                        }
+                        read_active_note_for_mutation_tx(
+                            tx,
+                            live_space,
+                            ctx_pf.auth(),
+                            &note_pf,
+                            &prec_pf,
+                            &NoteMutationAccess::Current,
+                            confirmed_pf.as_deref(),
+                        )
+                        .await
+                    })
+                },
             )
         })
-        .await?;
+        .await??;
     deadline.remaining(&ctx.budget)?;
-    result
+    match outcome {
+        PreflightOrReplay::Replayed(replayed) => {
+            deadline
+                .prepare(&ctx.budget, || {
+                    Box::pin(verify_observation_replay(
+                        store,
+                        ctx.clone(),
+                        deadline,
+                        &request.input,
+                        &replayed,
+                        idemp,
+                    ))
+                })
+                .await?;
+            Ok(PreflightOrReplay::Replayed(external_observation_result(
+                replayed, true,
+            )))
+        }
+        PreflightOrReplay::Proceed(head) => Ok(PreflightOrReplay::Proceed(head)),
+    }
 }
 
 fn external_observation_identity(
@@ -6825,9 +6868,15 @@ impl CanonicalStore {
                 Err(error) => return observation_error(error),
             };
         if work.head.head_rev_id != request.input.base_revision {
-            return Ok(ExternalObservationResult::Conflict {
-                current: work.head.head_rev_id,
-            });
+            return replay_observation_or_conflict(
+                self,
+                &ctx,
+                deadline,
+                &request.input,
+                &idemp,
+                work.head.head_rev_id,
+            )
+            .await;
         }
         let verified_plan = match &request.input.content {
             ObservedContent::Carrier(carrier) => {
@@ -6901,26 +6950,18 @@ pub(crate) async fn accept_external_observation_with_vault(
         vault_guard.map(VaultWrite::binding),
     )?;
 
-    if let Some(replayed) =
-        replay_external_observation(store, &ctx, deadline, &request.input, &idemp).await?
+    let (space_rec, base_head) = match preflight_or_replay_observation_head(
+        store,
+        &mut ctx,
+        &request,
+        &idemp,
+        vault_guard,
+        &deadline,
+    )
+    .await
     {
-        return Ok(replayed);
-    }
-
-    let current = current_observation_head(store, &mut ctx, &request, vault_guard, &deadline).await;
-    let (space_rec, base_head) = match current {
-        Ok(head) => head,
-        Err(PortError::Domain(DomainError::RevisionConflict { current, .. })) => {
-            return replay_observation_or_conflict(
-                store,
-                &ctx,
-                deadline,
-                &request.input,
-                &idemp,
-                current,
-            )
-            .await;
-        }
+        Ok(PreflightOrReplay::Replayed(replayed)) => return Ok(replayed),
+        Ok(PreflightOrReplay::Proceed(head)) => head,
         Err(error) => return observation_error(error),
     };
 
@@ -6980,16 +7021,18 @@ pub(crate) async fn accept_external_observation_with_vault(
                             .await?;
                     }
                 }
-                let current = match current_observation_head(
+                let current = match preflight_or_replay_observation_head(
                     store,
                     &mut ctx,
                     &request,
+                    &idemp,
                     vault_guard,
                     &deadline,
                 )
                 .await
                 {
-                    Ok((_, head)) => head.head_rev_id,
+                    Ok(PreflightOrReplay::Replayed(replayed)) => return Ok(replayed),
+                    Ok(PreflightOrReplay::Proceed((_, head))) => head.head_rev_id,
                     Err(PortError::Domain(DomainError::RevisionConflict { current, .. })) => {
                         current
                     }
@@ -7099,22 +7142,18 @@ pub(crate) async fn accept_external_observation_with_vault(
                     _ => return Err(missing_applied_outcome()),
                 },
                 InterceptionResult::Conflict(DomainError::RevisionConflict { .. }) => {
-                    if let Some(replayed) =
-                        replay_external_observation(store, &ctx, deadline, &request.input, &idemp)
-                            .await?
-                    {
-                        return Ok(replayed);
-                    }
-                    let current = match current_observation_head(
+                    let current = match preflight_or_replay_observation_head(
                         store,
                         &mut ctx,
                         &request,
+                        &idemp,
                         vault_guard,
                         &deadline,
                     )
                     .await
                     {
-                        Ok((_, head)) => head.head_rev_id,
+                        Ok(PreflightOrReplay::Replayed(replayed)) => return Ok(replayed),
+                        Ok(PreflightOrReplay::Proceed((_, head))) => head.head_rev_id,
                         Err(PortError::Domain(DomainError::RevisionConflict {
                             current, ..
                         })) => current,
@@ -9947,30 +9986,14 @@ async fn read_active_note_for_mutation(
     preconditions: &Preconditions,
     access: NoteMutationAccess,
 ) -> Result<(crate::SpaceRecord, crate::domain::common::NoteHeadRow), PortError> {
-    read_active_note_for_mutation_with_vault(store, ctx, note_id, preconditions, access, None).await
-}
-
-async fn read_active_note_for_mutation_with_vault(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    note_id: &NoteId,
-    preconditions: &Preconditions,
-    access: NoteMutationAccess,
-    vault: Option<&VaultWrite>,
-) -> Result<(crate::SpaceRecord, crate::domain::common::NoteHeadRow), PortError> {
     let ctx_cl = ctx.clone();
     let nid = note_id.clone();
     let prec = preconditions.clone();
     let confirmed = ctx.confirmed_chat_step().cloned();
-    let vault = vault.map(|v| Box::new(v.clone()));
 
     store
         .with_read_tx_budget(Some(&ctx.budget), |tx| {
             Box::pin(async move {
-                if let Some(vault) = &vault {
-                    vault.check(tx, &ctx_cl).await?;
-                    vault.check_watch_fence()?;
-                }
                 let srec = load_space_record(tx, &ctx_cl.scope().space_id).await?;
                 srec.scope.check(ctx_cl.scope())?;
                 read_active_note_for_mutation_tx(
