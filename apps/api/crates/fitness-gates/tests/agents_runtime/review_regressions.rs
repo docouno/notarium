@@ -24652,7 +24652,7 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
     let pinned_user_mem_err = fixture
         .control
         .inspect_memory_target(
-            AccountContext::new(viewer_pinned_auth, budget()),
+            AccountContext::new(viewer_pinned_auth.clone(), budget()),
             MemoryTarget::User {
                 owner: owner_id.clone(),
             },
@@ -24666,6 +24666,25 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
             PortError::Domain(DomainError::ResourceNotFound)
         ),
         "pg={pg}: expected ResourceNotFound (not SpaceReadOnly) for project-pinned Viewer user memory, got {pinned_user_mem_err:?}"
+    );
+    // Parity check directly on CanonicalStore::inspect_memory_target (both User and
+    // foreign Project targets must collapse to ResourceNotFound before SpaceReadOnly).
+    let canonical_pinned_user_err = notarium_core::ports::ControlCatalogPort::inspect_memory_target(
+        &fixture.canonical,
+        AccountContext::new(viewer_pinned_auth.clone(), budget()),
+        MemoryTarget::User {
+            owner: owner_id.clone(),
+        },
+        "preferences".into(),
+    )
+    .await
+    .expect_err("canonical project-pinned Viewer inspect_memory_target(User) must fail ResourceNotFound");
+    assert!(
+        matches!(
+            canonical_pinned_user_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "pg={pg}: expected ResourceNotFound from CanonicalStore for project-pinned Viewer user memory, got {canonical_pinned_user_err:?}"
     );
 
     let second_proj_id =
@@ -24687,6 +24706,83 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
         .await
         .unwrap();
     let second_proj_handle = format!("{}/conflict-proj", personal_rec.slug);
+    let foreign_proj_target = MemoryTarget::Project {
+        folder: notarium_core::model::FolderRef {
+            space_id: personal_space_id.clone(),
+            folder_id: second_proj_id.clone(),
+        },
+    };
+    // Viewer on a project-pinned Space targeting another project fails SpaceReadOnly
+    // identically across ControlService and CanonicalStore (matching authorize_space_write).
+    for (layer, err) in [
+        (
+            "control",
+            fixture
+                .control
+                .inspect_memory_target(
+                    AccountContext::new(viewer_pinned_auth.clone(), budget()),
+                    foreign_proj_target.clone(),
+                    "decisions".into(),
+                )
+                .await
+                .expect_err("control project-pinned Viewer foreign project must fail"),
+        ),
+        (
+            "canonical",
+            notarium_core::ports::ControlCatalogPort::inspect_memory_target(
+                &fixture.canonical,
+                AccountContext::new(viewer_pinned_auth, budget()),
+                foreign_proj_target.clone(),
+                "decisions".into(),
+            )
+            .await
+            .expect_err("canonical project-pinned Viewer foreign project must fail"),
+        ),
+    ] {
+        assert!(
+            matches!(err, PortError::Domain(DomainError::SpaceReadOnly)),
+            "pg={pg} ({layer}): expected SpaceReadOnly for project-pinned Viewer foreign project memory, got {err:?}"
+        );
+    }
+    // Writable project-pinned Owner targeting another project fails ResourceNotFound
+    // identically across ControlService and CanonicalStore.
+    let owner_pinned_auth = human
+        .auth()
+        .restrict_to_project(&notarium_core::model::FolderRef {
+            space_id: personal_space_id.clone(),
+            folder_id: skill_proj_id.clone(),
+        })
+        .unwrap();
+    for (layer, err) in [
+        (
+            "control",
+            fixture
+                .control
+                .inspect_memory_target(
+                    AccountContext::new(owner_pinned_auth.clone(), budget()),
+                    foreign_proj_target.clone(),
+                    "decisions".into(),
+                )
+                .await
+                .expect_err("control project-pinned Owner foreign project must fail"),
+        ),
+        (
+            "canonical",
+            notarium_core::ports::ControlCatalogPort::inspect_memory_target(
+                &fixture.canonical,
+                AccountContext::new(owner_pinned_auth, budget()),
+                foreign_proj_target,
+                "decisions".into(),
+            )
+            .await
+            .expect_err("canonical project-pinned Owner foreign project must fail"),
+        ),
+    ] {
+        assert!(
+            matches!(err, PortError::Domain(DomainError::ResourceNotFound)),
+            "pg={pg} ({layer}): expected ResourceNotFound for project-pinned Owner foreign project memory, got {err:?}"
+        );
+    }
 
     // ControlService::list_projects cursor binds `inner` into `scope`.
     let ctrl_page1 = fixture
@@ -24860,6 +24956,184 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
                 .iter()
                 .any(|f| f.reference.folder_id == skill_proj_id),
         "pg={pg}: move_note proposal PathConflict must preserve source NoteEgressWitness and dest FolderEgressWitness, got {mv_egress:?}"
+    );
+
+    // 4d-r30-egress:
+    // (a) move_folder(folder="x", toFolder="x") InvalidState emits FolderEgressWitness(x);
+    // (b) rename_folder PathConflict emits BOTH parent and renamed folder FolderEgressWitness;
+    // (c) rename_note PathConflict emits BOTH source NoteEgressWitness and parent FolderEgressWitness;
+    // (d) direct remember_about_project PathConflict on pre-existing `memory-<cat>` emits FolderEgressWitness.
+    let sub_a_id = FolderId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x39]);
+    let sub_b_id = FolderId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3A]);
+    for (fid, slug) in [(&sub_a_id, "sub-a"), (&sub_b_id, "sub-b")] {
+        fixture
+            .canonical
+            .create_folder(CreateFolderSpec {
+                scope: personal.scope().clone(),
+                active_epoch: personal_rec.active_epoch,
+                folder_id: fid.clone(),
+                parent: Some(second_proj_id.clone()),
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project: false,
+                project_slug: None,
+                actor: owner_id.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let (self_move_err, self_move_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x3B),
+            "move_folder",
+            json!({
+                "project": second_proj_handle,
+                "folder": "sub-a",
+                "toFolder": "sub-a",
+            }),
+        )
+        .await
+        .err()
+        .expect("move_folder into itself must fail InvalidState");
+    assert!(
+        matches!(
+            self_move_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "pg={pg}: expected InvalidState on self-move, got {self_move_err:?}"
+    );
+    assert!(
+        self_move_egress
+            .folders
+            .iter()
+            .any(|f| f.reference.folder_id == sub_a_id),
+        "pg={pg}: move_folder InvalidState must emit FolderEgressWitness(sub-a), got {self_move_egress:?}"
+    );
+    let (rf_err, rf_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x3C),
+            "rename_folder",
+            json!({
+                "project": second_proj_handle,
+                "folder": "sub-a",
+                "name": "sub-b",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_folder onto existing sibling must fail PathConflict");
+    assert!(
+        matches!(rf_err, PortError::Domain(DomainError::PathConflict { .. })),
+        "pg={pg}: expected PathConflict on rename_folder collision, got {rf_err:?}"
+    );
+    assert!(
+        rf_egress
+            .folders
+            .iter()
+            .any(|f| f.reference.folder_id == sub_a_id)
+            && rf_egress
+                .folders
+                .iter()
+                .any(|f| f.reference.folder_id == second_proj_id),
+        "pg={pg}: rename_folder PathConflict must witness both renamed folder and parent folder, got {rf_egress:?}"
+    );
+    let rn_a = NoteId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3D]);
+    let rn_b = NoteId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3E]);
+    let mem_collide = NoteId::from_bytes([0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3F]);
+    for (nid, parent, slug, title, key_byte) in [
+        (&rn_a, &sub_a_id, "note-a", "Note A", 0x41u8),
+        (&rn_b, &sub_a_id, "note-b", "Note B", 0x42u8),
+        (
+            &mem_collide,
+            &second_proj_id,
+            "memory-blockedcat",
+            "Blocking Memory Slug",
+            0x43u8,
+        ),
+    ] {
+        fixture
+            .canonical
+            .create_note(
+                personal.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: personal.scope().clone(),
+                        actor: owner_id.clone(),
+                        key: CommandKey::from_bytes([
+                            0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, key_byte,
+                        ]),
+                        hash: ContentDigest::from_bytes([key_byte; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: nid.clone(),
+                        parent: Some(parent.clone()),
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# {title}\n"),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let (rn_err, rn_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x44),
+            "rename_note",
+            json!({
+                "ref": rn_a,
+                "title": "Note B",
+            }),
+        )
+        .await
+        .err()
+        .expect("rename_note colliding with sibling must fail PathConflict");
+    assert!(
+        matches!(rn_err, PortError::Domain(DomainError::PathConflict { .. })),
+        "pg={pg}: expected PathConflict on rename_note collision, got {rn_err:?}"
+    );
+    assert!(
+        rn_egress.notes.iter().any(|n| n.reference.note_id == rn_a)
+            && rn_egress
+                .folders
+                .iter()
+                .any(|f| f.reference.folder_id == sub_a_id),
+        "pg={pg}: rename_note PathConflict must witness both source note and parent folder, got {rn_egress:?}"
+    );
+    let (mem_pc_err, mem_pc_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x45),
+            "remember_about_project",
+            json!({
+                "project": second_proj_handle,
+                "category": "blockedcat",
+                "observation": "collides with existing note slug",
+            }),
+        )
+        .await
+        .err()
+        .expect("remember_about_project colliding with existing memory-<cat> note must fail PathConflict");
+    assert!(
+        matches!(
+            mem_pc_err,
+            PortError::Domain(DomainError::PathConflict { .. })
+        ),
+        "pg={pg}: expected PathConflict on remember_about_project slug collision, got {mem_pc_err:?}"
+    );
+    assert!(
+        mem_pc_egress
+            .folders
+            .iter()
+            .any(|f| f.reference.folder_id == second_proj_id),
+        "pg={pg}: remember_about_project PathConflict must emit FolderEgressWitness(project), got {mem_pc_egress:?}"
     );
 
     // 4e. Secret-content-only run calling proposal `link_many` into a consented foreign
@@ -25316,6 +25590,132 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
             })
         ),
         "pg={pg}: disjoint live primary classes on secondary-only auth must fail Provider(Unavailable), got {sec_disjoint_err:?}"
+    );
+
+    // Root-project Personal Space with write-locked root: `remember_about_user`
+    // SpaceReadOnly must record a Space-wide `space_metadata` witness (not only a
+    // project-scoped `FolderEgressWitness(root)`), so narrowing consent to
+    // `project_only = Some(root)` cannot bypass `admit_provider_egress`.
+    let personal_att_reset = local
+        .provider
+        .list_attachments(
+            human.clone(),
+            local.resource.id.clone(),
+            ControlPageRequest::new(100, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|att| {
+            att.target
+                == ProviderAttachmentTarget::Personal {
+                    owner: owner_id.clone(),
+                    space: personal_space_id.clone(),
+                }
+        })
+        .expect("personal attachment");
+    local
+        .provider
+        .request_attachment(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(&fixture, &human, 92).await,
+                input: RequestProviderAttachment {
+                    id: personal_att_reset.id,
+                    expected: Some(personal_att_reset.revision),
+                    resource: local.resource.id.clone(),
+                    resource_consent_epoch: local.resource.consent_epoch,
+                    credential_consent_epoch: None,
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner_id.clone(),
+                        space: personal_space_id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([
+                            DocClass::UserDoc,
+                            DocClass::AgentMemory,
+                            DocClass::Skill,
+                        ]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // Unlock `proj_locked_sub` from the earlier move_note test so marking the
+    // Space root as a root project can pass subtree write-lock authorization.
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), proj_locked_sub.clone(), false)
+        .await
+        .unwrap();
+    let root_folder_id = personal_rec.root_folder_id.clone();
+    let root_snap = fixture
+        .canonical
+        .resolve_folder_path(personal.clone(), None, String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let root_marked = fixture
+        .canonical
+        .mark_project(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x46,
+                    ]),
+                    hash: ContentDigest::from_bytes([0x46; 32]),
+                },
+                preconditions: Preconditions {
+                    revision: Some(root_snap.revision),
+                    ..Preconditions::default()
+                },
+                input: notarium_core::ports::MarkProject {
+                    folder: root_folder_id.clone(),
+                    project_slug: "root-home".into(),
+                    display_name: Some("Root Home".into()),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let _ = root_marked;
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), root_folder_id.clone(), true)
+        .await
+        .unwrap();
+    let (user_mem_ro_err, user_mem_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 0x48),
+            "remember_about_user",
+            json!({
+                "category": "rootlock",
+                "observation": "blocked by locked root project",
+            }),
+        )
+        .await
+        .err()
+        .expect("remember_about_user on write-locked root project must fail SpaceReadOnly");
+    assert!(
+        matches!(
+            user_mem_ro_err,
+            PortError::Domain(DomainError::SpaceReadOnly)
+        ),
+        "pg={pg}: expected SpaceReadOnly on locked root remember_about_user, got {user_mem_ro_err:?}"
+    );
+    assert!(
+        user_mem_ro_egress
+            .space_metadata
+            .contains(&personal_space_id),
+        "pg={pg}: root-project remember_about_user SpaceReadOnly must record Space-wide space_metadata witness, got {user_mem_ro_egress:?}"
     );
 
     fixture.close().await;

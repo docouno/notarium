@@ -114,15 +114,10 @@ pub(crate) async fn authorized_slot(
     {
         return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
     }
-    auth.authorize_space_write(&rec.space)?;
+    auth.authorize_memory_target_in_space(&rec.space, Some(&rec.owner), &target.target, false)?;
     let binding = slot_binding(target);
     let (parent, facts) = match &target.target {
-        MemoryTarget::User { owner }
-            if owner == auth.principal()
-                && owner == &rec.owner
-                && auth.can_access_space_wide(&rec.space.id)
-                && rec.space.kind == SpaceKind::Personal =>
-        {
+        MemoryTarget::User { .. } => {
             let (facts, _) = build_resource_facts_tx(
                 tx,
                 &rec.space,
@@ -135,9 +130,7 @@ pub(crate) async fn authorized_slot(
             .await?;
             (rec.root_folder_id.clone(), facts)
         }
-        MemoryTarget::Project { folder }
-            if folder.space_id == rec.scope.space_id && rec.space.kind != SpaceKind::Instance =>
-        {
+        MemoryTarget::Project { folder } => {
             let (row, ancestry) =
                 live_folder(tx, auth, rec, folder, &mut Default::default()).await?;
             if !row.is_project {
@@ -147,7 +140,6 @@ pub(crate) async fn authorized_slot(
                 ancestry.for_resource(&rec.space, DocClass::AgentMemory, Some(&binding), None);
             (folder.folder_id.clone(), facts)
         }
-        _ => return Err(DomainError::ResourceNotFound.into()),
     };
     if auth.in_app_provider().is_some() {
         auth.can_view_folder(&rec.space, facts.project.as_ref())?;

@@ -329,5 +329,95 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     }
     changes.release();
     acknowledged(&store, &data, &scope, edited.last_seq).await;
+
+    // `empty_query` and `encrypted_only` must validate the filter via
+    // `StructuralSnapshot::validate_filter` without materializing bitmaps via
+    // `filter_notes` / `filter_note_set`.
+    let (filter_calls, validate_calls) = {
+        let view = projection.snapshot.read().unwrap();
+        (
+            Arc::clone(&view.filter_calls),
+            Arc::clone(&view.validate_filter_calls),
+        )
+    };
+    filter_calls.store(0, Ordering::SeqCst);
+    validate_calls.store(0, Ordering::SeqCst);
+    let empty_res = engine.search(ctx.clone(), query("!!!")).await.unwrap();
+    assert!(empty_res.hits.is_empty());
+    assert_eq!(filter_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(validate_calls.load(Ordering::SeqCst), 1);
+
+    let mut enc_req = query("scopeprobe");
+    enc_req.classes = BTreeSet::from([DocClass::EncryptedNote]);
+    let enc_res = engine.search(ctx.clone(), enc_req).await.unwrap();
+    assert!(enc_res.hits.is_empty());
+    assert_eq!(filter_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(validate_calls.load(Ordering::SeqCst), 2);
+
+    // Placement-only `SearchRecipient` (`requires_steady_state_preflight() == false`):
+    // steady-state queries skip preflight `admit`, while an overlay or lagging
+    // cut re-enables preflight `admit`.
+    struct PlacementOnlyRecipient {
+        admit_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl notarium_core::ports::SearchRecipient for PlacementOnlyRecipient {
+        fn filters_notes(&self) -> bool {
+            true
+        }
+        fn requires_steady_state_preflight(&self) -> bool {
+            false
+        }
+        fn admit<'a>(
+            &'a self,
+            _card: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> notarium_core::ports::PortFuture<'a, bool> {
+            self.admit_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(true) })
+        }
+    }
+    let admit_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let recipient = PlacementOnlyRecipient {
+        admit_calls: Arc::clone(&admit_calls),
+    };
+    let mut steady_req = query("pathprobe");
+    steady_req.folder = Some(docs.clone());
+    let steady_hits = engine
+        .search_for(ctx.clone(), steady_req.clone(), Some(&recipient))
+        .await
+        .unwrap()
+        .hits;
+    assert_eq!(steady_hits.len(), 1);
+    assert_eq!(
+        admit_calls.load(Ordering::SeqCst),
+        0,
+        "steady-state placement-only SearchRecipient must skip canonical preflight"
+    );
+
+    // With a lagging base cut (projected_seq < canonical_seq), preflight runs.
+    let lagging_cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let lag_note = sample_note_id(tag + 5);
+    let (lag_commit, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            lease,
+            &owner,
+            vec![note(&lag_note, &docs, "Lag probe", "pathprobe")],
+        )
+        .await
+        .unwrap();
+    let mut lag_req = steady_req;
+    lag_req.causal = exact(lag_commit.last_seq);
+    assert!(lag_commit.last_seq > lagging_cut);
+    let lag_hits = engine
+        .search_for(ctx.clone(), lag_req, Some(&recipient))
+        .await
+        .unwrap()
+        .hits;
+    assert!(!lag_hits.is_empty());
+    assert!(
+        admit_calls.load(Ordering::SeqCst) > 0,
+        "lagging cut / overlay must re-enable SearchRecipient preflight"
+    );
+
     engine.shutdown().await;
 }

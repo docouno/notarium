@@ -123,7 +123,7 @@ CREATE INDEX IF NOT EXISTS idx_folder_heads_active_projects_archived_id
     WHERE lifecycle_state = 'active' AND is_project = 1;
 
 CREATE INDEX IF NOT EXISTS idx_folder_heads_reserved_ability_dirs
-    ON folder_heads (space_id, parent_folder_id, slug_fold)
+    ON folder_heads (space_id, parent_folder_id, slug_fold, folder_id)
     WHERE lifecycle_state <> 'purged' AND slug_fold IN ('.abilities', '.project-abilities');
 
 CREATE INDEX IF NOT EXISTS idx_folder_heads_parent_updated
@@ -217,7 +217,7 @@ CREATE INDEX IF NOT EXISTS idx_note_heads_active_skills
     WHERE doc_class = 'skill' AND lifecycle_state = 'active';
 
 CREATE INDEX IF NOT EXISTS idx_note_heads_non_user_docs
-    ON note_heads (space_id, parent_folder_id, doc_class)
+    ON note_heads (space_id, parent_folder_id, doc_class, note_id)
     WHERE lifecycle_state <> 'purged' AND doc_class <> 'user-doc';
 
 CREATE INDEX IF NOT EXISTS idx_note_heads_created_seq

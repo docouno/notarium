@@ -66,6 +66,7 @@ impl NoteAdmission<'_> {
     pub(super) fn scoped(&self) -> bool {
         self.pinned_project
             || self.preflight
+            || self.recipient.is_some()
             || self.placement.folder.is_some()
             || self.placement.exclude_space_service
     }

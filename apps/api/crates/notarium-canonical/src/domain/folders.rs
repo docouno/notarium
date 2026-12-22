@@ -691,10 +691,78 @@ fn folder_classes_sql_uses_non_user_doc_index_and_detects_classes() {
             "analyze={analyze}: expected idx_note_heads_non_user_docs in plan: {plan:#?}"
         );
         assert!(
-            !plan.iter().any(|line| line.contains("SCAN note_heads")),
-            "analyze={analyze}: unexpected table scan of note_heads: {plan:#?}"
+            !plan
+                .iter()
+                .any(|line| line.contains("SCAN note_heads") || line.contains("SCAN n")),
+            "analyze={analyze}: unexpected table or index scan of note_heads: {plan:#?}"
         );
     }
+
+    // Completeness check: every `DocClass` variant must be represented in both
+    // SQLite and PostgreSQL `folder_classes` queries so future classes cannot be
+    // silently skipped by explicit EXISTS probes.
+    let pg_sql = include_str!("folder_classes.postgres.sql");
+    for class in DocClass::all() {
+        let literal = format!("'{}'", crate::codec::doc_class_to_db(class));
+        assert!(
+            sql.contains(&literal),
+            "folder_classes.sqlite.sql missing DocClass literal {literal}"
+        );
+        assert!(
+            pg_sql.contains(&literal),
+            "folder_classes.postgres.sql missing DocClass literal {literal}"
+        );
+    }
+
+    // Single-bucket post-ANALYZE regression: when all non-user-doc notes sit in
+    // one folder/class bucket (`stat1 = 'N N N N 1'`), SQLite must keep seeking
+    // `(space_id, parent_folder_id, doc_class)` via the 4-column PK-tailed index
+    // rather than degenerating to `SCAN n USING INDEX idx_note_heads_non_user_docs`.
+    let skewed = Connection::open_in_memory().unwrap();
+    skewed
+        .execute_batch(crate::schema::SQLITE_BASELINE_DDL)
+        .unwrap();
+    skewed
+        .execute_batch(
+            "INSERT INTO spaces VALUES('s',zeroblob(16),'f0','s','s','shared','owner','active',1,10000,0,'{}',0,0);
+             INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+                 is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+             VALUES ('s','f0',NULL,1,'root','root','root',0,'active',1,'r0',0,0,0,0),
+                    ('s','work','f0',0,'work','work','work',0,'active',1,'rw',1,1,0,0),
+                    ('s','mem','f0',0,'mem','mem','mem',0,'active',1,'rm',2,2,0,0);
+             WITH RECURSIVE f(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM f WHERE i<100)
+             INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+                 is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+             SELECT 's','w'||i,'work',0,'w'||i,'w'||i,'w'||i,0,'active',1,'rf'||i,10+i,10+i,0,0 FROM f;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<500)
+             INSERT INTO note_heads(space_id,note_id,parent_folder_id,slug,slug_fold,title,title_fold,doc_class,
+                 head_rev_id,content_blake3,byte_size,lifecycle_state,created_seq,updated_seq,created_at_sec,
+                 created_at_nsec,updated_at_sec,updated_at_nsec,last_actor_id)
+             SELECT 's','m'||i,'mem','m'||i,'m'||i,'t','t','agent-memory','rm'||i,zeroblob(32),1,
+                 'active',1,1,0,0,0,0,'a' FROM n;
+             ANALYZE;",
+        )
+        .unwrap();
+    let explain = format!("EXPLAIN QUERY PLAN {sql}");
+    let mut plan_stmt = skewed.prepare(&explain).unwrap();
+    let skewed_plan: Vec<String> = plan_stmt
+        .query_map(params!["s", "work", true], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        !skewed_plan
+            .iter()
+            .any(|line| line.contains("SCAN n") || line.contains("SCAN note_heads")),
+        "single-bucket post-ANALYZE plan degenerated to full scan: {skewed_plan:#?}"
+    );
+    let mut stmt = skewed.prepare(sql).unwrap();
+    let found: Vec<String> = stmt
+        .query_map(params!["s", "work", true], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(found.is_empty());
 }
 
 async fn check_mark_ability_directory(

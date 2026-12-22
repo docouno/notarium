@@ -426,15 +426,18 @@ async fn apply_one(
             },
         )
         .await?;
-    if committed.replayed && !checked_before {
-        super::super::verify_proposal_note_replay_write(
-            owner,
-            &check_scope,
-            &draft.note,
-            false,
-            CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
-        )
-        .await?;
+    if committed.replayed {
+        owner.mark_replayed();
+        if !checked_before {
+            super::super::verify_proposal_note_replay_write(
+                owner,
+                &check_scope,
+                &draft.note,
+                false,
+                CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
+            )
+            .await?;
+        }
     }
     owner.mark_committed();
     let parent = committed.value.parent.clone();
@@ -443,7 +446,7 @@ async fn apply_one(
         receipt: committed.receipt,
         replayed: committed.replayed,
     };
-    let mut result = receipt_result(owner, scope, &draft.note, committed, "created")
+    let mut result = receipt_result(owner, check_scope, &draft.note, committed, "created")
         .await
         .map_err(|error| super::super::post_commit_error(LABEL, error))?;
     if result.get("noteId").is_some() {

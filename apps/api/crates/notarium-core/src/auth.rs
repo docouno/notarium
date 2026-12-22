@@ -3265,6 +3265,105 @@ impl EngineAuthContext {
         self.authorize_direct_write_inner(before, after, true)
     }
 
+    /// Static pre-lookup authorization for `inspect_memory_target` before loading
+    /// the live `Space` record. Checks Space membership, wrong-owner `User`,
+    /// cross-space taint, `Instance`/project-pinned `User`, static Space writeability,
+    /// and `AgentMemory` write class while deferring `Project` pin matching and
+    /// `AgentMemory` read-class checks to [`Self::authorize_memory_target_in_space`]
+    /// so non-active Spaces always surface `SpaceReadOnly` before project-pin/read errors.
+    pub fn authorize_memory_target_static(
+        &self,
+        space: &SpaceId,
+        target: &crate::ports::MemoryTarget,
+    ) -> DomainResult<()> {
+        let grant = self
+            .spaces
+            .get(space)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if let crate::ports::MemoryTarget::User { owner } = target
+            && owner != self.principal()
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        if self.taint.is_tainted() {
+            return Err(DomainError::CrossSpaceTainted);
+        }
+        if self.is_instance_space(space) {
+            return Err(DomainError::ResourceNotFound);
+        }
+        if matches!(target, crate::ports::MemoryTarget::User { .. }) && grant.project_root.is_some()
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        self.authorize_space_write_static(space)?;
+        if !grant.write_classes.contains(&DocClass::AgentMemory) {
+            return Err(DomainError::SpaceReadOnly);
+        }
+        if let crate::ports::MemoryTarget::Project { folder } = target
+            && &folder.space_id != space
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Ok(())
+    }
+
+    /// Live Space authorization for `inspect_memory_target`, `append_memory`, and
+    /// `ReplayPolicy::Memory`, enforcing the same precedence as
+    /// [`Self::authorize_memory_target_static`] against the loaded `Space` record.
+    pub fn authorize_memory_target_in_space(
+        &self,
+        space: &Space,
+        space_owner: Option<&PrincipalId>,
+        target: &crate::ports::MemoryTarget,
+        conditional: bool,
+    ) -> DomainResult<()> {
+        let grant = self
+            .spaces
+            .get(&space.id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if let crate::ports::MemoryTarget::User { owner } = target
+            && owner != self.principal()
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        if self.taint.is_tainted() {
+            return Err(DomainError::CrossSpaceTainted);
+        }
+        if space.kind == SpaceKind::Instance {
+            return Err(DomainError::ResourceNotFound);
+        }
+        if let crate::ports::MemoryTarget::User { owner } = target
+            && (space_owner.is_some_and(|expected| owner != expected)
+                || grant.project_root.is_some()
+                || space.kind != SpaceKind::Personal)
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        self.authorize_space_write(space)?;
+        if let crate::ports::MemoryTarget::Project { folder } = target
+            && (folder.space_id != space.id || !grant.allows_project(Some(&folder.folder_id)))
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        self.authorize_memory_class_access(grant, conditional)
+    }
+
+    fn authorize_memory_class_access(
+        &self,
+        grant: &SpaceGrant,
+        conditional: bool,
+    ) -> DomainResult<()> {
+        if (self.in_app_provider().is_none() || conditional)
+            && !grant.read_classes.contains(&DocClass::AgentMemory)
+        {
+            return Err(DomainError::ResourceNotFound);
+        }
+        if !grant.write_classes.contains(&DocClass::AgentMemory) {
+            return Err(DomainError::SpaceReadOnly);
+        }
+        Ok(())
+    }
+
     fn authorize_direct_write_inner(
         &self,
         before: &ResourceFacts,

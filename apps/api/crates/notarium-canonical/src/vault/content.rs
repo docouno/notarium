@@ -88,7 +88,7 @@ WHERE space_id = $1 AND parent_folder_id = $2
 ORDER BY note_id COLLATE \"C\"
 LIMIT $7";
 
-fn is_vault_note(class: DocClass) -> bool {
+pub(super) fn is_vault_note(class: DocClass) -> bool {
     matches!(class, DocClass::UserDoc | DocClass::EncryptedNote)
 }
 

@@ -747,7 +747,7 @@ async fn execute(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
     prepared: &PreparedDraft,
-) -> Result<(Committed<NoteRevision>, FolderId), PortError> {
+) -> Result<(Committed<NoteRevision>, FolderId, SpaceContext), PortError> {
     let scope = call.refresh_space(&placement.write_scope)?;
     let project_id = placement.project.reference.folder_id.clone();
     let (suffix, suffix_replayed) = if !prepared.raw_path.is_empty()
@@ -838,6 +838,7 @@ async fn execute(
     {
         replay_scope = call.refresh_space(&placement.read_scope)?;
         let writer = call.corpus_writer(replay_scope.clone()).await?;
+        replay_scope = call.post_write_scope(&writer)?;
         let proof = Mutation {
             identity: write.identity.clone(),
             preconditions: write.preconditions.clone(),
@@ -892,15 +893,18 @@ async fn execute(
             }
         }
     };
-    if committed.replayed && !checked_before {
-        super::verify_note_replay_write(
-            call,
-            &replay_scope,
-            &prepared.note,
-            false,
-            CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
-        )
-        .await?;
+    if committed.replayed {
+        call.mark_replayed();
+        if !checked_before {
+            super::verify_note_replay_write(
+                call,
+                &replay_scope,
+                &prepared.note,
+                false,
+                CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
+            )
+            .await?;
+        }
     }
     call.mark_committed();
     let parent = committed.value.parent.clone();
@@ -909,21 +913,19 @@ async fn execute(
         receipt: committed.receipt,
         replayed: committed.replayed,
     };
-    Ok((committed, parent))
+    Ok((committed, parent, replay_scope))
 }
 
 async fn result(
     call: &mut ToolCallContext<'_>,
-    placement: &CreatePlacement,
+    mut post_scope: SpaceContext,
     prepared: &PreparedDraft,
     committed: Committed<NoteRevision>,
     parent: FolderId,
 ) -> Result<Value, PortError> {
     let note = &prepared.note;
-    let scope = call
-        .refresh_space(&placement.write_scope)
-        .map_err(|error| post_commit_error("notarium.mcp.note-receipt.v1", error))?;
-    let mut result = receipt_result(call, scope, note, committed, "created").await?;
+    post_scope.budget = call.budget();
+    let mut result = receipt_result(call, post_scope, note, committed, "created").await?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(prepared.draft.body.len());
         result["bodyHash"] = json!(notarium_syntax::content_digest(&prepared.draft.body));
@@ -945,10 +947,10 @@ pub(super) async fn create_one(
     let mut created_note_id: Option<NoteId> = None;
     let prepared_commit: Result<
         (
-            CreatePlacement,
             PreparedDraft,
             Committed<NoteRevision>,
             FolderId,
+            SpaceContext,
         ),
         PortError,
     > = async {
@@ -966,11 +968,11 @@ pub(super) async fn create_one(
             PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
         created_note_id = Some(prepared.note.clone());
         prepare_links_journaled(call, &placement, &prepared).await?;
-        let (committed, parent) = execute(call, &placement, &prepared).await?;
-        Ok((placement, prepared, committed, parent))
+        let (committed, parent, post_scope) = execute(call, &placement, &prepared).await?;
+        Ok((prepared, committed, parent, post_scope))
     }
     .await;
-    let (placement, prepared, committed, parent) = match prepared_commit {
+    let (prepared, committed, parent, post_scope) = match prepared_commit {
         Ok(ok) => ok,
         Err(error) => {
             if !call.has_real_commit() {
@@ -986,7 +988,7 @@ pub(super) async fn create_one(
             return Err(error);
         }
     };
-    result(call, &placement, &prepared, committed, parent).await
+    result(call, post_scope, &prepared, committed, parent).await
 }
 
 struct CreatedDraft {
@@ -994,6 +996,7 @@ struct CreatedDraft {
     links: Vec<PreparedLink>,
     committed: Committed<NoteRevision>,
     parent: FolderId,
+    post_scope: SpaceContext,
 }
 
 async fn create_draft(
@@ -1015,7 +1018,7 @@ async fn create_draft(
     let link_targets_key =
         ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
     let path_suffix_key = ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
-    let (committed, parent) = match execute(call, placement, &prepared).await {
+    let (committed, parent, post_scope) = match execute(call, placement, &prepared).await {
         Ok(values) => values,
         Err(error) => {
             if crate::mcp::should_abort_tentative_plans(&error) {
@@ -1057,6 +1060,7 @@ async fn create_draft(
         links,
         committed,
         parent,
+        post_scope,
     })
 }
 
@@ -1371,7 +1375,14 @@ pub(super) async fn create_many(
                     }
                 }
             };
-        let mut value = result(call, &placement, &draft.prepared, committed, draft.parent).await?;
+        let mut value = result(
+            call,
+            draft.post_scope,
+            &draft.prepared,
+            committed,
+            draft.parent,
+        )
+        .await?;
         if let Some(error) = link_error
             && value.get("noteId").is_some()
         {

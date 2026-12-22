@@ -9,7 +9,11 @@ use notarium_core::{
 };
 use notarium_syntax::unicode::PortableFilename;
 
-use super::{VaultBinding, VaultFolder, storage::require_binding_tx};
+use super::{
+    VaultBinding, VaultFolder,
+    content::is_vault_note,
+    storage::{check_write_actor, require_binding_tx},
+};
 use crate::{
     CanonicalStore, SpaceRecord,
     changes::{EffectBodyV1, StoredAwaitReasonV1, build_effect_payload_draft},
@@ -172,16 +176,21 @@ impl CanonicalStore {
         .await
     }
 
-    /// Resolves or creates an ordinary path component with live user authority.
+    /// Resolves or creates an ordinary path component with live user authority
+    /// for a vault-managed note class (`UserDoc` or `EncryptedNote`).
     pub async fn resolve_vault_folder(
         &self,
         ctx: SpaceContext,
         binding: &VaultBinding,
         parent: Option<FolderId>,
         name: &str,
+        class: DocClass,
     ) -> Result<FolderId, PortError> {
         if ctx.confirmed_chat_step().is_some() {
             return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
+        }
+        if !is_vault_note(class) {
+            return Err(DomainError::validation(ValidationReason::ClassMismatch).into());
         }
         let authority = ctx.canonical_effect().cloned();
         if let Some(guard) = &authority {
@@ -190,7 +199,6 @@ impl CanonicalStore {
         let folded = vault_folder_key(name)?;
         let slug = name.to_owned();
         let deadline = CommandDeadline::start(&ctx.budget, "resolve_vault_folder");
-        let class = ctx.auth().folder_mutation_class(&ctx.scope().space_id)?;
         let (space, folder, existing) = deadline
             .prepare(&ctx.budget, || {
                 self.with_read_tx_budget(Some(&ctx.budget), |tx| {
@@ -199,6 +207,9 @@ impl CanonicalStore {
                     let binding = binding.clone();
                     Box::pin(async move {
                         let space = load_space_record(tx, &ctx.scope().space_id).await?;
+                        check_write_actor(ctx.auth(), ctx.scope(), &space)?;
+                        ctx.auth()
+                            .authorize_direct_class_write(&space.space, class, false)?;
                         require_binding_tx(tx, &ctx, &space, &binding).await?;
                         let folder = FolderComponent {
                             parent: parent.unwrap_or_else(|| space.root_folder_id.clone()),
@@ -232,6 +243,9 @@ impl CanonicalStore {
             execute: Box::new(move |tx, item| {
                 Box::pin(async move {
                     let space = load_space_record(tx, &ctx.scope().space_id).await?;
+                    check_write_actor(ctx.auth(), ctx.scope(), &space)?;
+                    ctx.auth()
+                        .authorize_direct_class_write(&space.space, class, false)?;
                     require_binding_tx(tx, &ctx, &space, &binding).await?;
                     if let Some(existing) = folder.resolve_existing(tx, &ctx, &space, class).await?
                     {

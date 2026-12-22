@@ -37,6 +37,18 @@ impl Room {
         &mut self,
         request: InterceptedMutation,
     ) -> InterceptOutcome {
+        if let Some(guard) = request.context.canonical_effect()
+            && let Err(error) = guard.check()
+        {
+            let reply = match error {
+                PortError::Domain(domain) => Ok(InterceptionResult::Conflict(domain)),
+                other => Err(other),
+            };
+            return InterceptOutcome {
+                reply: InterceptReply::Result(reply),
+                fatal: None,
+            };
+        }
         // Canonical callers compute identities from the persisted head. An
         // unrelated metadata commit can have advanced that revision.
         if let Err(error) = request.context.check_current(&self.lease.scope) {
@@ -102,6 +114,9 @@ impl Room {
         request_start: tokio::time::Instant,
         fatal: &mut Option<PortError>,
     ) -> Result<InterceptedOutcome, PortError> {
+        if let Some(guard) = request.context.canonical_effect() {
+            guard.check()?;
+        }
         self.recheck_peer_access(&facts);
         request
             .context
@@ -278,6 +293,7 @@ impl Room {
         let result = if let Some((settlement, remaining)) = prepare_retry(
             &result,
             budget,
+            request.context.canonical_effect(),
             || request_start.elapsed(),
             || build_settlement(self, &materialized),
         ) {
@@ -587,6 +603,7 @@ fn fields_conflict(
 fn prepare_retry<T, S>(
     first: &Result<T, PortError>,
     budget: &CallBudget,
+    effect: Option<&notarium_core::ports::AuthorityGuard>,
     elapsed: impl Fn() -> Duration,
     build_settlement: impl FnOnce() -> S,
 ) -> Option<(S, Duration)> {
@@ -595,7 +612,10 @@ fn prepare_retry<T, S>(
     }
     let remaining = || {
         let left = budget.remaining.saturating_sub(elapsed());
-        (!budget.cancellation.is_cancelled() && !left.is_zero()).then_some(left)
+        (!budget.cancellation.is_cancelled()
+            && !left.is_zero()
+            && effect.is_none_or(|guard| guard.check().is_ok()))
+        .then_some(left)
     };
     remaining()?;
     let settlement = build_settlement();
@@ -723,24 +743,47 @@ mod tests {
         let elapsed = || clock.get();
         let unexpected = || panic!("prepared an ineligible retry");
         let rejected = Err::<(), _>(operation_error(b"first", CommitEffect::NotCommitted));
-        assert!(prepare_retry(&Ok(()), &budget, elapsed, unexpected).is_none());
-        assert!(prepare_retry(&rejected, &budget, elapsed, unexpected).is_none());
+        assert!(prepare_retry(&Ok(()), &budget, None, elapsed, unexpected).is_none());
+        assert!(prepare_retry(&rejected, &budget, None, elapsed, unexpected).is_none());
 
         let first = Err::<(), _>(operation_error(b"first", CommitEffect::Unknown));
-        let retry = prepare_retry(&first, &budget, elapsed, || {
+        let retry = prepare_retry(&first, &budget, None, elapsed, || {
             clock.set(Duration::from_secs(3))
         });
         assert_eq!(retry, Some(((), Duration::from_secs(2))));
 
         // Stop during snapshot encoding, then try again with an already
         // exhausted budget. The latter must not invoke the builder at all.
-        let expired = prepare_retry(&first, &budget, elapsed, || clock.set(budget.remaining));
+        let expired = prepare_retry(&first, &budget, None, elapsed, || {
+            clock.set(budget.remaining)
+        });
         assert!(expired.is_none());
-        assert!(prepare_retry(&first, &budget, elapsed, unexpected).is_none());
+        assert!(prepare_retry(&first, &budget, None, elapsed, unexpected).is_none());
 
         clock.set(Duration::from_secs(1));
-        let cancelled = prepare_retry(&first, &budget, elapsed, || budget.cancellation.cancel());
+        let cancelled = prepare_retry(&first, &budget, None, elapsed, || {
+            budget.cancellation.cancel()
+        });
         assert!(cancelled.is_none());
-        assert!(prepare_retry(&first, &budget, elapsed, unexpected).is_none());
+        assert!(prepare_retry(&first, &budget, None, elapsed, unexpected).is_none());
+
+        // A revoked AuthorityGuard must suppress retry before encoding a snapshot.
+        struct RevokedLease;
+        impl notarium_core::ports::RevocationLease for RevokedLease {
+            fn check(&self) -> Result<(), PortError> {
+                Err(DomainError::AuthenticationFailed.into())
+            }
+        }
+        let live_budget = CallBudget {
+            request: RequestId::from_bytes([2; 16]),
+            cancellation: Cancellation::default(),
+            remaining: Duration::from_secs(5),
+        };
+        let revoked = notarium_core::ports::AuthorityGuard::new(
+            Cancellation::default(),
+            None,
+            std::sync::Arc::new(RevokedLease),
+        );
+        assert!(prepare_retry(&first, &live_budget, Some(&revoked), elapsed, unexpected).is_none());
     }
 }

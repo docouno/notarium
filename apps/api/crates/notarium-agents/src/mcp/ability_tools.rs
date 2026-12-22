@@ -196,48 +196,6 @@ struct AbilityScanPlan {
     project: Option<FolderRef>,
 }
 
-/// Single source of truth for resolving an unscoped ability call's default
-/// non-instance Space and its optional project pin (`grant.project_root`).
-async fn resolve_default_ability_space(
-    call: &ToolCallContext<'_>,
-) -> Result<Option<(SpaceId, Option<FolderId>)>, PortError> {
-    let default_space = if let Some(pin) = call.auth.pinned_write_space() {
-        Some(pin.clone())
-    } else if !matches!(call.target, EgressTarget::ExternalMcp)
-        || call.auth.chat_audience() == Some(ChatAudience::Shared)
-        || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
-    {
-        None
-    } else if let Some(personal) = call
-        .registry
-        .control
-        .whoami(call.account())
-        .await?
-        .personal_space
-        .filter(|id| call.auth.spaces().contains_key(id))
-    {
-        Some(personal)
-    } else {
-        let mut non_instance = call
-            .auth
-            .spaces()
-            .iter()
-            .filter(|(id, _)| !call.auth.is_instance_space(id));
-        match (non_instance.next(), non_instance.next()) {
-            (Some((only, grant)), None) if grant.project_root.is_some() => Some(only.clone()),
-            _ => None,
-        }
-    };
-    Ok(default_space.map(|space_id| {
-        let project_root = call
-            .auth
-            .spaces()
-            .get(&space_id)
-            .and_then(|g| g.project_root.clone());
-        (space_id, project_root)
-    }))
-}
-
 /// Resolves the exact Space list, Space contexts, and bound `HistoryScope`s once
 /// so Page-1/Page-2 continuation validation and candidate collection operate over
 /// the identical set of Spaces without duplicate reads or swallowed errors.
@@ -250,8 +208,12 @@ async fn build_ability_scan_plan(
     let AbilityTargetScope {
         explicit_space_id,
         project,
+        project_is_implicit_default,
+        default_space,
         mut space_cache,
     } = target_scope;
+    let skip_implicit_project =
+        system_only && project_is_implicit_default && explicit_space_id.is_none();
     let mut target_spaces: Vec<(SpaceId, Option<FolderId>)> = Vec::new();
     if let Some(space_id) = &explicit_space_id {
         if let Some(proj) = &project {
@@ -259,7 +221,7 @@ async fn build_ability_scan_plan(
         } else if !call.auth.is_instance_space(space_id) {
             target_spaces.push((space_id.clone(), None));
         }
-    } else if let Some(proj) = &project {
+    } else if !skip_implicit_project && let Some(proj) = &project {
         target_spaces.push((proj.space_id.clone(), Some(proj.folder_id.clone())));
     }
 
@@ -267,19 +229,31 @@ async fn build_ability_scan_plan(
     if let Some(space_id) = &explicit_space_id {
         bound_ids.insert(space_id.clone());
     }
-    if let Some(proj) = &project {
+    if !skip_implicit_project && let Some(proj) = &project {
         bound_ids.insert(proj.space_id.clone());
     }
 
-    let mut resolved_default_space: Option<SpaceId> = None;
-    if target_spaces.is_empty()
-        && explicit_space_id.is_none()
-        && let Some((space_id, project_root)) = resolve_default_ability_space(call).await?
-    {
-        resolved_default_space = Some(space_id.clone());
-        if !system_only {
+    let mut resolved_default_space: Option<SpaceId> = default_space;
+    if target_spaces.is_empty() && explicit_space_id.is_none() && !skip_implicit_project {
+        if resolved_default_space.is_none()
+            && let Some((space_id, project_root)) =
+                session::default_space_and_project_pin(call).await?
+        {
+            resolved_default_space = Some(space_id.clone());
+            if !system_only {
+                target_spaces.push((space_id.clone(), project_root));
+                bound_ids.insert(space_id);
+            }
+        } else if let Some(space_id) = &resolved_default_space
+            && !system_only
+        {
+            let project_root = call
+                .auth
+                .spaces()
+                .get(space_id)
+                .and_then(|g| g.project_root.clone());
             target_spaces.push((space_id.clone(), project_root));
-            bound_ids.insert(space_id);
+            bound_ids.insert(space_id.clone());
         }
     }
     let instance_space = if !system_only && include_instance {
@@ -743,6 +717,11 @@ async fn admit_and_witness_foreign_ability_target(
 struct AbilityTargetScope {
     explicit_space_id: Option<SpaceId>,
     project: Option<FolderRef>,
+    /// True when `project` came only from an implicit default
+    /// (`InAppProvider.primary_project` or `default_space_and_project_pin`)
+    /// rather than an explicit caller `project` / `space` / `session` argument.
+    project_is_implicit_default: bool,
+    default_space: Option<SpaceId>,
     space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>>,
 }
 
@@ -754,6 +733,7 @@ async fn resolve_ability_target_scope(
     project_ref: Option<&FolderRef>,
     episode: Option<&EpisodeId>,
     preloaded_episode: Option<&notarium_core::ports::AgentEpisode>,
+    preloaded_default: Option<Option<(SpaceId, Option<FolderId>)>>,
     include_all_projects: bool,
     err_witnesses: &mut AbilityErrorWitnesses,
 ) -> Result<AbilityTargetScope, PortError> {
@@ -864,10 +844,21 @@ async fn resolve_ability_target_scope(
         return Ok(AbilityTargetScope {
             explicit_space_id: Some(space_id),
             project,
+            project_is_implicit_default: false,
+            default_space: None,
             space_cache,
         });
     }
 
+    let has_explicit_project = project_ref.is_some()
+        || admitted_project.is_some()
+        || explicit_project.is_some()
+        || loaded_episode.is_some_and(|ep| {
+            ep.project_hint.is_some()
+                || ep
+                    .diagnostics
+                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
+        });
     let mut project = match (project_ref, admitted_project) {
         (Some(proj), _) => Some(proj.clone()),
         (_, Some((scope, slug))) => Some(
@@ -877,14 +868,23 @@ async fn resolve_ability_target_scope(
         ),
         _ => session::selected_project_for_episode(call, explicit_project, loaded_episode).await?,
     };
-    if explicit_space.is_none()
-        && project.is_none()
-        && let Some((space_id, Some(folder_id))) = resolve_default_ability_space(call).await?
-    {
-        project = Some(FolderRef {
-            space_id,
-            folder_id,
-        });
+    let mut project_is_implicit_default = !has_explicit_project && project.is_some();
+    let mut default_space: Option<SpaceId> = None;
+    if explicit_space.is_none() && project.is_none() {
+        let default = match preloaded_default {
+            Some(saved) => saved,
+            None => session::default_space_and_project_pin(call).await?,
+        };
+        if let Some((space_id, project_root)) = default {
+            default_space = Some(space_id.clone());
+            if let Some(folder_id) = project_root {
+                project = Some(FolderRef {
+                    space_id,
+                    folder_id,
+                });
+                project_is_implicit_default = true;
+            }
+        }
     }
     let explicit_space_id = match explicit_space {
         Some(sp) => {
@@ -955,6 +955,8 @@ async fn resolve_ability_target_scope(
     Ok(AbilityTargetScope {
         explicit_space_id,
         project,
+        project_is_implicit_default,
+        default_space,
         space_cache,
     })
 }
@@ -1179,6 +1181,7 @@ async fn list_with_project(
     // Stage 1 (zero DB/catalog I/O, zero taint): verify caller authority,
     // credentials, grants, egress target, and pure filter arguments up front.
     let mut preloaded_episode: Option<notarium_core::ports::AgentEpisode> = None;
+    let mut preloaded_default: Option<Option<(SpaceId, Option<FolderId>)>> = None;
     if let Some(saved) = &continuation {
         if saved.static_fingerprint != static_fingerprint {
             return Err(invalid(ValidationReason::CursorScopeMismatch));
@@ -1302,7 +1305,7 @@ async fn list_with_project(
             }
         }
         if resolved_explicit_space.is_none() && !has_project_target {
-            let current_default = resolve_default_ability_space(call).await?;
+            let current_default = session::default_space_and_project_pin(call).await?;
             let current_default_space = current_default.as_ref().map(|(space_id, _)| space_id);
             if saved
                 .target_space
@@ -1318,6 +1321,7 @@ async fn list_with_project(
             {
                 has_project_target = true;
             }
+            preloaded_default = Some(current_default);
         }
         if resolved_explicit_space != saved.explicit_space_id {
             return Err(invalid(ValidationReason::CursorScopeMismatch));
@@ -1337,6 +1341,7 @@ async fn list_with_project(
         project_ref,
         args.session.as_ref(),
         preloaded_episode.as_ref(),
+        preloaded_default,
         ignore_session_project_hint,
         &mut err_witnesses,
     )
@@ -1719,9 +1724,11 @@ pub(super) async fn parse_explicit_identity(
     call: &ToolCallContext<'_>,
     raw: &str,
 ) -> Result<Option<AbilityIdentity>, PortError> {
-    Ok(parse_explicit_identity_scoped(call, raw, None, None, true)
-        .await?
-        .map(ExplicitAbility::into_identity))
+    Ok(
+        parse_explicit_identity_scoped(call, raw, None, None, true, false)
+            .await?
+            .map(ExplicitAbility::into_identity),
+    )
 }
 
 // Filter project membership before picking a Space. A matching ID in an
@@ -1766,12 +1773,20 @@ async fn scoped_note_identity(
     Ok(None)
 }
 
+fn grant_matches_project(call: &ToolCallContext<'_>, owner_project: &FolderRef) -> bool {
+    call.auth
+        .spaces()
+        .get(&owner_project.space_id)
+        .is_some_and(|grant| grant.project_root.as_ref() == Some(&owner_project.folder_id))
+}
+
 pub(super) async fn parse_explicit_identity_scoped(
     call: &ToolCallContext<'_>,
     raw: &str,
     scoped_space: Option<&SpaceId>,
     project: Option<&FolderRef>,
     allow_any_project: bool,
+    implicit_default_project: bool,
 ) -> Result<Option<ExplicitAbility>, PortError> {
     let trimmed = raw.trim();
     if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
@@ -1806,7 +1821,15 @@ pub(super) async fn parse_explicit_identity_scoped(
         {
             let scope_ok = match &summary.reference.scope {
                 AbilityScope::Project(folder) => {
-                    allow_any_project || project.is_some_and(|p| p == folder)
+                    allow_any_project
+                        || project.is_some_and(|p| p == folder)
+                        || (grant_matches_project(call, folder)
+                            && match project {
+                                None => true,
+                                Some(p) => {
+                                    implicit_default_project && p.space_id != folder.space_id
+                                }
+                            })
                 }
                 AbilityScope::Space(_) | AbilityScope::Instance => true,
                 AbilityScope::System => false,
@@ -1860,14 +1883,26 @@ async fn resolve_ability(
         project_ref,
         episode,
         preloaded_episode,
+        None,
         false,
         err_witnesses,
     )
     .await?;
-    let scoped_space = target_scope
-        .explicit_space_id
-        .as_ref()
-        .or_else(|| target_scope.project.as_ref().map(|p| &p.space_id));
+    let multi_space_external = external
+        && call
+            .auth
+            .spaces()
+            .keys()
+            .filter(|id| !call.auth.is_instance_space(id))
+            .nth(1)
+            .is_some();
+    let scoped_space = target_scope.explicit_space_id.as_ref().or_else(|| {
+        if target_scope.project_is_implicit_default && multi_space_external {
+            None
+        } else {
+            target_scope.project.as_ref().map(|p| &p.space_id)
+        }
+    });
 
     let allow_any_project = allow_muted && target_scope.project.is_none();
     if let Some(explicit) = parse_explicit_identity_scoped(
@@ -1876,6 +1911,7 @@ async fn resolve_ability(
         scoped_space,
         target_scope.project.as_ref(),
         allow_any_project,
+        target_scope.project_is_implicit_default,
     )
     .await?
     {
@@ -1956,26 +1992,69 @@ async fn resolve_ability(
         }
         if let Some(target_project) = &target_scope.project {
             let in_target_project = match &summary.reference.scope {
-                AbilityScope::Project(owner_project) => owner_project == target_project,
-                AbilityScope::Space(owner_space) => owner_space == &target_project.space_id,
+                AbilityScope::Project(owner_project) => {
+                    owner_project == target_project
+                        || (target_scope.project_is_implicit_default
+                            && owner_project.space_id != target_project.space_id
+                            && (allow_muted || grant_matches_project(call, owner_project)))
+                }
+                AbilityScope::Space(owner_space) => {
+                    owner_space == &target_project.space_id
+                        || target_scope.project_is_implicit_default
+                }
                 AbilityScope::Instance | AbilityScope::System => true,
             };
             if !in_target_project {
                 return Err(DomainError::ResourceNotFound.into());
             }
         }
+        let unscoped_external_grant_pin = |owner_project: &FolderRef| {
+            target_scope.explicit_space_id.is_none()
+                && matches!(call.target, EgressTarget::ExternalMcp)
+                && grant_matches_project(call, owner_project)
+        };
         if !allow_muted {
             validate_summary(&summary, summary.kind)?;
-            if matches!(&summary.reference.scope, AbilityScope::Project(_))
-                && target_scope.project.is_none()
-            {
-                return Err(DomainError::ResourceNotFound.into());
+            if let AbilityScope::Project(owner_project) = &summary.reference.scope {
+                let allowed_project = match &target_scope.project {
+                    Some(target) => {
+                        target == owner_project
+                            || (target_scope.project_is_implicit_default
+                                && owner_project.space_id != target.space_id
+                                && grant_matches_project(call, owner_project))
+                    }
+                    None => unscoped_external_grant_pin(owner_project),
+                };
+                if !allowed_project {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
             }
         }
+        let resolved_project = if target_scope.project_is_implicit_default {
+            match &summary.reference.scope {
+                AbilityScope::Project(owner_project) => Some(owner_project.clone()),
+                AbilityScope::Space(owner_space)
+                    if target_scope
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| &p.space_id != owner_space) =>
+                {
+                    None
+                }
+                _ => target_scope.project,
+            }
+        } else if target_scope.project.is_none()
+            && let AbilityScope::Project(owner_project) = &summary.reference.scope
+            && unscoped_external_grant_pin(owner_project)
+        {
+            Some(owner_project.clone())
+        } else {
+            target_scope.project
+        };
         return Ok(ResolvedAbility {
             summary,
             muted,
-            project: target_scope.project,
+            project: resolved_project,
         });
     }
 

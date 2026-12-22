@@ -301,8 +301,10 @@ retries the recorded deletion with backoff.
   timestamps and revision pointers for folders, notes and threads, including
   Skill notes. A retained note's title and update sequence must match
   its current revision and visibility cutoff. Title and slug lookup keys
-  must match the keys used by the writer. A folder's lifecycle, project slug,
-  archive status and root project display name must agree with its revision.
+  must match the keys used by the writer. A folder's lifecycle, creation
+  sequence (`created_seq`), project mark sequence (`project_marked_seq` against
+  the first revision with `is_project = 1`), project slug, archive status and
+  root project display name must agree with its revisions.
   Each retained note or thread revision and each folder revision after sequence zero
   must match its change event and become visible at the end of that command.
   A recorded parent folder must have a revision visible by the child's

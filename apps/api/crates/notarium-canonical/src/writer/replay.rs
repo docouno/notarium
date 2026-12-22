@@ -435,33 +435,12 @@ impl CommandIdentitySpec {
                     )
                     .into());
                 }
-                auth.authorize_space_write(&srec.space)?;
-                match &target.target {
-                    notarium_core::ports::MemoryTarget::User { owner }
-                        if owner == auth.principal()
-                            && owner == &srec.owner
-                            && auth.can_access_space_wide(&srec.space.id)
-                            && srec.space.kind == notarium_core::auth::SpaceKind::Personal => {}
-                    notarium_core::ports::MemoryTarget::Project { folder }
-                        if folder.space_id == srec.scope.space_id
-                            && srec.space.kind != notarium_core::auth::SpaceKind::Instance =>
-                    {
-                        auth.can_view_folder(&srec.space, Some(&folder.folder_id))?;
-                    }
-                    _ => return Err(DomainError::ResourceNotFound.into()),
-                }
-                let grant = auth
-                    .spaces()
-                    .get(&srec.space.id)
-                    .ok_or(DomainError::ResourceNotFound)?;
-                if (auth.in_app_provider().is_none() || *conditional)
-                    && !grant.read_classes.contains(&DocClass::AgentMemory)
-                {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                if !grant.write_classes.contains(&DocClass::AgentMemory) {
-                    return Err(DomainError::SpaceReadOnly.into());
-                }
+                auth.authorize_memory_target_in_space(
+                    &srec.space,
+                    Some(&srec.owner),
+                    &target.target,
+                    *conditional,
+                )?;
             }
             ReplayPolicy::Chat { .. } => {
                 crate::chats::authorize_chat_write_on_space(auth, &srec.space)?;

@@ -175,7 +175,7 @@ async fn admit_proposal_targets(
                         .map_err(|err| call.collapse_hidden(err))?;
                     return Err(invalid(ValidationReason::InvalidState));
                 }
-                note_tools::preflight_move(
+                if let Err(error) = note_tools::preflight_move(
                     call,
                     planning,
                     &scope,
@@ -183,7 +183,20 @@ async fn admit_proposal_targets(
                     owner_note.facts.class,
                     args,
                 )
-                .await?;
+                .await
+                {
+                    if matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
+                        && owner_scope
+                            .auth()
+                            .authorize_space_write(&owner_note.facts.space)
+                            .is_ok()
+                    {
+                        corpus::record_note_origin_by_id(call, &scope, &note_id)
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))?;
+                    }
+                    return Err(error);
+                }
             }
             return Ok(AdmittedProposalTarget::Note(scope.scope().clone()));
         }
@@ -306,6 +319,11 @@ fn rollback_proposal_error_egress(
     let observed_foreign_spaces = call.observed_foreign_error_spaces_since(&checkpoint);
     let preserved_notes = call.preserved_error_note_witnesses_since(&checkpoint, error);
     let preserved_folders = call.preserved_error_folder_witnesses_since(&checkpoint, error);
+    let preserved_space_metadata = if call.tool == ToolName::RememberAboutUser {
+        call.preserved_error_space_metadata_since(&checkpoint, error)
+    } else {
+        Vec::new()
+    };
     if !keep_plan_egress {
         call.rollback_egress(checkpoint);
     }
@@ -329,6 +347,9 @@ fn rollback_proposal_error_egress(
     }
     for witness in preserved_folders {
         call.record_folder_witness(witness)?;
+    }
+    for space_id in preserved_space_metadata {
+        call.record_space_metadata_witness(&space_id)?;
     }
     Ok(())
 }

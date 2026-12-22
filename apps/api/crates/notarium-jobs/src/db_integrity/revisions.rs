@@ -892,7 +892,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         .map_err(sql_error)?;
     let mut folder_roots = db
         .prepare(
-            "SELECT count(*)=1 FROM revisions
+            "SELECT count(*), min(space_seq) FROM revisions
              WHERE space_id=?1 AND entity_type='folder' AND entity_key=?2 AND parent_rev_id IS NULL",
         )
         .map_err(sql_error)?;
@@ -1045,12 +1045,13 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<u64
         {
             return Err(invalid_history());
         }
-        if kind == "folder"
-            && !folder_roots
-                .query_row(params![space, owner], |r| r.get::<_, bool>(0))
-                .map_err(sql_error)?
-        {
-            return Err(invalid_history());
+        if kind == "folder" {
+            let (root_count, root_seq): (i64, Option<i64>) = folder_roots
+                .query_row(params![space, owner], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(sql_error)?;
+            if root_count != 1 || root_seq != Some(row.get::<_, i64>(11).map_err(sql_error)?) {
+                return Err(invalid_history());
+            }
         }
         if kind == "folder"
             && link.is_none()
@@ -1186,6 +1187,8 @@ struct PlacementChange {
 struct Entity {
     project: Option<Box<ProjectHistory>>,
     head_project_marked_seq: Option<i64>,
+    folder_created_seq: Option<i64>,
+    head_created_seq: Option<i64>,
     head: Option<Key>,
     // A rollback revision witnesses the absence of a rank overlay.
     latest: Option<((i64, i64), Option<Key>)>,
@@ -2064,6 +2067,7 @@ impl Partition<'_> {
                     state.is_folder = true;
                     if !has_parent {
                         state.folder_roots = state.folder_roots.saturating_add(1);
+                        state.folder_created_seq = Some(space_seq);
                     }
                     let history = state.project.get_or_insert_default();
                     let previous = history.first_project;
@@ -2223,6 +2227,8 @@ impl Partition<'_> {
                     )?;
                     state.head_project_marked_seq =
                         r.opt_int(const { col("folder_heads", "project_marked_seq") })?;
+                    state.head_created_seq =
+                        Some(r.int(const { col("folder_heads", "created_seq") })?);
                     let fields = FolderFields {
                         lifecycle: r.text(const { col("folder_heads", "lifecycle_state") })?,
                         slug: r.text(const { col("folder_heads", "slug") })?,
@@ -2328,6 +2334,7 @@ impl Partition<'_> {
                     || e.root && !e.at_zero
                     || e.is_folder
                         && (e.folder_roots != 1
+                            || e.folder_created_seq != e.head_created_seq
                             || e.project
                                 .as_deref()
                                 .and_then(|p| p.first_project)
@@ -2971,6 +2978,8 @@ mod tests {
             ValidMark,
             MarkOnNonFolder,
             MarkOnNonProjectFolder,
+            WrongProjectMarkedSeq,
+            WrongCreatedSeq,
         }
         let run_pg = |target_bits: u8, case: Case| -> Result<(), PortError> {
             let cancellation = Cancellation::default();
@@ -3004,7 +3013,7 @@ mod tests {
                         ),
                     )?;
                     match case {
-                        Case::ValidMark => {
+                        Case::ValidMark | Case::WrongProjectMarkedSeq | Case::WrongCreatedSeq => {
                             keys.history_row(
                                 "revisions",
                                 &make_rev(
@@ -3022,19 +3031,24 @@ mod tests {
                                     &root, None, true, "root", "/", false, &rev_root, 0,
                                 ),
                             )?;
-                            keys.history_row(
-                                "folder_heads",
-                                &make_folder_head(
-                                    &folder,
-                                    Some(&root),
-                                    false,
-                                    "alpha",
-                                    "Alpha",
-                                    true,
-                                    &rev_mark,
-                                    2,
-                                ),
-                            )?;
+                            let mut head_row = make_folder_head(
+                                &folder,
+                                Some(&root),
+                                false,
+                                "alpha",
+                                "Alpha",
+                                true,
+                                &rev_mark,
+                                2,
+                            );
+                            if matches!(case, Case::WrongProjectMarkedSeq) {
+                                head_row[const { col("folder_heads", "project_marked_seq") }] =
+                                    Int(1);
+                            }
+                            if matches!(case, Case::WrongCreatedSeq) {
+                                head_row[const { col("folder_heads", "created_seq") }] = Int(2);
+                            }
+                            keys.history_row("folder_heads", &head_row)?;
                             keys.history_row(
                                 "change_commands",
                                 &make_cmd("c1", 1, 1, "create_folder"),
@@ -3187,6 +3201,14 @@ mod tests {
                 run_pg(bits, Case::MarkOnNonProjectFolder).is_err(),
                 "mark_project pointing to a non-project folder revision must fail at bits={bits}"
             );
+            assert!(
+                run_pg(bits, Case::WrongProjectMarkedSeq).is_err(),
+                "folder_heads.project_marked_seq differing from first_project must fail at bits={bits}"
+            );
+            assert!(
+                run_pg(bits, Case::WrongCreatedSeq).is_err(),
+                "folder_heads.created_seq differing from root revision space_seq must fail at bits={bits}"
+            );
         }
 
         // SQLite parity check: a `mark_project` command with `first_seq <> last_seq`
@@ -3261,6 +3283,111 @@ mod tests {
         assert!(
             changes::sqlite(&db, &Cancellation::default()).is_err(),
             "SQLite integrity check must reject mark_project pointing to a non-folder change_log row"
+        );
+
+        // SQLite parity check for `folder_heads.project_marked_seq` and
+        // `folder_heads.created_seq` tampering against `revisions::sqlite`.
+        let rev_db = trusted(true).unwrap();
+        rev_db.pragma_update(None, "foreign_keys", false).unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO spaces
+                    (space_id, history_incarnation, root_folder_id, slug, slug_fold, space_kind,
+                     owner_id, lifecycle_state, active_epoch, last_seq, erasure_batch_seq,
+                     settings_json, created_at_sec, created_at_nsec)
+                 VALUES (?1, ?2, ?3, 'shared', 'shared', 'shared', ?4, 'active', 0, 2, 0, '{}', 1, 0)",
+                params![space.as_str(), &inc, root.as_str(), actor.as_str()],
+            )
+            .unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO folder_heads
+                    (space_id, folder_id, parent_folder_id, is_root, slug, slug_fold, display_name,
+                     is_project, project_slug, project_slug_fold, project_archived, project_marked_seq,
+                     lifecycle_state, rev_seq, head_rev_id, created_seq, updated_seq,
+                     updated_at_sec, updated_at_nsec)
+                 VALUES (?1, ?2, NULL, 1, 'root', 'root', '/', 0, NULL, NULL, 0, NULL, 'active', 0, ?3, 0, 0, 1, 0),
+                        (?1, ?4, ?2, 0, 'alpha', 'alpha', 'Alpha', 1, 'alpha', 'alpha', 0, 2, 'active', 2, ?5, 1, 2, 1, 0)",
+                params![
+                    space.as_str(),
+                    root.as_str(),
+                    rev_root.as_str(),
+                    folder.as_str(),
+                    rev_mark.as_str()
+                ],
+            )
+            .unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO revisions
+                    (space_id, history_incarnation, rev_id, entity_type, entity_key, space_seq,
+                     visibility_seq, parent_rev_id, metadata_msgpack, actor_id, created_at_sec, created_at_nsec)
+                 VALUES (?1, ?2, ?3, 'folder', ?4, 0, 0, NULL, ?5, ?6, 1, 0),
+                        (?1, ?2, ?7, 'folder', ?8, 1, 1, NULL, ?9, ?6, 1, 0),
+                        (?1, ?2, ?10, 'folder', ?8, 2, 2, ?7, ?11, ?6, 1, 0)",
+                params![
+                    space.as_str(),
+                    &inc,
+                    rev_root.as_str(),
+                    root.as_str(),
+                    &root_meta,
+                    actor.as_str(),
+                    rev_create.as_str(),
+                    folder.as_str(),
+                    &create_meta,
+                    rev_mark.as_str(),
+                    make_mark_meta(true),
+                ],
+            )
+            .unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO change_commands
+                    (space_id, history_incarnation, command_id, first_seq, last_seq, command_kind, payload_id, committed_at_ms)
+                 VALUES (?1, ?2, 'c1', 1, 1, 'create_folder', NULL, 1),
+                        (?1, ?2, 'c2', 2, 2, 'mark_project', NULL, 1)",
+                params![space.as_str(), &inc],
+            )
+            .unwrap();
+        rev_db
+            .execute(
+                "INSERT INTO change_log
+                    (space_id, space_seq, history_incarnation, command_id, command_first_seq,
+                     command_last_seq, entity_type, entity_id, op_kind, rev_id, lifecycle_state,
+                     committed_at_ms)
+                 VALUES (?1, 1, ?2, 'c1', 1, 1, 'folder', ?3, 'create', ?4, 'active', 1),
+                        (?1, 2, ?2, 'c2', 2, 2, 'folder', ?3, 'edit', ?5, 'active', 1)",
+                params![
+                    space.as_str(),
+                    &inc,
+                    folder.as_str(),
+                    rev_create.as_str(),
+                    rev_mark.as_str()
+                ],
+            )
+            .unwrap();
+        sqlite(&rev_db, &Cancellation::default()).expect(
+            "baseline folder with project_marked_seq=2 and created_seq=1 must pass SQLite check",
+        );
+        rev_db
+            .execute(
+                "UPDATE folder_heads SET project_marked_seq = 1 WHERE folder_id = ?1",
+                params![folder.as_str()],
+            )
+            .unwrap();
+        assert!(
+            sqlite(&rev_db, &Cancellation::default()).is_err(),
+            "SQLite integrity check must reject valid-CHECK project_marked_seq != first_project"
+        );
+        rev_db
+            .execute(
+                "UPDATE folder_heads SET project_marked_seq = 2, created_seq = 2 WHERE folder_id = ?1",
+                params![folder.as_str()],
+            )
+            .unwrap();
+        assert!(
+            sqlite(&rev_db, &Cancellation::default()).is_err(),
+            "SQLite integrity check must reject folder_heads.created_seq != root revision space_seq"
         );
     }
 }

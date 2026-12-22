@@ -205,6 +205,38 @@ impl MemoryInput {
     }
 }
 
+async fn witness_memory_target_origin(
+    witness_call: &ToolCallContext<'_>,
+    witness_scope: &SpaceContext,
+    target: &MemoryTarget,
+) -> Result<(), PortError> {
+    let space_id = &witness_scope.scope().space_id;
+    witness_call.invalidate_provider_selection(space_id);
+    match target {
+        MemoryTarget::Project { folder } => {
+            corpus::record_folder_origin(witness_call, witness_scope, folder)
+                .await
+                .map_err(|err| witness_call.collapse_hidden(err))?;
+        }
+        MemoryTarget::User { .. } => {
+            // `MemoryTarget::User` is a Space-wide service even when the Space root
+            // is a root project. Re-check live Space-wide provider consent and emit
+            // a Space-wide metadata witness so narrowing to `project_only = Some(root)`
+            // cannot bypass `admit_provider_egress`.
+            let fresh_scope = witness_call
+                .confine_scope(witness_scope.clone())
+                .await
+                .map_err(|err| witness_call.collapse_hidden(err))?;
+            corpus::admit_space_root_boundary(witness_call, &fresh_scope, None)
+                .await
+                .map_err(|err| witness_call.collapse_hidden(err))?;
+            corpus::record_nearest_live_folder_origin(witness_call, &fresh_scope, None, "").await?;
+            witness_call.record_space_metadata_witness(space_id)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn witness_memory_readonly(
     witness_call: &ToolCallContext<'_>,
     witness_scope: &SpaceContext,
@@ -234,18 +266,7 @@ pub(super) async fn witness_memory_readonly(
     if !can_write_memory_space {
         return Ok(());
     }
-    match target {
-        MemoryTarget::Project { folder } => {
-            corpus::record_folder_origin(witness_call, witness_scope, folder)
-                .await
-                .map_err(|err| witness_call.collapse_hidden(err))?;
-        }
-        MemoryTarget::User { .. } => {
-            corpus::record_nearest_live_folder_origin(witness_call, witness_scope, None, "")
-                .await?;
-        }
-    }
-    Ok(())
+    witness_memory_target_origin(witness_call, witness_scope, target).await
 }
 
 pub(super) async fn admit_user_boundary(
@@ -349,6 +370,9 @@ pub(super) async fn handle(
                             &route.target,
                         )
                         .await?;
+                    }
+                    PortError::Domain(DomainError::PathConflict { .. }) => {
+                        witness_memory_target_origin(call, provider_scope, &route.target).await?;
                     }
                     _ => {}
                 }

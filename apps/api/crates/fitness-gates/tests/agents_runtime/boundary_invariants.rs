@@ -5580,12 +5580,15 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             "pg={pg}: expected SpaceReadOnly on move_note into locked folder, got {move_locked_err:?}"
         );
         assert!(
-            move_locked_egress.notes.is_empty()
+            move_locked_egress
+                .notes
+                .iter()
+                .any(|n| n.reference.note_id == emphasis_target)
                 && move_locked_egress
                     .folders
                     .iter()
                     .any(|f| f.reference.folder_id == locked_folder_id),
-            "pg={pg}: move_note into write-locked folder must emit FolderEgressWitness without preflight NoteEgressWitness, got {move_locked_egress:?}"
+            "pg={pg}: move_note into write-locked folder in a writable Space must emit both source NoteEgressWitness and locked destination FolderEgressWitness, got {move_locked_egress:?}"
         );
 
         // Direct `create_note`, `link`, and `link_many` must roll back pre-commit

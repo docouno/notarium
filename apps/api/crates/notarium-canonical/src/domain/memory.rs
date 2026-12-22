@@ -356,6 +356,9 @@ fn bind_intent(
                 space.scope.check(&scope)?;
                 let (_, head) = authorized_slot(tx, &auth, &space, &target).await?;
                 let head = head.ok_or(DomainError::ResourceNotFound)?;
+                if conditional && head.lifecycle != Lifecycle::Active {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 if head.head_rev_id != *expected {
                     return Err(conflict(head.head_rev_id));
                 }

@@ -876,8 +876,9 @@ async fn check_move(
 
     // Unscoped `use_skill` under a project-pinned ExternalMcp grant MUST retain
     // `grant.project_root` across slug (shadowing a same-named Instance skill),
-    // `note:` ref, and bare `NoteId` lookups.
-    create(
+    // `note:` ref, and bare `NoteId` lookups, while still allowing explicit
+    // cross-Space `note:<instance>:<id>` and bare `<instance_id>` references.
+    let instance_shadow = create(
         fixture,
         71,
         json!({
@@ -907,6 +908,229 @@ async fn check_move(
             "unscoped use_skill({selector}) under project-pinned ExternalMcp must resolve pinned project skill"
         );
     }
+    for (req_key, selector) in [
+        (55, instance_shadow["ref"].clone()),
+        (56, instance_shadow["noteId"].clone()),
+    ] {
+        let fetched = call(
+            fixture,
+            &destination_only,
+            req_key,
+            "get_ability",
+            json!({"ref": selector}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fetched.structured_content["instructions"], "Instance shadow",
+            "project-pinned ExternalMcp get_ability({selector}) must still resolve explicit Instance ref"
+        );
+        let used = call(
+            fixture,
+            &destination_only,
+            req_key + 2,
+            "use_skill",
+            json!({"skill": selector}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            used.structured_content["instructions"], "Instance shadow",
+            "project-pinned ExternalMcp use_skill({selector}) must still resolve explicit Instance ref"
+        );
+    }
+
+    // Unscoped `list_notes`, `search`, and `recall` under the same project-pinned
+    // ExternalMcp grant (`destination_only`) must resolve the pinned project via the
+    // shared default Space/project-pin SSOT rather than silently returning empty.
+    let pinned_probe_note = NoteId::from_bytes([0xE3, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    store
+        .create_note(
+            ctx.clone(),
+            mutation(
+                ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: pinned_probe_note.clone(),
+                    parent: Some(tree.duplicate.folder_id.clone()),
+                    slug: "pinned-read-probe".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Pinned Read Probe\n\npinnedreadprobeunique\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    fixture.projections.install(engine::ProjectionFixture {
+        view_owner: NoteRef {
+            space_id: ctx.scope().space_id.clone(),
+            note_id: pinned_probe_note.clone(),
+        },
+        notes: vec![pinned_probe_note.clone()],
+    });
+    let listed_notes = call(fixture, &destination_only, 47, "list_notes", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        listed_notes.structured_content["items"]
+            .as_array()
+            .is_some_and(|items| items
+                .iter()
+                .any(|it| it["noteId"] == json!(pinned_probe_note))),
+        "unscoped list_notes under project-pinned ExternalMcp must return pinned project notes, got {:?}",
+        listed_notes.structured_content
+    );
+    let searched = call(
+        fixture,
+        &destination_only,
+        48,
+        "search",
+        json!({"query": "pinnedreadprobeunique"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        searched.structured_content["results"]
+            .as_array()
+            .is_some_and(|hits| hits.iter().any(|h| h["noteId"] == json!(pinned_probe_note))),
+        "unscoped search under project-pinned ExternalMcp must return pinned project hits, got {:?}",
+        searched.structured_content
+    );
+    let recalled = call(
+        fixture,
+        &destination_only,
+        49,
+        "recall",
+        json!({"query": "pinnedreadprobeunique"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        recalled.structured_content["sources"]
+            .as_array()
+            .is_some_and(|srcs| srcs.iter().any(|s| s["noteId"] == json!(pinned_probe_note))),
+        "unscoped recall under project-pinned ExternalMcp must return pinned project sources, got {:?}",
+        recalled.structured_content
+    );
+
+    // Multi-space ExternalMcp PAT where Personal Space has a `project_root` pin
+    // and a second Shared Space is Space-wide: unscoped explicit `note:<shared>:<id>`
+    // and bare `<id>` lookups in `get_ability` / `use_skill` must resolve the Shared
+    // Space ability without being blocked by Personal Space's implicit default pin.
+    let shared_space_card = fixture
+        .control
+        .create_space(
+            human.clone(),
+            AccountMutation {
+                identity: super::runtime_ability_cases::identity(fixture, human, 72).await,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xE3, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                    kind: notarium_core::auth::SpaceKind::Shared,
+                    name: "Multi Space Ability Target".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let refreshed_human = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked()
+                    .with_human_management()
+                    .with_ability_write(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let shared_skill = call(
+        fixture,
+        &refreshed_human,
+        73,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "scope": {"kind": "space", "space": shared_space_card.slug},
+            "name": "shared-cross-space-skill",
+            "instructions": "Shared space skill instructions"
+        }),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let mut multi_spaces = refreshed_human.auth().spaces().clone();
+    if let Some(grant) = multi_spaces.get_mut(&ctx.scope().space_id) {
+        grant.project_root = Some(tree.duplicate.folder_id.clone());
+    }
+    let multi_pat = AccountContext::new(
+        refreshed_human.auth().for_pat(multi_spaces).unwrap(),
+        budget(),
+    );
+    for (req_key, selector) in [
+        (50, shared_skill["ref"].clone()),
+        (51, shared_skill["noteId"].clone()),
+    ] {
+        let fetched = call(
+            fixture,
+            &multi_pat,
+            req_key,
+            "get_ability",
+            json!({"ref": selector}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fetched.structured_content["instructions"], "Shared space skill instructions",
+            "multi-space ExternalMcp get_ability({selector}) must resolve other Space ability"
+        );
+        let used = call(
+            fixture,
+            &multi_pat,
+            req_key + 2,
+            "use_skill",
+            json!({"skill": selector}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            used.structured_content["instructions"], "Shared space skill instructions",
+            "multi-space ExternalMcp use_skill({selector}) must resolve other Space ability"
+        );
+    }
+    // Explicit `note:` and bare `NoteId` also resolve the pinned Personal project skill,
+    // while an unscoped bare slug falls through to Instance when Personal Space is
+    // project-pinned alongside another granted Space (no unambiguous default Space).
+    for (req_key, selector) in [(59, skill["ref"].clone()), (60, skill["noteId"].clone())] {
+        let used = call(
+            fixture,
+            &multi_pat,
+            req_key,
+            "use_skill",
+            json!({"skill": selector}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            used.structured_content["instructions"], "Changed in destination",
+            "multi-space ExternalMcp use_skill({selector}) must resolve Personal pinned project skill by id"
+        );
+    }
+    let unscoped_slug = call(
+        fixture,
+        &multi_pat,
+        54,
+        "use_skill",
+        json!({"skill": "renamed-guide"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unscoped_slug.structured_content["instructions"], "Instance shadow",
+        "multi-space ExternalMcp without Space-wide Personal grant has no implicit default Space for bare slugs"
+    );
 
     // Neither the project row nor its ability folder changes when an
     // ancestor is trashed. All three catalog paths must notice the change.

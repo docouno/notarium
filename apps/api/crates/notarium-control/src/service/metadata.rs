@@ -154,21 +154,9 @@ impl ControlService {
             }
         };
         let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
-        let grant = current
+        current
             .auth()
-            .spaces()
-            .get(&space)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if matches!(target, MemoryTarget::User { .. }) && grant.project_root.is_some() {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        current.auth().authorize_space_write_static(&space)?;
-        if !grant
-            .write_classes
-            .contains(&notarium_core::classes::DocClass::AgentMemory)
-        {
-            return Err(DomainError::SpaceReadOnly.into());
-        }
+            .authorize_memory_target_static(&space, target)?;
         let catalog = budget
             .run(
                 self.catalog.space(current.budget.clone(), space.clone()),
@@ -178,10 +166,9 @@ impl ControlService {
         if catalog.space.id != space || catalog.history.space_id != space {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        current.auth().authorize_space_write(&catalog.space)?;
-        if catalog.space.kind == SpaceKind::Instance {
-            return Err(DomainError::SpaceReadOnly.into());
-        }
+        current
+            .auth()
+            .authorize_memory_target_in_space(&catalog.space, None, target, false)?;
         if let MemoryTarget::Project { folder } = target {
             budget
                 .run(
@@ -434,65 +421,50 @@ impl ControlService {
         let mut next: Option<ProjectCursor> = None;
         let mut checked_spaces = 0usize;
         let target_limit = usize::from(page.limit());
+        let make_cursor =
+            |space: SpaceId, inner: Option<String>| -> Result<ProjectCursor, PortError> {
+                let scope = cursor_scope(&space, inner.as_deref())?;
+                Ok(ProjectCursor {
+                    version: 1,
+                    scope,
+                    space,
+                    inner,
+                })
+            };
         for idx in start_idx..spaces.len() {
             let remaining = target_limit.saturating_sub(items.len());
-            if remaining == 0 {
-                let next_space = spaces[idx].clone();
-                next = Some(ProjectCursor {
-                    version: 1,
-                    scope: cursor_scope(&next_space, None)?,
-                    space: next_space,
-                    inner: None,
-                });
-                break;
-            }
             let req_limit = u16::try_from(remaining).unwrap_or(page.limit());
             let space = &spaces[idx];
             let current_inner = inner.take();
-            let catalog = match budget
+            let result = match budget
                 .run(
                     self.catalog_space(&current, space),
                     CommitEffect::NotCommitted,
                 )
                 .await
             {
-                Ok(catalog) => catalog,
-                Err(error) if hidden(&error) => {
-                    if current_inner.is_some() {
-                        return Err(invalid(ValidationReason::CursorStale));
-                    }
-                    checked_spaces += 1;
-                    if checked_spaces >= MAX_SPACES_PER_CALL {
-                        if let Some(next_space) = spaces.get(idx + 1).cloned() {
-                            next = Some(ProjectCursor {
-                                version: 1,
-                                scope: cursor_scope(&next_space, None)?,
-                                space: next_space,
-                                inner: None,
-                            });
-                        }
-                        break;
-                    }
-                    continue;
-                }
-                Err(error) => return Err(error),
+                Ok(catalog) => match budget
+                    .run(
+                        self.catalog.projects(
+                            SpaceContext::new(
+                                current.auth().clone(),
+                                catalog.history,
+                                budget.context(ctx.budget.request.clone()),
+                            )?,
+                            visibility,
+                            ControlPageRequest::new(req_limit, current_inner.clone())?,
+                        ),
+                        CommitEffect::NotCommitted,
+                    )
+                    .await
+                {
+                    Ok(result) => Ok((catalog.space, result)),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
             };
-            let result = match budget
-                .run(
-                    self.catalog.projects(
-                        SpaceContext::new(
-                            current.auth().clone(),
-                            catalog.history,
-                            budget.context(ctx.budget.request.clone()),
-                        )?,
-                        visibility,
-                        ControlPageRequest::new(req_limit, current_inner.clone())?,
-                    ),
-                    CommitEffect::NotCommitted,
-                )
-                .await
-            {
-                Ok(result) => result,
+            let (catalog_space, result) = match result {
+                Ok(value) => value,
                 Err(error) if hidden(&error) => {
                     if current_inner.is_some() {
                         return Err(invalid(ValidationReason::CursorStale));
@@ -500,12 +472,7 @@ impl ControlService {
                     checked_spaces += 1;
                     if checked_spaces >= MAX_SPACES_PER_CALL {
                         if let Some(next_space) = spaces.get(idx + 1).cloned() {
-                            next = Some(ProjectCursor {
-                                version: 1,
-                                scope: cursor_scope(&next_space, None)?,
-                                space: next_space,
-                                inner: None,
-                            });
+                            next = Some(make_cursor(next_space, None)?);
                         }
                         break;
                     }
@@ -531,7 +498,7 @@ impl ControlService {
                 }
                 match current
                     .auth()
-                    .can_view_folder(&catalog.space, Some(&project.folder.folder_id))
+                    .can_view_folder(&catalog_space, Some(&project.folder.folder_id))
                 {
                     Ok(()) => items.push(project),
                     Err(DomainError::ResourceNotFound | DomainError::AccessDenied) => (),
@@ -541,22 +508,12 @@ impl ControlService {
             checked_spaces += 1;
             if let Some(next_inner) = result.continuation {
                 let encoded = URL_SAFE_NO_PAD.encode(next_inner);
-                next = Some(ProjectCursor {
-                    version: 1,
-                    scope: cursor_scope(space, Some(&encoded))?,
-                    space: space.clone(),
-                    inner: Some(encoded),
-                });
+                next = Some(make_cursor(space.clone(), Some(encoded))?);
                 break;
             }
             if items.len() >= target_limit || checked_spaces >= MAX_SPACES_PER_CALL {
                 if let Some(next_space) = spaces.get(idx + 1).cloned() {
-                    next = Some(ProjectCursor {
-                        version: 1,
-                        scope: cursor_scope(&next_space, None)?,
-                        space: next_space,
-                        inner: None,
-                    });
+                    next = Some(make_cursor(next_space, None)?);
                 }
                 break;
             }

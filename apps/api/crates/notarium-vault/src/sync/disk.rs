@@ -1824,6 +1824,13 @@ impl Worker<'_> {
         // Reject moves into or out of the reserved folder-cover stem (`index`)
         // using canonical cover metadata before committing any spelling renames
         // or creating destination folders.
+        let Some(head) = self
+            .store
+            .vault_note_head(&self.config.context, &old.note)
+            .await?
+        else {
+            return self.conflict(&relative, ConflictReason::ClaimedPurgedIdentity, None);
+        };
         let old_disk_index = Path::new(&old.path.relative)
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -1831,13 +1838,6 @@ impl Worker<'_> {
         let new_stem = relative.file_stem().and_then(|stem| stem.to_str());
         let new_is_index = new_stem.is_some_and(notarium_syntax::ability::is_folder_cover_slug);
         if old_disk_index || new_is_index {
-            let Some(head) = self
-                .store
-                .vault_note_head(&self.config.context, &old.note)
-                .await?
-            else {
-                return self.conflict(&relative, ConflictReason::ClaimedPurgedIdentity, None);
-            };
             let canonical_is_index = notarium_syntax::ability::is_folder_cover_slug(&head.slug);
             if (head.folder_page && new_stem != Some(notarium_syntax::ability::FOLDER_COVER_SLUG))
                 || (!head.folder_page && new_is_index && !canonical_is_index)
@@ -1856,7 +1856,7 @@ impl Worker<'_> {
             }
             Err(error) => return Err(error),
         }
-        let Some((parent, slug)) = self.destination(&relative).await? else {
+        let Some((parent, slug)) = self.destination(&relative, head.class).await? else {
             return Ok(());
         };
         if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
@@ -2176,7 +2176,7 @@ impl Worker<'_> {
             self.conflict(&candidate.relative, ConflictReason::UnsafePath, None)?;
             return Ok(None);
         }
-        let Some((parent, slug)) = self.destination(&candidate.relative).await? else {
+        let Some((parent, slug)) = self.destination(&candidate.relative, class).await? else {
             return Ok(None);
         };
         let identity = self.import_identity(
@@ -2674,6 +2674,7 @@ impl Worker<'_> {
     async fn destination(
         &mut self,
         relative: &Path,
+        class: DocClass,
     ) -> Result<Option<(Option<FolderId>, String)>, VaultError> {
         let slug = relative
             .file_stem()
@@ -2691,7 +2692,7 @@ impl Worker<'_> {
             let name = component.as_os_str().to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid vault folder name")
             })?;
-            match self.resolve_folder(parent, name).await {
+            match self.resolve_folder(parent, name, class).await {
                 Ok(folder) => parent = Some(folder),
                 Err(VaultError::Canonical(PortError::Domain(DomainError::PathConflict {
                     ..
@@ -2726,8 +2727,13 @@ impl Worker<'_> {
         &mut self,
         parent: Option<FolderId>,
         name: &str,
+        class: DocClass,
     ) -> Result<FolderId, VaultError> {
-        let key = (parent.clone(), notarium_syntax::unicode::lookup_key(name));
+        let key = (
+            parent.clone(),
+            notarium_syntax::unicode::lookup_key(name),
+            class,
+        );
         if let Some(folder) = self.resolved_folders.get(&key) {
             return Ok(folder.clone());
         }
@@ -2737,7 +2743,13 @@ impl Worker<'_> {
         }
         let folder = self
             .store
-            .resolve_vault_folder(self.config.context.clone(), &self.binding, parent, name)
+            .resolve_vault_folder(
+                self.config.context.clone(),
+                &self.binding,
+                parent,
+                name,
+                class,
+            )
             .await?;
         self.resolved_folders.insert(key, folder.clone());
         Ok(folder)

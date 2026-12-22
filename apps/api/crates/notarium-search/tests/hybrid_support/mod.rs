@@ -145,6 +145,8 @@ pub struct View {
     fields: BTreeMap<NoteId, BTreeMap<String, FieldObservation<FieldValue>>>,
     pub blocked_lookup: Option<(NoteId, Arc<AtomicBool>)>,
     pub blocked_project: Option<Arc<AtomicBool>>,
+    pub filter_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub validate_filter_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl View {
@@ -165,6 +167,8 @@ impl View {
             fields: BTreeMap::new(),
             blocked_lookup: None,
             blocked_project: None,
+            filter_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            validate_filter_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -221,6 +225,7 @@ impl View {
         filter: &'a FieldFilterAstV1,
         exclude_space_service: bool,
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
+        self.filter_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             filter.validate(&BTreeMap::from([(
                 "status".to_owned(),
@@ -348,6 +353,11 @@ impl StructuralSnapshot for View {
         filter: &'a FieldFilterAstV1,
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
         self.filtered(filter, false)
+    }
+
+    fn validate_filter<'a>(&'a self, _filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
+        self.validate_filter_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
     }
 
     fn filter_note_set<'a>(

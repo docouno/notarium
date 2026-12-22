@@ -930,6 +930,10 @@ impl CanonicalStore {
         } in notes
         {
             deadline.remaining(&ctx.budget)?;
+            authority.check()?;
+            if let Some(effect) = ctx.canonical_effect() {
+                effect.check()?;
+            }
             if note.parent.as_ref() != Some(parent.folder()) {
                 return Err(invalid(ValidationReason::InvalidAuthority));
             }
@@ -953,7 +957,7 @@ impl CanonicalStore {
                     space.active_epoch,
                     &info.prepared_blob,
                     sql_budget,
-                    ctx.canonical_effect(),
+                    Some(crate::blobs::StagingGuard::Archive(authority.clone())),
                 );
                 IMPORT_BLOCKING.scope(blocking.clone(), staging)
             };

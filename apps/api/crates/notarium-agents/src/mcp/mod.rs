@@ -1228,6 +1228,10 @@ impl<'a> ToolCallContext<'a> {
     pub(super) fn mark_replayed(&self) {
         self.replayed
             .store(true, std::sync::atomic::Ordering::Release);
+        self.selection_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub(super) fn has_committed(&self) -> bool {
@@ -1367,6 +1371,7 @@ impl<'a> ToolCallContext<'a> {
         &self,
         writer: &SpaceContext,
     ) -> Result<SpaceContext, PortError> {
+        self.invalidate_provider_selection(&writer.scope().space_id);
         SpaceContext::new(writer.auth().clone(), writer.scope().clone(), self.budget())
             .map_err(Into::into)
     }
@@ -2049,6 +2054,18 @@ impl<'a> ToolCallContext<'a> {
             .collect()
     }
 
+    pub(super) fn observed_space_metadata_since(
+        &self,
+        checkpoint: &BranchEgressScope,
+    ) -> Vec<SpaceId> {
+        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
+        guard
+            .space_metadata
+            .difference(&checkpoint.space_metadata)
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn preserved_error_folder_witnesses_since(
         &self,
         checkpoint: &BranchEgressScope,
@@ -2059,6 +2076,21 @@ impl<'a> ToolCallContext<'a> {
             PortError::Domain(DomainError::SpaceReadOnly | DomainError::PathConflict { .. })
         ) {
             self.observed_folder_witnesses_since(checkpoint)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(super) fn preserved_error_space_metadata_since(
+        &self,
+        checkpoint: &BranchEgressScope,
+        error: &PortError,
+    ) -> Vec<SpaceId> {
+        if matches!(
+            error,
+            PortError::Domain(DomainError::SpaceReadOnly | DomainError::PathConflict { .. })
+        ) {
+            self.observed_space_metadata_since(checkpoint)
         } else {
             Vec::new()
         }

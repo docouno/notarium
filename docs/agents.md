@@ -252,8 +252,9 @@ probing the foreign catalog (settling them on `Ok` or `commits_on_error` /
 foreign cursor incarnation drift and rolling back cleanly on transient
 failures). Directory browsing uses canonical folder paths and cover notes.
 Unscoped `search` and `recall` (without `project` or an episode `project_hint`)
-stay scoped to the caller's single current Space (pinned Space for runs/Keepers,
-personal Space for external callers), matching `list_notes` and `list_abilities`;
+stay scoped to the caller's single default Space (pinned Space for runs/Keepers,
+Personal Space or sole project-pinned Space for external callers), matching
+`list_notes`, folder operations, and `list_abilities`;
 explicitly targeting a consented foreign `project` crosses the Space boundary
 and commits branch taint. Search, recall and detailed note views
 delegate to the injected ports. Recall budgets apply to approved chunks, with
@@ -268,15 +269,16 @@ hidden disclosure/consent failures (`ClassEgressForbidden`,
 `ProviderConsentRequired`, `AccessDenied`, `SpaceReadOnly`,
 `Provider::Unavailable`) to `ResourceNotFound` to eliminate existence oracles.
 Primary-Space note/folder-discriminating rejections (`RevisionConflict`,
-`AbilityWriteForbidden`, per-note/per-folder `SpaceReadOnly` in a writable
-Space, fixed-memory/cover-name validation errors, and self-claimed authored
-wikilinks) preserve exact `NoteEgressWitness`, `FolderEgressWitness`, or
-Space-wide `skill_spaces` error witnesses (alongside `edit_note` body-read
+`AbilityWriteForbidden`, `PathConflict`, per-note/per-folder `SpaceReadOnly` in
+a writable Space, folder-state `InvalidState`/`BudgetExceeded`, fixed-memory/cover-name
+validation errors, and self-claimed authored wikilinks) preserve exact
+`NoteEgressWitness`, `FolderEgressWitness`, Space-wide `space_metadata`/`space_projects`,
+or Space-wide `skill_spaces` error witnesses (alongside `edit_note` body-read
 witnesses) while rolling back unrelated pre-commit link-target witnesses;
 consented foreign-Space rejections roll back partial witnesses to a
 Space-level witness (`space_metadata`, `space_projects`, or `skill_spaces`)
 with external-read taint (retaining exact `NoteEgressWitness`/`FolderEgressWitness`
-for note/folder-discriminating rejections such as `SpaceReadOnly`,
+for note/folder-discriminating rejections such as `SpaceReadOnly`, `PathConflict`,
 `RevisionConflict`, or fixed-memory `InvalidState`, while keeping foreign
 `Skill` rejections Space-level), and transient operational errors roll back
 pre-error egress at the single tool exit unless completed-read egress was

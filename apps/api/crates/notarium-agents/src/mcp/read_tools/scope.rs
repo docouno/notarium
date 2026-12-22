@@ -1,7 +1,7 @@
 use super::super::{ToolCallContext, session};
 use notarium_core::{
     error::PortError,
-    ids::{EpisodeId, SpaceId, SpaceSeq},
+    ids::{EpisodeId, FolderId, SpaceId, SpaceSeq},
     model::{FolderRef, HistoryScope},
     ports::ProjectInfo,
     receipt::{AwaitWatermarks, CausalBasis},
@@ -50,27 +50,18 @@ pub(super) fn targets_with_episode<'a>(
         if let Some(project) = target {
             let info = session::project_for_folder(call, &project).await?;
             return Ok(ReadTargets {
-                target: Some(one(call, &project.space_id, Some(info)).await?),
+                target: Some(one(call, &project.space_id, Some(info), None).await?),
                 targeted_project: true,
             });
         }
-        let id = if let Some(id) = call.auth.pinned_write_space() {
-            Some(id.clone())
-        } else {
-            call.registry
-                .control
-                .whoami(call.account())
-                .await?
-                .personal_space
-        };
-        let Some(id) = id else {
+        let Some((id, project_root)) = session::default_space_and_project_pin(call).await? else {
             return Ok(ReadTargets {
                 target: None,
                 targeted_project: false,
             });
         };
         Ok(ReadTargets {
-            target: Some(one(call, &id, None).await?),
+            target: Some(one(call, &id, None, project_root).await?),
             targeted_project: false,
         })
     })
@@ -80,18 +71,15 @@ async fn one(
     call: &ToolCallContext<'_>,
     id: &SpaceId,
     selection: Option<ProjectInfo>,
+    implicit_project: Option<FolderId>,
 ) -> Result<ReadTarget, PortError> {
     let space = session::readable_space(call, id).await?;
     let selected_root = selection.as_ref().is_some_and(|project| project.is_root);
     let project = selection.map(|project| project.folder).or_else(|| {
-        call.auth
-            .spaces()
-            .get(id)
-            .and_then(|grant| grant.project_root.as_ref())
-            .map(|root| FolderRef {
-                space_id: id.clone(),
-                folder_id: root.clone(),
-            })
+        implicit_project.map(|folder_id| FolderRef {
+            space_id: id.clone(),
+            folder_id,
+        })
     });
     Ok(ReadTarget {
         scope: space.history,

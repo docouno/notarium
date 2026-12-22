@@ -430,7 +430,7 @@ checkpoint the room checks the command's remaining budget, current folder
 assignment and write grant again before returning a revision conflict.
 A change of access during the checkpoint preserves the accepted peer edits.
 
-`SettleCarrier` lets an active room owner accept an edit or external observation
+`RoomCommandSettlement` (and `CollabCarrierSettlement` on room close/checkpoint) lets an active room owner accept an edit or external observation
 and supply its lease, lineage and checkpoint or close details. The canonical
 writer checks the original grant and records its ID in the note-owned receipt
 detail. The same transaction records the agent provenance, typed result,

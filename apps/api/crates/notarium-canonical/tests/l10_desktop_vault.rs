@@ -13,8 +13,8 @@ use std::{
 };
 
 use notarium_canonical::{
-    CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateSpaceSpec, OpenCollabSession,
-    RoomCommandSettlement, SqlBackendConfig,
+    CanonicalConfig, CanonicalRuntime, CanonicalStore, CreateFolderSpec, CreateSpaceSpec,
+    OpenCollabSession, RoomCommandSettlement, SqlBackendConfig,
     vault::{VaultBinding, VaultFileStamp, VaultImport, VaultObservation, VaultPath},
     writer::{ActiveSqlPauseGate, PlannedObservationPause, TestPauseGate},
 };
@@ -358,13 +358,13 @@ async fn folder_resolution_recovers_after_lost_reply_and_reuses_vacated_name() {
         .store(true, Ordering::SeqCst);
     assert!(
         store
-            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder")
+            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder", DocClass::UserDoc)
             .await
             .is_err()
     );
     let cut = store.vault_head(&ctx).await.unwrap();
     let old = store
-        .resolve_vault_folder(ctx.clone(), &binding, None, "folder")
+        .resolve_vault_folder(ctx.clone(), &binding, None, "folder", DocClass::UserDoc)
         .await
         .unwrap();
     assert_eq!(store.vault_head(&ctx).await.unwrap(), cut);
@@ -385,7 +385,11 @@ async fn folder_resolution_recovers_after_lost_reply_and_reuses_vacated_name() {
     let safe_point = store.acquire_writer_safe_point().await.unwrap();
     let resolving = |name: &'static str| {
         let (store, ctx, binding) = (store.clone(), ctx.clone(), binding.clone());
-        tokio::spawn(async move { store.resolve_vault_folder(ctx, &binding, None, name).await })
+        tokio::spawn(async move {
+            store
+                .resolve_vault_folder(ctx, &binding, None, name, DocClass::UserDoc)
+                .await
+        })
     };
     let first = resolving("Folder");
     tokio::time::timeout(
@@ -413,7 +417,7 @@ async fn folder_resolution_recovers_after_lost_reply_and_reuses_vacated_name() {
     );
     assert_eq!(
         store
-            .resolve_vault_folder(ctx.clone(), &binding, None, "renamed")
+            .resolve_vault_folder(ctx.clone(), &binding, None, "renamed", DocClass::UserDoc)
             .await
             .unwrap(),
         old,
@@ -489,12 +493,12 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
         .await
         .unwrap();
     let directory_id = store
-        .resolve_vault_folder(ctx.clone(), &binding, None, "Folder")
+        .resolve_vault_folder(ctx.clone(), &binding, None, "Folder", DocClass::UserDoc)
         .await
         .unwrap();
     assert_eq!(
         store
-            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder")
+            .resolve_vault_folder(ctx.clone(), &binding, None, "Folder", DocClass::UserDoc)
             .await
             .unwrap(),
         directory_id
@@ -1803,7 +1807,7 @@ async fn case_only_folder_rename_keeps_folder_and_note_identity_and_records_exac
         .await
         .unwrap();
     let id = store
-        .resolve_vault_folder(ctx.clone(), &binding, None, "alpha")
+        .resolve_vault_folder(ctx.clone(), &binding, None, "alpha", DocClass::UserDoc)
         .await
         .unwrap();
     let initial = store
@@ -3505,7 +3509,13 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
         .unwrap();
 
     let parent_folder = store
-        .resolve_vault_folder(ctx.clone(), &binding, None, "tree-parent")
+        .resolve_vault_folder(
+            ctx.clone(),
+            &binding,
+            None,
+            "tree-parent",
+            DocClass::UserDoc,
+        )
         .await
         .unwrap();
     let child_a = store
@@ -3514,6 +3524,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             &binding,
             Some(parent_folder.clone()),
             "tree-child-a",
+            DocClass::UserDoc,
         )
         .await
         .unwrap();
@@ -3523,6 +3534,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             &binding,
             Some(parent_folder.clone()),
             "tree-child-b",
+            DocClass::UserDoc,
         )
         .await
         .unwrap();
@@ -3532,6 +3544,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             &binding,
             Some(parent_folder.clone()),
             "tree-child-c",
+            DocClass::UserDoc,
         )
         .await
         .unwrap();
@@ -3541,6 +3554,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             &binding,
             Some(parent_folder.clone()),
             "tree-trashed",
+            DocClass::UserDoc,
         )
         .await
         .unwrap();
@@ -3550,6 +3564,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             &binding,
             Some(trashed_folder.clone()),
             "active-below-trashed",
+            DocClass::UserDoc,
         )
         .await
         .unwrap();
@@ -3871,13 +3886,32 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
         )
         .await
         .unwrap();
-    let instance_child = store
-        .resolve_vault_folder(
-            instance_admin_ctx.clone(),
-            &instance_binding,
-            None,
-            "instance-child",
-        )
+    assert!(matches!(
+        store
+            .resolve_vault_folder(
+                instance_admin_ctx.clone(),
+                &instance_binding,
+                None,
+                "instance-child",
+                DocClass::UserDoc,
+            )
+            .await,
+        Err(PortError::Domain(DomainError::SpaceReadOnly))
+    ));
+    let instance_child = FolderId::from_bytes([167; 16]);
+    store
+        .create_folder(CreateFolderSpec {
+            scope: instance_admin_ctx.scope().clone(),
+            active_epoch: instance_rec.active_epoch,
+            folder_id: instance_child.clone(),
+            parent: None,
+            slug: "instance-child".into(),
+            display_name: "instance-child".into(),
+            is_project: false,
+            project_slug: None,
+            actor: instance_admin_ctx.auth().principal().clone(),
+            timestamp: None,
+        })
         .await
         .unwrap();
     let instance_skill = sample_note_id(166);
@@ -4635,11 +4669,63 @@ async fn vault_replay_policy_rejects_instance_space_and_non_vault_write_classes_
     enc_mut.identity.key = shared_key.clone();
     enc_mut.identity.hash = ContentDigest::from_bytes([0x98; 32]);
     let enc_err = store
-        .import_vault_note(user_doc_only_ctx, &stale_binding, enc_mut)
+        .import_vault_note(user_doc_only_ctx.clone(), &stale_binding, enc_mut)
         .await;
     assert!(
         matches!(enc_err, Err(PortError::Domain(DomainError::SpaceReadOnly))),
         "UserDoc-only caller importing EncryptedNote must fail SpaceReadOnly before binding/receipt check, got {enc_err:?}"
+    );
+    let head_before_folder_probes = store.vault_head(&ctx).await.unwrap();
+    assert!(
+        matches!(
+            store
+                .resolve_vault_folder(
+                    restricted_ctx.clone(),
+                    &binding,
+                    None,
+                    "blocked-non-vault-class",
+                    DocClass::UserDoc,
+                )
+                .await,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "resolve_vault_folder without UserDoc/EncryptedNote write class must fail SpaceReadOnly"
+    );
+    assert!(
+        matches!(
+            store
+                .resolve_vault_folder(
+                    user_doc_only_ctx.clone(),
+                    &binding,
+                    None,
+                    "blocked-enc-folder",
+                    DocClass::EncryptedNote,
+                )
+                .await,
+            Err(PortError::Domain(DomainError::SpaceReadOnly))
+        ),
+        "UserDoc-only caller calling resolve_vault_folder for EncryptedNote must fail SpaceReadOnly"
+    );
+    assert!(
+        matches!(
+            store
+                .resolve_vault_folder(
+                    ctx.clone(),
+                    &binding,
+                    None,
+                    "blocked-skill-folder",
+                    DocClass::Skill,
+                )
+                .await,
+            Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == ValidationReason::ClassMismatch
+        ),
+        "resolve_vault_folder for non-vault DocClass::Skill must fail ClassMismatch"
+    );
+    assert_eq!(
+        store.vault_head(&ctx).await.unwrap(),
+        head_before_folder_probes,
+        "rejected resolve_vault_folder probes must not create empty canonical folders"
     );
 
     // 4. Direct ReplayPolicy::Vault exercise via commit_intercepted_external_observation(..., Some(vault_commit))

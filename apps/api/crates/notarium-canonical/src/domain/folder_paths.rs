@@ -437,6 +437,9 @@ impl CanonicalStore {
                         let from_i64 = i64::try_from(from.get()).map_err(|_| stale())?;
                         let through_i64 = i64::try_from(through.get()).map_err(|_| stale())?;
                         let space_wide = auth.can_access_space_wide(&scope.space_id);
+                        if !space_wide && row.updated_seq.is_some_and(|seq| seq > from) {
+                            return Err(stale().into());
+                        }
 
                         // Step 1: O(1) probe on the partial covering index idx_change_log_folder_cuts.
                         // Space-wide callers check the exact (from, through] cut window.
@@ -2338,16 +2341,21 @@ const OWN_FOLDER_CUT_CHANGED_SQLITE: &str = "WITH RECURSIVE own(folder_id) AS MA
           AND f.is_project=0
         LIMIT 1
     ),
+    gate AS (
+        SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM direct)
+    ),
     touched(folder_id, mark_seq, alias_seq) AS (
         SELECT f.folder_id, f.project_marked_seq, CAST(NULL AS BIGINT)
-        FROM own o
+        FROM gate
+        CROSS JOIN own o
         CROSS JOIN folder_heads f INDEXED BY idx_folder_heads_parent_updated
           ON f.space_id=$1 AND f.parent_folder_id=o.folder_id
         WHERE f.updated_seq>$2 AND f.is_project=1
           AND f.project_marked_seq>$2 AND f.project_marked_seq>f.created_seq
         UNION ALL
         SELECT a.target_folder_id, f.project_marked_seq, a.created_seq
-        FROM own o
+        FROM gate
+        CROSS JOIN own o
         CROSS JOIN folder_aliases a
           ON a.space_id=$1 AND a.old_parent_folder_id=o.folder_id
         CROSS JOIN folder_heads f
@@ -2363,7 +2371,6 @@ const OWN_FOLDER_CUT_CHANGED_SQLITE: &str = "WITH RECURSIVE own(folder_id) AS MA
     UNION ALL
     SELECT t.folder_id, MIN(t.mark_seq) AS mark_seq, MIN(t.alias_seq) AS min_alias_seq
     FROM touched t
-    WHERE NOT EXISTS (SELECT 1 FROM direct)
     GROUP BY t.folder_id";
 
 const OWN_FOLDER_CUT_CHANGED_PG: &str = "WITH RECURSIVE own(folder_id) AS MATERIALIZED (
@@ -2441,20 +2448,56 @@ const OWN_FOLDER_CUT_CHANGED_PG: &str = "WITH RECURSIVE own(folder_id) AS MATERI
     WHERE NOT EXISTS (SELECT 1 FROM direct)
     GROUP BY t.folder_id";
 
-macro_rules! child_folders_cut_pinned_sql {
-    ($join:literal, $index:literal) => {
-        concat!(
-            "WITH direct AS MATERIALIZED (
-        SELECT 1 FROM folder_heads f",
-            $index,
-            "
+const CHILD_FOLDERS_CUT_PINNED_SQLITE: &str = "WITH direct AS MATERIALIZED (
+        SELECT 1 FROM folder_heads f INDEXED BY idx_folder_heads_parent_updated
         WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
           AND ($4 OR f.slug_fold<>$5)
           AND f.is_project=0
         UNION ALL
-        SELECT 1 FROM folder_aliases a ",
-            $join,
-            " folder_heads f
+        SELECT 1 FROM folder_aliases a CROSS JOIN folder_heads f
+          ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
+        WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
+          AND ($4 OR a.old_slug_fold<>$5)
+          AND f.is_project=0
+        LIMIT 1
+    ),
+    gate AS (
+        SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM direct)
+    )
+    SELECT CAST(NULL AS TEXT) AS folder_id,
+           CAST(NULL AS BIGINT) AS mark_seq,
+           CAST(NULL AS BIGINT) AS min_alias_seq
+    FROM direct
+    UNION ALL
+    SELECT u.folder_id, MIN(u.mark_seq) AS mark_seq, MIN(u.alias_seq) AS min_alias_seq
+    FROM (
+        SELECT f.folder_id, f.project_marked_seq AS mark_seq, CAST(NULL AS BIGINT) AS alias_seq
+        FROM gate
+        CROSS JOIN folder_heads f INDEXED BY idx_folder_heads_parent_updated
+        WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
+          AND ($4 OR f.slug_fold<>$5)
+          AND f.is_project=1
+          AND f.project_marked_seq>$3 AND f.project_marked_seq>f.created_seq
+        UNION ALL
+        SELECT a.target_folder_id, f.project_marked_seq AS mark_seq, a.created_seq AS alias_seq
+        FROM gate
+        CROSS JOIN folder_aliases a
+        CROSS JOIN folder_heads f
+          ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
+        WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
+          AND ($4 OR a.old_slug_fold<>$5)
+          AND f.is_project=1
+          AND f.project_marked_seq>$3 AND f.project_marked_seq>f.created_seq
+    ) u
+    GROUP BY u.folder_id";
+
+const CHILD_FOLDERS_CUT_PINNED_PG: &str = "WITH direct AS MATERIALIZED (
+        SELECT 1 FROM folder_heads f
+        WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
+          AND ($4 OR f.slug_fold<>$5)
+          AND f.is_project=0
+        UNION ALL
+        SELECT 1 FROM folder_aliases a JOIN folder_heads f
           ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
         WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
           AND ($4 OR a.old_slug_fold<>$5)
@@ -2469,18 +2512,14 @@ macro_rules! child_folders_cut_pinned_sql {
     SELECT u.folder_id, MIN(u.mark_seq) AS mark_seq, MIN(u.alias_seq) AS min_alias_seq
     FROM (
         SELECT f.folder_id, f.project_marked_seq AS mark_seq, CAST(NULL AS BIGINT) AS alias_seq
-        FROM folder_heads f",
-            $index,
-            "
+        FROM folder_heads f
         WHERE f.space_id=$1 AND f.parent_folder_id=$2 AND f.updated_seq>$3
           AND ($4 OR f.slug_fold<>$5)
           AND f.is_project=1
           AND f.project_marked_seq>$3 AND f.project_marked_seq>f.created_seq
         UNION ALL
         SELECT a.target_folder_id, f.project_marked_seq AS mark_seq, a.created_seq AS alias_seq
-        FROM folder_aliases a ",
-            $join,
-            " folder_heads f
+        FROM folder_aliases a JOIN folder_heads f
           ON f.space_id=a.space_id AND f.folder_id=a.target_folder_id
         WHERE a.space_id=$1 AND a.old_parent_folder_id=$2 AND a.created_seq>$3
           AND ($4 OR a.old_slug_fold<>$5)
@@ -2488,14 +2527,7 @@ macro_rules! child_folders_cut_pinned_sql {
           AND f.project_marked_seq>$3 AND f.project_marked_seq>f.created_seq
     ) u
     WHERE NOT EXISTS (SELECT 1 FROM direct)
-    GROUP BY u.folder_id"
-        )
-    };
-}
-
-const CHILD_FOLDERS_CUT_PINNED_SQLITE: &str =
-    child_folders_cut_pinned_sql!("CROSS JOIN", " INDEXED BY idx_folder_heads_parent_updated");
-const CHILD_FOLDERS_CUT_PINNED_PG: &str = child_folders_cut_pinned_sql!("JOIN", "");
+    GROUP BY u.folder_id";
 
 #[derive(Clone, Copy)]
 enum PinnedCutProbe<'a> {
@@ -2728,6 +2760,24 @@ async fn own_folder_cut_plan_uses_indexes_before_and_after_analyze() {
         vec![(Some("q_1".to_owned()), Some(3000), None)],
         "child folder marked as a project after cut_seq must return mark_seq=3000"
     );
+
+    // When an ordinary child also changed after cut_seq, the `gate` CTE must
+    // short-circuit `touched`/`u` and return only the direct `(NULL, NULL, NULL)` hit.
+    sqlx::query("UPDATE folder_heads SET updated_seq=3001 WHERE space_id='s1' AND folder_id='q_2'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let direct_hit: Vec<(Option<String>, Option<i64>, Option<i64>)> =
+        sqlx::query_as(CHILD_FOLDERS_CUT_PINNED_SQLITE)
+            .bind("s1")
+            .bind("Q")
+            .bind(2500i64)
+            .bind(false)
+            .bind(ABILITIES_FOLDER_SLUG)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(direct_hit, vec![(None, None, None)]);
 }
 
 #[tokio::test]

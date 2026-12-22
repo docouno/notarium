@@ -614,7 +614,7 @@ impl SearchEngine {
                 .await?;
             let note_retry = lost
                 || delivery_lost.notes
-                || (pinned_project && !preflight_was_enabled && delivery_lost.head_advanced);
+                || (scoped && !preflight_was_enabled && delivery_lost.head_advanced);
             if note_retry || chat_lost || delivery_lost.chats {
                 // Never re-embed the query or reset the deadline or graph limits.
                 (notes, vectors.hits) = retry

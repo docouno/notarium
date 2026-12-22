@@ -1091,13 +1091,14 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
         }
     };
     call.mark_committed();
-    render(call, &scope, &plan, committed).await
+    render(call, &post_scope, &plan, committed).await
 }
 
 struct Prepared {
     ordinal: u16,
     proof: Option<ContentDigest>,
     plan: LinkPlan,
+    witnesses: Vec<notarium_core::ports::NoteEgressWitness>,
 }
 
 async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<Value, PortError> {
@@ -1132,14 +1133,18 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         }
         .await;
         match planned {
-            Ok((plan, proof)) => batches
-                .entry(plan.scope.space_id.clone())
-                .or_default()
-                .push(Prepared {
-                    ordinal,
-                    plan,
-                    proof,
-                }),
+            Ok((plan, proof)) => {
+                let witnesses = call.observed_note_witnesses_since(&item_checkpoint);
+                batches
+                    .entry(plan.scope.space_id.clone())
+                    .or_default()
+                    .push(Prepared {
+                        ordinal,
+                        plan,
+                        proof,
+                        witnesses,
+                    });
+            }
             Err(PortError::Domain(error))
                 if !call.egress_overflowed()
                     && !matches!(
@@ -1364,6 +1369,12 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         }
+        for (_, prepared, _) in &committed_items {
+            for witness in &prepared.witnesses {
+                call.record_note_witness(witness.clone())
+                    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
+            }
+        }
         for (index, source, authored, error) in failed_witnesses {
             let err = PortError::Domain(error);
             match super::super::note_tools::witness_commit_note_error(
@@ -1393,7 +1404,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         }
-        render_batch(call, &scope, committed_items, &mut results).await?;
+        render_batch(call, &post_scope, committed_items, &mut results).await?;
     }
     let results = results
         .into_iter()

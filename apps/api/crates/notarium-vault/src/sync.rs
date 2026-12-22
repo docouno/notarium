@@ -365,7 +365,8 @@ struct Worker<'a> {
     deferred_disk: HashMap<NoteId, PathBuf>,
     handoffs: HandoffTracker,
     has_prior_bindings: bool,
-    resolved_folders: HashMap<(Option<FolderId>, String), FolderId>,
+    resolved_folders:
+        HashMap<(Option<FolderId>, String, notarium_core::classes::DocClass), FolderId>,
     confirmed_edits: HashMap<NoteId, (RevisionId, SpaceSeq)>,
     deferred_feed_since: Option<Instant>,
     #[cfg(feature = "test-support")]

@@ -95,6 +95,52 @@ pub(super) async fn handle(
     }
 }
 
+pub(super) async fn default_space_and_project_pin(
+    call: &ToolCallContext<'_>,
+) -> Result<
+    Option<(
+        notarium_core::ids::SpaceId,
+        Option<notarium_core::ids::FolderId>,
+    )>,
+    PortError,
+> {
+    let default_space = if let Some(pin) = call.auth.pinned_write_space() {
+        Some(pin.clone())
+    } else if !matches!(call.target, EgressTarget::ExternalMcp)
+        || call.auth.chat_audience() == Some(notarium_core::auth::ChatAudience::Shared)
+        || matches!(call.auth.kind(), PrincipalKind::Keeper(_))
+    {
+        None
+    } else if let Some(personal) = call
+        .registry
+        .control
+        .whoami(call.account())
+        .await?
+        .personal_space
+        .filter(|id| call.auth.spaces().contains_key(id))
+    {
+        Some(personal)
+    } else {
+        let mut non_instance = call
+            .auth
+            .spaces()
+            .iter()
+            .filter(|(id, _)| !call.auth.is_instance_space(id));
+        match (non_instance.next(), non_instance.next()) {
+            (Some((only, grant)), None) if grant.project_root.is_some() => Some(only.clone()),
+            _ => None,
+        }
+    };
+    Ok(default_space.map(|space_id| {
+        let project_root = call
+            .auth
+            .spaces()
+            .get(&space_id)
+            .and_then(|g| g.project_root.clone());
+        (space_id, project_root)
+    }))
+}
+
 pub(super) async fn ensure_space_wide_episode_admitted(
     call: &ToolCallContext<'_>,
 ) -> Result<(), PortError> {

@@ -316,13 +316,23 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
         }
-        PortError::Domain(DomainError::PathConflict { .. }) => {
+        PortError::Domain(DomainError::PathConflict { target }) => {
             corpus::record_note_origin_by_id(call, &post_scope, note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
             if let Some((base, suffix)) = destination {
                 corpus::record_nearest_live_folder_origin(call, &post_scope, base.clone(), suffix)
                     .await?;
+            } else if let Some(parent_id) = &target.parent {
+                let parent_ref = FolderRef {
+                    space_id: target.space_id.clone(),
+                    folder_id: parent_id.clone(),
+                };
+                corpus::record_folder_origin(call, &post_scope, &parent_ref)
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
+            } else {
+                corpus::record_nearest_live_folder_origin(call, &post_scope, None, "").await?;
             }
         }
         PortError::Domain(DomainError::ValidationFailed { diagnostic })
@@ -354,14 +364,13 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                 return Ok(());
             }
             if let Some((base, suffix)) = destination {
-                if matches!(
+                corpus::note_metadata(call, &post_scope, &observed.metadata)
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
+                if !matches!(
                     authorize_metadata_note_write(&post_scope, &observed.metadata),
                     Err(PortError::Domain(DomainError::SpaceReadOnly))
                 ) {
-                    corpus::note_metadata(call, &post_scope, &observed.metadata)
-                        .await
-                        .map_err(|err| call.collapse_hidden(err))?;
-                } else {
                     corpus::record_nearest_live_folder_origin(
                         call,
                         &post_scope,
@@ -645,7 +654,7 @@ async fn route_inner(
                     } else {
                         destination.to_owned()
                     };
-                    let (anchor, tail) = corpus::authorize_nearest_folder_write(
+                    let (anchor, tail) = match corpus::authorize_nearest_folder_write(
                         call,
                         &scope,
                         &scope,
@@ -653,7 +662,23 @@ async fn route_inner(
                         &suffix,
                         class,
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            if matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
+                                && current
+                                    .metadata
+                                    .authorize_current_space_write(scope.auth())
+                                    .is_ok()
+                            {
+                                corpus::note_metadata(call, &scope, &current.metadata)
+                                    .await
+                                    .map_err(|err| call.collapse_hidden(err))?;
+                            }
+                            return Err(error);
+                        }
+                    };
                     note_destination_project(&scope, &anchor, &tail, class)?;
                     let stripped_segments = segment_count(destination)?
                         .checked_sub(segment_count(&suffix)?)
@@ -961,16 +986,16 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
     call.mark_committed();
     if let Some(parent_id) = parent_id {
         let parent_ref = FolderRef {
-            space_id: scope.scope().space_id.clone(),
+            space_id: post_scope.scope().space_id.clone(),
             folder_id: parent_id,
         };
-        if let Err(error) = corpus::record_folder_origin(call, &scope, &parent_ref).await
+        if let Err(error) = corpus::record_folder_origin(call, &post_scope, &parent_ref).await
             && !corpus::hidden(&error)
         {
             return Err(post_commit_error("notarium.mcp.note-receipt.v1", error));
         }
     }
-    receipt_result(call, scope, &route.note, committed, "trashed").await
+    receipt_result(call, post_scope, &route.note, committed, "trashed").await
 }
 
 /// Validate each component before resolving a folder or creating a missing suffix.
@@ -1329,7 +1354,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         if let Some(committed) = replayed {
             drop(writer);
             call.mark_committed();
-            return receipt_result(call, scope, &route.note, committed, "moved")
+            return receipt_result(call, post_scope, &route.note, committed, "moved")
                 .await
                 .map_err(|error| post_commit_error(LABEL, error));
         }
@@ -1376,7 +1401,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         receipt: committed.receipt,
         replayed: committed.replayed,
     };
-    receipt_result(call, scope, &route.note, committed, "moved")
+    receipt_result(call, post_scope, &route.note, committed, "moved")
         .await
         .map_err(|error| post_commit_error(LABEL, error))
 }
@@ -1475,7 +1500,7 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
         }
     };
     call.mark_committed();
-    receipt_result(call, scope, &route.note, committed, "renamed").await
+    receipt_result(call, post_scope, &route.note, committed, "renamed").await
 }
 
 async fn receipt_result(

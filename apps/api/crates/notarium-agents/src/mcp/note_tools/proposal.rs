@@ -2119,6 +2119,7 @@ pub(in crate::mcp) async fn apply_proposal(
             .await?
             {
                 drop(fenced);
+                owner.mark_replayed();
                 super::verify_proposal_note_replay_write(
                     owner,
                     &post_scope,
@@ -2128,7 +2129,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
                 owner.mark_committed();
-                return receipt_result(owner, scope, &route.note, committed, "edited").await;
+                return receipt_result(owner, post_scope, &route.note, committed, "edited").await;
             }
             let before = snapshot(
                 owner,

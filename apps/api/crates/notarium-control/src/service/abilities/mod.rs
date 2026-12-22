@@ -207,6 +207,40 @@ fn authorize_ability_mute_target(
     Ok(auth.authorize_ability_mute(ability)?)
 }
 
+fn replay_post_check_error(error: PortError) -> PortError {
+    use notarium_core::error::{OperationalFailure, RetryAdvice};
+    let upgrade = |failure: OperationalFailure| {
+        OperationalFailure::new(
+            failure.diagnostic_ref(),
+            CommitEffect::Unknown,
+            RetryAdvice::RetrySameCommand,
+            true,
+        )
+        .unwrap_or(failure)
+    };
+    match error {
+        PortError::Unavailable(failure) => PortError::Unavailable(upgrade(failure)),
+        PortError::DeadlineExceeded(failure) => PortError::DeadlineExceeded(upgrade(failure)),
+        PortError::Cancelled(failure) => PortError::Cancelled(upgrade(failure)),
+        PortError::Internal(failure) => PortError::Internal(upgrade(failure)),
+        PortError::Domain(DomainError::RateLimited { .. }) => {
+            let digest = ContentDigest::from_bytes(
+                *blake3::hash(b"set-ability-mute replay recheck rate limited").as_bytes(),
+            );
+            PortError::Unavailable(
+                OperationalFailure::new(
+                    digest,
+                    CommitEffect::Unknown,
+                    RetryAdvice::RetrySameCommand,
+                    true,
+                )
+                .expect("retryable operational failure is valid"),
+            )
+        }
+        PortError::Domain(other) => PortError::Domain(other),
+    }
+}
+
 fn matches_mute_target(
     reference: &AbilityRef,
     ability: &AbilityIdentity,
@@ -384,9 +418,10 @@ impl ControlService {
                 budget
                     .run(
                         self.check_mute_replay(catalog_ctx, &input.ability, scope),
-                        CommitEffect::NotCommitted,
+                        CommitEffect::Unknown,
                     )
-                    .await?;
+                    .await
+                    .map_err(replay_post_check_error)?;
                 return Ok(ControlCommit {
                     revision,
                     value: saved.value,

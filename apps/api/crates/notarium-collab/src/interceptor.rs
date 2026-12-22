@@ -20,6 +20,13 @@ use crate::{
 
 const MAX_INTERCEPT_RETRIES: usize = 3;
 
+fn check_canonical_effect(ctx: &SpaceContext) -> Result<(), PortError> {
+    if let Some(guard) = ctx.canonical_effect() {
+        guard.check()?;
+    }
+    Ok(())
+}
+
 impl LiveCollabInterceptor for CollabHub {
     fn try_closed_room_reservation(
         &self,
@@ -42,6 +49,7 @@ impl LiveCollabInterceptor for CollabHub {
 
     fn intercept(&self, mut request: InterceptedMutation) -> PortFuture<'_, InterceptionResult> {
         Box::pin(async move {
+            check_canonical_effect(&request.context)?;
             let note = match &request.payload {
                 InterceptedPayload::EditNote { note, .. } => note.clone(),
                 InterceptedPayload::MoveBoardCard { card, .. } => card.note.clone(),
@@ -56,10 +64,12 @@ impl LiveCollabInterceptor for CollabHub {
                 .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
 
             for _ in 0..MAX_INTERCEPT_RETRIES {
+                check_canonical_effect(&request.context)?;
                 request.context.budget.remaining =
                     deadline.saturating_duration_since(Instant::now());
                 let slot = self.0.slot(&scope, &note);
                 let held = lock_slot(&slot, &request.context.budget).await?;
+                check_canonical_effect(&request.context)?;
                 let room = held
                     .as_ref()
                     .filter(|room| room.scope() == &scope && !room.stopped().is_cancelled())
@@ -187,11 +197,13 @@ impl LiveCollabInterceptor for CollabHub {
         identity: CommandIdentity,
     ) -> PortFuture<'_, RollbackReservation> {
         Box::pin(async move {
+            check_canonical_effect(&ctx)?;
             let deadline = Instant::now()
                 .checked_add(ctx.budget.remaining)
                 .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
             let slot = self.0.slot(ctx.scope(), &note);
             let held = lock_slot(&slot, &ctx.budget).await?;
+            check_canonical_effect(&ctx)?;
             if !held
                 .as_ref()
                 .is_some_and(|room| room.scope() == ctx.scope() && !room.stopped().is_cancelled())
@@ -210,11 +222,13 @@ impl LiveCollabInterceptor for CollabHub {
 
     fn filename_pin(&self, ctx: SpaceContext, note: NoteId) -> PortFuture<'_, FilenamePin> {
         Box::pin(async move {
+            check_canonical_effect(&ctx)?;
             let deadline = Instant::now()
                 .checked_add(ctx.budget.remaining)
                 .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
             let slot = self.0.slot(ctx.scope(), &note);
             let held = lock_slot(&slot, &ctx.budget).await?;
+            check_canonical_effect(&ctx)?;
             if let Some(room) = held
                 .as_ref()
                 .filter(|room| room.scope() == ctx.scope() && !room.stopped().is_cancelled())

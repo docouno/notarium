@@ -1822,7 +1822,8 @@ impl crate::CanonicalStore {
                     .await
             }
             BlobBackendDriver::S3(s3) => {
-                Box::pin(self.stage_owned_s3_blob(s3, scope, active_epoch, prepared, None)).await
+                Box::pin(self.stage_owned_s3_blob(s3, scope, active_epoch, prepared, None, None))
+                    .await
             }
         }
     }
@@ -1838,7 +1839,24 @@ impl crate::CanonicalStore {
         self.stage_blob_for_batch(scope, epoch, prepared, None)
             .await
     }
+}
 
+#[derive(Clone)]
+pub(crate) enum StagingGuard {
+    Effect(notarium_core::ports::AuthorityGuard),
+    Archive(crate::peers::archive_import::ArchiveCommitAuthority),
+}
+
+impl StagingGuard {
+    fn check(&self) -> Result<(), PortError> {
+        match self {
+            Self::Effect(guard) => guard.check(),
+            Self::Archive(authority) => authority.check(),
+        }
+    }
+}
+
+impl crate::runtime::CanonicalStore {
     /// Stages a prepared CAS payload for execution inside `WriteBatchActor`, deferring local
     /// publication to the batch's coalesced Wave A before directory `fsync` and SQL `COMMIT`.
     pub(crate) async fn stage_blob_for_batch(
@@ -1848,8 +1866,14 @@ impl crate::CanonicalStore {
         prepared: &PreparedBlobSource,
         effect: Option<&notarium_core::ports::AuthorityGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
-        self.stage_blob_for_batch_with_sql_budget(scope, active_epoch, prepared, None, effect)
-            .await
+        self.stage_blob_for_batch_with_sql_budget(
+            scope,
+            active_epoch,
+            prepared,
+            None,
+            effect.cloned().map(StagingGuard::Effect),
+        )
+        .await
     }
 
     /// A longer transfer deadline must not extend the transactions that
@@ -1860,10 +1884,10 @@ impl crate::CanonicalStore {
         active_epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
         sql_budget: Option<&CallBudget>,
-        effect: Option<&notarium_core::ports::AuthorityGuard>,
+        guard: Option<StagingGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
-        if let Some(effect) = effect {
-            effect.check()?;
+        if let Some(guard) = &guard {
+            guard.check()?;
         }
         self.inner
             .check_writer_epoch(&scope.space_id, active_epoch)?;
@@ -1939,8 +1963,15 @@ impl crate::CanonicalStore {
                 })
             }
             BlobBackendDriver::S3(s3) => {
-                Box::pin(self.stage_owned_s3_blob(s3, scope, active_epoch, prepared, sql_budget))
-                    .await
+                Box::pin(self.stage_owned_s3_blob(
+                    s3,
+                    scope,
+                    active_epoch,
+                    prepared,
+                    sql_budget,
+                    guard,
+                ))
+                .await
             }
         }
     }
@@ -2008,6 +2039,7 @@ impl crate::CanonicalStore {
         epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
         sql_budget: Option<&CallBudget>,
+        guard: Option<StagingGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
         let discard = Arc::new(PublicationDiscard {
             store: self.clone(),
@@ -2018,7 +2050,7 @@ impl crate::CanonicalStore {
             selected_for_bind: AtomicBool::new(false),
         });
         let staged = self
-            .stage_s3_publication(s3, scope, epoch, prepared, discard.clone(), sql_budget)
+            .stage_s3_publication(s3, prepared, discard.clone(), sql_budget, guard)
             .await;
         match staged {
             Ok(mut ticket) => {
@@ -2070,13 +2102,20 @@ impl crate::CanonicalStore {
     async fn stage_s3_publication(
         &self,
         s3: &S3BlobStore,
-        scope: &HistoryScope,
-        active_epoch: LeaseEpoch,
         prepared: &PreparedBlobSource,
         discard: Arc<PublicationDiscard>,
         sql_budget: Option<&CallBudget>,
+        guard: Option<StagingGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
+        let scope = discard.scope.clone();
+        let active_epoch = discard.epoch;
+        if let Some(guard) = &guard {
+            guard.check()?;
+        }
         s3.verify_runtime_bucket_mode().await?;
+        if let Some(guard) = &guard {
+            guard.check()?;
+        }
 
         let pub_id = discard.publication.clone();
         let scope_cl = scope.clone();
@@ -2088,9 +2127,13 @@ impl crate::CanonicalStore {
         // Step 1: Under Space lock + active_epoch, either reuse an Active publication OR durably
         // register the Staging publication and ALL part keys BEFORE sending any HTTP PUT!
         let inner_reg = Arc::clone(&self.inner);
+        let reg_guard = guard.clone();
         let registration = self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
                 lock_and_check_space_tx(&inner_reg, tx, &scope_cl, active_epoch).await?;
+                if let Some(guard) = &reg_guard {
+                    guard.check()?;
+                }
                 let registration = register_s3_staging_or_reuse_tx(
                     tx,
                     &scope_cl,
@@ -2138,6 +2181,9 @@ impl crate::CanonicalStore {
 
         // Step 2: Upload each registered part via `If-None-Match: *` and record upload_confirmed.
         for (part, physical_key) in prepared.s3_parts.iter().zip(registered_parts.iter()) {
+            if let Some(guard) = &guard {
+                guard.check()?;
+            }
             let observed_vid = s3
                 .put_part_if_absent_or_reconcile(physical_key, part)
                 .await?;
@@ -2147,9 +2193,13 @@ impl crate::CanonicalStore {
             let part_idx = part.part_index;
             let digest = prepared.digest;
             let inner_part = Arc::clone(&self.inner);
+            let part_guard = guard.clone();
             let confirmation = self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                 Box::pin(async move {
                     lock_and_check_space_tx(&inner_part, tx, &scope_part, active_epoch).await?;
+                    if let Some(guard) = &part_guard {
+                        guard.check()?;
+                    }
                     confirm_s3_part_uploaded_tx(
                         tx,
                         &scope_part.space_id,
