@@ -72,6 +72,14 @@ impl DocumentFacts {
         std::iter::once(&self.recorded).chain(self.additional().map(|(facts, _)| facts))
     }
 
+    fn placements(
+        &self,
+        lifecycle: Lifecycle,
+    ) -> impl Iterator<Item = (&ResourceFacts, Lifecycle)> {
+        std::iter::once((&self.recorded, lifecycle))
+            .chain(self.additional().map(|(facts, state)| (facts, *state)))
+    }
+
     fn additional(&self) -> impl Iterator<Item = &(ResourceFacts, Lifecycle)> {
         self.original
             .as_deref()
@@ -106,14 +114,20 @@ impl DocumentFacts {
     fn bind_original(
         &mut self,
         recorded_lifecycle: Lifecycle,
-        facts: ResourceFacts,
+        mut facts: ResourceFacts,
         lifecycle: Lifecycle,
     ) -> DomainResult<()> {
-        if self.original.is_some()
-            || self.recorded.space.id != facts.space.id
-            || self.recorded.note != facts.note
-        {
+        if self.original.is_some() || self.recorded.space.id != facts.space.id {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+        }
+        if let Some(expected) = &self.recorded.note {
+            if let Some(actual) = &facts.note {
+                if actual != expected {
+                    return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+                }
+            } else {
+                facts.note = Some(expected.clone());
+            }
         }
         if self.recorded != facts || recorded_lifecycle != lifecycle {
             self.original = Some(Box::new((facts, lifecycle)));
@@ -326,10 +340,12 @@ impl ClassifiedMetadata {
             && self.revision == fresh.revision
             && self.digest == fresh.digest
             && self.facts.current() == fresh.facts.current()
-            && fresh
-                .facts
-                .iter()
-                .all(|required| self.facts.iter().any(|known| known == required))
+            && self.current_lifecycle() == fresh.current_lifecycle()
+            && fresh.facts.placements(fresh.lifecycle).all(|required| {
+                self.facts
+                    .placements(self.lifecycle)
+                    .any(|known| known == required)
+            })
     }
     /// The selected revision has a distinct current or write-time boundary.
     pub fn has_multiple_placements(&self) -> bool {
@@ -357,6 +373,14 @@ impl ClassifiedMetadata {
     }
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
+    }
+    pub fn in_folder(&self, folder: &FolderRef) -> bool {
+        self.reference.space_id == folder.space_id
+            && self
+                .facts
+                .current()
+                .ancestor_folders
+                .contains(&folder.folder_id)
     }
     /// True if delivering this note's path discloses parents above its project.
     pub fn path_requires_space_wide(&self, auth: &EngineAuthContext) -> bool {
@@ -526,6 +550,14 @@ impl ClassifiedDocument {
     }
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
+    }
+    pub fn in_folder(&self, folder: &FolderRef) -> bool {
+        self.reference.space_id == folder.space_id
+            && self
+                .facts
+                .current()
+                .ancestor_folders
+                .contains(&folder.folder_id)
     }
     /// True if delivering this note's path discloses parents above its project.
     pub fn path_requires_space_wide(&self, auth: &EngineAuthContext) -> bool {
@@ -2076,4 +2108,64 @@ fn content_part_from_chunk_shared_rejects_metadata_facts_or_lifecycle_mismatch()
         Err(DomainError::ValidationFailed { diagnostic })
             if diagnostic.reason == ValidationReason::SourceMismatch
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn covers_revision_checks_placement_lifecycles() {
+    let space_id = SpaceId::from_bytes([0x62; 16]);
+    let note_id = crate::ids::NoteId::from_bytes([0x63; 16]);
+    let reference = NoteRef {
+        space_id: space_id.clone(),
+        note_id: note_id.clone(),
+    };
+    let revision = RevisionId::from_bytes([0x64; 16]);
+    let digest = ContentDigest::from_bytes([0x65; 32]);
+    let facts = ResourceFacts {
+        space: Space {
+            id: space_id,
+            kind: SpaceKind::Personal,
+            lifecycle: crate::auth::SpaceLifecycle::Active,
+        },
+        class: DocClass::UserDoc,
+        project: None,
+        ancestor_folders: Vec::new(),
+        space_ability: false,
+        folder_write_locked: false,
+        note: Some(note_id),
+    };
+    let cached = ClassifiedMetadata::from_canonical(
+        reference.clone(),
+        revision.clone(),
+        facts.clone(),
+        Lifecycle::Active,
+        digest,
+    )
+    .unwrap();
+    let mut fresh_trashed_origin = cached.clone();
+    fresh_trashed_origin
+        .bind_original(facts.clone(), Lifecycle::Trashed)
+        .unwrap();
+    assert!(
+        !cached.covers_revision(&fresh_trashed_origin),
+        "Active metadata must not cover fresh metadata with Trashed original placement"
+    );
+
+    let mut fresh_trashed_current = cached.clone();
+    fresh_trashed_current
+        .bind_current(facts.clone(), Lifecycle::Trashed)
+        .unwrap();
+    assert!(
+        !cached.covers_revision(&fresh_trashed_current),
+        "Active metadata must not cover fresh metadata with Trashed current lifecycle"
+    );
+
+    // bind_original normalizes `facts.note: None` identically to bind_current.
+    let mut facts_without_note = facts;
+    facts_without_note.note = None;
+    let mut normalized = cached.clone();
+    normalized
+        .bind_original(facts_without_note, Lifecycle::Trashed)
+        .unwrap();
+    assert!(fresh_trashed_origin.covers_revision(&normalized));
 }

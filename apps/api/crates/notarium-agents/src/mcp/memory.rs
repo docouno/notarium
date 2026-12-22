@@ -74,31 +74,52 @@ impl MemoryArgs {
         expected: Option<&HistoryScope>,
     ) -> Result<MemoryTargetSnapshot, PortError> {
         let read = self.has_version_token().then_some(DocClass::AgentMemory);
-        if call.is_in_app() {
+        let boundary_scope = if call.is_in_app() {
             match target {
                 MemoryTarget::Project { folder } => {
                     let scope = expected.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                    let confined = call.confined_space(scope.clone()).await?;
                     // The catalog checks that this exact folder is a live
                     // project as part of the authorized slot lookup.
                     corpus::admit_folder_boundary(
                         call,
-                        &call.confined_space(scope.clone()).await?,
+                        &confined,
                         folder,
                         Some(&folder.folder_id),
                         read,
                     )
                     .await?;
+                    Some(confined)
                 }
                 MemoryTarget::User { .. } => {
-                    admit_user_boundary(call, self.has_version_token()).await?;
+                    Some(admit_user_boundary(call, self.has_version_token()).await?)
                 }
             }
-        }
-        let snapshot = call
+        } else {
+            None
+        };
+        let snapshot = match call
             .registry
             .control
             .inspect_memory_target(call.account(), target.clone(), self.category.clone())
-            .await?;
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                if call.is_in_app() {
+                    if matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
+                        && let Some(scope) = &boundary_scope
+                    {
+                        witness_memory_readonly(call, scope, scope, target, false).await?;
+                        return Err(error);
+                    }
+                    if corpus::provider_hidden(&error) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                }
+                return Err(error);
+            }
+        };
         if let Some(history) = expected {
             history.check(&snapshot.scope)?;
         }
@@ -184,10 +205,61 @@ impl MemoryInput {
     }
 }
 
+pub(super) async fn witness_memory_readonly(
+    witness_call: &ToolCallContext<'_>,
+    witness_scope: &SpaceContext,
+    write_scope: &SpaceContext,
+    target: &MemoryTarget,
+    invalidate_cache: bool,
+) -> Result<(), PortError> {
+    if !witness_call.is_in_app() {
+        return Ok(());
+    }
+    let space_id = &witness_scope.scope().space_id;
+    if invalidate_cache {
+        witness_call.invalidate_provider_selection(space_id);
+    }
+    let space = witness_call
+        .registry
+        .catalog
+        .space(witness_call.budget(), space_id.clone())
+        .await
+        .map_err(|err| witness_call.collapse_hidden(err))?;
+    let can_write_memory_space = write_scope
+        .auth()
+        .authorize_space_write(&space.space)
+        .is_ok()
+        && write_scope
+            .auth()
+            .spaces()
+            .get(&space.space.id)
+            .is_some_and(|grant| grant.write_classes.contains(&DocClass::AgentMemory));
+    if !can_write_memory_space {
+        return Ok(());
+    }
+    match target {
+        MemoryTarget::Project { folder } => {
+            corpus::record_folder_origin(witness_call, witness_scope, folder)
+                .await
+                .map_err(|err| witness_call.collapse_hidden(err))?;
+        }
+        MemoryTarget::User { .. } => {
+            let (root, _) =
+                corpus::resolve_nearest_live_folder(witness_call, witness_scope, None, "")
+                    .await
+                    .map_err(|err| witness_call.collapse_hidden(err))?;
+            corpus::record_folder_origin(witness_call, witness_scope, &root.reference)
+                .await
+                .map_err(|err| witness_call.collapse_hidden(err))?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn admit_user_boundary(
     call: &ToolCallContext<'_>,
     has_version_token: bool,
-) -> Result<(), PortError> {
+) -> Result<SpaceContext, PortError> {
     let pin = call
         .auth
         .pinned_write_space()
@@ -207,7 +279,8 @@ pub(super) async fn admit_user_boundary(
         &scope,
         has_version_token.then_some(DocClass::AgentMemory),
     )
-    .await
+    .await?;
+    Ok(scope)
 }
 
 pub(super) async fn handle(
@@ -259,27 +332,35 @@ pub(super) async fn handle(
         identity,
         MemoryWriteMode::CreateIfMissing,
     )?;
-    let committed = match call
-        .registry
-        .engine
-        .append_memory(call.corpus_writer(scope).await?, mutation)
-        .await
-    {
+    let writer = call.corpus_writer(scope).await?;
+    let mut post_scope = call
+        .is_in_app()
+        .then(|| call.post_write_scope(&writer))
+        .transpose()?;
+    let committed = match call.registry.engine.append_memory(writer, mutation).await {
         Ok(committed) => committed,
         Err(error) => {
-            if call.is_in_app()
-                && matches!(
-                    error,
-                    PortError::Domain(DomainError::RevisionConflict { .. })
-                )
-            {
-                let provider_scope = call
-                    .confined_space(route.scope.clone())
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
-                corpus::record_note_origin_by_id(call, &provider_scope, &note.note_id)
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
+            if let Some(provider_scope) = post_scope.as_mut() {
+                provider_scope.budget = call.budget();
+                match &error {
+                    PortError::Domain(DomainError::RevisionConflict { .. }) => {
+                        call.invalidate_provider_selection(&provider_scope.scope().space_id);
+                        corpus::record_note_origin_by_id(call, provider_scope, &note.note_id)
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))?;
+                    }
+                    PortError::Domain(DomainError::SpaceReadOnly) => {
+                        witness_memory_readonly(
+                            call,
+                            provider_scope,
+                            provider_scope,
+                            &route.target,
+                            true,
+                        )
+                        .await?;
+                    }
+                    _ => {}
+                }
             }
             return Err(error);
         }
@@ -296,12 +377,13 @@ pub(super) async fn handle(
             invalid(ValidationReason::SourceMismatch),
         ));
     }
-    if let EgressTarget::InAppProvider { .. } = &call.target {
-        let receipt_check = async {
-            let scope = call.confined_space(route.scope).await?;
-            admit_receipt_metadata(call, scope, &route.target, &note, &committed).await
-        }
-        .await;
+    if let (EgressTarget::InAppProvider { .. }, Some(mut provider_scope)) =
+        (&call.target, post_scope)
+    {
+        provider_scope.budget = call.budget();
+        call.invalidate_provider_selection(&provider_scope.scope().space_id);
+        let receipt_check =
+            admit_receipt_metadata(call, provider_scope, &route.target, &note, &committed).await;
         if let Err(error) = receipt_check {
             if corpus::hidden(&error) {
                 tracing::debug!(code = error.code(), "memory receipt metadata unavailable");

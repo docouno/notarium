@@ -931,6 +931,55 @@ pub(super) async fn authorize_folder_direct_write(
     authorize_folder_direct_write_with_witness(call, scope, None, target, class).await
 }
 
+pub(super) async fn witness_folder_readonly_in_writable_space(
+    witness_call: &ToolCallContext<'_>,
+    witness_scope: &SpaceContext,
+    write_scope: &SpaceContext,
+    space: &notarium_core::auth::Space,
+    target: &FolderRef,
+) -> Result<(), PortError> {
+    if witness_call.is_in_app() && write_scope.auth().authorize_space_write(space).is_ok() {
+        record_folder_origin(witness_call, witness_scope, target)
+            .await
+            .map_err(|err| witness_call.collapse_hidden(err))?;
+    }
+    Ok(())
+}
+
+pub(super) async fn witness_nearest_live_folder_readonly(
+    call: &ToolCallContext<'_>,
+    fenced_scope: &SpaceContext,
+    base: Option<FolderId>,
+    suffix: &str,
+    invalidate_cache: bool,
+) -> Result<(), PortError> {
+    if !call.is_in_app() {
+        return Ok(());
+    }
+    if invalidate_cache {
+        call.invalidate_provider_selection(&fenced_scope.scope().space_id);
+    }
+    let space = call
+        .registry
+        .catalog
+        .space(call.budget(), fenced_scope.scope().space_id.clone())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    if fenced_scope
+        .auth()
+        .authorize_space_write(&space.space)
+        .is_ok()
+    {
+        let (anchor, _) = resolve_nearest_live_folder(call, fenced_scope, base, suffix)
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
+        record_folder_origin(call, fenced_scope, &anchor.reference)
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
+    }
+    Ok(())
+}
+
 pub(super) async fn authorize_folder_direct_write_with_witness(
     write_call: &ToolCallContext<'_>,
     write_scope: &SpaceContext,
@@ -959,17 +1008,16 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
         note: None,
     };
     if let Err(error) = write_scope.auth().authorize_direct_write(&facts, &facts) {
-        let (witness_call, witness_scope) = provider_ctx.unwrap_or((write_call, write_scope));
-        if witness_call.is_in_app()
-            && matches!(error, DomainError::SpaceReadOnly)
-            && write_scope
-                .auth()
-                .authorize_space_write(&folder.space)
-                .is_ok()
-        {
-            record_folder_origin(witness_call, witness_scope, target)
-                .await
-                .map_err(|err| witness_call.collapse_hidden(err))?;
+        if matches!(error, DomainError::SpaceReadOnly) {
+            let (witness_call, witness_scope) = provider_ctx.unwrap_or((write_call, write_scope));
+            witness_folder_readonly_in_writable_space(
+                witness_call,
+                witness_scope,
+                write_scope,
+                &folder.space,
+                target,
+            )
+            .await?;
         }
         return Err(error.into());
     }

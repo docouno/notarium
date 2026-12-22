@@ -577,8 +577,8 @@ impl CanonicalStore {
             move |tx| {
                 Box::pin(async move {
                     authority.check()?;
-                    lock_and_check_space_tx(&inner, tx, &scope, space.active_epoch).await?;
-                    let live = load_space_record(tx, &scope.space_id).await?;
+                    let live =
+                        lock_and_check_space_tx(&inner, tx, &scope, space.active_epoch).await?;
                     auth.authorize_job_write(&live.space, None)?;
                     let (progress, expires) = check_import_tx(
                         tx,
@@ -677,8 +677,9 @@ impl CanonicalStore {
                     },
                     move |tx| {
                         Box::pin(async move {
-                            lock_and_check_space_tx(&inner, tx, &scope, space.active_epoch).await?;
-                            let live = load_space_record(tx, &scope.space_id).await?;
+                            let live =
+                                lock_and_check_space_tx(&inner, tx, &scope, space.active_epoch)
+                                    .await?;
                             let expires = guard.check_tx(tx, &live).await?;
                             let actual =
                                 folder_at_tx(tx, &scope, guard.parent.folder(), &slug_fold).await?;

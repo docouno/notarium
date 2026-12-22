@@ -37,7 +37,7 @@ use crate::{
             FolderAncestryCache, StoredCommittedRollbackV1, load_current_space_schema_tx,
             load_note_heads_batch_tx, validate_mutation_identity,
         },
-        notes::try_replay_completed_receipt,
+        notes::{PreflightOrReplay, preflight_or_replay_tx},
     },
     runtime::{RevisionInsertItem, SpaceRecord, insert_revision_rows_batch_tx, load_space_record},
     sql_exec::BackendConn,
@@ -309,22 +309,6 @@ async fn execute_room_planned_rollback(
     idemp: crate::writer::CommandIdentitySpec,
     deadline: Instant,
 ) -> Result<Committed<RollbackResult>, PortError> {
-    ctx.budget.remaining = rollback_time_left(&ctx.budget, deadline)?;
-    if let Some(replayed) = rollback_wait(
-        &ctx.budget,
-        deadline,
-        try_replay_completed_receipt::<StoredCommittedRollbackV1>(
-            store,
-            ctx.scope(),
-            &idemp,
-            Some(&ctx.budget),
-        ),
-    )
-    .await??
-    {
-        return Ok(replayed.into_committed(true));
-    }
-
     let mut attempt = 0;
     let mut replanned_after_recovery = false;
     while attempt < MAX_PLANNER_RETRIES {
@@ -338,34 +322,21 @@ async fn execute_room_planned_rollback(
         let discovery = match rollback_wait(
             &ctx.budget,
             deadline,
-            store.with_read_tx_budget(Some(&ctx.budget), |tx| {
-                Box::pin(async move {
-                    discover_room_plan_tx(tx, &scope_read, &auth_read, &run_read).await
-                })
-            }),
+            preflight_or_replay_tx::<StoredCommittedRollbackV1, _, _>(
+                store,
+                ctx,
+                &idemp,
+                move |tx, srec| {
+                    Box::pin(async move {
+                        discover_room_plan_tx(tx, srec, &scope_read, &auth_read, &run_read).await
+                    })
+                },
+            ),
         )
-        .await?
+        .await??
         {
-            Ok(found) => found,
-            Err(err @ PortError::Domain(DomainError::ResourceNotFound)) => {
-                ctx.budget.remaining = rollback_time_left(&ctx.budget, deadline)?;
-                if let Some(replayed) = rollback_wait(
-                    &ctx.budget,
-                    deadline,
-                    try_replay_completed_receipt::<StoredCommittedRollbackV1>(
-                        store,
-                        ctx.scope(),
-                        &idemp,
-                        Some(&ctx.budget),
-                    ),
-                )
-                .await??
-                {
-                    return Ok(replayed.into_committed(true));
-                }
-                return Err(err);
-            }
-            Err(err) => return Err(err),
+            PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+            PreflightOrReplay::Proceed(found) => found,
         };
 
         // Reserve closed rooms in ascending NoteId order outside the writer transaction.
@@ -489,11 +460,11 @@ async fn execute_room_planned_rollback(
 
 async fn discover_room_plan_tx(
     tx: &mut BackendConn<'_>,
+    srec: SpaceRecord,
     scope: &HistoryScope,
     auth: &EngineAuthContext,
     run: &AgentRunId,
 ) -> Result<RoomPlanDiscovery, PortError> {
-    let srec = load_space_record(tx, &scope.space_id).await?;
     srec.scope.check(scope)?;
     auth.authorize_space_write(&srec.space)?;
     ensure_chat_run_not_active_tx(tx, &srec.space, auth, run).await?;

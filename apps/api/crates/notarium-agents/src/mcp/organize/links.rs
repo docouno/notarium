@@ -532,24 +532,13 @@ async fn authorize_trashed_replay_source(
     }
     observed.metadata.listing(scope.auth())?;
     corpus::admit_note_metadata_write(call, scope, &observed.metadata).await?;
-    if let Err(error) =
-        super::super::note_tools::authorize_metadata_note_write(scope, &observed.metadata)
-    {
-        let space_writable = observed
-            .metadata
-            .authorize_current_space_write(scope.auth())
-            .is_ok();
-        super::super::note_tools::witness_note_write_rejection(
-            call,
-            scope,
-            note,
-            Some(&observed.metadata),
-            space_writable,
-            &error,
-        )
-        .await?;
-        return Err(error);
-    }
+    super::super::note_tools::authorize_metadata_note_write_with_witness(
+        call,
+        scope,
+        note,
+        &observed.metadata,
+    )
+    .await?;
     Ok(observed.metadata.class())
 }
 
@@ -1047,7 +1036,11 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
     let (scope, plan, proof) = match planned {
         Ok(ok) => ok,
         Err(error) => {
-            call.rollback_egress_preserving_error_notes(pre_commit, &error)?;
+            call.rollback_egress_preserving_error_witnesses(
+                pre_commit,
+                &error,
+                crate::mcp::PreserveErrorNotes::All,
+            )?;
             return Err(error);
         }
     };
@@ -1376,11 +1369,11 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     }));
                 }
                 Err(witness_err) => {
-                    return Err(super::super::note_tools::batch_operational_error(
-                        LABEL,
-                        witness_err,
-                        call.has_committed(),
-                    ));
+                    return Err(if call.has_committed() {
+                        super::super::note_tools::post_commit_error(LABEL, witness_err)
+                    } else {
+                        super::super::note_tools::batch_operational_error(LABEL, witness_err, false)
+                    });
                 }
             }
         }

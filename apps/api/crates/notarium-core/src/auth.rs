@@ -3191,13 +3191,13 @@ impl EngineAuthContext {
         {
             return Err(DomainError::ResourceNotFound);
         }
+        if class == DocClass::Skill {
+            self.authorize_ability_mutation()?;
+        }
         if !grant.write_classes.contains(&class)
             || (space.kind == SpaceKind::Instance && class != DocClass::Skill)
         {
             return Err(DomainError::SpaceReadOnly);
-        }
-        if class == DocClass::Skill {
-            self.authorize_ability_mutation()?;
         }
         Ok(())
     }

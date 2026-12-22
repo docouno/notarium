@@ -164,6 +164,13 @@ impl CanonicalStore {
                 Ok(Decision::Quarantine) => page.quarantined += 1,
                 Ok(Decision::Retire(_)) => page.retirements += 1,
                 Err(error) => {
+                    if matches!(
+                        &error,
+                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                            if diagnostic.reason == ValidationReason::InvalidAuthority
+                    ) {
+                        return Err(error);
+                    }
                     page.failure.get_or_insert(error);
                 }
             }

@@ -117,31 +117,43 @@ impl ControlService {
         category: &str,
     ) -> Result<(AccountContext, CatalogSpace), PortError> {
         notarium_core::model::validate_memory_category(category)?;
-        let (rtx, auth, current_user) = self
-            .open_revalidated_read_with_user(budget, &ctx.budget.request, ctx.auth())
-            .await?;
-        budget
-            .run(rtx.rollback(), CommitEffect::NotCommitted)
-            .await?;
-        let personal = match target {
+        let (auth, space) = match target {
             MemoryTarget::User { owner } => {
+                let (rtx, auth, current_user) = self
+                    .open_revalidated_read_with_user(budget, &ctx.budget.request, ctx.auth())
+                    .await?;
+                budget
+                    .run(rtx.rollback(), CommitEffect::NotCommitted)
+                    .await?;
                 if owner != auth.principal() {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                Some(SpaceId::parse(
+                let space = SpaceId::parse(
                     current_user
                         .personal_space_id
                         .as_deref()
                         .ok_or(DomainError::ResourceNotFound)?,
-                )?)
+                )?;
+                (auth, space)
             }
-            MemoryTarget::Project { .. } => None,
+            MemoryTarget::Project { folder } => {
+                let (rtx, auth, _) = self
+                    .open_revalidated_read_with_provider_scope(
+                        budget,
+                        &ctx.budget.request,
+                        ctx.auth(),
+                        super::provider::selection::ProviderRevalidationScope::Spaces(
+                            std::slice::from_ref(&folder.space_id),
+                        ),
+                    )
+                    .await?;
+                budget
+                    .run(rtx.rollback(), CommitEffect::NotCommitted)
+                    .await?;
+                (auth, folder.space_id.clone())
+            }
         };
         let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
-        let space = match target {
-            MemoryTarget::User { .. } => personal.ok_or(DomainError::ResourceNotFound)?,
-            MemoryTarget::Project { folder } => folder.space_id.clone(),
-        };
         current.auth().authorize_space_write_static(&space)?;
         let grant = current
             .auth()

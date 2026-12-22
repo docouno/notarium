@@ -2745,6 +2745,7 @@ pub(crate) async fn lock_and_check_space_tx(
     if rec.active_epoch != expected_epoch {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }
+    inner.check_writer_epoch(&scope.space_id, expected_epoch)?;
     Ok(rec)
 }
 

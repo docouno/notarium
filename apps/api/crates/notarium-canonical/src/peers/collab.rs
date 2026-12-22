@@ -1927,40 +1927,21 @@ async fn settle_and_update_collab_session(
 }
 
 /// Updates the collaborative state in the transaction that owns the carrier revision.
+/// Lightweight preflight descriptor extracted from `RoomCarrierTransition` so
+/// read-transaction prechecks never clone the potentially multi-megabyte
+/// `yrs_snapshot` buffer.
 #[derive(Clone)]
-pub(crate) struct RoomCarrierTransition {
+pub(crate) struct RoomPreflightCheck {
     expected_owner: Option<String>,
     expected_lease: LeaseEpoch,
     expected_lineage: LineageEpoch,
-    yrs_snapshot: Option<Vec<u8>>,
-    compacted_through: Option<u64>,
+    has_snapshot: bool,
+    has_compacted_through: bool,
     close_room: bool,
     client_command: bool,
-    replace_at_same_prefix: bool,
 }
 
-impl RoomCarrierTransition {
-    /// A room-owned command can add CRDT changes in the same transaction as
-    /// its canonical revision while preserving the accepted peer WAL prefix.
-    pub(crate) fn for_room_command(
-        owner_id: String,
-        expected_lease: LeaseEpoch,
-        expected_lineage: LineageEpoch,
-        yrs_snapshot: Vec<u8>,
-        compacted_through: Option<u64>,
-    ) -> Self {
-        Self {
-            expected_owner: Some(owner_id),
-            expected_lease,
-            expected_lineage,
-            yrs_snapshot: Some(yrs_snapshot),
-            compacted_through,
-            close_room: false,
-            client_command: true,
-            replace_at_same_prefix: true,
-        }
-    }
-
+impl RoomPreflightCheck {
     pub(crate) async fn check_before_staging_writer_tx(
         &self,
         tx: &mut BackendConn<'_>,
@@ -1984,11 +1965,11 @@ impl RoomCarrierTransition {
         actor: &CollabSettlementActor,
         base: Option<&RevisionId>,
     ) -> Result<(SpaceRecord, NoteHeadRow), PortError> {
-        if self.yrs_snapshot.is_none() && self.compacted_through.is_some() {
+        if !self.has_snapshot && self.has_compacted_through {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
         let allow_fenced = self.close_room && !self.client_command;
-        let needs_empty_snapshot = self.client_command && self.yrs_snapshot.is_none();
+        let needs_empty_snapshot = self.client_command && !self.has_snapshot;
         srec.scope.check(scope)?;
         actor.authorize_space(&srec.space)?;
         let head = load_note_head_row_tx(tx, &scope.space_id, note).await?;
@@ -2031,6 +2012,53 @@ impl RoomCarrierTransition {
         }
         Ok((srec, head))
     }
+}
+
+/// Updates the collaborative state in the transaction that owns the carrier revision.
+pub(crate) struct RoomCarrierTransition {
+    expected_owner: Option<String>,
+    expected_lease: LeaseEpoch,
+    expected_lineage: LineageEpoch,
+    yrs_snapshot: Option<Vec<u8>>,
+    compacted_through: Option<u64>,
+    close_room: bool,
+    client_command: bool,
+    replace_at_same_prefix: bool,
+}
+
+impl RoomCarrierTransition {
+    /// A room-owned command can add CRDT changes in the same transaction as
+    /// its canonical revision while preserving the accepted peer WAL prefix.
+    pub(crate) fn for_room_command(
+        owner_id: String,
+        expected_lease: LeaseEpoch,
+        expected_lineage: LineageEpoch,
+        yrs_snapshot: Vec<u8>,
+        compacted_through: Option<u64>,
+    ) -> Self {
+        Self {
+            expected_owner: Some(owner_id),
+            expected_lease,
+            expected_lineage,
+            yrs_snapshot: Some(yrs_snapshot),
+            compacted_through,
+            close_room: false,
+            client_command: true,
+            replace_at_same_prefix: true,
+        }
+    }
+
+    pub(crate) fn preflight_check(&self) -> RoomPreflightCheck {
+        RoomPreflightCheck {
+            expected_owner: self.expected_owner.clone(),
+            expected_lease: self.expected_lease,
+            expected_lineage: self.expected_lineage,
+            has_snapshot: self.yrs_snapshot.is_some(),
+            has_compacted_through: self.compacted_through.is_some(),
+            close_room: self.close_room,
+            client_command: self.client_command,
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     async fn check_before_staging_for_actor(
@@ -2042,7 +2070,8 @@ impl RoomCarrierTransition {
         actor: CollabSettlementActor,
         base: Option<&RevisionId>,
     ) -> Result<(SpaceRecord, NoteHeadRow), PortError> {
-        let transition = self.clone();
+        let preflight = self.preflight_check();
+        let inner = store.inner.clone();
         let scope = scope.clone();
         let note = note.clone();
         let base = base.cloned();
@@ -2051,7 +2080,8 @@ impl RoomCarrierTransition {
                 Box::pin(async move {
                     let actor = actor;
                     let srec = load_space_record(tx, &scope.space_id).await?;
-                    transition
+                    inner.check_writer_epoch(&scope.space_id, srec.active_epoch)?;
+                    preflight
                         .check_before_staging_tx(tx, srec, &scope, &note, &actor, base.as_ref())
                         .await
                 })

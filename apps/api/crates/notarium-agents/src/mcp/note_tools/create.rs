@@ -124,6 +124,7 @@ async fn placement(
     handle: &str,
     precheck: Option<CreatePrecheck<'_>>,
 ) -> Result<CreatePlacement, PortError> {
+    let pre_journal = call.egress_checkpoint();
     let (project, replayed): (ProjectRoute, bool) = call
         .journal_plan("create_project", || async {
             let project = observe_project(call, handle).await?;
@@ -164,11 +165,15 @@ async fn placement(
             Ok(project)
         })
         .await?;
-    project_placement(call, project, replayed).await
+    // Clear pre-commit `CreatePrecheck` link-target witnesses before running
+    // live `project_placement` so a subsequent error never inherits them.
+    call.rollback_egress(pre_journal);
+    project_placement(call, None, project, replayed).await
 }
 
 async fn project_placement(
     call: &ToolCallContext<'_>,
+    provider_ctx: Option<(&ToolCallContext<'_>, &SpaceContext)>,
     project: ProjectRoute,
     allow_trashed_replay: bool,
 ) -> Result<CreatePlacement, PortError> {
@@ -264,16 +269,16 @@ async fn project_placement(
         note: None,
     };
     if let Err(error) = write_scope.auth().authorize_direct_write(&facts, &facts) {
-        if call.is_in_app()
-            && matches!(error, DomainError::SpaceReadOnly)
-            && write_scope
-                .auth()
-                .authorize_space_write(&facts.space)
-                .is_ok()
-        {
-            corpus::record_folder_origin(call, &read_scope, &project.reference)
-                .await
-                .map_err(|err| call.collapse_hidden(err))?;
+        if matches!(error, DomainError::SpaceReadOnly) {
+            let (witness_call, witness_scope) = provider_ctx.unwrap_or((call, &read_scope));
+            corpus::witness_folder_readonly_in_writable_space(
+                witness_call,
+                witness_scope,
+                &write_scope,
+                &facts.space,
+                &project.reference,
+            )
+            .await?;
         }
         return Err(error.into());
     }
@@ -657,24 +662,13 @@ async fn prepare_links_journaled(
                             created_meta.metadata.listing(scope.auth())?;
                             corpus::admit_note_metadata_write(call, &scope, &created_meta.metadata)
                                 .await?;
-                            if let Err(error) =
-                                super::authorize_metadata_note_write(&scope, &created_meta.metadata)
-                            {
-                                let space_writable = created_meta
-                                    .metadata
-                                    .authorize_current_space_write(scope.auth())
-                                    .is_ok();
-                                super::witness_note_write_rejection(
-                                    call,
-                                    &scope,
-                                    &draft.note,
-                                    Some(&created_meta.metadata),
-                                    space_writable,
-                                    &error,
-                                )
-                                .await?;
-                                return Err(error);
-                            }
+                            super::authorize_metadata_note_write_with_witness(
+                                call,
+                                &scope,
+                                &draft.note,
+                                &created_meta.metadata,
+                            )
+                            .await?;
                             let observed = super::metadata_snapshot(
                                 call,
                                 &call.refresh_space(&scope)?,
@@ -857,29 +851,15 @@ async fn execute(
         {
             Ok(committed) => committed,
             Err(error) => {
-                if call.is_in_app()
-                    && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
-                {
-                    call.invalidate_provider_selection(&writer.scope().space_id);
-                    let space = call
-                        .registry
-                        .catalog
-                        .space(writer.budget.clone(), writer.scope().space_id.clone())
-                        .await
-                        .map_err(|err| call.collapse_hidden(err))?;
-                    if writer.auth().authorize_space_write(&space.space).is_ok()
-                        && let Ok((anchor, _)) = corpus::resolve_nearest_live_folder(
-                            call,
-                            &writer,
-                            Some(project_id),
-                            &suffix,
-                        )
-                        .await
-                    {
-                        corpus::record_folder_origin(call, &writer, &anchor.reference)
-                            .await
-                            .map_err(|err| call.collapse_hidden(err))?;
-                    }
+                if matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
+                    corpus::witness_nearest_live_folder_readonly(
+                        call,
+                        &writer,
+                        Some(project_id),
+                        &suffix,
+                        true,
+                    )
+                    .await?;
                 }
                 return Err(error);
             }
@@ -966,11 +946,14 @@ pub(super) async fn create_one(
     let (placement, prepared, committed, parent) = match prepared_commit {
         Ok(ok) => ok,
         Err(error) => {
-            if !call.has_committed() {
+            if !call.has_real_commit() {
                 call.rollback_egress_preserving_error_witnesses(
                     pre_commit,
                     &error,
-                    created_note_id.as_ref(),
+                    created_note_id.as_ref().map_or(
+                        crate::mcp::PreserveErrorNotes::None,
+                        crate::mcp::PreserveErrorNotes::Only,
+                    ),
                 )?;
             }
             return Err(error);
@@ -1267,7 +1250,11 @@ pub(super) async fn create_many(
     let placement = match placement(call, &input.project, None).await {
         Ok(placement) => placement,
         Err(error) => {
-            call.rollback_egress_preserving_error_witnesses(pre_placement, &error, None)?;
+            call.rollback_egress_preserving_error_witnesses(
+                pre_placement,
+                &error,
+                crate::mcp::PreserveErrorNotes::None,
+            )?;
             return Err(error);
         }
     };
@@ -1304,7 +1291,10 @@ pub(super) async fn create_many(
                         if let Err(err) = call.rollback_egress_preserving_error_witnesses(
                             item_checkpoint,
                             &domain_err,
-                            note_id.as_ref(),
+                            note_id.as_ref().map_or(
+                                crate::mcp::PreserveErrorNotes::None,
+                                crate::mcp::PreserveErrorNotes::Only,
+                            ),
                         ) {
                             return Err(if call.has_committed() {
                                 post_commit_error(LABEL, err)

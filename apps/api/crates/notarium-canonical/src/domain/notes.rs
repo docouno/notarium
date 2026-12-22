@@ -117,7 +117,7 @@ pub(super) async fn prepare_room_command_or_replay<
         settlement.yrs_snapshot,
         settlement.compacted_through_update_seq,
     );
-    let transition_pf = transition.clone();
+    let preflight = transition.preflight_check();
     let scope_pf = ctx.scope().clone();
     let auth_pf = ctx.auth().clone();
     let note_pf = note.clone();
@@ -127,7 +127,7 @@ pub(super) async fn prepare_room_command_or_replay<
         .prepare(&ctx.budget, || {
             preflight_or_replay_tx::<T, _, _>(store, ctx, idemp, move |tx, live_space| {
                 Box::pin(async move {
-                    transition_pf
+                    preflight
                         .check_before_staging_writer_tx(
                             tx,
                             live_space,
@@ -4813,12 +4813,15 @@ pub(crate) async fn accept_batch_impl(
         .await??;
     deadline.remaining(&budget)?;
     space_rec.scope.check(ctx.scope())?;
+    store
+        .inner
+        .check_writer_epoch(&space_rec.scope.space_id, space_rec.active_epoch)?;
+    if let Some(effect) = ctx.canonical_effect() {
+        effect.check()?;
+    }
 
     if request.items.is_empty() {
         ctx.auth().authorize_direct_space_write(&space_rec.space)?;
-        if let Some(effect) = ctx.canonical_effect() {
-            effect.check()?;
-        }
         return Ok(BatchResult {
             items: Vec::new(),
             committed_high_watermark: space_rec.last_seq,
@@ -5245,6 +5248,14 @@ async fn prepare_batch_intents(
         }
     }
     let mut staged_by_digest = std::collections::HashMap::new();
+    if !batch_blobs.is_empty() {
+        if let Some(effect) = ctx.canonical_effect() {
+            effect.check()?;
+        }
+        store
+            .inner
+            .check_writer_epoch(&space_rec.scope.space_id, space_rec.active_epoch)?;
+    }
     for blob in batch_blobs {
         if let std::collections::hash_map::Entry::Vacant(entry) =
             staged_by_digest.entry(blob.digest)
@@ -6003,11 +6014,14 @@ pub(crate) async fn link_many_impl(
         })
         .await??;
     space.scope.check(ctx.scope())?;
+    store
+        .inner
+        .check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
+    if let Some(effect) = ctx.canonical_effect() {
+        effect.check()?;
+    }
     if request.items.is_empty() {
         ctx.auth().authorize_direct_space_write(&space.space)?;
-        if let Some(effect) = ctx.canonical_effect() {
-            effect.check()?;
-        }
         return Ok(BatchResult {
             items: Vec::new(),
             committed_high_watermark: space.last_seq,
@@ -6031,6 +6045,16 @@ pub(crate) async fn link_many_impl(
     let mut outcomes = Vec::with_capacity(pending.len());
     let mut high_watermark = space.last_seq;
     while pending.peek().is_some() {
+        let has_committed = outcomes.iter().any(has_commit_outcome);
+        if let Some(effect) = ctx.canonical_effect() {
+            effect
+                .check()
+                .map_err(|error| batch_error(error, has_committed))?;
+        }
+        store
+            .inner
+            .check_writer_epoch(&space.scope.space_id, space.active_epoch)
+            .map_err(|error| batch_error(error, has_committed))?;
         let mut sources = HashSet::new();
         let mut prepared_steps = Vec::new();
         while let Some(next) = pending.peek() {
@@ -6072,6 +6096,18 @@ pub(crate) async fn link_many_impl(
             })
             .collect();
         let mut staged_tickets = HashMap::new();
+        if !blobs_to_stage.is_empty() {
+            let has_committed = outcomes.iter().any(has_commit_outcome);
+            if let Some(effect) = ctx.canonical_effect() {
+                effect
+                    .check()
+                    .map_err(|error| batch_error(error, has_committed))?;
+            }
+            store
+                .inner
+                .check_writer_epoch(&space.scope.space_id, space.active_epoch)
+                .map_err(|error| batch_error(error, has_committed))?;
+        }
         for blob in blobs_to_stage {
             if let std::collections::hash_map::Entry::Vacant(entry) =
                 staged_tickets.entry(blob.digest)

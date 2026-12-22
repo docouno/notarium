@@ -185,7 +185,7 @@ impl SearchEngine {
             // Authorize target folder BEFORE Space-schema filter validation
             // so inaccessible folders fail ResourceNotFound without revealing schema.
             if let Some(folder) = &request.folder {
-                let _ = snapshot.folder_descendants(folder).await?;
+                let _ = snapshot.enclosing_project(folder).await?;
             }
             let _ = snapshot.filter_notes(&request.filter).await?;
             return Ok(SearchResult {

@@ -274,12 +274,14 @@ impl Room {
         let budget = &request.context.budget;
         first.context.budget.remaining = budget.remaining.saturating_sub(request_start.elapsed());
         let result = commit(&self.store, first, settlement).await;
+        let mut retried = false;
         let result = if let Some((settlement, remaining)) = prepare_retry(
             &result,
             budget,
             || request_start.elapsed(),
             || build_settlement(self, &materialized),
         ) {
+            retried = true;
             request.context.budget.remaining = remaining;
             commit(&self.store, request, settlement)
                 .await
@@ -293,7 +295,7 @@ impl Room {
         } else {
             result
         };
-        let (revision, seq, outcome) = match result {
+        let (revision, seq, replayed, outcome) = match result {
             Ok(value) => value,
             Err(error) if unknown(&error) => {
                 *fatal = Some(error.clone());
@@ -311,6 +313,30 @@ impl Room {
                 return Err(error);
             }
         };
+        if !retried && replayed {
+            // Canonical returned an already-committed receipt without applying
+            // our settlement; discard staged changes and preserve room state.
+            if self.reset_staging(&[]).is_err() {
+                let reset_err =
+                    operation_error(b"collab_command_reset_staging", CommitEffect::NotCommitted);
+                *fatal = Some(reset_err.clone());
+                return Err(reset_err);
+            }
+            return Ok(outcome);
+        }
+        if retried && replayed && revision == self.carrier.carrier_rev_id {
+            // A same-revision replay after an uncertain first attempt cannot
+            // distinguish whether the first attempt settled this room's staged
+            // update/dirty WAL or replayed an older receipt. Fence if anything
+            // was staged or dirty so recovery reconciles from canonical DB.
+            if staged_update != [0, 0] || self.first_dirty.is_some() {
+                *fatal = Some(operation_error(
+                    b"collab_command_replay_uncertain",
+                    CommitEffect::Unknown,
+                ));
+            }
+            return Ok(outcome);
+        }
         // All fallible post-commit work now refers to a durable outcome. Fence
         // on an unexpected internal mismatch instead of running with two bases.
         self.last_self_seq.store(seq, Ordering::Release);
@@ -580,7 +606,7 @@ async fn commit(
     store: &CanonicalStore,
     request: InterceptedMutation,
     settlement: RoomCommandSettlement,
-) -> Result<(RevisionId, u64, InterceptedOutcome), PortError> {
+) -> Result<(RevisionId, u64, bool, InterceptedOutcome), PortError> {
     let InterceptedMutation {
         context,
         identity,
@@ -600,7 +626,13 @@ async fn commit(
                 .await?;
             let revision = edit.value.revision.clone();
             let seq = edit.receipt.seq().get();
-            Ok((revision, seq, InterceptedOutcome::NoteRevision(edit)))
+            let replayed = edit.replayed;
+            Ok((
+                revision,
+                seq,
+                replayed,
+                InterceptedOutcome::NoteRevision(edit),
+            ))
         }
         InterceptedPayload::ExternalObservation {
             observation,
@@ -622,9 +654,11 @@ async fn commit(
                 ExternalObservationResult::Committed(edit) => {
                     let revision = edit.value.revision.clone();
                     let seq = edit.receipt.seq().get();
+                    let replayed = edit.replayed;
                     Ok((
                         revision,
                         seq,
+                        replayed,
                         InterceptedOutcome::ExternalObservation(
                             ExternalObservationResult::Committed(edit),
                         ),
@@ -656,7 +690,13 @@ async fn commit(
                 .await?;
             let revision = moved.value.revision.revision.clone();
             let seq = moved.receipt.seq().get();
-            Ok((revision, seq, InterceptedOutcome::BoardMove(moved)))
+            let replayed = moved.replayed;
+            Ok((
+                revision,
+                seq,
+                replayed,
+                InterceptedOutcome::BoardMove(moved),
+            ))
         }
     }
 }

@@ -593,6 +593,39 @@ async fn archive_cleanup_preserves_a_renewed_upload_and_reclaims_its_neighbor() 
             .await
             .unwrap();
         assert!(admit().await.is_err());
+        if cloud {
+            let (drained_scope, _, drained_id) = reserve(4).await;
+            let drained_obj = ArchiveObject {
+                installation: store.installation_id().clone(),
+                namespace,
+                scope: drained_scope.clone(),
+                id: drained_id,
+                kind: ArchiveObjectKind::Export,
+                digest: ContentDigest::from_bytes([47; 32]),
+                bytes: 1,
+                segments: Vec::new(),
+            };
+            let proj_maint = notarium_core::ports::MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Projection),
+                budget: make_budget(),
+            };
+            let _admitted = store
+                .admit_projection_space(&proj_maint, &drained_scope)
+                .await
+                .unwrap();
+            let maint = notarium_core::ports::MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Revocation),
+                budget: make_budget(),
+            };
+            store
+                .drain_projection_owner(&maint, &drained_scope)
+                .await
+                .unwrap();
+            let denied = store
+                .admit_archive_put(&make_budget(), &drained_obj, Duration::from_secs(30))
+                .await;
+            assert_validation_err(&denied, ValidationReason::InvalidAuthority);
+        }
         runtime.shutdown().await.unwrap();
     }
     fixtures.drop_pg_schema(&schema).await;

@@ -1609,7 +1609,11 @@ pub(crate) async fn authorize_folder_subtree_tx(
         matches!(
             auth.authorize_direct_class_write(&space.space, class, true),
             Err(DomainError::ResourceNotFound)
-        )
+        ) || (auth.in_app_provider().is_some()
+            && matches!(
+                auth.authorize_direct_class_write(&space.space, class, true),
+                Err(DomainError::SpaceReadOnly)
+            ))
     }) {
         return Err(DomainError::ResourceNotFound.into());
     }

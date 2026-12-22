@@ -348,7 +348,7 @@ async fn authorize_folder_direct_write(
         corpus::authorize_folder_direct_write(call, scope, &snapshot.reference, class).await
     {
         if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
-            return Err(witness_ability_write_forbidden(call, scope).await);
+            return Err(witness_ability_write_forbidden(call, scope, &snapshot.reference).await);
         }
         return Err(error);
     }
@@ -361,12 +361,13 @@ async fn authorize_folder_direct_write(
 ///
 /// Space-wide grants emit `skill_spaces` (covering both active and trashed
 /// abilities). Project-pinned grants cannot emit `skill_spaces`, so they
-/// witness an active project `Skill` note via `NoteEgressWitness`, collapsing
-/// to `ResourceNotFound` only if no active project `Skill` exists to witness
-/// or live provider `DocClass::Skill` consent is absent.
+/// witness an active project `Skill` note inside `folder`'s subtree via
+/// `NoteEgressWitness`, collapsing to `ResourceNotFound` if no active `Skill`
+/// exists in that subtree or live provider `DocClass::Skill` consent is absent.
 async fn witness_ability_write_forbidden(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
+    folder: &FolderRef,
 ) -> PortError {
     if !call.is_in_app() {
         return DomainError::AbilityWriteForbidden.into();
@@ -406,7 +407,11 @@ async fn witness_ability_write_forbidden(
             Ok(items) => items,
             Err(err) => return call.collapse_hidden(err),
         };
-        if let Some(meta) = abilities.iter().find_map(|item| item.metadata.as_ref()) {
+        if let Some(meta) = abilities
+            .iter()
+            .filter_map(|item| item.metadata.as_ref())
+            .find(|meta| meta.in_folder(folder))
+        {
             if let Err(err) = corpus::note_metadata(call, scope, meta).await {
                 return call.collapse_hidden(err);
             }
@@ -431,12 +436,26 @@ async fn map_folder_error(
     if !call.is_in_app() {
         return error;
     }
+    let scope = match call.post_write_scope(scope) {
+        Ok(scope) => scope,
+        Err(err) => return call.collapse_hidden(err),
+    };
+    let scope = &scope;
     match error {
         PortError::Domain(DomainError::AbilityWriteForbidden) => {
             if invalidate_cache {
                 call.invalidate_provider_selection(&scope.scope().space_id);
             }
-            witness_ability_write_forbidden(call, scope).await
+            witness_ability_write_forbidden(call, scope, folder).await
+        }
+        PortError::Domain(DomainError::RevisionConflict { .. }) => {
+            if invalidate_cache {
+                call.invalidate_provider_selection(&scope.scope().space_id);
+            }
+            if let Err(err) = corpus::record_folder_origin(call, scope, folder).await {
+                return call.collapse_hidden(err);
+            }
+            error
         }
         PortError::Domain(DomainError::SpaceReadOnly) => {
             if invalidate_cache {
@@ -445,22 +464,24 @@ async fn map_folder_error(
             let space = match call
                 .registry
                 .catalog
-                .space(scope.budget.clone(), scope.scope().space_id.clone())
+                .space(call.budget(), scope.scope().space_id.clone())
                 .await
             {
                 Ok(space) => space,
                 Err(err) => return call.collapse_hidden(err),
             };
             if scope.auth().authorize_space_write(&space.space).is_ok() {
-                let witness_target = if let Some(dest) = dest_folder
-                    && call
+                let witness_target = if let Some(dest) = dest_folder {
+                    match call
                         .registry
                         .catalog
-                        .folder(call.account(), dest.clone())
+                        .folder(corpus::metadata_account(call, scope), dest.clone())
                         .await
-                        .is_ok_and(|f| f.write_locked)
-                {
-                    dest
+                    {
+                        Ok(f) if f.write_locked => dest,
+                        Ok(_) => folder,
+                        Err(err) => return call.collapse_hidden(err),
+                    }
                 } else {
                     folder
                 };
@@ -513,13 +534,32 @@ async fn authorize_move_parent_direct_write(
     let class = scope
         .auth()
         .folder_mutation_class(&scope.scope().space_id)?;
-    match corpus::authorize_folder_direct_write(call, scope, &target, class).await {
-        Ok(_) => Ok(()),
+    let account = corpus::metadata_account(call, scope);
+    match call.registry.catalog.folder(account, target.clone()).await {
+        Ok(folder) => {
+            if folder.reference != target
+                || folder.space.id != scope.scope().space_id
+                || folder.lifecycle != notarium_core::model::Lifecycle::Active
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let facts = notarium_core::auth::ResourceFacts {
+                space: folder.space,
+                class,
+                project: folder.project,
+                ancestor_folders: folder.ancestor_folders,
+                space_ability: false,
+                folder_write_locked: folder.write_locked,
+                note: None,
+            };
+            scope.auth().authorize_direct_write(&facts, &facts)?;
+            Ok(())
+        }
         Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed => {
             let live = call
                 .registry
                 .catalog
-                .trashed_folder_ancestry(call.account(), target.clone())
+                .trashed_folder_ancestry(corpus::metadata_account(call, scope), target.clone())
                 .await?;
             if live.reference != target {
                 return Err(DomainError::ResourceNotFound.into());
@@ -527,7 +567,7 @@ async fn authorize_move_parent_direct_write(
             let space = call
                 .registry
                 .catalog
-                .space(scope.budget.clone(), scope.scope().space_id.clone())
+                .space(call.budget(), scope.scope().space_id.clone())
                 .await?;
             if space.space.id != scope.scope().space_id {
                 return Err(DomainError::ResourceNotFound.into());
@@ -660,11 +700,19 @@ async fn plan(
             authorize_space_wide_project_folder_op(call, &scope).await?;
             let source = snapshot_by_id(call, &scope, &project.folder.folder_id).await?;
             if source.revision != project.revision {
-                return Err(DomainError::RevisionConflict {
-                    current: source.revision,
-                    lineage: None,
-                }
-                .into());
+                return Err(map_folder_error(
+                    call,
+                    &scope,
+                    &source.reference,
+                    None,
+                    DomainError::RevisionConflict {
+                        current: source.revision,
+                        lineage: None,
+                    }
+                    .into(),
+                    false,
+                )
+                .await);
             }
             admit_folder_snapshot(call, &scope, &source).await?;
             authorize_folder_direct_write(call, &scope, &source).await?;
@@ -834,12 +882,13 @@ pub(super) async fn handle(
                 folder_id: parent.clone(),
             };
             let fenced = call.corpus_writer(scope.clone()).await?;
+            let post_scope = call.post_write_scope(&fenced)?;
             Some(
                 match call
                     .registry
                     .engine
                     .move_folder(
-                        fenced.clone(),
+                        fenced,
                         Mutation {
                             identity,
                             preconditions,
@@ -855,7 +904,7 @@ pub(super) async fn handle(
                     Err(error) => {
                         return Err(map_folder_error(
                             call,
-                            &fenced,
+                            &post_scope,
                             &folder_ref,
                             Some(&dest_ref),
                             error,
@@ -868,12 +917,13 @@ pub(super) async fn handle(
         }
         (FolderOperation::Rename, ParsedFolderArgs::Rename(args)) => {
             let fenced = call.corpus_writer(scope.clone()).await?;
+            let post_scope = call.post_write_scope(&fenced)?;
             Some(
                 match call
                     .registry
                     .engine
                     .rename_folder(
-                        fenced.clone(),
+                        fenced,
                         Mutation {
                             identity,
                             preconditions,
@@ -889,7 +939,7 @@ pub(super) async fn handle(
                     Err(error) => {
                         return Err(map_folder_error(
                             call,
-                            &fenced,
+                            &post_scope,
                             &folder_ref,
                             None,
                             error,
@@ -902,12 +952,13 @@ pub(super) async fn handle(
         }
         (FolderOperation::RenameProject, ParsedFolderArgs::RenameProject(args)) => {
             let fenced = call.corpus_writer(scope.clone()).await?;
+            let post_scope = call.post_write_scope(&fenced)?;
             Some(
                 match call
                     .registry
                     .engine
                     .rename_project(
-                        fenced.clone(),
+                        fenced,
                         Mutation {
                             identity,
                             preconditions,
@@ -924,7 +975,7 @@ pub(super) async fn handle(
                     Err(error) => {
                         return Err(map_folder_error(
                             call,
-                            &fenced,
+                            &post_scope,
                             &folder_ref,
                             None,
                             error,
@@ -1012,6 +1063,7 @@ pub(super) async fn handle(
         .await;
     }
     let fenced = call.corpus_writer(scope.clone()).await?;
+    let post_scope = call.post_write_scope(&fenced)?;
     let dest_ref = unchanged_move_parent.as_ref().map(|parent| FolderRef {
         space_id: route.scope.space_id.clone(),
         folder_id: parent.clone(),
@@ -1020,13 +1072,13 @@ pub(super) async fn handle(
         call.registry
             .catalog
             .authorize_folder_subtree_write(
-                fenced.clone(),
+                fenced,
                 folder.clone(),
                 FolderWriteCheck::Live(route.revision.clone()),
             )
             .await?;
         if let Some(parent) = unchanged_move_parent.as_ref() {
-            authorize_move_parent_direct_write(call, &fenced, parent, false).await?;
+            authorize_move_parent_direct_write(call, &post_scope, parent, false).await?;
         }
         let current = snapshot_by_id(call, &scope, &folder).await?;
         if current.revision != route.revision {
@@ -1070,12 +1122,20 @@ pub(super) async fn handle(
                 )
                 .await;
             }
-            return Err(error);
+            return Err(map_folder_error(
+                call,
+                &post_scope,
+                &folder_ref,
+                dest_ref.as_ref(),
+                error,
+                true,
+            )
+            .await);
         }
         Err(error) => {
             return Err(map_folder_error(
                 call,
-                &fenced,
+                &post_scope,
                 &folder_ref,
                 dest_ref.as_ref(),
                 error,
@@ -1135,6 +1195,7 @@ async fn replay_folder_unchanged(
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.folder-unchanged-replay.v1";
     let fenced = call.corpus_writer(scope.clone()).await?;
+    let post_scope = call.post_write_scope(&fenced)?;
     let folder_ref = FolderRef {
         space_id: scope.scope().space_id.clone(),
         folder_id: folder.clone(),
@@ -1145,60 +1206,42 @@ async fn replay_folder_unchanged(
         "versionToken": route_revision,
     });
     let current = match snapshot_by_id(call, scope, folder).await {
-        Ok(current) => current,
+        Ok(current) => Some(current),
         Err(error)
             if matches!(error, PortError::Domain(DomainError::ResourceNotFound))
                 || (in_app && corpus::hidden(&error)) =>
         {
-            // A settled no-op survives trash, but it never bypasses the
-            // current project's subtree checks or destination write authority.
-            if let Err(error) = call
-                .registry
-                .catalog
-                .authorize_folder_subtree_write(
-                    fenced.clone(),
-                    folder.clone(),
-                    FolderWriteCheck::Replay,
-                )
-                .await
-            {
-                return Err(map_folder_error(call, &fenced, &folder_ref, None, error, true).await);
-            }
-            if let Some(parent) = move_parent
-                && let Err(error) =
-                    authorize_move_parent_direct_write(call, &fenced, parent, true).await
-            {
-                let parent_ref = FolderRef {
-                    space_id: scope.scope().space_id.clone(),
-                    folder_id: parent.clone(),
-                };
-                return Err(map_folder_error(call, &fenced, &parent_ref, None, error, true).await);
-            }
-            return if in_app {
-                Ok(json!({"outcome":"unchanged"}))
-            } else {
-                Ok(result)
-            };
+            None
         }
         Err(error) => return Err(error),
     };
+    // A settled no-op survives trash, but it never bypasses the current
+    // project's subtree checks or destination write authority.
     if let Err(error) = call
         .registry
         .catalog
-        .authorize_folder_subtree_write(fenced.clone(), folder.clone(), FolderWriteCheck::Replay)
+        .authorize_folder_subtree_write(fenced, folder.clone(), FolderWriteCheck::Replay)
         .await
     {
-        return Err(map_folder_error(call, &fenced, &folder_ref, None, error, true).await);
+        return Err(map_folder_error(call, &post_scope, &folder_ref, None, error, true).await);
     }
     if let Some(parent) = move_parent
-        && let Err(error) = authorize_move_parent_direct_write(call, &fenced, parent, true).await
+        && let Err(error) =
+            authorize_move_parent_direct_write(call, &post_scope, parent, true).await
     {
         let parent_ref = FolderRef {
             space_id: scope.scope().space_id.clone(),
             folder_id: parent.clone(),
         };
-        return Err(map_folder_error(call, &fenced, &parent_ref, None, error, true).await);
+        return Err(map_folder_error(call, &post_scope, &parent_ref, None, error, true).await);
     }
+    let Some(current) = current else {
+        return if in_app {
+            Ok(json!({"outcome":"unchanged"}))
+        } else {
+            Ok(result)
+        };
+    };
     let proof = match corpus::folder_metadata_proof(call, scope, &current).await {
         Ok(proof) => Some(proof),
         Err(error) if in_app && corpus::hidden(&error) => {

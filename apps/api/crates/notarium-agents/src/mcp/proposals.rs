@@ -240,17 +240,39 @@ async fn admit_proposal_targets(
         ToolName::LinkMany => organize::validate_link_proposal_input(call.tool, args)?,
         ToolName::RememberAboutUser => {
             let parsed = MemoryArgs::parse(args.clone())?;
-            Box::pin(super::memory::admit_user_boundary(
+            let user_scope = Box::pin(super::memory::admit_user_boundary(
                 call,
                 parsed.has_version_token(),
             ))
             .await?;
             let target = parsed.user_target(call)?;
-            let snapshot = call
+            let snapshot = match call
                 .registry
                 .control
-                .inspect_memory_target(planning.account(), target, parsed.category().to_owned())
-                .await?;
+                .inspect_memory_target(
+                    planning.account(),
+                    target.clone(),
+                    parsed.category().to_owned(),
+                )
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    if matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
+                        let planning_scope =
+                            planning.confined_space(user_scope.scope().clone()).await?;
+                        super::memory::witness_memory_readonly(
+                            call,
+                            &user_scope,
+                            &planning_scope,
+                            &target,
+                            false,
+                        )
+                        .await?;
+                    }
+                    return Err(error);
+                }
+            };
             record_non_primary(
                 touched_foreign,
                 &snapshot.scope.space_id,
@@ -268,6 +290,48 @@ async fn admit_proposal_targets(
         _ => return Err(invalid(ValidationReason::InvalidQuery)),
     }
     Ok(AdmittedProposalTarget::None)
+}
+
+fn rollback_proposal_error_egress(
+    call: &ToolCallContext<'_>,
+    checkpoint: notarium_core::ports::BranchEgressScope,
+    error: &PortError,
+    keep_plan_egress: bool,
+    mut merged_foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
+    touched_foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
+) -> Result<(), PortError> {
+    if !notarium_core::auth::PendingTaint::commits_on_error(error) {
+        call.rollback_egress(checkpoint);
+        return Ok(());
+    }
+    let observed_foreign_spaces = call.observed_foreign_error_spaces_since(&checkpoint);
+    let preserved_notes = call.preserved_error_note_witnesses_since(&checkpoint, error);
+    let preserved_folders = call.preserved_error_folder_witnesses_since(&checkpoint, error);
+    if !keep_plan_egress {
+        call.rollback_egress(checkpoint);
+    }
+    for (space_id, kind) in touched_foreign.into_iter().chain(observed_foreign_spaces) {
+        let effective_kind =
+            if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
+                kind.max(super::ForeignSpaceWitnessKind::Skill)
+            } else {
+                kind
+            };
+        merged_foreign
+            .entry(space_id)
+            .and_modify(|cur| *cur = (*cur).max(effective_kind))
+            .or_insert(effective_kind);
+    }
+    for (space_id, kind) in &merged_foreign {
+        call.witness_foreign_space_error(space_id, *kind)?;
+    }
+    for witness in preserved_notes {
+        call.record_note_witness(witness)?;
+    }
+    for witness in preserved_folders {
+        call.record_folder_witness(witness)?;
+    }
+    Ok(())
 }
 
 pub(super) async fn prepare(
@@ -312,40 +376,14 @@ pub(super) async fn prepare(
     {
         Ok(target) => target,
         Err(error) => {
-            let observed = call.observed_foreign_error_spaces_since(&checkpoint);
-            let (preserved_notes, preserved_folders) =
-                if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                    (
-                        call.preserved_error_note_witnesses_since(&checkpoint, &error),
-                        call.preserved_error_folder_witnesses_since(&checkpoint, &error),
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-            call.rollback_egress(checkpoint);
-            if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                for (space_id, kind) in observed {
-                    touched_foreign
-                        .entry(space_id)
-                        .and_modify(|cur| *cur = (*cur).max(kind))
-                        .or_insert(kind);
-                }
-                for (space_id, kind) in &touched_foreign {
-                    let effective_kind =
-                        if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
-                            (*kind).max(super::ForeignSpaceWitnessKind::Skill)
-                        } else {
-                            *kind
-                        };
-                    call.witness_foreign_space_error(space_id, effective_kind)?;
-                }
-                for witness in preserved_notes {
-                    call.record_note_witness(witness)?;
-                }
-                for witness in preserved_folders {
-                    call.record_folder_witness(witness)?;
-                }
-            }
+            rollback_proposal_error_egress(
+                call,
+                checkpoint,
+                &error,
+                false,
+                std::collections::BTreeMap::new(),
+                touched_foreign,
+            )?;
             return Err(error);
         }
     };
@@ -487,57 +525,25 @@ pub(super) async fn prepare(
             // rolled back partial `Ready` witnesses and emitted Space-level error
             // witnesses. Deduplicate Space-level error witnesses per Space using
             // monotonic kind promotion (`Metadata < Projects < Skill`).
-            if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                let observed_foreign_spaces =
-                    call.observed_foreign_error_spaces_since(&plan_checkpoint);
-                let preserved_notes =
-                    call.preserved_error_note_witnesses_since(&plan_checkpoint, &error);
-                let preserved_folders =
-                    call.preserved_error_folder_witnesses_since(&plan_checkpoint, &error);
-                let keep_plan_egress = (call.tool == ToolName::EditNote
-                    && !matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)))
-                    || plan_completed
-                    || (call.tool == ToolName::LinkMany && !plan_completed);
-                if !keep_plan_egress {
-                    call.rollback_egress(plan_checkpoint);
-                }
-                let mut merged_foreign = extra_foreign_spaces;
-                for (space_id, kind) in touched_foreign {
-                    let effective_kind =
-                        if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
-                            kind.max(super::ForeignSpaceWitnessKind::Skill)
-                        } else {
-                            kind
-                        };
-                    merged_foreign
-                        .entry(space_id)
-                        .and_modify(|cur| *cur = (*cur).max(effective_kind))
-                        .or_insert(effective_kind);
-                }
-                for (space_id, kind) in observed_foreign_spaces {
-                    let effective_kind =
-                        if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
-                            kind.max(super::ForeignSpaceWitnessKind::Skill)
-                        } else {
-                            kind
-                        };
-                    merged_foreign
-                        .entry(space_id)
-                        .and_modify(|cur| *cur = (*cur).max(effective_kind))
-                        .or_insert(effective_kind);
-                }
-                for (space_id, kind) in &merged_foreign {
-                    call.witness_foreign_space_error(space_id, *kind)?;
-                }
-                for witness in preserved_notes {
-                    call.record_note_witness(witness)?;
-                }
-                for witness in preserved_folders {
-                    call.record_folder_witness(witness)?;
-                }
-            } else {
-                call.rollback_egress(plan_checkpoint);
-            }
+            let keep_plan_egress = (call.tool == ToolName::EditNote
+                && !matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)))
+                || plan_completed
+                || (call.tool == ToolName::LinkMany && !plan_completed)
+                || (call.tool == ToolName::CreateNotes
+                    && !plan_completed
+                    && matches!(
+                        &error,
+                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                            if diagnostic.reason == ValidationReason::InvalidQuery
+                    ));
+            rollback_proposal_error_egress(
+                call,
+                plan_checkpoint,
+                &error,
+                keep_plan_egress,
+                extra_foreign_spaces,
+                touched_foreign,
+            )?;
             Err(error)
         }
     }
@@ -732,6 +738,9 @@ pub(super) async fn preview(
                     )
                     .await?;
                 check_memory_target(plan, &current)?;
+                if current.revision != plan.expected_revision {
+                    return Err(memory_conflict(current.revision));
+                }
                 let mut memory = json!({
                     "target": match &plan.target {
                         MemoryTarget::User { .. } => "user",
@@ -1223,9 +1232,35 @@ async fn plan_memory(
         _ => return Err(invalid(ValidationReason::InvalidState)),
     };
     let input = args.into_input(target);
-    let current = input
+    let current = match input
         .inspect(owner.registry.control.as_ref(), owner.account())
-        .await?;
+        .await
+    {
+        Ok(current) => current,
+        Err(error) => {
+            if matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
+                let provider_scope = if let Some(project) = &project {
+                    provider
+                        .confined_space(project.scope.clone())
+                        .await
+                        .map_err(|err| provider.collapse_hidden(err))?
+                } else {
+                    super::memory::admit_user_boundary(provider, input.version_token.is_some())
+                        .await?
+                };
+                let owner_scope = owner.confined_space(provider_scope.scope().clone()).await?;
+                super::memory::witness_memory_readonly(
+                    provider,
+                    &provider_scope,
+                    &owner_scope,
+                    &input.target,
+                    false,
+                )
+                .await?;
+            }
+            return Err(error);
+        }
+    };
     let provider_scope = provider
         .confined_space(current.scope.clone())
         .await
@@ -1248,6 +1283,7 @@ async fn plan_memory(
         && current.revision.as_ref() != Some(expected)
     {
         if current.revision.is_some() {
+            provider.invalidate_provider_selection(&provider_scope.scope().space_id);
             corpus::record_note_origin_by_id(
                 provider,
                 &provider_scope,

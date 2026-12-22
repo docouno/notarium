@@ -273,11 +273,14 @@ Space, fixed-memory/cover-name validation errors, and self-claimed authored
 wikilinks) preserve exact `NoteEgressWitness`, `FolderEgressWitness`, or
 Space-wide `skill_spaces` error witnesses (alongside `edit_note` body-read
 witnesses) while rolling back unrelated pre-commit link-target witnesses;
-consented foreign-Space rejections roll back partial witnesses to a single
+consented foreign-Space rejections roll back partial witnesses to a
 Space-level witness (`space_metadata`, `space_projects`, or `skill_spaces`)
-with external-read taint, and transient operational errors roll back pre-error
-egress at the single tool exit unless completed-read egress was explicitly
-preserved.
+with external-read taint (retaining exact `NoteEgressWitness`/`FolderEgressWitness`
+for note/folder-discriminating rejections such as `SpaceReadOnly`,
+`RevisionConflict`, or fixed-memory `InvalidState`, while keeping foreign
+`Skill` rejections Space-level), and transient operational errors roll back
+pre-error egress at the single tool exit unless completed-read egress was
+explicitly preserved.
 Encrypted notes are excluded from both surfaces.
 
 Search and recall use the configured embedding provider for clean query text
@@ -378,10 +381,11 @@ branch cannot taint the write context. Under `InAppProvider`, proposal
 preparation verifies live provider consent before reading target bodies or
 titles, stages taint (including external taint when a foreign Space was
 targeted or observed) on the per-call auth context so the single tool exit
-commits taint and exact error witnesses (Space-level witnesses on foreign-Space
-rejections, and exact note/folder witnesses on primary-Space lock or class
-rejections) on `Ok` or `commits_on_error` domain rejections while rolling back
-cleanly on transient failures, and validates previews and proposal envelope
+commits taint and exact error witnesses (Space-level witnesses alongside any
+exact note/folder lock or revision witnesses on foreign-Space rejections,
+keeping foreign `Skill` Space-level, and exact note/folder witnesses on
+primary-Space lock or class rejections) on `Ok` or `commits_on_error` domain
+rejections while rolling back cleanly on transient failures, and validates previews and proposal envelope
 size inside the rollback boundary. Canonical storage checks the exact
 proposal and its model turn before applying each step. The observed revision
 or absence guards the effect and a repeated confirmation returns its receipt.

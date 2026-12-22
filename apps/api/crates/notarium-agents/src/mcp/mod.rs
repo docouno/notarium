@@ -1063,6 +1063,13 @@ pub(super) enum ForeignSpaceWitnessKind {
     Skill,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PreserveErrorNotes<'a> {
+    All,
+    None,
+    Only(&'a NoteId),
+}
+
 struct ToolCallContext<'a> {
     registry: &'a ToolRegistry,
     auth: EngineAuthContext,
@@ -1354,6 +1361,14 @@ impl<'a> ToolCallContext<'a> {
 
     fn raw_space(&self, scope: HistoryScope) -> Result<SpaceContext, PortError> {
         SpaceContext::new(self.auth.clone(), scope, self.budget()).map_err(Into::into)
+    }
+
+    pub(super) fn post_write_scope(
+        &self,
+        writer: &SpaceContext,
+    ) -> Result<SpaceContext, PortError> {
+        SpaceContext::new(writer.auth().clone(), writer.scope().clone(), self.budget())
+            .map_err(Into::into)
     }
 
     async fn corpus_writer(&self, mut scope: SpaceContext) -> Result<SpaceContext, PortError> {
@@ -2044,27 +2059,25 @@ impl<'a> ToolCallContext<'a> {
         }
     }
 
-    pub(super) fn rollback_egress_preserving_error_notes(
-        &self,
-        checkpoint: BranchEgressScope,
-        error: &PortError,
-    ) -> Result<(), PortError> {
-        self.rollback_egress_preserving_error_witnesses(checkpoint, error, None)
-    }
-
     pub(super) fn rollback_egress_preserving_error_witnesses(
         &self,
         checkpoint: BranchEgressScope,
         error: &PortError,
-        only_note: Option<&NoteId>,
+        notes_policy: PreserveErrorNotes<'_>,
     ) -> Result<(), PortError> {
         let (preserved_notes, preserved_folders) =
             if notarium_core::auth::PendingTaint::commits_on_error(error) {
-                let notes = self
-                    .preserved_error_note_witnesses_since(&checkpoint, error)
-                    .into_iter()
-                    .filter(|witness| only_note.is_none_or(|id| &witness.reference.note_id == id))
-                    .collect();
+                let notes = match notes_policy {
+                    PreserveErrorNotes::All => {
+                        self.preserved_error_note_witnesses_since(&checkpoint, error)
+                    }
+                    PreserveErrorNotes::None => Vec::new(),
+                    PreserveErrorNotes::Only(id) => self
+                        .preserved_error_note_witnesses_since(&checkpoint, error)
+                        .into_iter()
+                        .filter(|witness| &witness.reference.note_id == id)
+                        .collect(),
+                };
                 let folders = self.preserved_error_folder_witnesses_since(&checkpoint, error);
                 (notes, folders)
             } else {

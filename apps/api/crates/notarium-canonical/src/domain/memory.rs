@@ -3,7 +3,7 @@ use notarium_core::{
     auth::EngineAuthContext,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{FolderId, RevisionId},
+    ids::RevisionId,
     model::{HistoryScope, Lifecycle},
     patch::CarrierEditOrigin,
     ports::{
@@ -18,7 +18,7 @@ use notarium_syntax::{frontmatter, patch};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CanonicalStore, SpaceRecord,
+    CanonicalStore,
     catalog::memory::{authorized_slot, initial_carrier, initial_slug},
     codec::{
         MAX_MSGPACK_DECODE_BYTES, decode_msgpack_bounded, encode_msgpack, internal_not_committed,
@@ -32,8 +32,8 @@ use super::{
         CommandDeadline, NoteHeadRow, StoredCommittedNoteRevV1, derive_command_identity_spec,
     },
     notes::{
-        CarrierReplacement, analyze_and_prepare_carrier_async, build_carrier_replacement_intent,
-        build_create_note_intent, try_replay_completed_receipt,
+        CarrierReplacement, PreflightOrReplay, analyze_and_prepare_carrier_async,
+        build_carrier_replacement_intent, build_create_note_intent, preflight_or_replay_tx,
     },
 };
 
@@ -97,6 +97,9 @@ pub(super) async fn append(
     ))?;
     let conditional = input.mode != MemoryWriteMode::CreateIfMissing
         || request.preconditions != Preconditions::default();
+    if conditional && !crate::catalog::memory::can_read_memory(ctx.auth(), &ctx.scope().space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let idempotency =
         derive_command_identity_spec(&ctx, &request.identity, "append_memory", &fingerprint)
             .with_preconditions(&request.preconditions)
@@ -108,45 +111,41 @@ pub(super) async fn append(
                     conditional,
                 },
             );
-    if let Some(replayed) = deadline
-        .prepare(&budget, || {
-            try_replay_completed_receipt::<StoredMemoryAppend>(
-                store,
-                ctx.scope(),
-                &idempotency,
-                Some(&budget),
-            )
-        })
-        .await?
-    {
-        return Ok(replayed.into_committed(true));
-    }
     let can_retry = !conditional;
     let mut conflicts = 0;
     loop {
         ctx.budget.remaining = deadline.remaining(&budget)?;
-        let (space, parent, head) = read_slot(store, &ctx, target.clone()).await?;
+        let auth_pf = ctx.auth().clone();
+        let target_pf = target.clone();
+        let mode_pf = input.mode;
+        let precond_pf = request.preconditions.clone();
+        let (space, parent, head) = match deadline
+            .prepare(&budget, || {
+                preflight_or_replay_tx::<StoredMemoryAppend, _, _>(
+                    store,
+                    &ctx,
+                    &idempotency,
+                    move |tx, space| {
+                        Box::pin(async move {
+                            let (parent, head) =
+                                authorized_slot(tx, &auth_pf, &space, &target_pf).await?;
+                            let active = head
+                                .as_ref()
+                                .filter(|head| head.lifecycle == Lifecycle::Active);
+                            check_requested_state(active, mode_pf, &precond_pf)?;
+                            Ok((space, parent, head))
+                        })
+                    },
+                )
+            })
+            .await?
+        {
+            PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+            PreflightOrReplay::Proceed(slot) => slot,
+        };
         let active = head
             .as_ref()
             .filter(|head| head.lifecycle == Lifecycle::Active);
-        if let Err(error) = check_requested_state(active, input.mode, &request.preconditions) {
-            // An identical command may have committed after the first lookup
-            // and advanced the head to the revision that failed this predicate.
-            if let Some(replayed) = deadline
-                .prepare(&budget, || {
-                    try_replay_completed_receipt::<StoredMemoryAppend>(
-                        store,
-                        ctx.scope(),
-                        &idempotency,
-                        Some(&budget),
-                    )
-                })
-                .await?
-            {
-                return Ok(replayed.into_committed(true));
-            }
-            return Err(error);
-        }
         let base = match active {
             Some(head) => {
                 let digest = head.content_digest.ok_or_else(|| {
@@ -179,6 +178,12 @@ pub(super) async fn append(
             None,
         )
         .await?;
+        if let Some(effect) = ctx.canonical_effect() {
+            effect.check()?;
+        }
+        store
+            .inner
+            .check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
         let ticket = deadline
             .prepare(&budget, || {
                 store.stage_blob_for_batch(&space.scope, space.active_epoch, &info.prepared_blob)
@@ -235,6 +240,7 @@ pub(super) async fn append(
             target.clone(),
             prepared_revision,
             input.summary.is_some(),
+            conditional,
         );
         ctx.budget.remaining = deadline.remaining(&budget)?;
         match deadline
@@ -263,25 +269,6 @@ pub(super) async fn append(
             Err(error) => return Err(error),
         }
     }
-}
-
-async fn read_slot(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    target: ResolvedMemoryTarget,
-) -> Result<(SpaceRecord, FolderId, Option<NoteHeadRow>), PortError> {
-    let auth = ctx.auth().clone();
-    let scope = ctx.scope().clone();
-    store
-        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                let (parent, head) = authorized_slot(tx, &auth, &space, &target).await?;
-                Ok((space, parent, head))
-            })
-        })
-        .await
 }
 
 fn check_requested_state(
@@ -354,11 +341,15 @@ fn bind_intent(
     target: ResolvedMemoryTarget,
     prepared_revision: Option<RevisionId>,
     summary_updated: bool,
+    conditional: bool,
 ) -> PreparedWriteIntent {
     let scope: HistoryScope = intent.scope.clone();
     let write_note = intent.execute;
     intent.execute = Box::new(move |tx, item| {
         Box::pin(async move {
+            if conditional && !crate::catalog::memory::can_read_memory(&auth, &scope.space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             // Creation validates the binding inside the note writer. On edit
             // the slot must still be the same revision we read for appending.
             let created = if let Some(expected) = &prepared_revision {

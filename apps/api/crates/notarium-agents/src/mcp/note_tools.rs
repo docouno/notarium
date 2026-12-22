@@ -348,10 +348,15 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                     corpus::note_metadata(call, fenced_scope, &observed.metadata)
                         .await
                         .map_err(|err| call.collapse_hidden(err))?;
-                } else if let Ok((anchor, _)) =
-                    corpus::resolve_nearest_live_folder(call, fenced_scope, base.clone(), suffix)
-                        .await
-                {
+                } else {
+                    let (anchor, _) = corpus::resolve_nearest_live_folder(
+                        call,
+                        fenced_scope,
+                        base.clone(),
+                        suffix,
+                    )
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
                     corpus::record_folder_origin(call, fenced_scope, &anchor.reference)
                         .await
                         .map_err(|err| call.collapse_hidden(err))?;
@@ -454,6 +459,21 @@ pub(in crate::mcp) fn authorize_metadata_note_write(
     Ok(())
 }
 
+pub(in crate::mcp) async fn authorize_metadata_note_write_with_witness(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &NoteId,
+    metadata: &notarium_core::classes::ClassifiedMetadata,
+) -> Result<(), PortError> {
+    if let Err(error) = authorize_metadata_note_write(scope, metadata) {
+        let space_writable = metadata.authorize_current_space_write(scope.auth()).is_ok();
+        witness_note_write_rejection(call, scope, note, Some(metadata), space_writable, &error)
+            .await?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub(super) async fn verify_note_replay_write(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -513,22 +533,7 @@ async fn verify_note_replay_write_inner(
         authorize_proposal_note_class(observed.metadata.class())?;
         authorize_proposal_note_class(observed.metadata.current_class())?;
     }
-    if let Err(error) = authorize_metadata_note_write(scope, &observed.metadata) {
-        let space_writable = observed
-            .metadata
-            .authorize_current_space_write(scope.auth())
-            .is_ok();
-        witness_note_write_rejection(
-            call,
-            scope,
-            note,
-            Some(&observed.metadata),
-            space_writable,
-            &error,
-        )
-        .await?;
-        return Err(error);
-    }
+    authorize_metadata_note_write_with_witness(call, scope, note, &observed.metadata).await?;
     Ok(true)
 }
 
@@ -762,22 +767,13 @@ async fn route_inner(
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 corpus::admit_note_metadata_write(call, &scope, &observed.metadata).await?;
-                if let Err(error) = authorize_metadata_note_write(&scope, &observed.metadata) {
-                    let space_writable = observed
-                        .metadata
-                        .authorize_current_space_write(scope.auth())
-                        .is_ok();
-                    witness_note_write_rejection(
-                        call,
-                        &scope,
-                        &route.note,
-                        Some(&observed.metadata),
-                        space_writable,
-                        &error,
-                    )
-                    .await?;
-                    return Err(error);
-                }
+                authorize_metadata_note_write_with_witness(
+                    call,
+                    &scope,
+                    &route.note,
+                    &observed.metadata,
+                )
+                .await?;
                 trashed_replay = true;
             }
             Err(error) => return Err(error),

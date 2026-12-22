@@ -1044,6 +1044,16 @@ impl CanonicalStore {
         self.inner
             .check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
         let inner = std::sync::Arc::clone(&self.inner);
+        let commit_inner = std::sync::Arc::clone(&self.inner);
+        let commit_space_id = space.scope.space_id.clone();
+        let commit_epoch = space.active_epoch;
+        let before_commit: Option<StandaloneCommitCheck> = Some(Box::new(move || {
+            commit_inner.check_writer_epoch(&commit_space_id, commit_epoch)?;
+            if let Some(check) = &before_commit {
+                check()?;
+            }
+            Ok(())
+        }));
         self.with_standalone_commit_check(
             space.scope.space_id.clone(),
             None,

@@ -74,7 +74,7 @@ pub(in crate::mcp::note_tools) async fn describe(
     plan: &ProposedCreates,
     steps: &ConfirmedStep<'_>,
 ) -> Result<Value, PortError> {
-    let placement = project_placement(reviewer, plan.project.clone(), false).await?;
+    let placement = project_placement(reviewer, None, plan.project.clone(), false).await?;
     let mut endpoints = Vec::new();
     let mut notes = Vec::with_capacity(plan.steps.len());
     for (index, step) in plan.steps.iter().enumerate() {
@@ -222,7 +222,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
         .confined_space(project.scope.clone())
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
-    let place = project_placement(owner, project, false).await?;
+    let place = project_placement(owner, Some((provider, &provider_scope)), project, false).await?;
     let mut draft_plans = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
         let plan = async {
@@ -244,9 +244,10 @@ pub(in crate::mcp::note_tools) async fn prepare(
             // Store the anchor in the writer's original read scope so explicit
             // links to other readable projects keep their authority. Creation
             // itself must still stay inside the selected project.
-            corpus::authorize_folder_direct_write(
+            corpus::authorize_folder_direct_write_with_witness(
                 owner,
                 &place.write_scope,
+                Some((provider, &provider_scope)),
                 &anchor.reference,
                 DocClass::UserDoc,
             )

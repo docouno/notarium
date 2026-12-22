@@ -1270,6 +1270,7 @@ pub(super) async fn ensure(
     }
     ctx.budget.remaining = deadline.remaining(&budget)?;
 
+    let idemp_conflict = idemp.clone();
     let intent = {
         let scope = space.scope.clone();
         let auth = ctx.auth().clone();
@@ -1386,13 +1387,43 @@ pub(super) async fn ensure(
         }),
         Err(PortError::Domain(DomainError::PathConflict { .. })) => {
             ctx.budget.remaining = deadline.remaining(&budget)?;
-            let folder = authorize_existing_folder_ensure(store, &ctx, &base, &parts)
+            let base_cl = base.clone();
+            let parts_cl = parts.clone();
+            let auth_cl = ctx.auth().clone();
+            match deadline
+                .prepare(&budget, || {
+                    super::notes::preflight_or_replay_tx::<StoredCommittedFolderRefV1, _, _>(
+                        store,
+                        &ctx,
+                        &idemp_conflict,
+                        move |tx, live| {
+                            Box::pin(async move {
+                                authorize_existing_folder_ensure_tx(
+                                    tx, &live, &auth_cl, &base_cl, &parts_cl,
+                                )
+                                .await
+                            })
+                        },
+                    )
+                })
                 .await?
-                .ok_or(DomainError::ResourceNotFound)?;
-            Ok(notarium_core::ports::EnsuredFolder {
-                folder,
-                created: false,
-            })
+            {
+                super::notes::PreflightOrReplay::Replayed(replay) => {
+                    Ok(notarium_core::ports::EnsuredFolder {
+                        folder: replay.value,
+                        created: true,
+                    })
+                }
+                super::notes::PreflightOrReplay::Proceed(Some(folder)) => {
+                    Ok(notarium_core::ports::EnsuredFolder {
+                        folder,
+                        created: false,
+                    })
+                }
+                super::notes::PreflightOrReplay::Proceed(None) => {
+                    Err(DomainError::ResourceNotFound.into())
+                }
+            }
         }
         Err(err) => Err(err),
     }
@@ -1428,27 +1459,6 @@ async fn authorize_existing_folder_ensure_tx(
         space_id: space.scope.space_id.clone(),
         folder_id: folder,
     }))
-}
-
-async fn authorize_existing_folder_ensure(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    base: &FolderId,
-    parts: &[(String, String)],
-) -> Result<Option<FolderRef>, PortError> {
-    let scope = ctx.scope().clone();
-    let auth = ctx.auth().clone();
-    let base = base.clone();
-    let parts = parts.to_vec();
-    store
-        .with_read_tx_budget(Some(&ctx.budget), |tx| {
-            Box::pin(async move {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                authorize_existing_folder_ensure_tx(tx, &space, &auth, &base, &parts).await
-            })
-        })
-        .await
 }
 
 fn is_valid_ability_container_child(

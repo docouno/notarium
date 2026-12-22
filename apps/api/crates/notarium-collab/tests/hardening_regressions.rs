@@ -3732,3 +3732,179 @@ async fn room_apply_command_unknown_commit_does_not_retry_after_cancel_or_deadli
     hub.shutdown(&budget()).await.unwrap();
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn board_move_replay_without_revision_change_preserves_dirty_room_state() {
+    use notarium_core::ports::{
+        BoardGroupFieldKind, BoardMoveFacts, BoardMoveFactsSpec, BoardMutationFactsProvider,
+        BoardPlannerAuthority, EvaluatedBoardGroup, EvaluatedBoardRow, GroupKey,
+        InterceptedOutcome, MoveBoardCard, RankExpectation, SemanticPlacement, ViewRef,
+    };
+    use notarium_core::value::ScalarValue;
+
+    struct StaticBoardPlanner {
+        store: notarium_canonical::CanonicalStore,
+        saved_facts: Mutex<Option<BoardMoveFacts>>,
+    }
+    impl BoardMutationFactsProvider for StaticBoardPlanner {
+        fn evaluate_move<'a>(
+            &'a self,
+            authority: &'a BoardPlannerAuthority,
+            ctx: SpaceContext,
+            cutoff: Option<SpaceSeq>,
+            card: MoveBoardCard,
+        ) -> PortFuture<'a, BoardMoveFacts> {
+            Box::pin(async move {
+                let current = self.store.read_space(&ctx.scope().space_id).await?.last_seq;
+                let group = GroupKey::Value(ScalarValue::String("done".into()));
+                let binding = notarium_syntax::content_digest(card.note.as_str());
+                let facts = BoardMoveFacts::attest(
+                    authority,
+                    BoardMoveFactsSpec {
+                        scope: ctx.scope().clone(),
+                        cutoff: cutoff.unwrap_or(current),
+                        view: card.view,
+                        view_revision: card.expected_view,
+                        schema_revision: None,
+                        descriptor_fingerprint: ContentDigest::from_bytes([0; 32]),
+                        group_field: "status".into(),
+                        group_field_kind: BoardGroupFieldKind::String,
+                        groups: vec![EvaluatedBoardGroup {
+                            group: group.clone(),
+                            rows: vec![EvaluatedBoardRow {
+                                note: card.note,
+                                expected_note: card.expected_note,
+                                expected_rank: card.expected_rank,
+                                base_order_binding: binding,
+                            }],
+                        }],
+                        before_placement: SemanticPlacement::InGroup {
+                            group,
+                            predecessor: None,
+                            successor: None,
+                        },
+                        base_order_binding: binding,
+                        after_eligible_in_group: true,
+                    },
+                );
+                *self.saved_facts.lock().unwrap() = Some(facts.clone());
+                Ok(facts)
+            })
+        }
+    }
+
+    let mut cfg = CollabConfig::default();
+    cfg.idle_unload = Duration::from_secs(60);
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("board-move-replay-dirty-room", cfg).await;
+    let card = create_note(&store, &owner, 241, "---\nstatus: done\n---\nCard.\n", None).await;
+    let view = create_note(&store, &owner, 242, "# Board\n", None).await;
+    let planner = Arc::new(StaticBoardPlanner {
+        store: store.clone(),
+        saved_facts: Mutex::new(None),
+    });
+    store
+        .register_board_facts_provider(planner.clone())
+        .unwrap();
+    let (mut peer, _) = synced_client(&hub, &owner, &card.note, 243).await;
+
+    let view_ref = ViewRef {
+        note: view.note,
+        key: ViewKey::from_bytes([0xF1; 16]),
+    };
+    let move_card = MoveBoardCard {
+        view: view_ref,
+        note: card.note.clone(),
+        group: GroupKey::Value(ScalarValue::String("done".into())),
+        before: None,
+        after: None,
+        fields: BTreeMap::new(),
+        expected_note: card.revision.clone(),
+        expected_view: view.revision.clone(),
+        expected_rank: RankExpectation::Absent,
+    };
+    let req = mutation(&owner, move_card.clone());
+    // 1. Commit rank-only MoveBoardCard (carrier & head_rev_id remain unchanged).
+    let committed = store
+        .move_board_card(owner.clone(), req.clone())
+        .await
+        .expect("initial rank-only move_board_card must succeed");
+    assert_eq!(committed.value.revision.revision, card.revision);
+
+    // 2. Peer applies net-no-op dirty WAL edits (carrier_dirty=1, matches_base=true).
+    let u1 = peer.update(|txn| {
+        peer.fields.insert(txn, "status", "todo");
+    });
+    peer.send_update(&u1).await;
+    peer.ack().await;
+    let u2 = peer.update(|txn| {
+        peer.fields.insert(txn, "status", "done");
+    });
+    peer.send_update(&u2).await;
+    peer.ack().await;
+
+    // 3. Deliver a concurrent duplicate MoveBoardCard directly into Room::apply_command
+    //    (simulating two requests passing preflight_or_replay_tx before commit 1).
+    let facts = planner
+        .saved_facts
+        .lock()
+        .unwrap()
+        .take()
+        .expect("planner must have captured attested BoardMoveFacts");
+    let intercepted = hub
+        .intercept(InterceptedMutation {
+            context: owner.clone(),
+            identity: req.identity,
+            preconditions: req.preconditions,
+            payload: InterceptedPayload::MoveBoardCard {
+                card: move_card,
+                facts: Box::new(facts),
+            },
+        })
+        .await
+        .expect("intercepted replay must succeed");
+    match intercepted {
+        InterceptionResult::Applied(outcome) => match *outcome {
+            InterceptedOutcome::BoardMove(res) => {
+                assert!(res.replayed);
+                assert_eq!(res.receipt, committed.receipt);
+            }
+            other => panic!("expected replayed BoardMove outcome, got {other:?}"),
+        },
+        other => panic!("expected Applied outcome, got {other:?}"),
+    }
+
+    // 4. Disconnect peer and shut down hub cleanly. If `Room::apply_command`
+    //    erroneously cleared `first_dirty`, `close_clean()` would leave
+    //    `carrier_dirty=1` in DB and brick subsequent direct writes.
+    drop(peer);
+    hub.shutdown(&budget()).await.unwrap();
+
+    let (_, current_carrier) = note_head(&store, &owner, &card.note).await;
+    let edited = store
+        .edit_note(
+            owner.clone(),
+            edit(
+                &owner,
+                &card.note,
+                &current_carrier,
+                CarrierEditOrigin::Body,
+                current_carrier.len(),
+                current_carrier.len(),
+                "Post-replay direct edit.\n",
+            ),
+        )
+        .await
+        .expect(
+            "direct edit_note must succeed after clean hub shutdown (room must not be bricked)",
+        );
+    assert!(
+        note_head(&store, &owner, &card.note)
+            .await
+            .1
+            .contains("Post-replay direct edit.")
+    );
+    assert_ne!(edited.value.revision, card.revision);
+
+    runtime.shutdown().await.unwrap();
+}

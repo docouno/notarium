@@ -246,7 +246,14 @@ impl ArchiveJobs {
                             }
                         }
                     };
-                    if let Err(err) = sweep.await {
+                    if let Err(err) = sweep.await
+                        && !matches!(
+                            &err,
+                            PortError::Domain(notarium_core::DomainError::ValidationFailed {
+                                diagnostic
+                            }) if diagnostic.reason == ValidationReason::InvalidAuthority
+                        )
+                    {
                         cleanup_error.get_or_insert(err);
                     }
                 }

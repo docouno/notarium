@@ -302,12 +302,26 @@ impl CanonicalStore {
         let kind = kind_name(&object.kind);
         let bytes =
             i64::try_from(object.bytes).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
+        let inner = self.inner.clone();
         self.with_standalone_command(
             scope.space_id.clone(),
             Some((budget, deadline)),
             Ok,
             move |tx| {
                 Box::pin(async move {
+                    lock_peer_space(tx, &inner, &scope).await.map_err(|err| {
+                        if matches!(err, PortError::Domain(DomainError::ResourceNotFound))
+                            || matches!(
+                                &err,
+                                PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                                    if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+                            )
+                        {
+                            invalid(ValidationReason::InvalidAuthority)
+                        } else {
+                            err
+                        }
+                    })?;
                     let now = job_clock_ms(tx).await?;
                     let until = now
                         .checked_add(window)
