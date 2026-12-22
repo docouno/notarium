@@ -267,12 +267,17 @@ branch taint while still enforcing `DocClass::Skill` egress consent. Under
 hidden disclosure/consent failures (`ClassEgressForbidden`,
 `ProviderConsentRequired`, `AccessDenied`, `SpaceReadOnly`,
 `Provider::Unavailable`) to `ResourceNotFound` to eliminate existence oracles.
-Primary-Space preflight rejections leave empty error egress (preserving
-`edit_note` body-read witnesses), consented foreign-Space rejections roll back
-partial witnesses to a single Space-level witness (`space_metadata`,
-`space_projects`, or `skill_spaces`) with external-read taint, and transient
-operational errors roll back pre-error egress at the single tool exit unless
-completed-read egress was explicitly preserved.
+Primary-Space note/folder-discriminating rejections (`RevisionConflict`,
+`AbilityWriteForbidden`, per-note/per-folder `SpaceReadOnly` in a writable
+Space, fixed-memory/cover-name validation errors, and self-claimed authored
+wikilinks) preserve exact `NoteEgressWitness`, `FolderEgressWitness`, or
+Space-wide `skill_spaces` error witnesses (alongside `edit_note` body-read
+witnesses) while rolling back unrelated pre-commit link-target witnesses;
+consented foreign-Space rejections roll back partial witnesses to a single
+Space-level witness (`space_metadata`, `space_projects`, or `skill_spaces`)
+with external-read taint, and transient operational errors roll back pre-error
+egress at the single tool exit unless completed-read egress was explicitly
+preserved.
 Encrypted notes are excluded from both surfaces.
 
 Search and recall use the configured embedding provider for clean query text
@@ -373,9 +378,11 @@ branch cannot taint the write context. Under `InAppProvider`, proposal
 preparation verifies live provider consent before reading target bodies or
 titles, stages taint (including external taint when a foreign Space was
 targeted or observed) on the per-call auth context so the single tool exit
-commits taint and Space-level witnesses on `Ok` or `commits_on_error` domain
-rejections while rolling back cleanly on transient failures, and validates
-previews and proposal envelope size inside the rollback boundary. Canonical storage checks the exact
+commits taint and exact error witnesses (Space-level witnesses on foreign-Space
+rejections, and exact note/folder witnesses on primary-Space lock or class
+rejections) on `Ok` or `commits_on_error` domain rejections while rolling back
+cleanly on transient failures, and validates previews and proposal envelope
+size inside the rollback boundary. Canonical storage checks the exact
 proposal and its model turn before applying each step. The observed revision
 or absence guards the effect and a repeated confirmation returns its receipt.
 Applying a proposal requires no provider call. Revocation covers the

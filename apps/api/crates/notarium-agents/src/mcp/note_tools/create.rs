@@ -263,7 +263,20 @@ async fn project_placement(
         folder_write_locked: write_locked,
         note: None,
     };
-    write_scope.auth().authorize_direct_write(&facts, &facts)?;
+    if let Err(error) = write_scope.auth().authorize_direct_write(&facts, &facts) {
+        if call.is_in_app()
+            && matches!(error, DomainError::SpaceReadOnly)
+            && write_scope
+                .auth()
+                .authorize_space_write(&facts.space)
+                .is_ok()
+        {
+            corpus::record_folder_origin(call, &read_scope, &project.reference)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+        }
+        return Err(error.into());
+    }
     Ok(CreatePlacement {
         project,
         read_scope,
@@ -644,7 +657,24 @@ async fn prepare_links_journaled(
                             created_meta.metadata.listing(scope.auth())?;
                             corpus::admit_note_metadata_write(call, &scope, &created_meta.metadata)
                                 .await?;
-                            super::authorize_metadata_note_write(&scope, &created_meta.metadata)?;
+                            if let Err(error) =
+                                super::authorize_metadata_note_write(&scope, &created_meta.metadata)
+                            {
+                                let space_writable = created_meta
+                                    .metadata
+                                    .authorize_current_space_write(scope.auth())
+                                    .is_ok();
+                                super::witness_note_write_rejection(
+                                    call,
+                                    &scope,
+                                    &draft.note,
+                                    Some(&created_meta.metadata),
+                                    space_writable,
+                                    &error,
+                                )
+                                .await?;
+                                return Err(error);
+                            }
                             let observed = super::metadata_snapshot(
                                 call,
                                 &call.refresh_space(&scope)?,
@@ -760,11 +790,11 @@ async fn execute(
     )
     .await?;
     let destination = if suffix.is_empty() {
-        notarium_core::ports::NoteDestination::Existing(Some(project_id))
+        notarium_core::ports::NoteDestination::Existing(Some(project_id.clone()))
     } else {
         notarium_core::ports::NoteDestination::EnsureSuffix {
-            base: Some(project_id),
-            suffix,
+            base: Some(project_id.clone()),
+            suffix: suffix.clone(),
         }
     };
     let write = Mutation {
@@ -817,9 +847,43 @@ async fn execute(
     let committed = if let Some(committed) = receipt {
         committed
     } else {
-        replay_scope = scope.clone();
         let writer = call.corpus_writer(scope).await?;
-        call.registry.engine.create_note_at(writer, write).await?
+        replay_scope = writer.clone();
+        match call
+            .registry
+            .engine
+            .create_note_at(writer.clone(), write)
+            .await
+        {
+            Ok(committed) => committed,
+            Err(error) => {
+                if call.is_in_app()
+                    && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
+                {
+                    call.invalidate_provider_selection(&writer.scope().space_id);
+                    let space = call
+                        .registry
+                        .catalog
+                        .space(writer.budget.clone(), writer.scope().space_id.clone())
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
+                    if writer.auth().authorize_space_write(&space.space).is_ok()
+                        && let Ok((anchor, _)) = corpus::resolve_nearest_live_folder(
+                            call,
+                            &writer,
+                            Some(project_id),
+                            &suffix,
+                        )
+                        .await
+                    {
+                        corpus::record_folder_origin(call, &writer, &anchor.reference)
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))?;
+                    }
+                }
+                return Err(error);
+            }
+        }
     };
     if committed.replayed && !checked_before {
         super::verify_note_replay_write(
@@ -871,6 +935,7 @@ pub(super) async fn create_one(
     let input: CreateInput = decode(raw)?;
     validate_draft_syntax(&input.draft, input.folder_page)?;
     let pre_commit = call.egress_checkpoint();
+    let mut created_note_id: Option<NoteId> = None;
     let prepared_commit: Result<
         (
             CreatePlacement,
@@ -892,6 +957,7 @@ pub(super) async fn create_one(
         .await?;
         let prepared =
             PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
+        created_note_id = Some(prepared.note.clone());
         prepare_links_journaled(call, &placement, &prepared).await?;
         let (committed, parent) = execute(call, &placement, &prepared).await?;
         Ok((placement, prepared, committed, parent))
@@ -901,7 +967,11 @@ pub(super) async fn create_one(
         Ok(ok) => ok,
         Err(error) => {
             if !call.has_committed() {
-                call.rollback_egress(pre_commit);
+                call.rollback_egress_preserving_error_witnesses(
+                    pre_commit,
+                    &error,
+                    created_note_id.as_ref(),
+                )?;
             }
             return Err(error);
         }
@@ -921,11 +991,17 @@ async fn create_draft(
     placement: &CreatePlacement,
     index: u16,
     raw: Value,
-) -> Result<CreatedDraft, PortError> {
-    let bytes = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
+) -> Result<CreatedDraft, (Option<NoteId>, PortError)> {
+    let bytes =
+        serde_json::to_vec(&raw).map_err(|_| (None, invalid(ValidationReason::InvalidQuery)))?;
     let hash = derive_digest("notarium.mcp.create-note-item-arguments.v1", &[&bytes]);
-    let prepared = PreparedDraft::new(call, placement, decode(raw)?, false, index, Some(hash))?;
-    let links = prepare_links_journaled(call, placement, &prepared).await?;
+    let draft = decode(raw).map_err(|err| (None, err))?;
+    let prepared = PreparedDraft::new(call, placement, draft, false, index, Some(hash))
+        .map_err(|err| (None, err))?;
+    let note_id = prepared.note.clone();
+    let links = prepare_links_journaled(call, placement, &prepared)
+        .await
+        .map_err(|err| (Some(note_id.clone()), err))?;
     let link_targets_key =
         ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
     let path_suffix_key = ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
@@ -936,7 +1012,7 @@ async fn create_draft(
                 call.abort_tentative_key(link_targets_key).await;
                 call.abort_tentative_key(path_suffix_key).await;
             }
-            return Err(error);
+            return Err((Some(note_id), error));
         }
     };
     let post_commit_integrity = |reason: &str| {
@@ -954,9 +1030,17 @@ async fn create_draft(
         .write_scope
         .scope()
         .check(committed.receipt.scope())
-        .map_err(|_| post_commit_integrity("receipt_scope_mismatch"))?;
+        .map_err(|_| {
+            (
+                Some(note_id.clone()),
+                post_commit_integrity("receipt_scope_mismatch"),
+            )
+        })?;
     if committed.value.note != prepared.note {
-        return Err(post_commit_integrity("receipt_note_mismatch"));
+        return Err((
+            Some(note_id),
+            post_commit_integrity("receipt_note_mismatch"),
+        ));
     }
     Ok(CreatedDraft {
         prepared,
@@ -1183,7 +1267,7 @@ pub(super) async fn create_many(
     let placement = match placement(call, &input.project, None).await {
         Ok(placement) => placement,
         Err(error) => {
-            call.rollback_egress(pre_placement);
+            call.rollback_egress_preserving_error_witnesses(pre_placement, &error, None)?;
             return Err(error);
         }
     };
@@ -1200,9 +1284,9 @@ pub(super) async fn create_many(
                     .insert(item.prepared.note.clone());
                 created.push(Ok(item));
             }
-            Err(error) => {
-                call.rollback_egress(item_checkpoint);
+            Err((note_id, error)) => {
                 if call.egress_overflowed() {
+                    call.rollback_egress(item_checkpoint);
                     return Err(if call.has_committed() {
                         post_commit_error(LABEL, error)
                     } else {
@@ -1216,9 +1300,24 @@ pub(super) async fn create_many(
                             DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                         ) =>
                     {
+                        let domain_err = PortError::Domain(domain.clone());
+                        if let Err(err) = call.rollback_egress_preserving_error_witnesses(
+                            item_checkpoint,
+                            &domain_err,
+                            note_id.as_ref(),
+                        ) {
+                            return Err(if call.has_committed() {
+                                post_commit_error(LABEL, err)
+                            } else {
+                                err
+                            });
+                        }
                         created.push(Err(domain));
                     }
-                    operational => return Err(operational),
+                    operational => {
+                        call.rollback_egress(item_checkpoint);
+                        return Err(operational);
+                    }
                 }
             }
         }

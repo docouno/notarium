@@ -1,5 +1,6 @@
 use notarium_core::{
     DomainError,
+    classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{EpisodeId, FolderId, RevisionId},
     model::{FolderRef, HistoryScope},
@@ -346,7 +347,10 @@ async fn authorize_folder_direct_write(
     if let Err(error) =
         corpus::authorize_folder_direct_write(call, scope, &snapshot.reference, class).await
     {
-        return Err(map_folder_error(call, scope, error).await);
+        if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
+            return Err(witness_ability_write_forbidden(call, scope).await);
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -358,7 +362,8 @@ async fn authorize_folder_direct_write(
 /// Space-wide grants emit `skill_spaces` (covering both active and trashed
 /// abilities). Project-pinned grants cannot emit `skill_spaces`, so they
 /// witness an active project `Skill` note via `NoteEgressWitness`, collapsing
-/// to `ResourceNotFound` only if no active project `Skill` exists to witness.
+/// to `ResourceNotFound` only if no active project `Skill` exists to witness
+/// or live provider `DocClass::Skill` consent is absent.
 async fn witness_ability_write_forbidden(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -376,6 +381,12 @@ async fn witness_ability_write_forbidden(
         Ok(selection) => selection,
         Err(err) => return call.collapse_hidden(err),
     };
+    if selection
+        .as_ref()
+        .is_none_or(|s| !s.policy.allowed_classes.contains(&DocClass::Skill))
+    {
+        return DomainError::ResourceNotFound.into();
+    }
     let project_pin = grant_pin.or_else(|| {
         selection
             .as_ref()
@@ -412,12 +423,54 @@ async fn witness_ability_write_forbidden(
 async fn map_folder_error(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
+    folder: &FolderRef,
+    dest_folder: Option<&FolderRef>,
     error: PortError,
+    invalidate_cache: bool,
 ) -> PortError {
-    if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
-        witness_ability_write_forbidden(call, scope).await
-    } else {
-        error
+    if !call.is_in_app() {
+        return error;
+    }
+    match error {
+        PortError::Domain(DomainError::AbilityWriteForbidden) => {
+            if invalidate_cache {
+                call.invalidate_provider_selection(&scope.scope().space_id);
+            }
+            witness_ability_write_forbidden(call, scope).await
+        }
+        PortError::Domain(DomainError::SpaceReadOnly) => {
+            if invalidate_cache {
+                call.invalidate_provider_selection(&scope.scope().space_id);
+            }
+            let space = match call
+                .registry
+                .catalog
+                .space(scope.budget.clone(), scope.scope().space_id.clone())
+                .await
+            {
+                Ok(space) => space,
+                Err(err) => return call.collapse_hidden(err),
+            };
+            if scope.auth().authorize_space_write(&space.space).is_ok() {
+                let witness_target = if let Some(dest) = dest_folder
+                    && call
+                        .registry
+                        .catalog
+                        .folder(call.account(), dest.clone())
+                        .await
+                        .is_ok_and(|f| f.write_locked)
+                {
+                    dest
+                } else {
+                    folder
+                };
+                if let Err(err) = corpus::record_folder_origin(call, scope, witness_target).await {
+                    return call.collapse_hidden(err);
+                }
+            }
+            DomainError::SpaceReadOnly.into()
+        }
+        other => other,
     }
 }
 
@@ -530,7 +583,17 @@ async fn plan(
                 .await
             {
                 Ok(outcome) => outcome,
-                Err(error) => return Err(map_folder_error(call, &address.scope, error).await),
+                Err(error) => {
+                    return Err(map_folder_error(
+                        call,
+                        &address.scope,
+                        &source.reference,
+                        Some(&dest.reference),
+                        error,
+                        false,
+                    )
+                    .await);
+                }
             };
             match outcome {
                 FolderPreflightOutcome::Unchanged => FolderRoute::new(
@@ -571,7 +634,17 @@ async fn plan(
                 .await
             {
                 Ok(outcome) => outcome,
-                Err(error) => return Err(map_folder_error(call, &address.scope, error).await),
+                Err(error) => {
+                    return Err(map_folder_error(
+                        call,
+                        &address.scope,
+                        &source.reference,
+                        None,
+                        error,
+                        false,
+                    )
+                    .await);
+                }
             };
             let operation = match outcome {
                 FolderPreflightOutcome::Unchanged => {
@@ -610,7 +683,17 @@ async fn plan(
                 .await
             {
                 Ok(outcome) => outcome,
-                Err(error) => return Err(map_folder_error(call, &scope, error).await),
+                Err(error) => {
+                    return Err(map_folder_error(
+                        call,
+                        &scope,
+                        &source.reference,
+                        None,
+                        error,
+                        false,
+                    )
+                    .await);
+                }
             };
             let operation = match outcome {
                 FolderPreflightOutcome::Unchanged => {
@@ -736,73 +819,122 @@ pub(super) async fn handle(
         ..Preconditions::default()
     };
     let folder = route.folder;
+    let folder_ref = FolderRef {
+        space_id: route.scope.space_id.clone(),
+        folder_id: folder.clone(),
+    };
     let unchanged_move_parent = match &route.operation {
         FolderOperation::Unchanged { move_parent } => move_parent.clone(),
         _ => None,
     };
     let committed = match (route.operation, parsed) {
-        (FolderOperation::Move { parent, .. }, ParsedFolderArgs::Move(_)) => Some(
-            match call
-                .registry
-                .engine
-                .move_folder(
-                    call.corpus_writer(scope.clone()).await?,
-                    Mutation {
-                        identity,
-                        preconditions,
-                        input: MoveFolder {
-                            folder: folder.clone(),
-                            new_parent: Some(parent),
+        (FolderOperation::Move { parent, .. }, ParsedFolderArgs::Move(_)) => {
+            let dest_ref = FolderRef {
+                space_id: route.scope.space_id.clone(),
+                folder_id: parent.clone(),
+            };
+            let fenced = call.corpus_writer(scope.clone()).await?;
+            Some(
+                match call
+                    .registry
+                    .engine
+                    .move_folder(
+                        fenced.clone(),
+                        Mutation {
+                            identity,
+                            preconditions,
+                            input: MoveFolder {
+                                folder: folder.clone(),
+                                new_parent: Some(parent),
+                            },
                         },
-                    },
-                )
-                .await
-            {
-                Ok(committed) => committed,
-                Err(error) => return Err(map_folder_error(call, &scope, error).await),
-            },
-        ),
-        (FolderOperation::Rename, ParsedFolderArgs::Rename(args)) => Some(
-            match call
-                .registry
-                .engine
-                .rename_folder(
-                    call.corpus_writer(scope.clone()).await?,
-                    Mutation {
-                        identity,
-                        preconditions,
-                        input: RenameFolder {
-                            folder: folder.clone(),
-                            name: args.name,
-                        },
-                    },
-                )
-                .await
-            {
-                Ok(committed) => committed,
-                Err(error) => return Err(map_folder_error(call, &scope, error).await),
-            },
-        ),
-        (FolderOperation::RenameProject, ParsedFolderArgs::RenameProject(args)) => Some(match call
-            .registry
-            .engine
-            .rename_project(
-                call.corpus_writer(scope.clone()).await?,
-                Mutation {
-                    identity,
-                    preconditions,
-                    input: RenameProject {
-                        folder: folder.clone(),
-                        project_slug: args.slug,
-                        display_name: args.display_name,
-                    },
+                    )
+                    .await
+                {
+                    Ok(committed) => committed,
+                    Err(error) => {
+                        return Err(map_folder_error(
+                            call,
+                            &fenced,
+                            &folder_ref,
+                            Some(&dest_ref),
+                            error,
+                            true,
+                        )
+                        .await);
+                    }
                 },
             )
-            .await
-        {
-            Ok(committed) => committed,
-            Err(error) => return Err(map_folder_error(call, &scope, error).await),
-        }),
+        }
+        (FolderOperation::Rename, ParsedFolderArgs::Rename(args)) => {
+            let fenced = call.corpus_writer(scope.clone()).await?;
+            Some(
+                match call
+                    .registry
+                    .engine
+                    .rename_folder(
+                        fenced.clone(),
+                        Mutation {
+                            identity,
+                            preconditions,
+                            input: RenameFolder {
+                                folder: folder.clone(),
+                                name: args.name,
+                            },
+                        },
+                    )
+                    .await
+                {
+                    Ok(committed) => committed,
+                    Err(error) => {
+                        return Err(map_folder_error(
+                            call,
+                            &fenced,
+                            &folder_ref,
+                            None,
+                            error,
+                            true,
+                        )
+                        .await);
+                    }
+                },
+            )
+        }
+        (FolderOperation::RenameProject, ParsedFolderArgs::RenameProject(args)) => {
+            let fenced = call.corpus_writer(scope.clone()).await?;
+            Some(
+                match call
+                    .registry
+                    .engine
+                    .rename_project(
+                        fenced.clone(),
+                        Mutation {
+                            identity,
+                            preconditions,
+                            input: RenameProject {
+                                folder: folder.clone(),
+                                project_slug: args.slug,
+                                display_name: args.display_name,
+                            },
+                        },
+                    )
+                    .await
+                {
+                    Ok(committed) => committed,
+                    Err(error) => {
+                        return Err(map_folder_error(
+                            call,
+                            &fenced,
+                            &folder_ref,
+                            None,
+                            error,
+                            true,
+                        )
+                        .await);
+                    }
+                },
+            )
+        }
         (FolderOperation::Unchanged { .. }, _) => None,
         _ => return Err(invalid(ValidationReason::SourceMismatch)),
     };
@@ -879,18 +1011,22 @@ pub(super) async fn handle(
         )
         .await;
     }
+    let fenced = call.corpus_writer(scope.clone()).await?;
+    let dest_ref = unchanged_move_parent.as_ref().map(|parent| FolderRef {
+        space_id: route.scope.space_id.clone(),
+        folder_id: parent.clone(),
+    });
     let live_attempt = async {
-        let fenced = call.corpus_writer(scope.clone()).await?;
         call.registry
             .catalog
             .authorize_folder_subtree_write(
-                fenced,
+                fenced.clone(),
                 folder.clone(),
                 FolderWriteCheck::Live(route.revision.clone()),
             )
             .await?;
         if let Some(parent) = unchanged_move_parent.as_ref() {
-            authorize_move_parent_direct_write(call, &scope, parent, false).await?;
+            authorize_move_parent_direct_write(call, &fenced, parent, false).await?;
         }
         let current = snapshot_by_id(call, &scope, &folder).await?;
         if current.revision != route.revision {
@@ -936,7 +1072,17 @@ pub(super) async fn handle(
             }
             return Err(error);
         }
-        Err(error) => return Err(map_folder_error(call, &scope, error).await),
+        Err(error) => {
+            return Err(map_folder_error(
+                call,
+                &fenced,
+                &folder_ref,
+                dest_ref.as_ref(),
+                error,
+                true,
+            )
+            .await);
+        }
     };
     let (_, settled_replayed) = call
         .journal_plan("folder-unchanged-settled", || async { Ok(true) })
@@ -989,6 +1135,10 @@ async fn replay_folder_unchanged(
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.folder-unchanged-replay.v1";
     let fenced = call.corpus_writer(scope.clone()).await?;
+    let folder_ref = FolderRef {
+        space_id: scope.scope().space_id.clone(),
+        folder_id: folder.clone(),
+    };
     let mut result = json!({
         "outcome": "unchanged",
         "folderId": folder,
@@ -1005,16 +1155,24 @@ async fn replay_folder_unchanged(
             if let Err(error) = call
                 .registry
                 .catalog
-                .authorize_folder_subtree_write(fenced, folder.clone(), FolderWriteCheck::Replay)
+                .authorize_folder_subtree_write(
+                    fenced.clone(),
+                    folder.clone(),
+                    FolderWriteCheck::Replay,
+                )
                 .await
             {
-                return Err(map_folder_error(call, scope, error).await);
+                return Err(map_folder_error(call, &fenced, &folder_ref, None, error, true).await);
             }
             if let Some(parent) = move_parent
                 && let Err(error) =
-                    authorize_move_parent_direct_write(call, scope, parent, true).await
+                    authorize_move_parent_direct_write(call, &fenced, parent, true).await
             {
-                return Err(map_folder_error(call, scope, error).await);
+                let parent_ref = FolderRef {
+                    space_id: scope.scope().space_id.clone(),
+                    folder_id: parent.clone(),
+                };
+                return Err(map_folder_error(call, &fenced, &parent_ref, None, error, true).await);
             }
             return if in_app {
                 Ok(json!({"outcome":"unchanged"}))
@@ -1027,15 +1185,19 @@ async fn replay_folder_unchanged(
     if let Err(error) = call
         .registry
         .catalog
-        .authorize_folder_subtree_write(fenced, folder.clone(), FolderWriteCheck::Replay)
+        .authorize_folder_subtree_write(fenced.clone(), folder.clone(), FolderWriteCheck::Replay)
         .await
     {
-        return Err(map_folder_error(call, scope, error).await);
+        return Err(map_folder_error(call, &fenced, &folder_ref, None, error, true).await);
     }
     if let Some(parent) = move_parent
-        && let Err(error) = authorize_move_parent_direct_write(call, scope, parent, true).await
+        && let Err(error) = authorize_move_parent_direct_write(call, &fenced, parent, true).await
     {
-        return Err(map_folder_error(call, scope, error).await);
+        let parent_ref = FolderRef {
+            space_id: scope.scope().space_id.clone(),
+            folder_id: parent.clone(),
+        };
+        return Err(map_folder_error(call, &fenced, &parent_ref, None, error, true).await);
     }
     let proof = match corpus::folder_metadata_proof(call, scope, &current).await {
         Ok(proof) => Some(proof),

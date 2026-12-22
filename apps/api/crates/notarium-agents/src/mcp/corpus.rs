@@ -928,13 +928,23 @@ pub(super) async fn authorize_folder_direct_write(
     target: &FolderRef,
     class: DocClass,
 ) -> Result<CatalogFolder, PortError> {
-    let folder = call
+    authorize_folder_direct_write_with_witness(call, scope, None, target, class).await
+}
+
+pub(super) async fn authorize_folder_direct_write_with_witness(
+    write_call: &ToolCallContext<'_>,
+    write_scope: &SpaceContext,
+    provider_ctx: Option<(&ToolCallContext<'_>, &SpaceContext)>,
+    target: &FolderRef,
+    class: DocClass,
+) -> Result<CatalogFolder, PortError> {
+    let folder = write_call
         .registry
         .catalog
-        .folder(call.account(), target.clone())
+        .folder(write_call.account(), target.clone())
         .await?;
     if folder.reference != *target
-        || folder.space.id != scope.scope().space_id
+        || folder.space.id != write_scope.scope().space_id
         || folder.lifecycle != Lifecycle::Active
     {
         return Err(DomainError::ResourceNotFound.into());
@@ -948,7 +958,21 @@ pub(super) async fn authorize_folder_direct_write(
         folder_write_locked: folder.write_locked,
         note: None,
     };
-    scope.auth().authorize_direct_write(&facts, &facts)?;
+    if let Err(error) = write_scope.auth().authorize_direct_write(&facts, &facts) {
+        let (witness_call, witness_scope) = provider_ctx.unwrap_or((write_call, write_scope));
+        if witness_call.is_in_app()
+            && matches!(error, DomainError::SpaceReadOnly)
+            && write_scope
+                .auth()
+                .authorize_space_write(&folder.space)
+                .is_ok()
+        {
+            record_folder_origin(witness_call, witness_scope, target)
+                .await
+                .map_err(|err| witness_call.collapse_hidden(err))?;
+        }
+        return Err(error.into());
+    }
     Ok(folder)
 }
 

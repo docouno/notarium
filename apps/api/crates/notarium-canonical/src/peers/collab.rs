@@ -1927,6 +1927,7 @@ async fn settle_and_update_collab_session(
 }
 
 /// Updates the collaborative state in the transaction that owns the carrier revision.
+#[derive(Clone)]
 pub(crate) struct RoomCarrierTransition {
     expected_owner: Option<String>,
     expected_lease: LeaseEpoch,
@@ -1960,24 +1961,75 @@ impl RoomCarrierTransition {
         }
     }
 
-    pub(crate) async fn check_before_staging(
+    pub(crate) async fn check_before_staging_writer_tx(
         &self,
-        store: &CanonicalStore,
-        budget: &CallBudget,
+        tx: &mut BackendConn<'_>,
+        srec: SpaceRecord,
         scope: &HistoryScope,
         note: &NoteId,
         auth: &EngineAuthContext,
         base: Option<&RevisionId>,
-    ) -> Result<(SpaceRecord, crate::domain::common::NoteHeadRow), PortError> {
-        self.check_before_staging_for_actor(
-            store,
-            budget,
-            scope,
-            note,
-            CollabSettlementActor::writer(auth.clone()),
-            base,
-        )
-        .await
+    ) -> Result<(SpaceRecord, NoteHeadRow), PortError> {
+        let actor = CollabSettlementActor::writer(auth.clone());
+        self.check_before_staging_tx(tx, srec, scope, note, &actor, base)
+            .await
+    }
+
+    async fn check_before_staging_tx(
+        &self,
+        tx: &mut BackendConn<'_>,
+        srec: SpaceRecord,
+        scope: &HistoryScope,
+        note: &NoteId,
+        actor: &CollabSettlementActor,
+        base: Option<&RevisionId>,
+    ) -> Result<(SpaceRecord, NoteHeadRow), PortError> {
+        if self.yrs_snapshot.is_none() && self.compacted_through.is_some() {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+        let allow_fenced = self.close_room && !self.client_command;
+        let needs_empty_snapshot = self.client_command && self.yrs_snapshot.is_none();
+        srec.scope.check(scope)?;
+        actor.authorize_space(&srec.space)?;
+        let head = load_note_head_row_tx(tx, &scope.space_id, note).await?;
+        if head.lifecycle != Lifecycle::Active
+            || is_note_purge_fenced_tx(tx, &scope.space_id, note.as_str()).await?
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        let require_active_folders = !matches!(actor, CollabSettlementActor::Recovery { .. });
+        let (facts, _) = head
+            .resource_facts_tx(
+                tx,
+                &srec.space,
+                &srec.root_folder_id,
+                require_active_folders,
+            )
+            .await?;
+        actor.authorize_resource(&facts)?;
+        if base.is_some_and(|expected| head.head_rev_id != *expected) {
+            return Err(DomainError::RevisionConflict {
+                current: head.head_rev_id,
+                lineage: None,
+            }
+            .into());
+        }
+        let room = load_collab_session_opt_tx(tx, &scope.space_id, note)
+            .await?
+            .ok_or(DomainError::ResourceNotFound)?;
+        validate_settlement_room(
+            &room,
+            &head.head_rev_id,
+            self.expected_owner.as_deref(),
+            self.expected_lease,
+            self.expected_lineage,
+            allow_fenced,
+        )?;
+        actor.authorize_pending(tx, scope, &room).await?;
+        if needs_empty_snapshot && (room.yrs_snapshot_blob.is_some() || room.carrier_dirty) {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+        Ok((srec, head))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1990,65 +2042,18 @@ impl RoomCarrierTransition {
         actor: CollabSettlementActor,
         base: Option<&RevisionId>,
     ) -> Result<(SpaceRecord, NoteHeadRow), PortError> {
-        if self.yrs_snapshot.is_none() && self.compacted_through.is_some() {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
-        }
+        let transition = self.clone();
         let scope = scope.clone();
         let note = note.clone();
         let base = base.cloned();
-        let owner = self.expected_owner.clone();
-        let lease = self.expected_lease;
-        let lineage = self.expected_lineage;
-        let allow_fenced = self.close_room && !self.client_command;
-        let needs_empty_snapshot = self.client_command && self.yrs_snapshot.is_none();
         store
-            .with_read_tx_budget(Some(budget), |tx| {
+            .with_read_tx_budget(Some(budget), move |tx| {
                 Box::pin(async move {
+                    let actor = actor;
                     let srec = load_space_record(tx, &scope.space_id).await?;
-                    srec.scope.check(&scope)?;
-                    actor.authorize_space(&srec.space)?;
-                    let head = load_note_head_row_tx(tx, &scope.space_id, &note).await?;
-                    if head.lifecycle != Lifecycle::Active
-                        || is_note_purge_fenced_tx(tx, &scope.space_id, note.as_str()).await?
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let require_active_folders =
-                        !matches!(actor, CollabSettlementActor::Recovery { .. });
-                    let (facts, _) = head
-                        .resource_facts_tx(
-                            tx,
-                            &srec.space,
-                            &srec.root_folder_id,
-                            require_active_folders,
-                        )
-                        .await?;
-                    actor.authorize_resource(&facts)?;
-                    if base.is_some_and(|expected| head.head_rev_id != expected) {
-                        return Err(DomainError::RevisionConflict {
-                            current: head.head_rev_id,
-                            lineage: None,
-                        }
-                        .into());
-                    }
-                    let room = load_collab_session_opt_tx(tx, &scope.space_id, &note)
-                        .await?
-                        .ok_or(DomainError::ResourceNotFound)?;
-                    validate_settlement_room(
-                        &room,
-                        &head.head_rev_id,
-                        owner.as_deref(),
-                        lease,
-                        lineage,
-                        allow_fenced,
-                    )?;
-                    actor.authorize_pending(tx, &scope, &room).await?;
-                    if needs_empty_snapshot
-                        && (room.yrs_snapshot_blob.is_some() || room.carrier_dirty)
-                    {
-                        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                    }
-                    Ok((srec, head))
+                    transition
+                        .check_before_staging_tx(tx, srec, &scope, &note, &actor, base.as_ref())
+                        .await
                 })
             })
             .await

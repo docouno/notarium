@@ -599,10 +599,12 @@ impl CanonicalStore {
         let scope = scope.clone();
         let id = id.clone();
         let owner = owner.to_owned();
+        let inner = std::sync::Arc::clone(&self.inner);
         self.with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
                 let space = load_space_record(tx, &scope.space_id).await?;
                 space.scope.check(&scope)?;
+                inner.check_writer_epoch(&scope.space_id, space.active_epoch)?;
                 let (_, _, erased, _) =
                     require_active_job_lease_tx(tx, &scope, &id, &owner, epoch).await?;
                 if erased || space.space.lifecycle != SpaceLifecycle::Active {

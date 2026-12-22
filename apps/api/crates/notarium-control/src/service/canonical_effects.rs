@@ -126,39 +126,18 @@ impl ControlService {
                 return Err(DomainError::AccessDenied.into());
             }
             let facts = reval_facts.ok_or_else(super::provider::selection::unavailable)?;
-            let space_policy = facts
-                .spaces
-                .get(target)
-                .ok_or_else(super::provider::selection::unavailable)?;
-            let Some(grant) = auth.spaces().get(target) else {
-                return Err(DomainError::ResourceNotFound.into());
-            };
-            let mut allowed_classes = space_policy.allowed_classes.clone();
-            if target == &iap.primary_space {
-                allowed_classes.retain(|class| {
-                    iap.primary_classes.contains(class) && grant.read_classes.contains(class)
-                });
-            } else {
-                if space_policy.project_only.is_some() || grant.project_root.is_some() {
-                    return Err(DomainError::AccessDenied.into());
-                }
-                allowed_classes.retain(|class| grant.read_classes.contains(class));
-            }
-            if allowed_classes.is_empty() {
-                return Err(DomainError::validation(
-                    notarium_core::error::ValidationReason::ProviderConsentRequired,
-                )
-                .into());
-            }
+            let (allowed_classes, space_policy) =
+                facts.admit_in_app_space(&auth, &iap, target, None)?;
             // Narrow read_classes (which also narrows non-AgentMemory write_classes
             // via reconcile_in_app_provider_infallible while keeping blind AgentMemory
             // writes where already granted) and enforce any live project_only boundary.
-            auth = auth.restrict_read_classes(target, &allowed_classes)?;
-            if let Some(required_project) = &space_policy.project_only {
-                auth = auth.restrict_to_project(required_project)?;
-            }
+            let required_project = space_policy.project_only.clone();
             live_expiry_ms = space_policy.expires_at_ms;
             provider_selectors = facts.revocation_scope.selectors(&iap.provider);
+            auth = auth.restrict_read_classes(target, &allowed_classes)?;
+            if let Some(required_project) = &required_project {
+                auth = auth.restrict_to_project(required_project)?;
+            }
         }
         let expiry_ms = [cred_expiry, live_expiry_ms].into_iter().flatten().min();
         let expires_at = if let Some(exp) = expiry_ms {

@@ -1360,13 +1360,22 @@ mod tests {
         ));
         assert!(guard9.policy_closed());
 
-        // Case 9: Ending(POLICY) never downgrades to non-POLICY on close(GOING_AWAY).
+        // Case 9: Ending(POLICY) never downgrades to non-POLICY on close or finish_delivery.
         let (guard10, _, _) = registration(None);
         guard10.finish(Some(terminal_frame()), SessionClose::POLICY);
         guard10.close(SessionClose::GOING_AWAY);
         assert!(guard10.policy_closed());
         assert!(matches!(
             guard10.ending(),
+            Some(Ending::Closed(SessionClose::POLICY))
+        ));
+        let (guard11, _, _) = registration(None);
+        guard11.finish(Some(terminal_frame()), SessionClose::POLICY);
+        assert!(matches!(guard11.ending(), Some(Ending::Drain(_))));
+        guard11.finish_delivery(Err(SessionClose::UNAVAILABLE), false);
+        assert!(guard11.policy_closed());
+        assert!(matches!(
+            guard11.ending(),
             Some(Ending::Closed(SessionClose::POLICY))
         ));
     }

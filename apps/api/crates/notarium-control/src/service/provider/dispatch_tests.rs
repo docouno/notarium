@@ -2128,6 +2128,231 @@ async fn perform_stale_auth_and_cross_tenant_oracle(pg: bool) {
         "pg={pg}: project_root=Some with project=None must fail ResourceNotFound before existing_read/snapshot, got {err_project_none:?}"
     );
 
+    // 2b. Consented secondary-Space `InAppProvider` `embed` (both full multi-Space
+    //     auth AND `restrict_to_space` secondary-only auth): attach `unconsented`
+    //     as a consented secondary Shared Space and verify `validate_dispatch`
+    //     preserves the secondary Space grant instead of dropping it to PrimaryOnly.
+    let reviewed_res = setup
+        .provider
+        .list_resources(
+            setup.ctx.clone(),
+            ControlPageRequest::new(10, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|r| r.id == setup.selection.provider)
+        .expect("provider resource");
+    let refreshed_ctx = AccountContext::new(refreshed_auth.clone(), budget());
+    setup.revision = setup
+        .provider
+        .control
+        .whoami(refreshed_ctx.clone())
+        .await
+        .unwrap()
+        .account_revision;
+    let space_att = setup
+        .provider
+        .request_attachment(
+            refreshed_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner, &owner, 92, setup.revision),
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([0xE7; 16]),
+                    expected: None,
+                    resource: setup.selection.provider.clone(),
+                    resource_consent_epoch: reviewed_res.consent_epoch,
+                    credential_consent_epoch: Some(setup.credential.consent_epoch),
+                    target: ProviderAttachmentTarget::Space(unconsented.history.space_id.clone()),
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    setup.revision = space_att.revision;
+    let space_att = setup
+        .provider
+        .approve_attachment(
+            refreshed_ctx.clone(),
+            AccountMutation {
+                identity: command(&owner, &owner, 94, setup.revision),
+                input: ApproveProviderAttachment {
+                    id: space_att.value.id.clone(),
+                    expected: space_att.value.revision,
+                    resource_consent_epoch: space_att.value.resource_consent_epoch,
+                    credential_consent_epoch: space_att.value.credential_consent_epoch,
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    setup.revision = space_att.revision;
+    let personal_sec_att = setup
+        .provider
+        .request_attachment(
+            refreshed_ctx,
+            AccountMutation {
+                identity: command(&owner, &owner, 93, setup.revision),
+                input: RequestProviderAttachment {
+                    id: RequestId::from_bytes([0xE8; 16]),
+                    expected: None,
+                    resource: setup.selection.provider.clone(),
+                    resource_consent_epoch: reviewed_res.consent_epoch,
+                    credential_consent_epoch: Some(setup.credential.consent_epoch),
+                    target: ProviderAttachmentTarget::Personal {
+                        owner: owner.clone(),
+                        space: unconsented.history.space_id.clone(),
+                    },
+                    consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                        classes: BTreeSet::from([DocClass::UserDoc]),
+                    }),
+                    expires_at_ms: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    setup.revision = personal_sec_att.revision;
+    let sec_doc = Arc::new(
+        ClassifiedDocument::from_canonical(
+            NoteRef {
+                space_id: unconsented.history.space_id.clone(),
+                note_id: NoteId::from_bytes([0xEA; 16]),
+            },
+            RevisionId::from_bytes([0xEA; 16]),
+            ResourceFacts {
+                space: unconsented_catalog.space.clone(),
+                class: DocClass::UserDoc,
+                project: None,
+                ancestor_folders: vec![],
+                space_ability: false,
+                folder_write_locked: false,
+                note: None,
+            },
+            Lifecycle::Active,
+            "private source".into(),
+            ContentDigest::from_bytes(*blake3::hash(b"private source").as_bytes()),
+        )
+        .unwrap(),
+    );
+    let sec_part = ContentPart::from_chunk(
+        sec_doc.clone(),
+        ChunkDescriptor {
+            source: sec_doc.digest(),
+            model: ModelProfileId::from_bytes([4; 16]),
+            context: vec![],
+            spans: vec![ByteSpan::new(0, 14).unwrap()],
+            text: "private source".into(),
+            tokens: 3,
+            key: ContentDigest::from_bytes([0xEA; 32]),
+        },
+    )
+    .unwrap();
+    let sec_selection = setup
+        .provider
+        .select_provider(
+            unconsented_space.clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Embedding,
+                resource: Some(setup.selection.provider.clone()),
+                model: Some(ModelProfileId::from_bytes([4; 16])),
+                project: None,
+            },
+        )
+        .await
+        .expect("select_provider on newly attached secondary Shared Space must succeed");
+    let sec_provider_part =
+        ClassEgressFence::provider_part(sec_part, &refreshed_auth, &sec_selection.policy).unwrap();
+    let prev_current = setup.egress.current.lock().unwrap().clone();
+    *setup.egress.current.lock().unwrap() = vec![ProviderCurrentContent::Note(sec_doc.metadata())];
+    *setup.egress.verified_spaces.lock().unwrap() = vec![unconsented_catalog.space.clone()];
+    let iap_multi_sec_auth = refreshed_auth
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE9; 16]),
+            setup.space.scope().space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            refreshed_auth.spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: setup.selection.provider.clone(),
+                model: setup.selection.model.clone(),
+                primary_space: setup.space.scope().space_id.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            std::collections::BTreeMap::from([
+                (
+                    setup.space.scope().space_id.clone(),
+                    notarium_core::auth::ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    unconsented.history.space_id.clone(),
+                    notarium_core::auth::ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+    let sec_embed_full = setup
+        .provider
+        .embed(
+            SpaceContext::new(
+                iap_multi_sec_auth.clone(),
+                unconsented.history.clone(),
+                budget(),
+            )
+            .unwrap(),
+            EmbeddingRequest::parts(
+                CommandKey::from_bytes([0xEA; 16]),
+                ModelProfileId::from_bytes([4; 16]),
+                setup.selection.provider.clone(),
+                None,
+                vec![sec_provider_part.clone()],
+                3,
+            ),
+        )
+        .await
+        .expect(
+            "pg/sqlite: InAppProvider multi-Space embed targeting consented secondary Space must succeed",
+        );
+    assert_eq!(sec_embed_full.vectors.len(), 1);
+    let sec_only_embed_auth = iap_multi_sec_auth
+        .restrict_to_space(&unconsented.history.space_id)
+        .expect("restrict_to_space on consented secondary Space");
+    let sec_embed_narrowed = setup
+        .provider
+        .embed(
+            SpaceContext::new(sec_only_embed_auth, unconsented.history.clone(), budget()).unwrap(),
+            EmbeddingRequest::parts(
+                CommandKey::from_bytes([0xEB; 16]),
+                ModelProfileId::from_bytes([4; 16]),
+                setup.selection.provider.clone(),
+                None,
+                vec![sec_provider_part],
+                3,
+            ),
+        )
+        .await
+        .expect("pg/sqlite: InAppProvider secondary-only narrowed embed must succeed");
+    assert_eq!(sec_embed_narrowed.vectors.len(), 1);
+    *setup.egress.current.lock().unwrap() = prev_current;
+    *setup.egress.verified_spaces.lock().unwrap() = vec![setup_space_catalog.space.clone()];
+
     //    (a) Stale auth whose membership on the SAME Space (`setup.space`, where
     //        `settled_intent` was proven live above) is removed -> AccessDenied before
     //        `accounting::existing_read` / `snapshot()`.

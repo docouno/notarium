@@ -5245,8 +5245,13 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             json!("space_read_only")
         );
         assert!(
-            batch_res.egress.is_empty(),
-            "pg={pg}: primary create_notes rejected item must roll back egress cleanly, got {:?}",
+            batch_res.egress.notes.is_empty()
+                && batch_res
+                    .egress
+                    .folders
+                    .iter()
+                    .any(|f| f.reference.folder_id == locked_folder_id),
+            "pg={pg}: primary create_notes hitting write-locked folder must emit FolderEgressWitness without NoteEgressWitness, got {:?}",
             batch_res.egress
         );
         // Mixed primary batches keep succeeded item witnesses while rolling back
@@ -5296,12 +5301,12 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             mixed_create.egress.notes
         );
         assert!(
-            !mixed_create
+            mixed_create
                 .egress
                 .folders
                 .iter()
                 .any(|w| w.reference.folder_id == locked_folder_id),
-            "pg={pg}: mixed create_notes must roll back failed item folder witness, got {:?}",
+            "pg={pg}: mixed create_notes must preserve locked-folder FolderEgressWitness on SpaceReadOnly while rolling back link witnesses, got {:?}",
             mixed_create.egress.folders
         );
         // Create a target note titled `"emphasis*"`: in `mixed_links`, item 1
@@ -5537,8 +5542,12 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             "pg={pg}: expected SpaceReadOnly on move_note into locked folder, got {move_locked_err:?}"
         );
         assert!(
-            move_locked_egress.is_empty(),
-            "pg={pg}: rejected move_note must emit empty egress (no preflight NoteEgressWitness), got {move_locked_egress:?}"
+            move_locked_egress.notes.is_empty()
+                && move_locked_egress
+                    .folders
+                    .iter()
+                    .any(|f| f.reference.folder_id == locked_folder_id),
+            "pg={pg}: move_note into write-locked folder must emit FolderEgressWitness without preflight NoteEgressWitness, got {move_locked_egress:?}"
         );
 
         // Direct `create_note`, `link`, and `link_many` must roll back pre-commit

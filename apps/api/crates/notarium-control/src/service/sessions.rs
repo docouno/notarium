@@ -191,25 +191,7 @@ impl ControlService {
             .await
             .map(|(auth, _, _)| auth)
     }
-    pub(super) async fn revalidate_for_embedding_scope(
-        &self,
-        tx: &mut Transaction,
-        auth: &EngineAuthContext,
-        keeper: Option<&super::schedules::PrecheckedKeeper>,
-        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
-    ) -> Result<EngineAuthContext, PortError> {
-        self.revalidate_inner(tx, auth, keeper, true, true, provider_scope)
-            .await
-            .map(|(auth, _, _)| auth)
-    }
-    pub(super) async fn revalidate_read(
-        &self,
-        tx: &mut Transaction,
-        auth: &EngineAuthContext,
-    ) -> Result<EngineAuthContext, PortError> {
-        self.revalidate_read_with_keeper(tx, auth, None).await
-    }
-    pub(super) async fn revalidate_read_with_keeper(
+    pub(super) async fn revalidate_for_search_indexing(
         &self,
         tx: &mut Transaction,
         auth: &EngineAuthContext,
@@ -219,6 +201,22 @@ impl ControlService {
             tx,
             auth,
             keeper,
+            true,
+            true,
+            super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+        )
+        .await
+        .map(|(auth, _, _)| auth)
+    }
+    pub(super) async fn revalidate_read(
+        &self,
+        tx: &mut Transaction,
+        auth: &EngineAuthContext,
+    ) -> Result<EngineAuthContext, PortError> {
+        self.revalidate_inner(
+            tx,
+            auth,
+            None,
             false,
             false,
             super::provider::selection::ProviderRevalidationScope::All,
@@ -356,6 +354,7 @@ impl ControlService {
         request: &RequestId,
         auth: &EngineAuthContext,
         allow_search_indexing: bool,
+        provider_scope: super::provider::selection::ProviderRevalidationScope<'_>,
     ) -> Result<
         (
             crate::store::ReadTransaction,
@@ -370,7 +369,7 @@ impl ControlService {
                 request,
                 auth,
                 allow_search_indexing,
-                super::provider::selection::ProviderRevalidationScope::All,
+                provider_scope,
             )
             .await?;
         Ok((rtx, revalidated, keeper))

@@ -1043,6 +1043,7 @@ impl CanonicalStore {
         check_actor(ctx.auth(), ctx.scope(), &space)?;
         self.inner
             .check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
+        let inner = std::sync::Arc::clone(&self.inner);
         self.with_standalone_commit_check(
             space.scope.space_id.clone(),
             None,
@@ -1053,7 +1054,8 @@ impl CanonicalStore {
             move |tx, _| {
                 Box::pin(async move {
                     let space =
-                        lock_and_check_space_tx(tx, &space.scope, space.active_epoch).await?;
+                        lock_and_check_space_tx(&inner, tx, &space.scope, space.active_epoch)
+                            .await?;
                     check_actor(ctx.auth(), ctx.scope(), &space)?;
                     operation(tx, ctx, space).await
                 })

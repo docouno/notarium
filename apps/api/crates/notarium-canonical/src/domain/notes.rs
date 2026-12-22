@@ -100,13 +100,16 @@ pub(super) struct PreparedRoomCommand {
     pub transition: crate::peers::RoomCarrierTransition,
 }
 
-pub(super) async fn prepare_room_command(
+pub(super) async fn prepare_room_command_or_replay<
+    T: serde::de::DeserializeOwned + Send + 'static,
+>(
     store: &CanonicalStore,
     ctx: &mut SpaceContext,
     deadline: CommandDeadline,
     note: &NoteId,
     settlement: RoomCommandSettlement,
-) -> Result<PreparedRoomCommand, PortError> {
+    idemp: &crate::writer::CommandIdentitySpec,
+) -> Result<PreflightOrReplay<T, PreparedRoomCommand>, PortError> {
     let transition = crate::peers::RoomCarrierTransition::for_room_command(
         settlement.owner_id,
         settlement.expected_lease,
@@ -114,19 +117,36 @@ pub(super) async fn prepare_room_command(
         settlement.yrs_snapshot,
         settlement.compacted_through_update_seq,
     );
+    let transition_pf = transition.clone();
+    let scope_pf = ctx.scope().clone();
+    let auth_pf = ctx.auth().clone();
+    let note_pf = note.clone();
+    let expected_base = settlement.expected_base_rev;
     ctx.budget.remaining = deadline.remaining(&ctx.budget)?;
-    let (space, head) = deadline
+    let (space, head) = match deadline
         .prepare(&ctx.budget, || {
-            transition.check_before_staging(
-                store,
-                &ctx.budget,
-                ctx.scope(),
-                note,
-                ctx.auth(),
-                Some(&settlement.expected_base_rev),
-            )
+            preflight_or_replay_tx::<T, _, _>(store, ctx, idemp, move |tx, live_space| {
+                Box::pin(async move {
+                    transition_pf
+                        .check_before_staging_writer_tx(
+                            tx,
+                            live_space,
+                            &scope_pf,
+                            &note_pf,
+                            &auth_pf,
+                            Some(&expected_base),
+                        )
+                        .await
+                })
+            })
         })
-        .await?;
+        .await?
+    {
+        PreflightOrReplay::Replayed(replayed) => {
+            return Ok(PreflightOrReplay::Replayed(replayed));
+        }
+        PreflightOrReplay::Proceed(pair) => pair,
+    };
     if head.doc_class != DocClass::UserDoc {
         return Err(DomainError::validation(ValidationReason::ClassMismatch).into());
     }
@@ -148,13 +168,13 @@ pub(super) async fn prepare_room_command(
             "active room carrier is not valid UTF-8",
         )
     })?;
-    Ok(PreparedRoomCommand {
+    Ok(PreflightOrReplay::Proceed(PreparedRoomCommand {
         space,
         head,
         base_carrier,
         final_carrier: settlement.final_carrier,
         transition,
-    })
+    }))
 }
 
 impl PreparedRoomCommand {
@@ -210,20 +230,19 @@ impl CanonicalStore {
         let active_op = self.enter_write_op(&ctx.scope().space_id)?;
         super::common::validate_confirmable_mutation_identity(&ctx, &identity)?;
         let idemp = edit_note_identity(&ctx, &identity, &input, &preconditions);
-        if let Some(replayed) = deadline
-            .prepare(&ctx.budget, || {
-                try_replay_completed_receipt::<StoredCommittedNoteRevV1>(
-                    self,
-                    ctx.scope(),
-                    &idemp,
-                    Some(&ctx.budget),
-                )
-            })
-            .await?
+        let work = match prepare_room_command_or_replay::<StoredCommittedNoteRevV1>(
+            self,
+            &mut ctx,
+            deadline,
+            &input.note,
+            settlement,
+            &idemp,
+        )
+        .await?
         {
-            return Ok(replayed.into_committed(true));
-        }
-        let work = prepare_room_command(self, &mut ctx, deadline, &input.note, settlement).await?;
+            PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+            PreflightOrReplay::Proceed(work) => work,
+        };
         let (info, ticket) = work.stage_carrier(self, &ctx.budget, deadline).await?;
         let intent = build_carrier_replacement_intent(
             self,
@@ -6792,48 +6811,6 @@ fn external_observation_result(
     }
 }
 
-async fn replay_external_observation(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    deadline: CommandDeadline,
-    observation: &ExternalObservation,
-    idemp: &crate::writer::CommandIdentitySpec,
-) -> Result<Option<ExternalObservationResult>, PortError> {
-    let Some(replayed) =
-        replay_command::<StoredExternalObsOutcomeV1>(store, ctx, deadline, idemp).await?
-    else {
-        return Ok(None);
-    };
-    deadline
-        .prepare(&ctx.budget, || {
-            Box::pin(verify_observation_replay(
-                store,
-                ctx.clone(),
-                &deadline,
-                observation,
-                &replayed,
-                idemp,
-            ))
-        })
-        .await?;
-    Ok(Some(external_observation_result(replayed, true)))
-}
-
-async fn replay_observation_or_conflict(
-    store: &CanonicalStore,
-    ctx: &SpaceContext,
-    deadline: CommandDeadline,
-    observation: &ExternalObservation,
-    idemp: &crate::writer::CommandIdentitySpec,
-    current: RevisionId,
-) -> Result<ExternalObservationResult, PortError> {
-    Ok(
-        replay_external_observation(store, ctx, deadline, observation, idemp)
-            .await?
-            .unwrap_or(ExternalObservationResult::Conflict { current }),
-    )
-}
-
 impl CanonicalStore {
     /// Record the verified filesystem observation alongside its merged live carrier and snapshot.
     pub async fn commit_intercepted_external_observation(
@@ -6855,28 +6832,38 @@ impl CanonicalStore {
         validate_mutation_identity(&ctx, &request.identity)?;
         super::common::reject_schema_precondition(&request.preconditions)?;
         let idemp = external_observation_identity(&ctx, &request, vault_commit.as_ref(), None)?;
-        if let Some(replayed) =
-            replay_external_observation(self, &ctx, deadline, &request.input, &idemp).await?
+        let work = match prepare_room_command_or_replay::<StoredExternalObsOutcomeV1>(
+            self,
+            &mut ctx,
+            deadline,
+            &request.input.note,
+            settlement,
+            &idemp,
+        )
+        .await
         {
-            return Ok(replayed);
-        }
-        let work =
-            match prepare_room_command(self, &mut ctx, deadline, &request.input.note, settlement)
-                .await
-            {
-                Ok(work) => work,
-                Err(error) => return observation_error(error),
-            };
+            Ok(PreflightOrReplay::Replayed(replayed)) => {
+                deadline
+                    .prepare(&ctx.budget, || {
+                        Box::pin(verify_observation_replay(
+                            self,
+                            ctx.clone(),
+                            &deadline,
+                            &request.input,
+                            &replayed,
+                            &idemp,
+                        ))
+                    })
+                    .await?;
+                return Ok(external_observation_result(replayed, true));
+            }
+            Ok(PreflightOrReplay::Proceed(work)) => work,
+            Err(error) => return observation_error(error),
+        };
         if work.head.head_rev_id != request.input.base_revision {
-            return replay_observation_or_conflict(
-                self,
-                &ctx,
-                deadline,
-                &request.input,
-                &idemp,
-                work.head.head_rev_id,
-            )
-            .await;
+            return Ok(ExternalObservationResult::Conflict {
+                current: work.head.head_rev_id,
+            });
         }
         let verified_plan = match &request.input.content {
             ObservedContent::Carrier(carrier) => {
@@ -6966,15 +6953,9 @@ pub(crate) async fn accept_external_observation_with_vault(
     };
 
     if base_head.head_rev_id != request.input.base_revision {
-        return replay_observation_or_conflict(
-            store,
-            &ctx,
-            deadline,
-            &request.input,
-            &idemp,
-            base_head.head_rev_id,
-        )
-        .await;
+        return Ok(ExternalObservationResult::Conflict {
+            current: base_head.head_rev_id,
+        });
     }
     let same_digest = base_head.content_digest == Some(request.input.observed_digest);
     if let ObservedContent::Carrier(carrier) = &request.input.content {
@@ -7041,15 +7022,7 @@ pub(crate) async fn accept_external_observation_with_vault(
                 if current == base_head.head_rev_id {
                     return Ok(ExternalObservationResult::NoChange { revision: current });
                 }
-                return replay_observation_or_conflict(
-                    store,
-                    &ctx,
-                    deadline,
-                    &request.input,
-                    &idemp,
-                    current,
-                )
-                .await;
+                return Ok(ExternalObservationResult::Conflict { current });
             }
             (
                 Cow::Owned(carrier),
@@ -7159,15 +7132,7 @@ pub(crate) async fn accept_external_observation_with_vault(
                         })) => current,
                         Err(error) => return observation_error(error),
                     };
-                    return replay_observation_or_conflict(
-                        store,
-                        &ctx,
-                        deadline,
-                        &request.input,
-                        &idemp,
-                        current,
-                    )
-                    .await;
+                    return Ok(ExternalObservationResult::Conflict { current });
                 }
                 InterceptionResult::Conflict(other) => return observation_error(other.into()),
                 InterceptionResult::ClosedRoomReservation(res) => {

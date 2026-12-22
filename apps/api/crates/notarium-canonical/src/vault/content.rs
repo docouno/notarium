@@ -886,6 +886,10 @@ impl VaultWrite {
         store: &CanonicalStore,
         ctx: &SpaceContext,
     ) -> Result<(), PortError> {
+        if let Some(guard) = ctx.canonical_effect() {
+            guard.check()?;
+        }
+        let inner = std::sync::Arc::clone(&store.inner);
         let expected = self.binding.clone();
         let import_class = self.import_class;
         store
@@ -898,11 +902,16 @@ impl VaultWrite {
                         ctx.auth()
                             .authorize_direct_class_write(&space.space, class, false)?;
                     }
+                    inner.check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
                     require_binding_tx(tx, &ctx, &space, &expected).await?;
                     Ok(())
                 })
             })
-            .await
+            .await?;
+        if let Some(guard) = ctx.canonical_effect() {
+            guard.check()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn bind_command(&self, idemp: &mut CommandIdentitySpec) -> Result<(), PortError> {

@@ -653,16 +653,25 @@ pub(super) async fn edit_note(
     let (route, digest, trashed_replay, fresh_edit) = route_for_edit(call, &input).await?;
     if fresh_edit.is_none() {
         let scope = call.confined_space(route.scope.clone()).await?;
-        if let Some(committed) = replay_edit(
+        let writer = call.corpus_writer(scope.clone()).await?;
+        let replayed = match replay_edit(
             call,
-            call.corpus_writer(scope.clone()).await?,
+            writer.clone(),
             &route,
             call.command_identity(&route.scope, "edit_note", 0),
             digest,
             input.edits_view().then_some("edit-note-view-schema"),
         )
-        .await?
+        .await
         {
+            Ok(replayed) => replayed,
+            Err(error) => {
+                super::witness_commit_note_error(call, &writer, &route.note, &error, false, None)
+                    .await?;
+                return Err(error);
+            }
+        };
+        if let Some(committed) = replayed {
             call.mark_committed();
             return receipt_result(call, scope, &route.note, committed, "edited").await;
         }
@@ -717,11 +726,12 @@ pub(super) async fn edit_note(
     };
     let mut pre = preconditions(&route);
     pre.schema_revision = expected_schema_revision;
+    let writer = call.corpus_writer(scope.clone()).await?;
     let committed = match call
         .registry
         .engine
         .edit_note(
-            call.corpus_writer(scope.clone()).await?,
+            writer.clone(),
             Mutation {
                 identity: call.command_identity(&route.scope, "edit_note", 0),
                 preconditions: pre,
@@ -735,7 +745,7 @@ pub(super) async fn edit_note(
     {
         Ok(committed) => committed,
         Err(error) => {
-            super::witness_commit_note_error(call, &scope, &route.note, &error, false, false)
+            super::witness_commit_note_error(call, &writer, &route.note, &error, false, None)
                 .await?;
             return Err(error);
         }

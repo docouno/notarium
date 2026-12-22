@@ -275,7 +275,12 @@ impl Work {
             if !retry {
                 tracing::warn!(?error, space = %scope.space_id.as_str(), retirement = id, "durable retirement stopped");
             }
-            if let Err(update) = self.store.defer_gc_retry(scope, *epoch, id, delay).await {
+            if !matches!(
+                error,
+                PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic })
+                    if diagnostic.reason == notarium_core::error::ValidationReason::InvalidAuthority
+            ) && let Err(update) = self.store.defer_gc_retry(scope, *epoch, id, delay).await
+            {
                 tracing::warn!(?update, "could not update the GC retry schedule");
                 retry = true;
             }

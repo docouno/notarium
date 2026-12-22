@@ -117,32 +117,26 @@ impl ControlService {
         category: &str,
     ) -> Result<(AccountContext, CatalogSpace), PortError> {
         notarium_core::model::validate_memory_category(category)?;
-        let (mut rtx, auth) = self
-            .open_revalidated_read(budget, &ctx.budget.request, ctx.auth())
+        let (rtx, auth, current_user) = self
+            .open_revalidated_read_with_user(budget, &ctx.budget.request, ctx.auth())
             .await?;
-        let personal = budget
-            .run(
-                async {
-                    let MemoryTarget::User { owner } = target else {
-                        return Ok(None);
-                    };
-                    if owner != auth.principal() {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    let user = super::authority::user_read(rtx.inner_mut(), owner.as_str()).await?;
-                    Ok(Some(SpaceId::parse(
-                        user.personal_space_id
-                            .as_deref()
-                            .ok_or(DomainError::ResourceNotFound)?,
-                    )?))
-                },
-                CommitEffect::NotCommitted,
-            )
-            .await;
         budget
             .run(rtx.rollback(), CommitEffect::NotCommitted)
             .await?;
-        let personal = personal?;
+        let personal = match target {
+            MemoryTarget::User { owner } => {
+                if owner != auth.principal() {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                Some(SpaceId::parse(
+                    current_user
+                        .personal_space_id
+                        .as_deref()
+                        .ok_or(DomainError::ResourceNotFound)?,
+                )?)
+            }
+            MemoryTarget::Project { .. } => None,
+        };
         let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
         let space = match target {
             MemoryTarget::User { .. } => personal.ok_or(DomainError::ResourceNotFound)?,

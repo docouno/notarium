@@ -196,10 +196,12 @@ impl CanonicalStore {
     ) -> Result<(), PortError> {
         self.inner.check_writer_epoch(&scope.space_id, epoch)?;
         let current = scope.clone();
+        let inner = std::sync::Arc::clone(&self.inner);
         let (through, has_purges) = self
             .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                 Box::pin(async move {
-                    let space = crate::blobs::lock_and_check_space_tx(tx, &current, epoch).await?;
+                    let space =
+                        crate::blobs::lock_and_check_space_tx(&inner, tx, &current, epoch).await?;
                     let pending = has_incomplete_pending_purges_tx(tx, &current.space_id).await?;
                     Ok((space.last_seq, pending))
                 })
@@ -2327,8 +2329,7 @@ async fn mark_pending_purge_cas_retired(
     store
         .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
-                inner.check_writer_epoch(&scope_cl.space_id, epoch)?;
-                crate::blobs::lock_and_check_space_tx(tx, &scope_cl, epoch).await?;
+                crate::blobs::lock_and_check_space_tx(&inner, tx, &scope_cl, epoch).await?;
                 match tx {
                     BackendConn::Sqlite(conn) => {
                         sqlx::query(
@@ -2386,8 +2387,7 @@ async fn mark_pending_purge_completed_tx(
     store
         .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
-                inner.check_writer_epoch(&scope_cl.space_id, epoch)?;
-                crate::blobs::lock_and_check_space_tx(tx, &scope_cl, epoch).await?;
+                crate::blobs::lock_and_check_space_tx(&inner, tx, &scope_cl, epoch).await?;
                 match tx {
                     BackendConn::Sqlite(conn) => {
                         sqlx::query(
@@ -2477,14 +2477,13 @@ async fn record_pending_purge_safe_error(
     store
         .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
-                inner.check_writer_epoch(&scope_cl.space_id, epoch)?;
-                crate::blobs::lock_and_check_space_tx(tx, &scope_cl, epoch).await?;
+                crate::blobs::lock_and_check_space_tx(&inner, tx, &scope_cl, epoch).await?;
                 match tx {
                     BackendConn::Sqlite(conn) => {
                         sqlx::query(
                             "UPDATE pending_purges
                              SET last_safe_error = ?, updated_at_ms = ?
-                             WHERE space_id = ? AND purge_id = ?",
+                             WHERE space_id = ? AND purge_id = ? AND phase <> 'completed'",
                         )
                         .bind(&err_cl)
                         .bind(now_ms)
@@ -2500,7 +2499,7 @@ async fn record_pending_purge_safe_error(
                         sqlx::query(
                             "UPDATE pending_purges
                              SET last_safe_error = $1, updated_at_ms = $2
-                             WHERE space_id = $3 AND purge_id = $4",
+                             WHERE space_id = $3 AND purge_id = $4 AND phase <> 'completed'",
                         )
                         .bind(&err_cl)
                         .bind(now_ms)

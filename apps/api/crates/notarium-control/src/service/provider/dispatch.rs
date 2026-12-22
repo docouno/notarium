@@ -410,6 +410,27 @@ impl ProviderService {
         };
         let hash = job.fingerprint()?;
         let scope_key = job.scope_key()?;
+        let mut target_spaces: Vec<SpaceId> = Vec::new();
+        if job.ctx.auth().in_app_provider().is_some() {
+            if let Some(scope) = &job.scope {
+                target_spaces.push(scope.space_id.clone());
+            }
+            for input in job.embedding_inputs() {
+                if let EmbeddingInput::Part(part) = input {
+                    let space_id = &part.provenance().reference().space_id;
+                    if !job.ctx.auth().is_instance_space(space_id)
+                        && !target_spaces.contains(space_id)
+                    {
+                        target_spaces.push(space_id.clone());
+                    }
+                }
+            }
+        }
+        let provider_scope = if target_spaces.is_empty() {
+            selection::ProviderRevalidationScope::PrimaryOnly
+        } else {
+            selection::ProviderRevalidationScope::Spaces(&target_spaces)
+        };
         let (mut tx, auth, keeper) = runtime
             .run(
                 self.control.open_revalidated_read_for_provider(
@@ -417,6 +438,7 @@ impl ProviderService {
                     &job.ctx.budget.request,
                     job.ctx.auth(),
                     allow_search_indexing,
+                    provider_scope,
                 ),
                 CommitEffect::NotCommitted,
             )
@@ -797,9 +819,15 @@ impl EmbeddingProviderPort for ProviderService {
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
             let budget = OperationBudget::new(ctx.budget.clone());
-            let (pre_tx, live_auth) = self
+            let target_scope = [ctx.scope().space_id.clone()];
+            let (pre_tx, live_auth, _) = self
                 .control
-                .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                .open_revalidated_read_with_provider_scope(
+                    &budget,
+                    &ctx.budget.request,
+                    ctx.auth(),
+                    selection::ProviderRevalidationScope::Spaces(&target_scope),
+                )
                 .await?;
             budget
                 .run(pre_tx.finish(), CommitEffect::NotCommitted)
@@ -852,10 +880,14 @@ impl EmbeddingProviderPort for ProviderService {
                 PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
             ) {
                 let budget = OperationBudget::new(ctx.budget.clone());
-                let space = self.selection_catalog(&ctx, project.as_ref()).await?;
-                let (mut tx, auth) = self
+                let (mut tx, auth, _) = self
                     .control
-                    .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                    .open_revalidated_read_with_provider_scope(
+                        &budget,
+                        &ctx.budget.request,
+                        ctx.auth(),
+                        selection::ProviderRevalidationScope::Spaces(&target_scope),
+                    )
                     .await?;
                 let live_caller_classes = auth.readable_classes_for_project(
                     &ctx.scope().space_id,
@@ -871,7 +903,7 @@ impl EmbeddingProviderPort for ProviderService {
                         async {
                             let grant = auth
                                 .spaces()
-                                .get(&space.space.id)
+                                .get(&ctx.scope().space_id)
                                 .ok_or_else(selection::unavailable)?;
                             super::admission::required_query_source_disclosure(
                                 tx.inner_mut(),

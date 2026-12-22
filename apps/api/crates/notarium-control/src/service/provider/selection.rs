@@ -107,10 +107,53 @@ pub(in crate::service) struct RevalidatedSpacePolicy {
 /// `revalidate_in_app_provider_tx` inside the revalidation transaction.
 #[derive(Clone, Debug)]
 pub(in crate::service) struct RevalidatedProviderFacts {
+    pub default_model: Option<ModelProfileId>,
     pub runtime_epochs: ProviderRuntimeEpochs,
     pub completion: CompletionModelLimits,
     pub revocation_scope: ProviderRevocationScope,
     pub spaces: BTreeMap<SpaceId, RevalidatedSpacePolicy>,
+}
+
+impl RevalidatedProviderFacts {
+    /// Admit a single target Space for an `InAppProvider` run from already
+    /// revalidated provider facts, intersecting `allowed_classes` against
+    /// `iap.primary_classes` (for primary) and `grant.read_classes`, and
+    /// enforcing project boundaries.
+    pub(in crate::service) fn admit_in_app_space(
+        &self,
+        auth: &EngineAuthContext,
+        iap: &InAppProviderScope,
+        target: &SpaceId,
+        check_requested_project: Option<Option<&FolderRef>>,
+    ) -> Result<(BTreeSet<DocClass>, &RevalidatedSpacePolicy), PortError> {
+        let space_policy = self.spaces.get(target).ok_or_else(unavailable)?;
+        let Some(grant) = auth.spaces().get(target) else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        let mut allowed_classes = space_policy.allowed_classes.clone();
+        if target == &iap.primary_space {
+            if let Some(requested_project) = check_requested_project
+                && requested_project != iap.primary_project.as_ref()
+            {
+                return Err(DomainError::AccessDenied.into());
+            }
+            allowed_classes.retain(|class| {
+                iap.primary_classes.contains(class) && grant.read_classes.contains(class)
+            });
+        } else {
+            if check_requested_project.is_some_and(|requested| requested.is_some())
+                || space_policy.project_only.is_some()
+                || grant.project_root.is_some()
+            {
+                return Err(DomainError::AccessDenied.into());
+            }
+            allowed_classes.retain(|class| grant.read_classes.contains(class));
+        }
+        if allowed_classes.is_empty() {
+            return Err(invalid(ValidationReason::ProviderConsentRequired));
+        }
+        Ok((allowed_classes, space_policy))
+    }
 }
 
 enum ProviderNarrowMode<'a> {
@@ -282,7 +325,7 @@ async fn narrow_auth_for_provider_tx(
         }
         match reval_scope {
             ProviderRevalidationScope::All => true,
-            ProviderRevalidationScope::PrimaryOnly => false,
+            ProviderRevalidationScope::PrimaryOnly => !has_primary_in_auth,
             ProviderRevalidationScope::Spaces(targets) => targets.iter().any(|t| t == space_id),
         }
     };
@@ -299,9 +342,7 @@ async fn narrow_auth_for_provider_tx(
     if !has_primary_in_auth {
         candidate_spaces.push(primary_space.as_str().to_owned());
     }
-    let attachment_rows: Vec<ProviderAttachmentsRow> = if candidate_spaces.is_empty() {
-        Vec::new()
-    } else {
+    let attachment_rows: Vec<ProviderAttachmentsRow> = {
         let max_rows = i64::try_from(candidate_spaces.len())
             .unwrap_or(i64::MAX)
             .saturating_mul(2)
@@ -497,6 +538,10 @@ async fn narrow_auth_for_provider_tx(
         });
     }
     let facts = RevalidatedProviderFacts {
+        default_model: resource
+            .default_model
+            .as_deref()
+            .and_then(|value| ModelProfileId::parse(value).ok()),
         runtime_epochs: runtime_epochs(&resource, credential.as_ref())?,
         completion: CompletionModelLimits {
             max_input_tokens: loaded.model.max_input_tokens,
@@ -1485,43 +1530,21 @@ impl ProviderService {
             let admit_candidate = async |tx: &mut Transaction, id: ProviderResourceId, model_id: Option<ModelProfileId>| -> Result<ProviderSelection, PortError> {
                 if request.kind == PreferenceModelKind::Completion
                     && let Some(iap) = auth.in_app_provider()
-                    && let Some(facts) = &reval_facts
                 {
-                    let resolved_model = model_id.as_ref().unwrap_or(&iap.model);
+                    let facts = reval_facts.as_ref().ok_or_else(unavailable)?;
+                    let resolved_model = model_id
+                        .as_ref()
+                        .or(facts.default_model.as_ref())
+                        .ok_or_else(unavailable)?;
                     if id != iap.provider || resolved_model != &iap.model {
                         return Err(DomainError::AccessDenied.into());
                     }
-                    if space.space.kind == SpaceKind::Instance {
-                        return Err(DomainError::AccessDenied.into());
-                    }
-                    let space_policy = facts
-                        .spaces
-                        .get(&space.space.id)
-                        .ok_or_else(unavailable)?;
-                    let Some(grant) = auth.spaces().get(&space.space.id) else {
-                        return Err(DomainError::ResourceNotFound.into());
-                    };
-                    let mut allowed_classes = space_policy.allowed_classes.clone();
-                    if space.space.id == iap.primary_space {
-                        if request.project != iap.primary_project {
-                            return Err(DomainError::AccessDenied.into());
-                        }
-                        allowed_classes.retain(|class| {
-                            iap.primary_classes.contains(class)
-                                && grant.read_classes.contains(class)
-                        });
-                    } else {
-                        if request.project.is_some()
-                            || space_policy.project_only.is_some()
-                            || grant.project_root.is_some()
-                        {
-                            return Err(DomainError::AccessDenied.into());
-                        }
-                        allowed_classes.retain(|class| grant.read_classes.contains(class));
-                    }
-                    if allowed_classes.is_empty() {
-                        return Err(invalid(ValidationReason::ProviderConsentRequired));
-                    }
+                    let (allowed_classes, space_policy) = facts.admit_in_app_space(
+                        &auth,
+                        iap,
+                        &space.space.id,
+                        Some(request.project.as_ref()),
+                    )?;
                     return Ok(ProviderSelection {
                         provider: id,
                         model: resolved_model.clone(),
@@ -1542,12 +1565,6 @@ impl ProviderService {
                 let credential=credential_for_selection(tx,&resource).await.map_err(unavailable_if_missing)?;
                 let credential_epoch=credential.as_ref().map(|row| row.consent_epoch);
                 let model_id=model_id.or_else(||resource.default_model.as_deref().and_then(|value|ModelProfileId::parse(value).ok())).ok_or_else(unavailable)?;
-                if request.kind == PreferenceModelKind::Completion
-                    && let Some(iap) = auth.in_app_provider()
-                    && (id != iap.provider || model_id != iap.model)
-                {
-                    return Err(DomainError::AccessDenied.into());
-                }
                 let loaded=model_info(&model_read(tx,&resource.id,model_id.as_str()).await.map_err(unavailable_if_missing)?)?;
                 if !matches_preference_kind(&loaded.model.kind, request.kind) {
                     return Err(unavailable());
@@ -1557,44 +1574,12 @@ impl ProviderService {
                     let Some(grant) = auth.spaces().get(&space.space.id) else {
                         return Err(DomainError::ResourceNotFound.into());
                     };
-                    if let Some(iap) = auth.in_app_provider() {
-                        if space.space.id == iap.primary_space {
-                            if request.project != iap.primary_project {
-                                return Err(DomainError::AccessDenied.into());
-                            }
-                            admission
-                                .policy
-                                .allowed_classes
-                                .retain(|class| {
-                                    iap.primary_classes.contains(class)
-                                        && grant.read_classes.contains(class)
-                                });
-                            if admission.policy.allowed_classes.is_empty() {
-                                return Err(invalid(ValidationReason::ProviderConsentRequired));
-                            }
-                        } else {
-                            if request.project.is_some()
-                                || admission.project_only.is_some()
-                                || grant.project_root.is_some()
-                            {
-                                return Err(DomainError::AccessDenied.into());
-                            }
-                            admission
-                                .policy
-                                .allowed_classes
-                                .retain(|class| grant.read_classes.contains(class));
-                            if admission.policy.allowed_classes.is_empty() {
-                                return Err(invalid(ValidationReason::ProviderConsentRequired));
-                            }
-                        }
-                    } else {
-                        admission
-                            .policy
-                            .allowed_classes
-                            .retain(|class| grant.read_classes.contains(class));
-                        if admission.policy.allowed_classes.is_empty() {
-                            return Err(invalid(ValidationReason::ProviderConsentRequired));
-                        }
+                    admission
+                        .policy
+                        .allowed_classes
+                        .retain(|class| grant.read_classes.contains(class));
+                    if admission.policy.allowed_classes.is_empty() {
+                        return Err(invalid(ValidationReason::ProviderConsentRequired));
                     }
                 }
                 let completion = (loaded.model.kind == ProviderModelKind::Completion).then_some(CompletionModelLimits {

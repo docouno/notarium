@@ -1867,6 +1867,13 @@ impl<'a> ToolCallContext<'a> {
         Ok(Some(selection))
     }
 
+    pub(super) fn invalidate_provider_selection(&self, space_id: &SpaceId) {
+        self.selection_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(space_id);
+    }
+
     fn take_egress(&self) -> BranchEgressScope {
         let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
         std::mem::take(&mut *guard)
@@ -1955,6 +1962,28 @@ impl<'a> ToolCallContext<'a> {
         guard.notes.difference(&checkpoint.notes).cloned().collect()
     }
 
+    pub(super) fn observed_folder_witnesses_since(
+        &self,
+        checkpoint: &BranchEgressScope,
+    ) -> Vec<notarium_core::ports::FolderEgressWitness> {
+        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
+        guard
+            .folders
+            .difference(&checkpoint.folders)
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn record_folder_witness(
+        &self,
+        witness: notarium_core::ports::FolderEgressWitness,
+    ) -> Result<(), PortError> {
+        let space_id = witness.reference.space_id.clone();
+        self.record_egress_with(Some(&space_id), |scope| {
+            scope.insert_folder_witness(witness);
+        })
+    }
+
     /// Returns whether an already-recorded note witness should survive a
     /// branch egress rollback when the operation fails with `error`.
     ///
@@ -2003,19 +2032,50 @@ impl<'a> ToolCallContext<'a> {
             .collect()
     }
 
+    pub(super) fn preserved_error_folder_witnesses_since(
+        &self,
+        checkpoint: &BranchEgressScope,
+        error: &PortError,
+    ) -> Vec<notarium_core::ports::FolderEgressWitness> {
+        if matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
+            self.observed_folder_witnesses_since(checkpoint)
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(super) fn rollback_egress_preserving_error_notes(
         &self,
         checkpoint: BranchEgressScope,
         error: &PortError,
     ) -> Result<(), PortError> {
-        let preserved = if notarium_core::auth::PendingTaint::commits_on_error(error) {
-            self.preserved_error_note_witnesses_since(&checkpoint, error)
-        } else {
-            Vec::new()
-        };
+        self.rollback_egress_preserving_error_witnesses(checkpoint, error, None)
+    }
+
+    pub(super) fn rollback_egress_preserving_error_witnesses(
+        &self,
+        checkpoint: BranchEgressScope,
+        error: &PortError,
+        only_note: Option<&NoteId>,
+    ) -> Result<(), PortError> {
+        let (preserved_notes, preserved_folders) =
+            if notarium_core::auth::PendingTaint::commits_on_error(error) {
+                let notes = self
+                    .preserved_error_note_witnesses_since(&checkpoint, error)
+                    .into_iter()
+                    .filter(|witness| only_note.is_none_or(|id| &witness.reference.note_id == id))
+                    .collect();
+                let folders = self.preserved_error_folder_witnesses_since(&checkpoint, error);
+                (notes, folders)
+            } else {
+                (Vec::new(), Vec::new())
+            };
         self.rollback_egress(checkpoint);
-        for witness in preserved {
+        for witness in preserved_notes {
             self.record_note_witness(witness)?;
+        }
+        for witness in preserved_folders {
+            self.record_folder_witness(witness)?;
         }
         Ok(())
     }

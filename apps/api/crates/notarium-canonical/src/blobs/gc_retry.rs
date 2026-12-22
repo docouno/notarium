@@ -132,9 +132,10 @@ impl crate::CanonicalStore {
     ) -> Result<(), PortError> {
         let scope = scope.clone();
         let id = id.to_owned();
+        let inner = std::sync::Arc::clone(&self.inner);
         self.with_write_tx_for_space(Some(scope.space_id.clone()), move |tx| {
             Box::pin(async move {
-                lock_and_check_space_tx(tx, &scope, epoch).await?;
+                lock_and_check_space_tx(&inner, tx, &scope, epoch).await?;
                 let Some(delay) = delay else {
                     return remove_tx(tx, &scope.space_id, &id).await;
                 };

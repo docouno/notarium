@@ -223,8 +223,14 @@ async fn admit_proposal_targets(
                 .confined_space(scope.scope().clone())
                 .await?
                 .restrict_to_project(&project.folder)?;
-            corpus::authorize_folder_direct_write(planning, &writer, &project.folder, class)
-                .await?;
+            corpus::authorize_folder_direct_write_with_witness(
+                planning,
+                &writer,
+                Some((call, &scope)),
+                &project.folder,
+                class,
+            )
+            .await?;
             // Carry the exact FolderRef and provider-visible prefix into the
             // plan. A concurrent rename must not redirect a second lookup.
             return Ok(AdmittedProposalTarget::Project(
@@ -307,11 +313,15 @@ pub(super) async fn prepare(
         Ok(target) => target,
         Err(error) => {
             let observed = call.observed_foreign_error_spaces_since(&checkpoint);
-            let preserved_notes = if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                call.preserved_error_note_witnesses_since(&checkpoint, &error)
-            } else {
-                Vec::new()
-            };
+            let (preserved_notes, preserved_folders) =
+                if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                    (
+                        call.preserved_error_note_witnesses_since(&checkpoint, &error),
+                        call.preserved_error_folder_witnesses_since(&checkpoint, &error),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
             call.rollback_egress(checkpoint);
             if notarium_core::auth::PendingTaint::commits_on_error(&error) {
                 for (space_id, kind) in observed {
@@ -331,6 +341,9 @@ pub(super) async fn prepare(
                 }
                 for witness in preserved_notes {
                     call.record_note_witness(witness)?;
+                }
+                for witness in preserved_folders {
+                    call.record_folder_witness(witness)?;
                 }
             }
             return Err(error);
@@ -479,6 +492,8 @@ pub(super) async fn prepare(
                     call.observed_foreign_error_spaces_since(&plan_checkpoint);
                 let preserved_notes =
                     call.preserved_error_note_witnesses_since(&plan_checkpoint, &error);
+                let preserved_folders =
+                    call.preserved_error_folder_witnesses_since(&plan_checkpoint, &error);
                 let keep_plan_egress = (call.tool == ToolName::EditNote
                     && !matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)))
                     || plan_completed
@@ -516,6 +531,9 @@ pub(super) async fn prepare(
                 }
                 for witness in preserved_notes {
                     call.record_note_witness(witness)?;
+                }
+                for witness in preserved_folders {
+                    call.record_folder_witness(witness)?;
                 }
             } else {
                 call.rollback_egress(plan_checkpoint);

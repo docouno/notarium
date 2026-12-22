@@ -1547,6 +1547,17 @@ impl EngineAuthContext {
             .in_app_provider
             .as_deref()
             .ok_or(DomainError::AccessDenied)?;
+        if self.proposal_read
+            || self.is_search_indexing()
+            || self.inactive_management_space.is_some()
+            || !matches!(
+                self.kind,
+                PrincipalKind::AgentRun(_) | PrincipalKind::Keeper(_)
+            )
+            || self.spaces.contains_key(&existing.primary_space)
+        {
+            return Err(DomainError::validation(ValidationReason::InvalidAuthority));
+        }
         let next_primary: BTreeSet<DocClass> = existing
             .primary_classes
             .intersection(live_primary_classes)
@@ -1567,6 +1578,9 @@ impl EngineAuthContext {
             let Some(consent) = consented_spaces.get(space_id) else {
                 continue;
             };
+            if consent.project_root.is_some() {
+                return Err(DomainError::validation(ValidationReason::ScopeMismatch));
+            }
             let mut narrowed_grant = grant.clone();
             narrowed_grant
                 .read_classes
@@ -2620,8 +2634,8 @@ impl EngineAuthContext {
         if self.is_instance_space(space) {
             if grant.write_classes.contains(&DocClass::Skill)
                 && grant.read_classes.contains(&DocClass::Skill)
-                && self.authorize_ability_mutation().is_ok()
             {
+                self.authorize_ability_mutation()?;
                 return Ok(DocClass::Skill);
             }
             return Err(DomainError::SpaceReadOnly);
@@ -2638,13 +2652,11 @@ impl EngineAuthContext {
         }) {
             return Ok(class);
         }
-        if grant.write_classes.iter().any(|class| {
-            !matches!(class, DocClass::AgentMemory | DocClass::Skill)
-                && (grant.project_root.is_none() || *class != DocClass::Profile)
-        }) {
-            return Err(DomainError::ResourceNotFound);
-        }
-        if grant.project_root.is_some() && grant.write_classes.contains(&DocClass::Profile) {
+        if grant
+            .write_classes
+            .iter()
+            .any(|class| !matches!(class, DocClass::AgentMemory | DocClass::Skill))
+        {
             return Err(DomainError::ResourceNotFound);
         }
         Err(DomainError::SpaceReadOnly)
@@ -3664,6 +3676,151 @@ mod keeper_narrowing_tests {
         assert_eq!(
             pinned_profile_auth.authorize_direct_class_write(&space, DocClass::Profile, false),
             Err(DomainError::ResourceNotFound)
+        );
+    }
+
+    #[test]
+    fn revalidate_secondary_in_app_provider_enforces_preconditions_and_narrows() {
+        let owner = PrincipalId::from_bytes([0x63; 16]);
+        let primary_space = SpaceId::from_bytes([0x64; 16]);
+        let secondary_space = SpaceId::from_bytes([0x65; 16]);
+        let project_id = FolderId::from_bytes([0x66; 16]);
+        let spaces = BTreeMap::from([
+            (
+                primary_space.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+                    write_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+                    project_root: None,
+                },
+            ),
+            (
+                secondary_space.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Editor,
+                    read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                    write_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            ),
+        ]);
+        let iap_full = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner,
+            GrantId::from_bytes([0x67; 16]),
+            spaces.clone(),
+            false,
+        ))
+        .for_agent_run(
+            AgentRunId::from_bytes([0x68; 16]),
+            primary_space.clone(),
+            ChatAudience::Personal,
+            spaces,
+        )
+        .unwrap()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0x69; 16]),
+                model: ModelProfileId::from_bytes([0x6A; 16]),
+                primary_space: primary_space.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+            },
+            BTreeMap::from([
+                (
+                    primary_space.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    secondary_space.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                        project_root: None,
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let consent_ok = BTreeMap::from([(
+            secondary_space.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: None,
+            },
+        )]);
+        assert_eq!(
+            iap_full
+                .revalidate_secondary_in_app_provider(
+                    &BTreeSet::from([DocClass::UserDoc]),
+                    false,
+                    &consent_ok,
+                )
+                .unwrap_err(),
+            DomainError::validation(ValidationReason::InvalidAuthority)
+        );
+
+        let sec_only = iap_full.restrict_to_space(&secondary_space).unwrap();
+        let consent_pinned = BTreeMap::from([(
+            secondary_space.clone(),
+            ProviderSpaceGrant {
+                read_classes: BTreeSet::from([DocClass::UserDoc]),
+                project_root: Some(project_id),
+            },
+        )]);
+        assert_eq!(
+            sec_only
+                .revalidate_secondary_in_app_provider(
+                    &BTreeSet::from([DocClass::UserDoc]),
+                    false,
+                    &consent_pinned,
+                )
+                .unwrap_err(),
+            DomainError::validation(ValidationReason::ScopeMismatch)
+        );
+
+        let narrowed = sec_only
+            .revalidate_secondary_in_app_provider(
+                &BTreeSet::from([DocClass::UserDoc]),
+                false,
+                &consent_ok,
+            )
+            .unwrap();
+        assert_eq!(
+            narrowed.in_app_provider().unwrap().primary_classes,
+            BTreeSet::from([DocClass::UserDoc])
+        );
+        assert_eq!(
+            narrowed
+                .spaces()
+                .get(&secondary_space)
+                .unwrap()
+                .read_classes,
+            BTreeSet::from([DocClass::UserDoc])
+        );
+
+        assert_eq!(
+            sec_only
+                .revalidate_secondary_in_app_provider(
+                    &BTreeSet::from([DocClass::Skill]),
+                    false,
+                    &consent_ok,
+                )
+                .unwrap_err(),
+            DomainError::validation(ValidationReason::ProviderConsentRequired)
+        );
+        assert_eq!(
+            sec_only
+                .revalidate_secondary_in_app_provider(
+                    &BTreeSet::from([DocClass::UserDoc]),
+                    false,
+                    &BTreeMap::new(),
+                )
+                .unwrap_err(),
+            DomainError::validation(ValidationReason::ProviderConsentRequired)
         );
     }
 }

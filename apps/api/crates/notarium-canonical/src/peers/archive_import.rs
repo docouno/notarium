@@ -561,9 +561,12 @@ impl CanonicalStore {
         let space = self
             .read_space_fast_or_pool(&scope.space_id, Some(&ctx.budget))
             .await?;
+        self.inner
+            .check_writer_epoch(&scope.space_id, space.active_epoch)?;
         let claimant = claim.clone();
         let auth = ctx.auth().clone();
         let retained = authority.clone();
+        let inner = std::sync::Arc::clone(&self.inner);
         self.with_standalone_command(
             scope.space_id.clone(),
             Some((&ctx.budget, deadline)),
@@ -574,7 +577,7 @@ impl CanonicalStore {
             move |tx| {
                 Box::pin(async move {
                     authority.check()?;
-                    lock_and_check_space_tx(tx, &scope, space.active_epoch).await?;
+                    lock_and_check_space_tx(&inner, tx, &scope, space.active_epoch).await?;
                     let live = load_space_record(tx, &scope.space_id).await?;
                     auth.authorize_job_write(&live.space, None)?;
                     let (progress, expires) = check_import_tx(
@@ -650,6 +653,8 @@ impl CanonicalStore {
             .read_space_fast_or_pool(&scope.space_id, Some(&ctx.budget))
             .await?;
         space.scope.check(&scope)?;
+        self.inner
+            .check_writer_epoch(&scope.space_id, space.active_epoch)?;
         let guard = ImportFolderCommit {
             fence: ImportFence::new(&scope, claim, plan),
             ordinal: folder.ordinal,
@@ -661,6 +666,7 @@ impl CanonicalStore {
         if folder.reuse {
             let slug_fold = import_folder_key(&folder.slug, guard.parent.ancestors.is_empty())?;
             let retained = guard.authority.clone();
+            let inner = std::sync::Arc::clone(&self.inner);
             return self
                 .with_standalone_command(
                     scope.space_id.clone(),
@@ -671,7 +677,7 @@ impl CanonicalStore {
                     },
                     move |tx| {
                         Box::pin(async move {
-                            lock_and_check_space_tx(tx, &scope, space.active_epoch).await?;
+                            lock_and_check_space_tx(&inner, tx, &scope, space.active_epoch).await?;
                             let live = load_space_record(tx, &scope.space_id).await?;
                             let expires = guard.check_tx(tx, &live).await?;
                             let actual =

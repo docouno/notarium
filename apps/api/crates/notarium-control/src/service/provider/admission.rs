@@ -270,24 +270,36 @@ impl ProviderService {
             .find(|user| user.user_id == snapshot.resource.owner_id && user.disabled_at.is_none())
             .ok_or_else(selection::unavailable)?;
         let auth = if allow_search_indexing {
+            self.control
+                .revalidate_for_search_indexing(tx, ctx.auth(), keeper)
+                .await?
+        } else if ctx.auth().in_app_provider().is_some() {
             let mut target_spaces: Vec<SpaceId> = Vec::new();
-            if let Some(primary) = primary {
-                target_spaces.push(primary.space.id.clone());
-            }
-            for item in current {
-                if let Some(space) = item.space()
+            let mut push_space = |space: &notarium_core::auth::Space| {
+                if space.kind != notarium_core::auth::SpaceKind::Instance
                     && !target_spaces.contains(&space.id)
                 {
                     target_spaces.push(space.id.clone());
                 }
+            };
+            if let Some(primary) = primary {
+                push_space(&primary.space);
             }
+            for item in current {
+                if let Some(space) = item.space() {
+                    push_space(space);
+                }
+            }
+            for space in verified_spaces {
+                push_space(space);
+            }
+            let scope = if target_spaces.is_empty() {
+                selection::ProviderRevalidationScope::PrimaryOnly
+            } else {
+                selection::ProviderRevalidationScope::Spaces(&target_spaces)
+            };
             self.control
-                .revalidate_for_embedding_scope(
-                    tx,
-                    ctx.auth(),
-                    keeper,
-                    selection::ProviderRevalidationScope::Spaces(&target_spaces),
-                )
+                .revalidate_with_keeper_scope(tx, ctx.auth(), keeper, scope)
                 .await?
         } else {
             self.control

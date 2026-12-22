@@ -2081,9 +2081,10 @@ impl crate::CanonicalStore {
 
         // Step 1: Under Space lock + active_epoch, either reuse an Active publication OR durably
         // register the Staging publication and ALL part keys BEFORE sending any HTTP PUT!
+        let inner_reg = Arc::clone(&self.inner);
         let registration = self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
-                lock_and_check_space_tx(tx, &scope_cl, active_epoch).await?;
+                lock_and_check_space_tx(&inner_reg, tx, &scope_cl, active_epoch).await?;
                 let registration = register_s3_staging_or_reuse_tx(
                     tx,
                     &scope_cl,
@@ -2139,9 +2140,10 @@ impl crate::CanonicalStore {
             let pub_part = pub_id.clone();
             let part_idx = part.part_index;
             let digest = prepared.digest;
+            let inner_part = Arc::clone(&self.inner);
             let confirmation = self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                 Box::pin(async move {
-                    lock_and_check_space_tx(tx, &scope_part, active_epoch).await?;
+                    lock_and_check_space_tx(&inner_part, tx, &scope_part, active_epoch).await?;
                     confirm_s3_part_uploaded_tx(
                         tx,
                         &scope_part.space_id,
@@ -2410,8 +2412,9 @@ impl crate::CanonicalStore {
                 let scope_in = scope_cl.clone();
                 let digests_in = digests_vec.clone();
                 let purge_in = purge_opt.clone();
+                let inner_in = Arc::clone(&worker.inner);
                 Box::pin(async move {
-                    lock_and_check_space_tx(tx, &scope_in, active_epoch).await?;
+                    lock_and_check_space_tx(&inner_in, tx, &scope_in, active_epoch).await?;
                     if reason == RetirementReason::Purge {
                         ensure_no_backup_holds_tx(tx, &scope_in.space_id, reason).await?;
                     }
@@ -2466,9 +2469,10 @@ impl crate::CanonicalStore {
         digest: ContentDigest,
     ) -> Result<(), PortError> {
         let scope = scope.clone();
+        let inner = Arc::clone(&self.inner);
         self.with_write_tx_for_space(Some(scope.space_id.clone()), move |tx| {
             Box::pin(async move {
-                lock_and_check_space_tx(tx, &scope, epoch).await?;
+                lock_and_check_space_tx(&inner, tx, &scope, epoch).await?;
                 initiate_digest_retirement_tx(
                     tx,
                     &scope,
@@ -2497,12 +2501,14 @@ impl crate::CanonicalStore {
 
         let scope_cl = scope.clone();
         let ret_cl = retirement_id.to_owned();
+        let inner_ret = Arc::clone(&self.inner);
         let (reason, targets) = self
             .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                 let scope_in = scope_cl.clone();
                 let ret_in = ret_cl.clone();
+                let inner_in = Arc::clone(&inner_ret);
                 Box::pin(async move {
-                    lock_and_check_space_tx(tx, &scope_in, active_epoch).await?;
+                    lock_and_check_space_tx(&inner_in, tx, &scope_in, active_epoch).await?;
                     let result =
                         load_pending_retirement_targets_tx(tx, &scope_in, active_epoch, &ret_in)
                             .await?;
@@ -2611,9 +2617,11 @@ impl crate::CanonicalStore {
                     let ret_done = retirement_id.to_owned();
                     let pub_done = target.publication_id.clone();
                     let part_idx = target.part_index;
+                    let inner_done = Arc::clone(&self.inner);
                     self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
                         Box::pin(async move {
-                            lock_and_check_space_tx(tx, &scope_done, active_epoch).await?;
+                            lock_and_check_space_tx(&inner_done, tx, &scope_done, active_epoch)
+                                .await?;
                             mark_retirement_target_completed_tx(
                                 tx,
                                 &scope_done.space_id,
@@ -2664,9 +2672,10 @@ impl crate::CanonicalStore {
 
         let scope_fin = scope.clone();
         let ret_fin = retirement_id.to_owned();
+        let inner_fin = Arc::clone(&self.inner);
         self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
-                lock_and_check_space_tx(tx, &scope_fin, active_epoch).await?;
+                lock_and_check_space_tx(&inner_fin, tx, &scope_fin, active_epoch).await?;
                 finalize_retirement_tx(tx, &scope_fin.space_id, &ret_fin).await
             })
         })
@@ -2714,10 +2723,12 @@ pub struct RetirementTargetRow {
 }
 
 pub(crate) async fn lock_and_check_space_tx(
+    inner: &crate::runtime::CanonicalInner,
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     expected_epoch: LeaseEpoch,
 ) -> Result<crate::SpaceRecord, PortError> {
+    inner.check_writer_epoch(&scope.space_id, expected_epoch)?;
     if let BackendConn::Postgres(conn) = tx {
         let locked: Option<i64> =
             sqlx::query_scalar("SELECT active_epoch FROM spaces WHERE space_id = $1 FOR UPDATE")

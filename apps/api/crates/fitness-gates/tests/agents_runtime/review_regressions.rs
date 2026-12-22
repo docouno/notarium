@@ -23914,6 +23914,278 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
         "pg={pg}: per-note SpaceReadOnly in writable Space must record NoteEgressWitness, got {locked_ro_egress:?}"
     );
 
+    // 4d-folder: direct rename_folder on a write-locked folder in a writable Space
+    //            fails SpaceReadOnly AND records exact FolderEgressWitness.
+    let (folder_ro_err, folder_ro_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 10),
+            "rename_folder",
+            json!({ "folder": "locked-branch", "name": "locked-branch-2" }),
+        )
+        .await
+        .err()
+        .expect("rename_folder on write-locked folder must fail SpaceReadOnly");
+    assert!(matches!(
+        folder_ro_err,
+        PortError::Domain(DomainError::SpaceReadOnly)
+    ));
+    assert!(
+        folder_ro_egress
+            .folders
+            .iter()
+            .any(|f| f.reference.folder_id == locked_folder.reference.folder_id),
+        "pg={pg}: folder write-lock SpaceReadOnly must record FolderEgressWitness, got {folder_ro_egress:?}"
+    );
+
+    // 4d-proj-skill: project-pinned rename_folder hitting an active project Skill
+    //                records exact NoteEgressWitness(Skill) with empty skill_spaces,
+    //                while a trashed-only project Skill collapses to ResourceNotFound
+    //                with empty egress.
+    let personal_rec = fixture
+        .canonical
+        .read_space(&personal_space_id)
+        .await
+        .unwrap();
+    let skill_proj_id = FolderId::from_bytes([0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: skill_proj_id.clone(),
+            parent: None,
+            slug: "skill-proj".into(),
+            display_name: "Skill Proj".into(),
+            is_project: true,
+            project_slug: Some("skill-proj".into()),
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let proj_skill_note = NoteId::from_bytes([0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    fixture
+        .canonical
+        .create_note_at(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE8; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    folder_page: false,
+                    note: proj_skill_note.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: Some(skill_proj_id.clone()),
+                        suffix: ".abilities".to_owned(),
+                    },
+                    class: DocClass::Skill,
+                    slug: "proj-skill".into(),
+                    carrier: "---\nkind: skill\nname: proj-skill\ndescription: Project skill\n---\n# Body\n"
+                        .into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let mut proj_pinned_spaces = human.auth().spaces().clone();
+    proj_pinned_spaces
+        .get_mut(&personal_space_id)
+        .unwrap()
+        .project_root = Some(skill_proj_id.clone());
+    let proj_pinned_run = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            proj_pinned_spaces,
+        )
+        .unwrap();
+    let (proj_skill_err, proj_skill_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(proj_pinned_run.clone(), 11),
+            "rename_folder",
+            json!({ "folder": ".abilities", "name": ".Abilities" }),
+        )
+        .await
+        .err()
+        .expect("project-pinned rename_folder on .abilities with active Skill must fail AbilityWriteForbidden");
+    assert!(
+        matches!(
+            proj_skill_err,
+            PortError::Domain(DomainError::AbilityWriteForbidden)
+        ),
+        "pg={pg}: expected AbilityWriteForbidden on active project Skill, got {proj_skill_err:?}"
+    );
+    assert!(
+        proj_skill_egress.skill_spaces.is_empty()
+            && proj_skill_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == proj_skill_note && w.class == DocClass::Skill),
+        "pg={pg}: project-pinned AbilityWriteForbidden must emit NoteEgressWitness(Skill) without skill_spaces, got {proj_skill_egress:?}"
+    );
+    fixture
+        .canonical
+        .delete_note(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xE9; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::DeleteNote {
+                    note: proj_skill_note.clone(),
+                    disposition: notarium_core::ports::DeleteDisposition::Trash,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (trashed_proj_skill_err, trashed_proj_skill_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(proj_pinned_run, 12),
+            "rename_folder",
+            json!({ "folder": ".abilities", "name": ".Abilities" }),
+        )
+        .await
+        .err()
+        .expect("project-pinned rename_folder with only trashed Skill must collapse to ResourceNotFound");
+    assert!(
+        matches!(
+            trashed_proj_skill_err,
+            PortError::Domain(DomainError::ResourceNotFound)
+        ),
+        "pg={pg}: expected ResourceNotFound on trashed-only project Skill, got {trashed_proj_skill_err:?}"
+    );
+    assert!(
+        trashed_proj_skill_egress.is_empty(),
+        "pg={pg}: trashed-only project Skill collapse must emit empty egress, got {trashed_proj_skill_egress:?}"
+    );
+
+    // 4d-create-replay: create_note replay after created note is moved into a
+    //                   write-locked folder fails SpaceReadOnly AND records exact
+    //                   NoteEgressWitness for the created note.
+    let personal_space_slug = fixture
+        .control
+        .list_spaces(human.clone(), ControlPageRequest::new(10, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.history.space_id == personal_space_id)
+        .unwrap()
+        .slug;
+    let proj_handle = format!("{personal_space_slug}/skill-proj");
+    let create_replay_args = json!({
+        "project": proj_handle,
+        "title": "Replay Locked Note",
+        "body": "Initial body",
+    });
+    let created_for_replay = local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 13),
+            "create_note",
+            create_replay_args.clone(),
+        )
+        .await
+        .expect("initial create_note must succeed");
+    let created_replay_note_id = NoteId::parse(
+        created_for_replay.structured_content["noteId"]
+            .as_str()
+            .expect("create_note noteId"),
+    )
+    .unwrap();
+    let proj_locked_sub = FolderId::from_bytes([0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6]);
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: personal.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: proj_locked_sub.clone(),
+            parent: Some(skill_proj_id.clone()),
+            slug: "locked-sub".into(),
+            display_name: "Locked Sub".into(),
+            is_project: false,
+            project_slug: None,
+            actor: owner_id.clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .move_note_to(
+            personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: owner_id.clone(),
+                    key: CommandKey::from_bytes([
+                        0xE1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7,
+                    ]),
+                    hash: ContentDigest::from_bytes([0xEA; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::MoveNoteTo {
+                    note: created_replay_note_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::Existing(Some(
+                        proj_locked_sub.clone(),
+                    )),
+                    slug: "replay-locked-note".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .set_folder_write_lock(personal.clone(), proj_locked_sub, true)
+        .await
+        .unwrap();
+    let (create_replay_err, create_replay_egress) = *local
+        .registry
+        .call_tool_with_egress_for_test(
+            make_ctx(run_auth.clone(), 13),
+            "create_note",
+            create_replay_args,
+        )
+        .await
+        .err()
+        .expect(
+            "replayed create_note on note moved into write-locked folder must fail SpaceReadOnly",
+        );
+    assert!(
+        matches!(
+            create_replay_err,
+            PortError::Domain(DomainError::SpaceReadOnly)
+        ),
+        "pg={pg}: expected SpaceReadOnly on locked create_note replay, got {create_replay_err:?}"
+    );
+    assert!(
+        create_replay_egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == created_replay_note_id),
+        "pg={pg}: create_note replay SpaceReadOnly must record NoteEgressWitness, got {create_replay_egress:?}"
+    );
+
     // 4e. Secret-content-only run calling proposal `link_many` into a consented foreign
     //     Shared Space must stage and commit `TAINT_EXTERNAL_SPACE` (`has_external_read()`).
     let shared_space_card = fixture
@@ -24275,6 +24547,39 @@ async fn exercise_in_app_provider_live_revalidation_and_error_witness_hardening(
         BTreeSet::from([DocClass::UserDoc]),
         "pg={pg}: secondary-only revalidate_auth must narrow primary_classes to live intersection"
     );
+    let sec_dedup = notarium_core::ports::ControlPort::lookup_mcp_dedup(
+        &plane,
+        AccountContext::new(sec_only_iap.clone(), budget()),
+        notarium_core::ports::McpDedupKey {
+            actor: AgentRunId::from_bytes([0xE1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+                .to_string(),
+            request_key: CommandKey::from_bytes([
+                0xE1, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ]),
+            request_hash: ContentDigest::from_bytes([0xE7; 32]),
+            operation: "probe".into(),
+            caller: None,
+        },
+    )
+    .await
+    .expect("pg/sqlite: PrimaryOnly lookup_mcp_dedup must succeed for secondary-only InAppProvider auth");
+    assert!(sec_dedup.is_none());
+    fixture
+        .control
+        .begin_agent_call(
+            AccountContext::new(sec_only_iap.clone(), budget()),
+            notarium_core::ports::BeginAgentCall {
+                call: RequestId::from_bytes([0xE1, 7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                request: RequestId::from_bytes([0xE1, 7, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                episode: None,
+                operation: notarium_core::ports::AgentOperation::Search,
+                transport: notarium_core::ports::AgentTransport::Internal,
+                effect: notarium_core::ports::AgentEffect::Read,
+                input_bytes: 0,
+            },
+        )
+        .await
+        .expect("pg/sqlite: PrimaryOnly begin_agent_call(episode=None) must succeed for secondary-only InAppProvider auth");
 
     // Swap live Personal attachment to Skill-only (disjoint from sec_only_iap.primary_classes).
     let personal_att2 = local

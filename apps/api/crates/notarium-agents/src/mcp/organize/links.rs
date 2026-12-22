@@ -1037,6 +1037,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 Ok(plan.to_journaled())
             })
             .await?;
+        call.rollback_egress(pre_commit.clone());
         let scope = call.confined_space(journaled.scope.clone()).await?;
         let (plan, proof) =
             hydrate_journaled(call, &scope, journaled, &input.edge, replayed).await?;
@@ -1062,7 +1063,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
         call.registry
             .engine
             .replay_note_write(
-                writer,
+                writer.clone(),
                 plan.proof_mutation(identity, digest, plan.expected_revision.clone()),
             )
             .await
@@ -1070,7 +1071,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
     } else {
         call.registry
             .engine
-            .link(writer, plan.mutation(identity))
+            .link(writer.clone(), plan.mutation(identity))
             .await
     } {
         Ok(committed) => committed,
@@ -1078,11 +1079,11 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             call.rollback_egress(pre_commit);
             super::super::note_tools::witness_commit_note_error(
                 call,
-                &scope,
+                &writer,
                 &plan.source,
                 &error,
                 matches!(plan.target, Target::Authored { .. }),
-                false,
+                None,
             )
             .await?;
             return Err(error);
@@ -1122,6 +1123,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     Ok(plan.to_journaled())
                 })
                 .await?;
+            call.rollback_egress(item_checkpoint.clone());
             let scope = call.confined_space(journaled.scope.clone()).await?;
             let (plan, proof) =
                 hydrate_journaled(call, &scope, journaled, &input.edge, replayed).await?;
@@ -1267,7 +1269,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             match call
                 .registry
                 .engine
-                .link_many(writer, LinkBatch { items: mutations })
+                .link_many(writer.clone(), LinkBatch { items: mutations })
                 .await
             {
                 Ok(response) => {
@@ -1361,7 +1363,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         for (index, source, authored, error) in failed_witnesses {
             let err = PortError::Domain(error);
             match super::super::note_tools::witness_commit_note_error(
-                call, &scope, &source, &err, authored, false,
+                call, &writer, &source, &err, authored, None,
             )
             .await
             {

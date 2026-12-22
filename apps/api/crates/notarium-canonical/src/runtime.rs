@@ -1619,9 +1619,10 @@ impl CanonicalStore {
             .check_writer_epoch(&scope.space_id, active_epoch)?;
         let scope = scope.clone();
         let owner_id = owner_id.to_owned();
+        let inner = std::sync::Arc::clone(&self.inner);
         self.with_write_tx(|tx| {
             Box::pin(async move {
-                crate::blobs::lock_and_check_space_tx(tx, &scope, active_epoch).await?;
+                crate::blobs::lock_and_check_space_tx(&inner, tx, &scope, active_epoch).await?;
                 release_owner_blob_refs_tx(tx, &scope.space_id, owner_kind, &owner_id).await
             })
         })

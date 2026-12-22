@@ -1586,7 +1586,14 @@ pub(super) async fn resolve_destination(
     // Load the full Space-relative ancestor chain strictly for the already
     // provider-visible anchor ID without ever descending `tail` under `owner`.
     let anchor = folder_base(owner, scope, &visible_anchor.reference.folder_id).await?;
-    corpus::authorize_folder_direct_write(owner, scope, &anchor.reference, class).await?;
+    corpus::authorize_folder_direct_write_with_witness(
+        owner,
+        scope,
+        Some((provider, &confined_provider)),
+        &anchor.reference,
+        class,
+    )
+    .await?;
     Ok((anchor, tail))
 }
 

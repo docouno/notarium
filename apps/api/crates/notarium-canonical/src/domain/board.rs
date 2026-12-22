@@ -38,9 +38,9 @@ use crate::{
             validate_mutation_identity,
         },
         notes::{
-            PreparedCarrierInfo, RoomCommandSettlement, analyze_and_prepare_carrier_async,
-            changed_revision_fields_tx, prepare_room_command, replay_command,
-            try_replay_completed_receipt,
+            PreflightOrReplay, PreparedCarrierInfo, RoomCommandSettlement,
+            analyze_and_prepare_carrier_async, changed_revision_fields_tx,
+            prepare_room_command_or_replay, replay_command,
         },
     },
     runtime::{insert_revision_row, is_note_purge_fenced_tx},
@@ -1166,24 +1166,22 @@ impl CanonicalStore {
             input: card,
         };
         let idemp = verify_board_move_request(&ctx, &request)?;
-        if let Some(replayed) = deadline
-            .prepare(&ctx.budget, || {
-                try_replay_completed_receipt::<StoredCommittedBoardMoveV1>(
-                    self,
-                    ctx.scope(),
-                    &idemp,
-                    Some(&ctx.budget),
-                )
-            })
-            .await?
+        let work = match prepare_room_command_or_replay::<StoredCommittedBoardMoveV1>(
+            self,
+            &mut ctx,
+            deadline,
+            &request.input.note,
+            settlement,
+            &idemp,
+        )
+        .await?
         {
-            return Ok(replayed.into_committed(true));
-        }
+            PreflightOrReplay::Replayed(replayed) => return Ok(replayed.into_committed(true)),
+            PreflightOrReplay::Proceed(work) => work,
+        };
         let (authority, _) = self.board_facts_provider()?;
         verify_board_move_facts(&authority, &ctx, &request.input, &facts)?;
         destination_group_rows(&facts, &request.input)?;
-        let work =
-            prepare_room_command(self, &mut ctx, deadline, &request.input.note, settlement).await?;
         let prepared = if work.final_carrier == work.base_carrier {
             None
         } else {
