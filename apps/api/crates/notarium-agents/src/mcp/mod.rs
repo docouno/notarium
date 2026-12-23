@@ -1381,21 +1381,24 @@ impl<'a> ToolCallContext<'a> {
         if self.is_in_app() {
             scope = self.confine_scope(scope).await?;
         }
+        let space_id = scope.scope().space_id.clone();
         let effect = match self.target {
             EgressTarget::ExternalMcp => CanonicalEffect::ExternalCorpusWrite,
             EgressTarget::InAppProvider { .. } => CanonicalEffect::AgentRuntimeWrite,
         };
-        self.registry
+        let result = self
+            .registry
             .control
             .fence_canonical_effect(self.auth.clone(), scope, effect)
-            .await
-            .map_err(|err| {
-                if self.is_in_app() && corpus::provider_hidden(&err) {
-                    DomainError::ResourceNotFound.into()
-                } else {
-                    err
-                }
-            })
+            .await;
+        self.invalidate_provider_selection(&space_id);
+        result.map_err(|err| {
+            if self.is_in_app() && corpus::provider_hidden(&err) {
+                DomainError::ResourceNotFound.into()
+            } else {
+                err
+            }
+        })
     }
 
     fn budget(&self) -> CallBudget {
@@ -2035,7 +2038,11 @@ impl<'a> ToolCallContext<'a> {
                     ValidationReason::InvalidQuery => {
                         matches!(self.tool, ToolName::Link | ToolName::LinkMany)
                     }
-                    ValidationReason::InvalidPathComponent => self.tool == ToolName::RenameNote,
+                    ValidationReason::InvalidPathComponent => {
+                        matches!(self.tool, ToolName::RenameNote | ToolName::MoveNote)
+                    }
+                    ValidationReason::InvalidAuthority => self.tool == ToolName::MoveNote,
+                    ValidationReason::ScopeMismatch => true,
                     _ => false,
                 }
             }
@@ -2071,10 +2078,20 @@ impl<'a> ToolCallContext<'a> {
         checkpoint: &BranchEgressScope,
         error: &PortError,
     ) -> Vec<notarium_core::ports::FolderEgressWitness> {
-        if matches!(
-            error,
-            PortError::Domain(DomainError::SpaceReadOnly | DomainError::PathConflict { .. })
-        ) {
+        let preserve = match error {
+            PortError::Domain(DomainError::SpaceReadOnly | DomainError::PathConflict { .. }) => {
+                true
+            }
+            PortError::Domain(DomainError::ValidationFailed { diagnostic }) => matches!(
+                (self.tool, diagnostic.reason),
+                (
+                    ToolName::CreateNote | ToolName::CreateNotes | ToolName::MoveNote,
+                    ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority,
+                )
+            ),
+            _ => false,
+        };
+        if preserve {
             self.observed_folder_witnesses_since(checkpoint)
         } else {
             Vec::new()

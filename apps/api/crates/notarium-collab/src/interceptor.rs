@@ -14,7 +14,7 @@ use notarium_core::{
 use tokio::{sync::oneshot, time::Instant};
 
 use crate::{
-    hub::{CollabHub, HubInner, lock_slot, operation_error},
+    hub::{CollabHub, HubInner, cancelled_error, deadline_error, lock_slot, operation_error},
     room::{InterceptReply, RoomCommand},
 };
 
@@ -25,6 +25,80 @@ fn check_canonical_effect(ctx: &SpaceContext) -> Result<(), PortError> {
         guard.check()?;
     }
     Ok(())
+}
+
+async fn guard_cancelled(ctx: &SpaceContext) {
+    match ctx.canonical_effect() {
+        Some(guard) => guard.cancellation().cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn lock_slot_checked<'a>(
+    slot: &'a crate::hub::RoomSlot,
+    ctx: &SpaceContext,
+) -> Result<tokio::sync::MutexGuard<'a, Option<crate::room::RoomHandle>>, PortError> {
+    check_canonical_effect(ctx)?;
+    let held = tokio::select! {
+        biased;
+        () = guard_cancelled(ctx) => {
+            check_canonical_effect(ctx)?;
+            return Err(cancelled_error(b"collab_slot"));
+        }
+        held = lock_slot(slot, &ctx.budget) => held?,
+    };
+    check_canonical_effect(ctx)?;
+    Ok(held)
+}
+
+async fn recover_checked(
+    hub: &HubInner,
+    ctx: &SpaceContext,
+    budget: &notarium_core::ports::CallBudget,
+    scope: &HistoryScope,
+    note: &NoteId,
+) -> Result<bool, PortError> {
+    check_canonical_effect(ctx)?;
+    let recovered = tokio::select! {
+        biased;
+        () = guard_cancelled(ctx) => {
+            check_canonical_effect(ctx)?;
+            return Err(cancelled_error(b"collab_recover_unhosted"));
+        }
+        recovered = hub.recover(budget, scope, note) => recovered?,
+    };
+    check_canonical_effect(ctx)?;
+    Ok(recovered)
+}
+
+async fn reserve_rollback_checked(
+    hub: &HubInner,
+    ctx: &SpaceContext,
+    note: &NoteId,
+    identity: CommandIdentity,
+    deadline: Instant,
+) -> Result<RollbackReservation, PortError> {
+    check_canonical_effect(ctx)?;
+    let cancellation = ctx.budget.cancellation.clone();
+    let reserved = tokio::select! {
+        biased;
+        () = guard_cancelled(ctx) => {
+            check_canonical_effect(ctx)?;
+            return Err(cancelled_error(b"collab_reserve_rollback"));
+        }
+        () = cancellation.cancelled() => {
+            return Err(cancelled_error(b"collab_reserve_rollback"));
+        }
+        result = tokio::time::timeout_at(
+            deadline,
+            hub.store.room_fences().reserve_rollback(ctx.scope(), note, identity),
+        ) => match result {
+            Ok(res) => res?,
+            Err(_) => return Err(deadline_error(b"collab_reserve_rollback")),
+        },
+    };
+    check_canonical_effect(ctx)?;
+    Ok(reserved)
 }
 
 impl LiveCollabInterceptor for CollabHub {
@@ -68,17 +142,31 @@ impl LiveCollabInterceptor for CollabHub {
                 request.context.budget.remaining =
                     deadline.saturating_duration_since(Instant::now());
                 let slot = self.0.slot(&scope, &note);
-                let held = lock_slot(&slot, &request.context.budget).await?;
-                check_canonical_effect(&request.context)?;
+                let held = lock_slot_checked(&slot, &request.context).await?;
                 let room = held
                     .as_ref()
                     .filter(|room| room.scope() == &scope && !room.stopped().is_cancelled())
                     .cloned();
                 if let Some(room) = room {
                     drop(held);
+                    let guard = request.context.canonical_effect().cloned();
                     let (reply, result) = oneshot::channel();
                     let send = tokio::select! {
                         biased;
+                        () = async {
+                            match guard.as_ref() {
+                                Some(guard) => guard.cancellation().cancelled().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if let Some(guard) = guard.as_ref() {
+                                guard.check()?;
+                            }
+                            return Err(operation_error(
+                                b"collab_intercept_cancelled_before_enqueue",
+                                CommitEffect::NotCommitted,
+                            ));
+                        }
                         () = cancellation.cancelled() => {
                             return Err(operation_error(
                                 b"collab_intercept_cancelled_before_enqueue",
@@ -105,6 +193,13 @@ impl LiveCollabInterceptor for CollabHub {
                             request = *returned;
                             tokio::select! {
                                 biased;
+                                () = guard_cancelled(&request.context) => {
+                                    check_canonical_effect(&request.context)?;
+                                    return Err(operation_error(
+                                        b"collab_intercept_cancelled_waiting_close",
+                                        CommitEffect::NotCommitted,
+                                    ));
+                                }
                                 () = cancellation.cancelled() => {
                                     return Err(operation_error(
                                         b"collab_intercept_cancelled_waiting_close",
@@ -136,6 +231,13 @@ impl LiveCollabInterceptor for CollabHub {
                             request = *returned;
                             tokio::select! {
                                 biased;
+                                () = guard_cancelled(&request.context) => {
+                                    check_canonical_effect(&request.context)?;
+                                    return Err(operation_error(
+                                        b"collab_intercept_cancelled_waiting_close",
+                                        CommitEffect::NotCommitted,
+                                    ));
+                                }
                                 () = cancellation.cancelled() => {
                                     return Err(operation_error(
                                         b"collab_intercept_cancelled_waiting_close",
@@ -163,15 +265,16 @@ impl LiveCollabInterceptor for CollabHub {
                 }
                 request.context.budget.remaining =
                     deadline.saturating_duration_since(Instant::now());
-                self.0
-                    .recover(&request.context.budget, &scope, &note)
-                    .await?;
-                return match self
-                    .0
-                    .store
-                    .room_fences()
-                    .reserve_rollback(&scope, &note, request.identity)
-                    .await?
+                let step_budget = request.context.budget.clone();
+                recover_checked(&self.0, &request.context, &step_budget, &scope, &note).await?;
+                return match reserve_rollback_checked(
+                    &self.0,
+                    &request.context,
+                    &note,
+                    request.identity,
+                    deadline,
+                )
+                .await?
                 {
                     RollbackReservation::Closed(reservation) => {
                         Ok(InterceptionResult::ClosedRoomReservation(reservation))
@@ -202,21 +305,16 @@ impl LiveCollabInterceptor for CollabHub {
                 .checked_add(ctx.budget.remaining)
                 .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
             let slot = self.0.slot(ctx.scope(), &note);
-            let held = lock_slot(&slot, &ctx.budget).await?;
-            check_canonical_effect(&ctx)?;
+            let held = lock_slot_checked(&slot, &ctx).await?;
             if !held
                 .as_ref()
                 .is_some_and(|room| room.scope() == ctx.scope() && !room.stopped().is_cancelled())
             {
                 let mut step_budget = ctx.budget.clone();
                 step_budget.remaining = deadline.saturating_duration_since(Instant::now());
-                self.0.recover(&step_budget, ctx.scope(), &note).await?;
+                recover_checked(&self.0, &ctx, &step_budget, ctx.scope(), &note).await?;
             }
-            self.0
-                .store
-                .room_fences()
-                .reserve_rollback(ctx.scope(), &note, identity)
-                .await
+            reserve_rollback_checked(&self.0, &ctx, &note, identity, deadline).await
         })
     }
 
@@ -227,8 +325,7 @@ impl LiveCollabInterceptor for CollabHub {
                 .checked_add(ctx.budget.remaining)
                 .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
             let slot = self.0.slot(ctx.scope(), &note);
-            let held = lock_slot(&slot, &ctx.budget).await?;
-            check_canonical_effect(&ctx)?;
+            let held = lock_slot_checked(&slot, &ctx).await?;
             if let Some(room) = held
                 .as_ref()
                 .filter(|room| room.scope() == ctx.scope() && !room.stopped().is_cancelled())
@@ -256,6 +353,7 @@ impl LiveCollabInterceptor for CollabHub {
                     Ok(false)
                 );
             if local_fast_unpinned {
+                check_canonical_effect(&ctx)?;
                 return Ok(FilenamePin::Unpinned);
             }
             // Recover any fenced/unhosted lease owned by this process, then
@@ -263,14 +361,22 @@ impl LiveCollabInterceptor for CollabHub {
             // their filename.
             let mut step_budget = ctx.budget.clone();
             step_budget.remaining = deadline.saturating_duration_since(Instant::now());
-            self.0.recover(&step_budget, ctx.scope(), &note).await?;
+            recover_checked(&self.0, &ctx, &step_budget, ctx.scope(), &note).await?;
             step_budget.remaining = deadline.saturating_duration_since(Instant::now());
-            if let Some((filename, lease)) = self
-                .0
-                .store
-                .read_active_room_pin_info(Some(&step_budget), ctx.scope(), &note)
-                .await?
-            {
+            let pin_info = tokio::select! {
+                biased;
+                () = guard_cancelled(&ctx) => {
+                    check_canonical_effect(&ctx)?;
+                    return Err(cancelled_error(b"collab_filename_pin"));
+                }
+                pin_info = self.0.store.read_active_room_pin_info(
+                    Some(&step_budget),
+                    ctx.scope(),
+                    &note,
+                ) => pin_info?,
+            };
+            check_canonical_effect(&ctx)?;
+            if let Some((filename, lease)) = pin_info {
                 return Ok(FilenamePin::Pinned {
                     note,
                     filename,

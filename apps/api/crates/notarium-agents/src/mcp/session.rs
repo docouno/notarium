@@ -117,7 +117,12 @@ pub(super) async fn default_space_and_project_pin(
         .whoami(call.account())
         .await?
         .personal_space
-        .filter(|id| call.auth.spaces().contains_key(id))
+        .filter(|id| {
+            call.auth
+                .spaces()
+                .get(id)
+                .is_some_and(|grant| grant.project_root.is_none())
+        })
     {
         Some(personal)
     } else {

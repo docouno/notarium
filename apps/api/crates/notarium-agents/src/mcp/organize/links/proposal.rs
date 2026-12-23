@@ -458,8 +458,8 @@ pub(in crate::mcp) async fn apply_links(
                         Target::Authored { .. } => None,
                     },
                 )?;
-            let pinned = call.fence_confirmed_effect(pinned).await?;
             let proof = authorize_confirmed_link(call, &pinned, plan).await?;
+            let pinned = call.fence_confirmed_effect(pinned).await?;
             let revision = applied
                 .get(&source)
                 .or(plan.expected_revision.as_ref())

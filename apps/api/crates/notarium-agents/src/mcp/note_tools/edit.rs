@@ -612,22 +612,30 @@ async fn with_journaled_view_schema<T>(
     Ok((outcome, fresh_revision))
 }
 
+pub(super) async fn lookup_edit_schema_revision(
+    call: &ToolCallContext<'_>,
+    schema_label: Option<&str>,
+) -> Result<Option<Option<Option<RevisionId>>>, PortError> {
+    let Some(label) = schema_label else {
+        return Ok(Some(None));
+    };
+    let Some(saved) = call.lookup_journal::<JournaledViewSchema>(label).await? else {
+        return Ok(None);
+    };
+    Ok(Some(Some(saved.revision)))
+}
+
 pub(super) async fn replay_edit(
     call: &ToolCallContext<'_>,
     writer: SpaceContext,
     route: &NoteRoute,
     identity: notarium_core::receipt::CommandIdentity,
     plan_digest: notarium_core::ids::ContentDigest,
-    schema_label: Option<&str>,
+    schema_revision: Option<Option<RevisionId>>,
 ) -> Result<Option<notarium_core::ports::Committed<notarium_core::ports::NoteRevision>>, PortError>
 {
     let mut pre = preconditions(route);
-    if let Some(label) = schema_label {
-        let Some(saved) = call.lookup_journal::<JournaledViewSchema>(label).await? else {
-            return Ok(None);
-        };
-        pre.schema_revision = Some(saved.revision);
-    }
+    pre.schema_revision = schema_revision;
     call.registry
         .engine
         .replay_note_write(
@@ -651,7 +659,11 @@ pub(super) async fn edit_note(
     let input: EditInput = decode(arguments)?;
     input.validate()?;
     let (route, digest, trashed_replay, fresh_edit) = route_for_edit(call, &input).await?;
-    if fresh_edit.is_none() {
+    if fresh_edit.is_none()
+        && let Some(schema_revision) =
+            lookup_edit_schema_revision(call, input.edits_view().then_some("edit-note-view-schema"))
+                .await?
+    {
         let scope = call.confined_space(route.scope.clone()).await?;
         let writer = call.corpus_writer(scope.clone()).await?;
         let post_scope = call.post_write_scope(&writer)?;
@@ -661,7 +673,7 @@ pub(super) async fn edit_note(
             &route,
             call.command_identity(&route.scope, "edit_note", 0),
             digest,
-            input.edits_view().then_some("edit-note-view-schema"),
+            schema_revision,
         )
         .await
         {

@@ -227,7 +227,13 @@ pub(in crate::mcp::note_tools) async fn prepare(
     for (index, draft) in drafts.into_iter().enumerate() {
         let plan = async {
             let draft = PreparedDraft::new(owner, &place, draft?, folder_page, index as u16, None)?;
-            assert_absent_id(owner, &place.write_scope, &draft.note).await?;
+            assert_absent_id(
+                provider,
+                &provider_scope,
+                &place.project.reference.folder_id,
+                &draft.note,
+            )
+            .await?;
             let relative_path =
                 super::super::resolve_create_path_suffix(provider, &place.project, &draft.raw_path)
                     .await?;
@@ -397,16 +403,16 @@ async fn apply_one(
             .collect(),
     )?;
     let bound = draft.destination.bind(scope.clone(), None)?;
-    let leased = owner.fence_confirmed_effect(bound).await?;
-    let check_scope = owner.post_write_scope(&leased)?;
     let checked_before = super::super::verify_proposal_note_replay_write(
         owner,
-        &check_scope,
+        &bound,
         &draft.note,
         true,
         CausalBasis::Await(Default::default()),
     )
     .await?;
+    let leased = owner.fence_confirmed_effect(bound).await?;
+    let check_scope = owner.post_write_scope(&leased)?;
     let committed = owner
         .registry
         .engine

@@ -759,14 +759,16 @@ an ability in an unrelated project cannot shadow an Instance skill with the same
 even if the user muted that project ability. An eligible local ID still
 takes precedence and muting it blocks activation through that link. For bare-name resolution
 (`use_role`, `use_skill`), equal-precedence ambiguity fails rather than choosing
-arbitrary tie-breaking; under stateless external MCP, unscoped runtime discovery
+arbitrary tie-breaking; under stateless external MCP, unscoped ability tools
 (`list_abilities` with stable `cursor`/`nextCursor` pagination, `use_role`,
-`use_skill`, `get_ability`, and `start_session`) defaults to the caller's
-Personal Space (or pinned write Space when set, or sole non-Instance
-project-pinned Space carrying its `project_root` pin), `Instance`, and `System`
-(while explicit `space`/`project` selectors inspect that target plus
+`use_skill`, and `get_ability`) default to the caller's Personal Space (or
+pinned write Space when set, or sole non-Instance project-pinned Space carrying
+its `project_root` pin), `Instance`, and `System`, whereas unscoped
+`start_session` requires a Space-wide Personal or pinned Space without a
+`project_root` pin (project-pinned callers must pass an explicit `project`).
+Explicit `space`/`project` selectors inspect that target plus
 `Instance`/`System`, and explicit cross-Space `note:<space>:<id>` or multi-Space
-bare `NoteId` references remain addressable across all authorized Spaces), and owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and
+bare `NoteId` references remain addressable across all authorized Spaces; owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and
 bare-name or bare-ID lookups stay within the primary Space (and primary project
 when pinned), `Instance`, and `System`; explicit foreign `space`, `project`, or
 `note:<space>:<id>` targets require Space-wide `Skill` consent and stage branch

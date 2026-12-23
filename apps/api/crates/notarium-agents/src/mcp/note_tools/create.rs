@@ -868,8 +868,59 @@ async fn execute(
             Ok(committed) => committed,
             Err(error) => {
                 match &error {
+                    PortError::Domain(DomainError::RevisionConflict { .. })
+                    | PortError::Domain(DomainError::AbilityWriteForbidden) => {
+                        call.invalidate_provider_selection(&post_scope.scope().space_id);
+                        corpus::record_note_origin_by_id(call, &post_scope, &prepared.note)
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))?;
+                    }
                     PortError::Domain(DomainError::SpaceReadOnly) => {
-                        corpus::witness_nearest_live_folder_readonly(
+                        call.invalidate_provider_selection(&post_scope.scope().space_id);
+                        let mut witnessed_note = false;
+                        if call.is_in_app() {
+                            match super::metadata_snapshot(
+                                call,
+                                &post_scope,
+                                &prepared.note,
+                                None,
+                                CausalBasis::Await(Default::default()),
+                            )
+                            .await
+                            {
+                                Ok(observed) => {
+                                    if observed
+                                        .metadata
+                                        .authorize_current_space_write(post_scope.auth())
+                                        .is_ok()
+                                    {
+                                        corpus::note_metadata(
+                                            call,
+                                            &post_scope,
+                                            &observed.metadata,
+                                        )
+                                        .await
+                                        .map_err(|err| call.collapse_hidden(err))?;
+                                        witnessed_note = true;
+                                    }
+                                }
+                                Err(err) if corpus::hidden(&err) => {}
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        if !witnessed_note {
+                            corpus::witness_nearest_live_folder_readonly(
+                                call,
+                                &post_scope,
+                                Some(project_id),
+                                &suffix,
+                            )
+                            .await?;
+                        }
+                    }
+                    PortError::Domain(DomainError::PathConflict { .. }) => {
+                        call.invalidate_provider_selection(&post_scope.scope().space_id);
+                        corpus::record_nearest_live_folder_origin(
                             call,
                             &post_scope,
                             Some(project_id),
@@ -877,7 +928,13 @@ async fn execute(
                         )
                         .await?;
                     }
-                    PortError::Domain(DomainError::PathConflict { .. }) => {
+                    PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                        if matches!(
+                            diagnostic.reason,
+                            ValidationReason::InvalidPathComponent
+                                | ValidationReason::InvalidAuthority
+                        ) =>
+                    {
                         call.invalidate_provider_selection(&post_scope.scope().space_id);
                         corpus::record_nearest_live_folder_origin(
                             call,
@@ -1069,7 +1126,7 @@ async fn resolve_batch_links(
     placement: &CreatePlacement,
     draft: &CreatedDraft,
     titles: &BTreeMap<String, BTreeSet<NoteId>>,
-) -> Result<Option<Committed<NoteRevision>>, PortError> {
+) -> Result<Option<(Committed<NoteRevision>, SpaceContext)>, PortError> {
     let Some(block) = draft.prepared.link_block else {
         return Ok(None);
     };
@@ -1148,11 +1205,13 @@ async fn resolve_batch_links(
         // also be lost before the source directory becomes a project.
         if draft.committed.replayed && matches!(call.target, EgressTarget::ExternalMcp) {
             let current = call.refresh_space(&placement.read_scope)?;
+            let writer = call.corpus_writer(current).await?;
+            let post_scope = call.post_write_scope(&writer)?;
             if let Some(committed) = call
                 .registry
                 .engine
                 .replay_note_write(
-                    call.corpus_writer(current).await?,
+                    writer,
                     Mutation {
                         identity: identity.clone(),
                         preconditions: preconditions.clone(),
@@ -1164,13 +1223,16 @@ async fn resolve_batch_links(
                 )
                 .await?
             {
-                return Ok(committed);
+                return Ok((committed, post_scope));
             }
         }
-        call.registry
+        let writer = call.corpus_writer(scope).await?;
+        let post_scope = call.post_write_scope(&writer)?;
+        let committed = call
+            .registry
             .engine
             .edit_note(
-                call.corpus_writer(scope).await?,
+                writer,
                 Mutation {
                     identity,
                     preconditions,
@@ -1180,13 +1242,14 @@ async fn resolve_batch_links(
                     },
                 },
             )
-            .await
+            .await?;
+        Ok((committed, post_scope))
     }
     .await;
     match edited {
-        Ok(committed) => {
+        Ok((committed, post_scope)) => {
             call.mark_batch_item_committed(&bindings_key);
-            Ok(Some(committed))
+            Ok(Some((committed, post_scope)))
         }
         Err(error) => {
             if crate::mcp::should_abort_tentative_plans(&error) {
@@ -1353,15 +1416,16 @@ pub(super) async fn create_many(
             }
         };
         let link_checkpoint = call.egress_checkpoint();
-        let (committed, link_error) =
+        let (committed, post_scope, link_error) =
             match resolve_batch_links(call, &placement, &draft, &titles).await {
-                Ok(Some(committed)) => (committed, None),
-                Ok(None) => (draft.committed, None),
+                Ok(Some((committed, post_scope))) => (committed, post_scope, None),
+                Ok(None) => (draft.committed, draft.post_scope, None),
                 Err(error) => {
                     call.rollback_egress(link_checkpoint);
                     if call.egress_overflowed() {
                         return Err(post_commit_error(LABEL, error));
                     }
+                    call.invalidate_provider_selection(&placement.project.scope.space_id);
                     match batch_operational_error(LABEL, error, true) {
                         PortError::Domain(domain)
                             if !matches!(
@@ -1369,20 +1433,46 @@ pub(super) async fn create_many(
                                 DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                             ) =>
                         {
-                            (draft.committed, Some(domain.code()))
+                            let refreshed =
+                                match call.confined_space(placement.project.scope.clone()).await {
+                                    Ok(confined) => {
+                                        match confined
+                                            .restrict_to_project(&placement.project.reference)
+                                        {
+                                            Ok(narrowed) => Some(narrowed),
+                                            Err(err)
+                                                if call.is_in_app()
+                                                    && corpus::hidden(&err.clone().into()) =>
+                                            {
+                                                None
+                                            }
+                                            Err(err) => {
+                                                return Err(post_commit_error(LABEL, err.into()));
+                                            }
+                                        }
+                                    }
+                                    Err(err) if call.is_in_app() && corpus::hidden(&err) => None,
+                                    Err(err) => return Err(post_commit_error(LABEL, err)),
+                                };
+                            match refreshed {
+                                Some(post_scope) => {
+                                    (draft.committed, post_scope, Some(domain.code()))
+                                }
+                                None => {
+                                    results.push(json!({
+                                        "index": index,
+                                        "ok": true,
+                                        "outcome": "created",
+                                    }));
+                                    continue;
+                                }
+                            }
                         }
                         operational => return Err(operational),
                     }
                 }
             };
-        let mut value = result(
-            call,
-            draft.post_scope,
-            &draft.prepared,
-            committed,
-            draft.parent,
-        )
-        .await?;
+        let mut value = result(call, post_scope, &draft.prepared, committed, draft.parent).await?;
         if let Some(error) = link_error
             && value.get("noteId").is_some()
         {

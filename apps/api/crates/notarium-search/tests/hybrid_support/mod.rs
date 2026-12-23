@@ -220,6 +220,16 @@ impl View {
         self.in_pin(member) && self.ancestors(member).any(|ancestor| ancestor == folder)
     }
 
+    fn status_schema() -> BTreeMap<String, FieldSchema> {
+        BTreeMap::from([(
+            "status".to_owned(),
+            FieldSchema {
+                kind: FieldType::Scalar(ScalarType::String),
+                nullable: false,
+            },
+        )])
+    }
+
     fn filtered<'a>(
         &'a self,
         filter: &'a FieldFilterAstV1,
@@ -227,13 +237,7 @@ impl View {
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
         self.filter_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            filter.validate(&BTreeMap::from([(
-                "status".to_owned(),
-                FieldSchema {
-                    kind: FieldType::Scalar(ScalarType::String),
-                    nullable: false,
-                },
-            )]))?;
+            filter.validate(&Self::status_schema())?;
             let skip_services = exclude_space_service || self.pin.is_some();
             if !skip_services
                 && matches!(&filter.predicate, Predicate::All(items) if items.is_empty())
@@ -355,9 +359,12 @@ impl StructuralSnapshot for View {
         self.filtered(filter, false)
     }
 
-    fn validate_filter<'a>(&'a self, _filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
+    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
         self.validate_filter_calls.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            filter.validate(&Self::status_schema())?;
+            Ok(())
+        })
     }
 
     fn filter_note_set<'a>(

@@ -101,6 +101,7 @@ struct VaultNoteMetadata {
     folder_path: String,
     slug: String,
     folder_page: bool,
+    writable: bool,
     digest: ContentDigest,
 }
 
@@ -116,7 +117,7 @@ async fn load_active_note_tx(
     ctx: &SpaceContext,
     note: &NoteId,
     kind: VaultRead,
-) -> Result<Option<(NoteHeadRow, String, bool, PendingTaint)>, PortError> {
+) -> Result<Option<(NoteHeadRow, String, bool, bool, PendingTaint)>, PortError> {
     let Some(head) = load_note_head_row_opt_tx(tx, &space.scope.space_id, note).await? else {
         return Ok(None);
     };
@@ -156,7 +157,26 @@ async fn load_active_note_tx(
         return Ok(None);
     }
     let folder_page = ancestry.cover_note.as_ref() == Some(note);
-    Ok(Some((head, ancestry.folder_path, folder_page, taint)))
+    let writable = matches!(kind, VaultRead::Document)
+        && check_write_actor(ctx.auth(), ctx.scope(), space).is_ok()
+        && ctx.auth().authorize_direct_write(&facts, &facts).is_ok()
+        && (!folder_page
+            || ctx
+                .auth()
+                .folder_mutation_class(&space.space.id)
+                .is_ok_and(|class| {
+                    let folder_facts = ancestry.for_folder(&space.space, class);
+                    ctx.auth()
+                        .authorize_direct_write(&folder_facts, &folder_facts)
+                        .is_ok()
+                }));
+    Ok(Some((
+        head,
+        ancestry.folder_path,
+        folder_page,
+        writable,
+        taint,
+    )))
 }
 
 async fn load_note_metadata_tx(
@@ -167,7 +187,7 @@ async fn load_note_metadata_tx(
 ) -> Result<Option<VaultNoteMetadata>, PortError> {
     let space = load_space_record(tx, &ctx.scope().space_id).await?;
     check_actor(ctx.auth(), ctx.scope(), &space)?;
-    let Some((head, folder_path, folder_page, taint)) =
+    let Some((head, folder_path, folder_page, writable, taint)) =
         load_active_note_tx(tx, &space, ctx, note, kind).await?
     else {
         return Ok(None);
@@ -186,6 +206,7 @@ async fn load_note_metadata_tx(
         folder_path,
         slug: head.slug,
         folder_page,
+        writable,
         digest,
     }))
 }
@@ -196,7 +217,7 @@ pub(super) async fn require_vault_publication_tx(
     ctx: &SpaceContext,
     observation: &VaultObservation,
 ) -> Result<(), PortError> {
-    let Some((head, _, _, _)) =
+    let Some((head, _, _, _, _)) =
         load_active_note_tx(tx, space, ctx, &observation.note, VaultRead::Document).await?
     else {
         return Err(DomainError::ResourceNotFound.into());
@@ -303,6 +324,7 @@ impl CanonicalStore {
                     revision: m.note.revision,
                     slug: m.slug,
                     folder_page: m.folder_page,
+                    writable: m.writable,
                 }))
             })
         })

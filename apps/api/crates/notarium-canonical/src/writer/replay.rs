@@ -542,9 +542,13 @@ impl CommandIdentitySpec {
                 crate::domain::rollback::authorize_rollback_run_replay_tx(tx, srec, auth, run)
                     .await?;
             }
-            ReplayPolicy::Memory { target, .. } => {
+            ReplayPolicy::Memory {
+                target,
+                conditional,
+            } => {
                 let (_, head) =
-                    crate::catalog::memory::authorized_slot(tx, auth, srec, target).await?;
+                    crate::catalog::memory::authorized_slot(tx, auth, srec, target, *conditional)
+                        .await?;
                 if head.is_none_or(|head| head.lifecycle != notarium_core::model::Lifecycle::Active)
                 {
                     return Err(DomainError::ResourceNotFound.into());

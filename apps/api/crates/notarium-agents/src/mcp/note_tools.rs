@@ -308,7 +308,6 @@ pub(in crate::mcp) async fn witness_commit_note_error(
     let post_scope = call
         .post_write_scope(fenced_scope)
         .map_err(|err| call.collapse_hidden(err))?;
-    call.invalidate_provider_selection(&post_scope.scope().space_id);
     match error {
         PortError::Domain(DomainError::RevisionConflict { .. })
         | PortError::Domain(DomainError::AbilityWriteForbidden) => {
@@ -342,6 +341,20 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
         }
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if matches!(
+                diagnostic.reason,
+                ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority
+            ) =>
+        {
+            corpus::record_note_origin_by_id(call, &post_scope, note)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+            if let Some((base, suffix)) = destination {
+                corpus::record_nearest_live_folder_origin(call, &post_scope, base.clone(), suffix)
+                    .await?;
+            }
+        }
         PortError::Domain(DomainError::SpaceReadOnly) => {
             let observed = call
                 .registry
@@ -363,26 +376,17 @@ pub(in crate::mcp) async fn witness_commit_note_error(
             if !space_writable {
                 return Ok(());
             }
-            if let Some((base, suffix)) = destination {
-                corpus::note_metadata(call, &post_scope, &observed.metadata)
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
-                if !matches!(
+            corpus::note_metadata(call, &post_scope, &observed.metadata)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+            if let Some((base, suffix)) = destination
+                && !matches!(
                     authorize_metadata_note_write(&post_scope, &observed.metadata),
                     Err(PortError::Domain(DomainError::SpaceReadOnly))
-                ) {
-                    corpus::record_nearest_live_folder_origin(
-                        call,
-                        &post_scope,
-                        base.clone(),
-                        suffix,
-                    )
+                )
+            {
+                corpus::record_nearest_live_folder_origin(call, &post_scope, base.clone(), suffix)
                     .await?;
-                }
-            } else {
-                corpus::note_metadata(call, &post_scope, &observed.metadata)
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
             }
         }
         _ => {}
@@ -666,12 +670,21 @@ async fn route_inner(
                     {
                         Ok(resolved) => resolved,
                         Err(error) => {
-                            if matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
-                                && current
+                            let witness_source = match &error {
+                                PortError::Domain(DomainError::SpaceReadOnly) => current
                                     .metadata
                                     .authorize_current_space_write(scope.auth())
-                                    .is_ok()
-                            {
+                                    .is_ok(),
+                                PortError::Domain(DomainError::ValidationFailed { diagnostic }) => {
+                                    matches!(
+                                        diagnostic.reason,
+                                        ValidationReason::InvalidPathComponent
+                                            | ValidationReason::InvalidAuthority
+                                    )
+                                }
+                                _ => false,
+                            };
+                            if witness_source {
                                 corpus::note_metadata(call, &scope, &current.metadata)
                                     .await
                                     .map_err(|err| call.collapse_hidden(err))?;
@@ -679,7 +692,25 @@ async fn route_inner(
                             return Err(error);
                         }
                     };
-                    note_destination_project(&scope, &anchor, &tail, class)?;
+                    if let Err(error) = note_destination_project(&scope, &anchor, &tail, class) {
+                        if matches!(
+                            error,
+                            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                                if matches!(
+                                    diagnostic.reason,
+                                    ValidationReason::InvalidPathComponent
+                                        | ValidationReason::InvalidAuthority
+                                )
+                        ) {
+                            corpus::note_metadata(call, &scope, &current.metadata)
+                                .await
+                                .map_err(|err| call.collapse_hidden(err))?;
+                            corpus::record_folder_origin(call, &scope, &anchor.reference)
+                                .await
+                                .map_err(|err| call.collapse_hidden(err))?;
+                        }
+                        return Err(error);
+                    }
                     let stripped_segments = segment_count(destination)?
                         .checked_sub(segment_count(&suffix)?)
                         .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?;
@@ -953,7 +984,7 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
     let route = route_for_delete(call, &input.note).await?;
     let scope = call.confined_space(route.scope.clone()).await?;
     let parent_id = if matches!(call.target, EgressTarget::InAppProvider { .. }) {
-        metadata_snapshot(
+        match metadata_snapshot(
             call,
             &scope,
             &route.note,
@@ -961,8 +992,11 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
             CausalBasis::Await(Default::default()),
         )
         .await
-        .ok()
-        .and_then(|observed| observed.parent)
+        {
+            Ok(observed) => observed.parent,
+            Err(error) if corpus::hidden(&error) => None,
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
@@ -984,15 +1018,35 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
         }
     };
     call.mark_committed();
-    if let Some(parent_id) = parent_id {
-        let parent_ref = FolderRef {
-            space_id: post_scope.scope().space_id.clone(),
-            folder_id: parent_id,
-        };
-        if let Err(error) = corpus::record_folder_origin(call, &post_scope, &parent_ref).await
-            && !corpus::hidden(&error)
-        {
-            return Err(post_commit_error("notarium.mcp.note-receipt.v1", error));
+    if call.is_in_app() {
+        let mut emit_parent = true;
+        if route.project.is_none() {
+            match corpus::admit_space_root_boundary(call, &post_scope, None).await {
+                Ok(()) => {
+                    if let Err(error) =
+                        call.record_space_metadata_witness(&post_scope.scope().space_id)
+                    {
+                        return Err(post_commit_error("notarium.mcp.note-receipt.v1", error));
+                    }
+                }
+                Err(error) if corpus::hidden(&error) => {
+                    emit_parent = false;
+                }
+                Err(error) => {
+                    return Err(post_commit_error("notarium.mcp.note-receipt.v1", error));
+                }
+            }
+        }
+        if emit_parent && let Some(parent_id) = parent_id {
+            let parent_ref = FolderRef {
+                space_id: post_scope.scope().space_id.clone(),
+                folder_id: parent_id,
+            };
+            if let Err(error) = corpus::record_folder_origin(call, &post_scope, &parent_ref).await
+                && !corpus::hidden(&error)
+            {
+                return Err(post_commit_error("notarium.mcp.note-receipt.v1", error));
+            }
         }
     }
     receipt_result(call, post_scope, &route.note, committed, "trashed").await
@@ -1104,14 +1158,25 @@ async fn admit_destination_anchor(
     }
     let (anchor, tail) =
         corpus::resolve_nearest_live_folder(call, scope, base.clone(), path).await?;
-    corpus::admit_folder_write(
-        call,
-        scope,
-        &anchor.reference,
-        note_destination_project(scope, &anchor, &tail, class)?,
-        class,
-    )
-    .await
+    let project = match note_destination_project(scope, &anchor, &tail, class) {
+        Ok(project) => project,
+        Err(error) => {
+            if matches!(
+                error,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if matches!(
+                        diagnostic.reason,
+                        ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority
+                    )
+            ) {
+                corpus::record_folder_origin(call, scope, &anchor.reference)
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
+            }
+            return Err(error);
+        }
+    };
+    corpus::admit_folder_write(call, scope, &anchor.reference, project, class).await
 }
 
 fn normalized_prefix_digest(segments: &[&str]) -> notarium_core::ids::ContentDigest {
@@ -1297,8 +1362,8 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
     let changed_base = current_base != base.as_ref();
     // A changed grant may replay an admitted write to the current note. It
     // must never execute a fresh move relative to a different project.
-    if !changed_base {
-        admit_destination_anchor_for_replay(
+    if !changed_base
+        && let Err(error) = admit_destination_anchor_for_replay(
             call,
             &scope,
             &base,
@@ -1306,7 +1371,21 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
             class,
             base.is_some() || trashed_replay,
         )
-        .await?;
+        .await
+    {
+        if matches!(
+            error,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if matches!(
+                    diagnostic.reason,
+                    ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority
+                )
+        ) {
+            corpus::note_metadata(call, &scope, &before.metadata)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+        }
+        return Err(error);
     }
     let destination = if suffix.is_empty() {
         notarium_core::ports::NoteDestination::Existing(base.clone())

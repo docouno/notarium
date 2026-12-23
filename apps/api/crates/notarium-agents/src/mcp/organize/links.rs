@@ -1135,6 +1135,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         match planned {
             Ok((plan, proof)) => {
                 let witnesses = call.observed_note_witnesses_since(&item_checkpoint);
+                call.rollback_egress(item_checkpoint);
                 batches
                     .entry(plan.scope.space_id.clone())
                     .or_default()
@@ -1155,10 +1156,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         error.clone(),
                     )) =>
             {
-                preserved_error_notes.extend(call.preserved_error_note_witnesses_since(
+                for witness in call.preserved_error_note_witnesses_since(
                     &item_checkpoint,
                     &PortError::Domain(error.clone()),
-                ));
+                ) {
+                    if !preserved_error_notes.contains(&witness) {
+                        preserved_error_notes.push(witness);
+                    }
+                }
                 call.rollback_egress(item_checkpoint);
                 call.abort_tentative_key(call.command_key(&label, 0)).await;
                 results[index] = Some(json!({"index": index, "ok": false, "error": error.code()}));

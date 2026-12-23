@@ -125,6 +125,7 @@ pub struct VaultNoteHead {
     pub revision: RevisionId,
     pub slug: String,
     pub folder_page: bool,
+    pub writable: bool,
 }
 
 /// A live canonical folder at a binding-relative sibling name.

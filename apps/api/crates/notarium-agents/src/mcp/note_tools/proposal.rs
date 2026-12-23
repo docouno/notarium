@@ -7,7 +7,7 @@ use notarium_core::{
     classes::{ClassEgressFence, DocClass},
     error::{PortError, ValidationReason},
     ids::{FolderId, NoteId, RevisionId},
-    model::{FolderRef, HistoryScope, Lifecycle, MAX_FOLDER_DEPTH, NoteRef},
+    model::{FolderRef, HistoryScope, Lifecycle, MAX_FOLDER_DEPTH},
     ports::{
         ConfirmedMoveSource, ConfirmedNoteDestination, DeleteDisposition, DeleteNote, EditNote,
         FolderSnapshot, Mutation, NoteSnapshot, RenameNote, SpaceContext,
@@ -1561,16 +1561,53 @@ pub(super) async fn resolve_destination(
     if usize::from(visible_anchor.depth) + usize::from(super::segment_count(&tail)?)
         > MAX_FOLDER_DEPTH
     {
+        corpus::record_folder_origin(provider, &confined_provider, &visible_anchor.reference)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
     // Only missing folders derive a display name from their physical slug.
     if !tail.is_empty() {
         for segment in tail.split('/') {
-            notarium_syntax::ability::validate_project_display_name(segment)?;
+            if let Err(error) = notarium_syntax::ability::validate_project_display_name(segment) {
+                corpus::record_folder_origin(
+                    provider,
+                    &confined_provider,
+                    &visible_anchor.reference,
+                )
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
+                return Err(error.into());
+            }
         }
     }
-    let project =
-        super::note_destination_project(&confined_provider, &visible_anchor, &tail, class)?;
+    let project = match super::note_destination_project(
+        &confined_provider,
+        &visible_anchor,
+        &tail,
+        class,
+    ) {
+        Ok(project) => project,
+        Err(error) => {
+            if matches!(
+                error,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if matches!(
+                        diagnostic.reason,
+                        ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority
+                    )
+            ) {
+                corpus::record_folder_origin(
+                    provider,
+                    &confined_provider,
+                    &visible_anchor.reference,
+                )
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
+            }
+            return Err(error);
+        }
+    };
     corpus::admit_folder_write(
         provider,
         &confined_provider,
@@ -1582,6 +1619,9 @@ pub(super) async fn resolve_destination(
     .map_err(|err| provider.collapse_hidden(err))?;
     if !tail.is_empty() && project != visible_anchor.project.as_ref() {
         // A missing suffix cannot introduce a new project boundary after approval.
+        corpus::record_folder_origin(provider, &confined_provider, &visible_anchor.reference)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
     super::authorize_proposal_note_class(class)?;
@@ -2058,33 +2098,55 @@ pub(in crate::mcp) async fn plan_proposal(
 }
 
 pub(super) async fn assert_absent_id(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
+    provider: &ToolCallContext<'_>,
+    provider_scope: &SpaceContext,
+    project_id: &FolderId,
     note: &NoteId,
 ) -> Result<(), PortError> {
-    let target = NoteRef {
-        space_id: scope.scope().space_id.clone(),
-        note_id: note.clone(),
+    let catalog = match corpus::note_in_space_preflight(provider, provider_scope, note).await {
+        Ok(catalog) => catalog,
+        Err(error) if corpus::hidden(&error) => return Ok(()),
+        Err(error) => return Err(error),
     };
-    match call.registry.catalog.note(call.account(), target).await {
-        Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
-        Err(error) => Err(error),
-        Ok(_) => {
-            let current = metadata_snapshot(
-                call,
-                scope,
-                note,
-                None,
-                CausalBasis::Await(Default::default()),
-            )
-            .await?;
-            Err(DomainError::RevisionConflict {
-                current: current.metadata.revision().clone(),
-                lineage: None,
-            }
-            .into())
-        }
+    if catalog.facts.project.as_ref() != Some(project_id) {
+        return Ok(());
     }
+    if let Err(error) = corpus::admit_provider_note_read(provider, provider_scope, &catalog).await {
+        if corpus::hidden(&error) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    let current = match metadata_snapshot(
+        provider,
+        provider_scope,
+        note,
+        None,
+        CausalBasis::Await(Default::default()),
+    )
+    .await
+    {
+        Ok(current) => current,
+        Err(error) if corpus::hidden(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if current
+        .metadata
+        .current_project()
+        .as_ref()
+        .map(|p| &p.folder_id)
+        != Some(project_id)
+    {
+        return Ok(());
+    }
+    corpus::note_metadata(provider, provider_scope, &current.metadata)
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
+    Err(DomainError::RevisionConflict {
+        current: current.metadata.revision().clone(),
+        lineage: None,
+    }
+    .into())
 }
 
 pub(in crate::mcp) async fn apply_proposal(
@@ -2104,36 +2166,41 @@ pub(in crate::mcp) async fn apply_proposal(
                 notarium_core::ports::ConfirmedProject::from_option(route.project.clone()),
                 None,
             )?;
-            let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
-            let post_scope = owner.post_write_scope(&fenced)?;
-            if let Some(committed) = super::edit::replay_edit(
-                owner,
-                fenced.clone(),
-                &route,
-                identity.clone(),
-                notarium_syntax::patch::plan_digest(&plan),
-                edited_view
-                    .as_ref()
-                    .map(|_| "confirmed-edit-note-view-schema"),
-            )
-            .await?
+            let schema_label = edited_view
+                .as_ref()
+                .map(|_| "confirmed-edit-note-view-schema");
+            if let Some(schema_revision) =
+                super::edit::lookup_edit_schema_revision(owner, schema_label).await?
             {
-                drop(fenced);
-                owner.mark_replayed();
-                super::verify_proposal_note_replay_write(
+                let replay_ctx = owner.fence_confirmed_effect(scope.clone()).await?;
+                let post_scope = owner.post_write_scope(&replay_ctx)?;
+                if let Some(committed) = super::edit::replay_edit(
                     owner,
-                    &post_scope,
-                    &route.note,
-                    false,
-                    CausalBasis::Await(Default::default()),
+                    replay_ctx,
+                    &route,
+                    identity.clone(),
+                    notarium_syntax::patch::plan_digest(&plan),
+                    schema_revision,
                 )
-                .await?;
-                owner.mark_committed();
-                return receipt_result(owner, post_scope, &route.note, committed, "edited").await;
+                .await?
+                {
+                    owner.mark_replayed();
+                    super::verify_proposal_note_replay_write(
+                        owner,
+                        &post_scope,
+                        &route.note,
+                        false,
+                        CausalBasis::Await(Default::default()),
+                    )
+                    .await?;
+                    owner.mark_committed();
+                    return receipt_result(owner, post_scope, &route.note, committed, "edited")
+                        .await;
+                }
             }
             let before = snapshot(
                 owner,
-                &fenced,
+                &scope,
                 &route.note,
                 Some(route.revision.clone()),
                 CausalBasis::Await(Default::default()),
@@ -2147,8 +2214,8 @@ pub(in crate::mcp) async fn apply_proposal(
             }
             super::authorize_proposal_note_class(before_meta.class())?;
             super::authorize_proposal_note_class(before_meta.current_class())?;
-            authorize_metadata_note_write(&fenced, &before_meta)?;
-            let original = before.document.explicit_read(fenced.auth())?;
+            authorize_metadata_note_write(&scope, &before_meta)?;
+            let original = before.document.explicit_read(scope.auth())?;
             if before.document.digest() != plan.base_content_hash {
                 return Err(DomainError::RevisionConflict {
                     current: before.document.revision().clone(),
@@ -2161,7 +2228,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 Some(
                     super::edit::validate_confirmed_view_with_schema_journal(
                         owner,
-                        &fenced,
+                        &scope,
                         "confirmed-edit-note-view-schema",
                         &changed,
                         &view_key,
@@ -2173,6 +2240,8 @@ pub(in crate::mcp) async fn apply_proposal(
             };
             let mut pre = preconditions(&route);
             pre.schema_revision = expected_schema_revision;
+            let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
+            let post_scope = owner.post_write_scope(&fenced)?;
             let result = owner
                 .registry
                 .engine
@@ -2189,7 +2258,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_committed();
-            receipt_result(owner, scope, &route.note, result, "edited").await
+            receipt_result(owner, post_scope, &route.note, result, "edited").await
         }
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
@@ -2197,15 +2266,16 @@ pub(in crate::mcp) async fn apply_proposal(
                 notarium_core::ports::ConfirmedProject::from_option(route.project.clone()),
                 None,
             )?;
-            let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
             super::verify_proposal_note_replay_write(
                 owner,
-                &fenced,
+                &scope,
                 &route.note,
                 false,
                 CausalBasis::Await(Default::default()),
             )
             .await?;
+            let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
+            let post_scope = owner.post_write_scope(&fenced)?;
             let result = owner
                 .registry
                 .engine
@@ -2222,7 +2292,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_committed();
-            receipt_result(owner, scope, &route.note, result, "trashed")
+            receipt_result(owner, post_scope, &route.note, result, "trashed")
                 .await
                 .map_err(|error| {
                     super::post_commit_error("notarium.mcp.confirmed-delete-note.v1", error)
@@ -2237,15 +2307,16 @@ pub(in crate::mcp) async fn apply_proposal(
             const LABEL: &str = "notarium.mcp.confirmed-move-note.v1";
             let (scope, identity) = step(&route.scope, "move_note", 0)?;
             let bound = destination.bind(scope.clone(), Some(&route))?;
-            let leased = owner.fence_confirmed_effect(bound).await?;
             super::verify_proposal_note_replay_write(
                 owner,
-                &leased,
+                &bound,
                 &route.note,
                 false,
                 CausalBasis::Await(Default::default()),
             )
             .await?;
+            let leased = owner.fence_confirmed_effect(bound).await?;
+            let post_scope = owner.post_write_scope(&leased)?;
             let result = owner
                 .registry
                 .engine
@@ -2268,7 +2339,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 receipt: result.receipt,
                 replayed: result.replayed,
             };
-            receipt_result(owner, scope, &route.note, result, "moved")
+            receipt_result(owner, post_scope, &route.note, result, "moved")
                 .await
                 .map_err(|error| super::post_commit_error(LABEL, error))
         }
@@ -2278,15 +2349,15 @@ pub(in crate::mcp) async fn apply_proposal(
                 notarium_core::ports::ConfirmedProject::from_option(route.project.clone()),
                 None,
             )?;
-            let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
             super::verify_proposal_note_replay_write(
                 owner,
-                &fenced,
+                &scope,
                 &route.note,
                 false,
                 CausalBasis::Await(Default::default()),
             )
             .await?;
+            let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
             let result = owner
                 .registry
                 .engine

@@ -5166,4 +5166,207 @@ mod tests {
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn move_observed_and_filter_handoffs_avoid_orphan_folders() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+
+        // (a) Moving a write-locked note into a brand-new directory must record
+        //     CanonicalDiverged without creating an orphan canonical folder.
+        let locked_dir = FolderId::from_bytes([0xF1; 16]);
+        let space_rec = env.store.read_space(&env.scope.space_id).await.unwrap();
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: locked_dir.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "locked-src".into(),
+                display_name: "locked-src".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let locked_note = NoteId::from_bytes([0xF2; 16]);
+        env.store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 240),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: locked_note.clone(),
+                        parent: Some(locked_dir.clone()),
+                        class: DocClass::UserDoc,
+                        slug: "locked-doc".into(),
+                        carrier: "# Locked\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+        drop(worker);
+        env.store
+            .set_folder_write_lock(ctx.clone(), locked_dir.clone(), true)
+            .await
+            .unwrap();
+
+        fs::create_dir_all(env.root.join("locked-orphan-dest")).unwrap();
+        fs::rename(
+            env.root.join("locked-src/locked-doc.md"),
+            env.root.join("locked-orphan-dest/locked-doc.md"),
+        )
+        .unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([
+                    PathBuf::from("locked-src/locked-doc.md"),
+                    PathBuf::from("locked-orphan-dest/locked-doc.md"),
+                ]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("locked-orphan-dest/locked-doc.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::CanonicalDiverged)
+        );
+        assert!(
+            env.store
+                .resolve_folder_path(ctx.clone(), None, "locked-orphan-dest".into())
+                .await
+                .unwrap()
+                .is_none(),
+            "locked source move must not create an orphan destination folder in canonical"
+        );
+
+        // (b) Moving a note whose canonical revision already advanced into a new directory
+        //     must record CanonicalDiverged without creating an orphan canonical folder.
+        let stale_note = env.create("stale-src", 241, "# Stale v1\n").await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+        let obs = env
+            .store
+            .vault_observation_for(&ctx, &worker.binding, &stale_note)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(worker);
+        env.store
+            .accept_external_observation(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 242),
+                    preconditions: Preconditions {
+                        revision: Some(obs.revision.clone()),
+                        ..Default::default()
+                    },
+                    input: ExternalObservation {
+                        note: stale_note.clone(),
+                        base_revision: obs.revision,
+                        observed_digest: notarium_syntax::content_digest("# Stale v2\n"),
+                        disk_identity: ContentDigest::from_bytes([242; 32]),
+                        content: ObservedContent::Carrier("# Stale v2\n".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        fs::create_dir_all(env.root.join("stale-orphan-dest")).unwrap();
+        fs::rename(
+            env.root.join("stale-src.md"),
+            env.root.join("stale-orphan-dest/stale-src.md"),
+        )
+        .unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([
+                    PathBuf::from("stale-src.md"),
+                    PathBuf::from("stale-orphan-dest/stale-src.md"),
+                ]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("stale-orphan-dest/stale-src.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::CanonicalDiverged)
+        );
+        assert!(
+            env.store
+                .resolve_folder_path(ctx.clone(), None, "stale-orphan-dest".into())
+                .await
+                .unwrap()
+                .is_none(),
+            "stale-revision move must not create an orphan destination folder in canonical"
+        );
+
+        // (c) An unbound valid carrier carrying a permanently purge-fenced `notarium-id`
+        //     in a new directory must be quarantined in filter_handoffs BEFORE `destination()`
+        //     creates an orphan canonical folder.
+        drop(worker);
+        let purged_note = env.create("to-purge", 243, "# Purged\n").await;
+        env.store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 244),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: purged_note.clone(),
+                        disposition: DeleteDisposition::Purge,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        fs::create_dir_all(env.root.join("purged-orphan-dest")).unwrap();
+        let forged =
+            crate::carrier::materialize("# Forged carrier\n", DocClass::UserDoc, &purged_note)
+                .unwrap();
+        fs::write(env.root.join("purged-orphan-dest/forged.md"), forged).unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("purged-orphan-dest/forged.md")]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("purged-orphan-dest/forged.md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::ClaimedPurgedIdentity)
+        );
+        assert!(
+            env.store
+                .resolve_folder_path(ctx, None, "purged-orphan-dest".into())
+                .await
+                .unwrap()
+                .is_none(),
+            "permanently purge-fenced valid carrier must not create an orphan folder"
+        );
+
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
 }

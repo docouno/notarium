@@ -481,7 +481,7 @@ impl ControlService {
                     if let Some((revision, saved)) =
                         command.replay::<SetAbilityMute>(tx.inner_mut()).await?
                     {
-                        return Ok((revision, saved));
+                        return Ok((revision, saved, true));
                     }
                     if command.identity.expected != ControlRevision::ZERO {
                         expect_revision(&owner, command.identity.expected)?;
@@ -548,19 +548,23 @@ impl ControlService {
                         events: vec![],
                     };
                     command.save(tx.inner_mut(), revision, &saved, now).await?;
-                    Ok((revision, saved))
+                    Ok((revision, saved, false))
                 },
                 CommitEffect::NotCommitted,
             )
             .await;
-        let (revision, saved) = match mute_res {
+        let (revision, saved, replayed) = match mute_res {
             Ok(values) => values,
             Err(err) => {
                 write_budget.rollback_tx(tx).await;
                 return Err(err);
             }
         };
-        write_budget.commit_tx(tx).await?;
+        if replayed {
+            write_budget.rollback_tx(tx).await;
+        } else {
+            write_budget.commit_tx(tx).await?;
+        }
         Ok(ControlCommit {
             revision,
             value: saved.value,

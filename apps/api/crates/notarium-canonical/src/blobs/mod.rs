@@ -5980,3 +5980,299 @@ async fn local_rollback_removes_only_links_created_by_the_failed_wave() {
     drop((local, store));
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn s3_stage_publication_checks_staging_guard_and_arms_discard() {
+    use crate::{
+        CanonicalConfig, CanonicalRuntime, CreateSpaceSpec, S3AddressingStyle, S3BucketModePolicy,
+        S3Config, S3Credentials,
+        blobs::s3::{S3RawRequest, S3RawResponse, S3Transport},
+        peers::archive_import::ArchiveCommitAuthority,
+    };
+    use bytes::Bytes;
+    use futures_util::future::BoxFuture;
+    use notarium_core::{
+        auth::SpaceKind,
+        epoch::DataRoot,
+        error::CommitEffect,
+        ids::{InstallationId, PrincipalId, SpaceSeq},
+        ports::{ArchiveRevocationLease, AuthorityGuard, Cancellation, RevocationLease},
+    };
+    use reqwest::Method;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct RevokingPutTransport {
+        objects: std::sync::Mutex<BTreeMap<String, Bytes>>,
+        puts: Arc<AtomicUsize>,
+        revoke_after_first_put: Arc<AtomicBool>,
+    }
+
+    impl S3Transport for RevokingPutTransport {
+        fn send<'a>(
+            &'a self,
+            req: S3RawRequest,
+        ) -> BoxFuture<'a, Result<S3RawResponse, PortError>> {
+            Box::pin(async move {
+                if req.method == Method::GET && req.query.iter().any(|(k, _)| k == "versioning") {
+                    return Ok(S3RawResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: Bytes::from_static(
+                            b"<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>",
+                        ),
+                    });
+                }
+                let key = req.key.unwrap_or_default();
+                if req.method == Method::PUT {
+                    let mut guard = self.objects.lock().unwrap();
+                    let if_none_match = req
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("if-none-match") && v == "*");
+                    if if_none_match && guard.contains_key(&key) {
+                        return Ok(S3RawResponse {
+                            status: 412,
+                            headers: BTreeMap::new(),
+                            body: Bytes::new(),
+                        });
+                    }
+                    guard.insert(key.clone(), req.body);
+                    if key.contains("/cas-v1/") {
+                        let n = self.puts.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            self.revoke_after_first_put.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    return Ok(S3RawResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: Bytes::new(),
+                    });
+                }
+                if req.method == Method::GET {
+                    let guard = self.objects.lock().unwrap();
+                    return Ok(match guard.get(&key) {
+                        Some(body) => S3RawResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: body.clone(),
+                        },
+                        None => S3RawResponse {
+                            status: 404,
+                            headers: BTreeMap::new(),
+                            body: Bytes::new(),
+                        },
+                    });
+                }
+                if req.method == Method::DELETE {
+                    self.objects.lock().unwrap().remove(&key);
+                    return Ok(S3RawResponse {
+                        status: 204,
+                        headers: BTreeMap::new(),
+                        body: Bytes::new(),
+                    });
+                }
+                Ok(S3RawResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: Bytes::new(),
+                })
+            })
+        }
+    }
+
+    struct ToggleEffectLease(Arc<AtomicBool>);
+    impl RevocationLease for ToggleEffectLease {
+        fn check(&self) -> Result<(), PortError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(PortError::Domain(DomainError::ResourceNotFound));
+            }
+            Ok(())
+        }
+    }
+
+    struct ToggleArchiveLease(Arc<AtomicBool>);
+    impl RevocationLease for ToggleArchiveLease {
+        fn check(&self) -> Result<(), PortError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(PortError::Domain(DomainError::ResourceNotFound));
+            }
+            Ok(())
+        }
+    }
+    impl ArchiveRevocationLease for ToggleArchiveLease {
+        fn revalidate_archive(&self) -> notarium_core::ports::PortFuture<'_, ()> {
+            Box::pin(async move { self.check() })
+        }
+    }
+
+    let path = std::env::temp_dir().join(new_prefixed_hex_id("cas-s3-guard-").unwrap());
+    let root = DataRoot::new(&path);
+    let puts = Arc::new(AtomicUsize::new(0));
+    let revoked = Arc::new(AtomicBool::new(false));
+    let transport: Arc<dyn S3Transport> = Arc::new(RevokingPutTransport {
+        objects: std::sync::Mutex::new(BTreeMap::new()),
+        puts: Arc::clone(&puts),
+        revoke_after_first_put: Arc::clone(&revoked),
+    });
+
+    let cfg = CanonicalConfig::local_default(InstallationId::from_bytes([9; 16]), root);
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let s3 = S3BlobStore::open(
+        S3Config {
+            endpoint: "http://127.0.0.1:9".into(),
+            region: "us-east-1".into(),
+            bucket: "unit-test-bucket".into(),
+            application_prefix: "notarium".into(),
+            addressing: S3AddressingStyle::PathStyle,
+            credentials: S3Credentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test".into(),
+                session_token: None,
+            },
+            custom_ca_pem: None,
+            unix_socket: None,
+            bucket_mode_policy: S3BucketModePolicy::ExplicitNeverVersioned,
+            request_timeout: Duration::from_secs(5),
+        },
+        Some(transport),
+    )
+    .await
+    .unwrap();
+    let space_id = SpaceId::from_bytes([0x9A; 16]);
+    let scope = HistoryScope {
+        space_id: space_id.clone(),
+        incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([0x9A; 16]),
+    };
+    let active_epoch = LeaseEpoch::new(1).unwrap();
+    store
+        .create_space(CreateSpaceSpec {
+            space_id: space_id.clone(),
+            incarnation: scope.incarnation,
+            root_folder_id: notarium_core::ids::FolderId::from_bytes([0x9A; 16]),
+            slug: "s3-guard".into(),
+            kind: SpaceKind::Personal,
+            owner: PrincipalId::from_bytes([0x9A; 16]),
+            active_epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+    // Multi-part payload (> S3_MAX_RAW_CHUNK_BYTES) so part-1 PUT triggers revocation
+    // before part-2 PUT or part-1 confirmation commits.
+    let mut payload = vec![0u8; S3_MAX_RAW_CHUNK_BYTES + 1024];
+    for (i, byte) in payload.iter_mut().enumerate() {
+        *byte = (i.wrapping_mul(31) ^ (i >> 8)) as u8;
+    }
+    let prepared = PreparedBlobSource::prepare(&payload, BlobCodecTag::S3ChunkedV1).unwrap();
+    assert!(
+        prepared.s3_parts.len() >= 2,
+        "test payload must span at least two S3 parts"
+    );
+
+    let new_discard = |suffix: &str| {
+        Arc::new(PublicationDiscard {
+            store: store.clone(),
+            scope: scope.clone(),
+            epoch: active_epoch,
+            publication: format!("pub_s3_guard_{suffix}"),
+            armed: AtomicBool::new(false),
+            selected_for_bind: AtomicBool::new(false),
+        })
+    };
+
+    // 1. StagingGuard::Effect revoked after part-1 PUT aborts before part-2 PUT and arms discard.
+    puts.store(0, Ordering::SeqCst);
+    revoked.store(false, Ordering::SeqCst);
+    let effect_discard = new_discard("effect");
+    let effect_guard = StagingGuard::Effect(AuthorityGuard::new(
+        Cancellation::default(),
+        None,
+        Arc::new(ToggleEffectLease(Arc::clone(&revoked))),
+    ));
+    let effect_err = store
+        .stage_s3_publication(
+            &s3,
+            &prepared,
+            Arc::clone(&effect_discard),
+            None,
+            Some(effect_guard),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(effect_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        1,
+        "revoked Effect guard must stop after part-1 PUT before part-2 PUT"
+    );
+    assert!(
+        effect_discard.armed.load(Ordering::Acquire),
+        "PublicationDiscard must be armed after registering staging publication"
+    );
+
+    // 2. StagingGuard::Archive revoked after part-1 PUT aborts before part-2 PUT and arms discard.
+    puts.store(0, Ordering::SeqCst);
+    revoked.store(false, Ordering::SeqCst);
+    let archive_discard = new_discard("archive");
+    let archive_guard = StagingGuard::Archive(ArchiveCommitAuthority::new(Box::new(
+        ToggleArchiveLease(Arc::clone(&revoked)),
+    )));
+    let archive_err = store
+        .stage_s3_publication(
+            &s3,
+            &prepared,
+            Arc::clone(&archive_discard),
+            None,
+            Some(archive_guard),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        archive_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        1,
+        "revoked Archive guard must stop after part-1 PUT before part-2 PUT"
+    );
+    assert!(archive_discard.armed.load(Ordering::Acquire));
+
+    // 3. Cancelled AuthorityGuard fails before ANY S3 PUT with CommitEffect::NotCommitted.
+    puts.store(0, Ordering::SeqCst);
+    revoked.store(false, Ordering::SeqCst);
+    let cancel_discard = new_discard("cancelled");
+    let cancel = Cancellation::default();
+    cancel.cancel();
+    let cancelled_guard = StagingGuard::Effect(AuthorityGuard::new(
+        cancel,
+        None,
+        Arc::new(ToggleEffectLease(Arc::clone(&revoked))),
+    ));
+    let cancel_err = store
+        .stage_s3_publication(
+            &s3,
+            &prepared,
+            Arc::clone(&cancel_discard),
+            None,
+            Some(cancelled_guard),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        cancel_err,
+        PortError::Cancelled(ref op) if op.effect() == CommitEffect::NotCommitted
+    ));
+    assert_eq!(puts.load(Ordering::SeqCst), 0);
+    assert!(!cancel_discard.armed.load(Ordering::Acquire));
+
+    runtime.shutdown().await.unwrap();
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}

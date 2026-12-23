@@ -247,7 +247,6 @@ pub(super) async fn witness_memory_readonly(
         return Ok(());
     }
     let space_id = &witness_scope.scope().space_id;
-    witness_call.invalidate_provider_selection(space_id);
     let space = witness_call
         .registry
         .catalog

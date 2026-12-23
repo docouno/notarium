@@ -105,8 +105,53 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
             profile.clone(),
         ])),
     });
+    struct HookedProjection {
+        inner: Arc<Projection>,
+        on_hydrate: tokio::sync::Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
+    }
+    impl StructuralReadPort for HookedProjection {
+        fn acquire_snapshot(
+            &self,
+            ctx: SpaceContext,
+            causal: CausalBasis,
+        ) -> PortFuture<'_, Box<dyn StructuralSnapshot>> {
+            self.inner.acquire_snapshot(ctx, causal)
+        }
+        fn filter_live_visible<'a>(
+            &'a self,
+            ctx: &'a SpaceContext,
+            notes: &'a [NoteId],
+            placement: notarium_core::ports::NotePlacementFilter<'a>,
+        ) -> PortFuture<'a, Vec<bool>> {
+            self.inner.filter_live_visible(ctx, notes, placement)
+        }
+        fn hydrate(
+            &self,
+            ctx: SpaceContext,
+            cut: SnapshotCut,
+            notes: Vec<NoteId>,
+        ) -> PortFuture<'_, Vec<Option<NoteCard>>> {
+            Box::pin(async move {
+                let hook = self.on_hydrate.lock().await.take();
+                if let Some((entered, proceed)) = hook {
+                    let _ = entered.send(());
+                    let _ = proceed.await;
+                }
+                self.inner.hydrate(ctx, cut, notes).await
+            })
+        }
+    }
+    let hooked_projection = Arc::new(HookedProjection {
+        inner: projection.clone(),
+        on_hydrate: tokio::sync::Mutex::new(None),
+    });
     let changes = Arc::new(HeldPages::new(store.clone()));
-    let mut deps = SearchDependencies::new(store.clone(), projection.clone());
+    let mut deps = SearchDependencies::new(store.clone(), hooked_projection.clone());
     deps.changes = changes.clone();
     let engine = SearchEngine::start(SearchConfig::new(data.clone(), VectorMode::Disabled), deps);
     engine.start_space(scope.clone()).unwrap();
@@ -347,18 +392,38 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     assert_eq!(filter_calls.load(Ordering::SeqCst), 0);
     assert_eq!(validate_calls.load(Ordering::SeqCst), 1);
 
+    let mut bad_filter_req = query("!!!");
+    bad_filter_req.filter = notarium_core::query::FieldFilterAstV1 {
+        version: 1,
+        predicate: notarium_core::query::Predicate::Eq {
+            key: "undeclared_field".to_owned(),
+            value: notarium_core::value::ScalarValue::String("open".to_owned()),
+        },
+    };
+    let bad_filter_err = engine
+        .search(ctx.clone(), bad_filter_req)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad_filter_err,
+        PortError::Domain(DomainError::ValidationFailed { .. })
+    ));
+    assert_eq!(filter_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(validate_calls.load(Ordering::SeqCst), 2);
+
     let mut enc_req = query("scopeprobe");
     enc_req.classes = BTreeSet::from([DocClass::EncryptedNote]);
     let enc_res = engine.search(ctx.clone(), enc_req).await.unwrap();
     assert!(enc_res.hits.is_empty());
     assert_eq!(filter_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(validate_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(validate_calls.load(Ordering::SeqCst), 3);
 
     // Placement-only `SearchRecipient` (`requires_steady_state_preflight() == false`):
-    // steady-state queries skip preflight `admit`, while an overlay or lagging
-    // cut re-enables preflight `admit`.
+    // steady-state queries skip preflight `admit`, while a pure lagging cut, an
+    // overlay, or a mid-query `head_advanced` retry re-enables preflight `admit`.
     struct PlacementOnlyRecipient {
         admit_calls: Arc<std::sync::atomic::AtomicUsize>,
+        reject_note: Option<NoteId>,
     }
     impl notarium_core::ports::SearchRecipient for PlacementOnlyRecipient {
         fn filters_notes(&self) -> bool {
@@ -369,15 +434,20 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
         }
         fn admit<'a>(
             &'a self,
-            _card: &'a notarium_core::classes::ClassifiedMetadata,
+            card: &'a notarium_core::classes::ClassifiedMetadata,
         ) -> notarium_core::ports::PortFuture<'a, bool> {
             self.admit_calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(true) })
+            let allowed = self
+                .reject_note
+                .as_ref()
+                .is_none_or(|rejected| card.reference().note_id != *rejected);
+            Box::pin(async move { Ok(allowed) })
         }
     }
     let admit_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let recipient = PlacementOnlyRecipient {
         admit_calls: Arc::clone(&admit_calls),
+        reject_note: None,
     };
     let mut steady_req = query("pathprobe");
     steady_req.folder = Some(docs.clone());
@@ -393,8 +463,10 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
         "steady-state placement-only SearchRecipient must skip canonical preflight"
     );
 
-    // With a lagging base cut (projected_seq < canonical_seq), preflight runs.
+    // Hold the background indexer BEFORE committing so `projected_seq < canonical_seq`
+    // is deterministic with zero race against the indexer loop.
     let lagging_cut = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    changes.hold(lagging_cut);
     let lag_note = sample_note_id(tag + 5);
     let (lag_commit, _) = store
         .commit_synthetic_note_batch_for_test(
@@ -405,19 +477,95 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
         )
         .await
         .unwrap();
-    let mut lag_req = steady_req;
-    lag_req.causal = exact(lag_commit.last_seq);
     assert!(lag_commit.last_seq > lagging_cut);
-    let lag_hits = engine
-        .search_for(ctx.clone(), lag_req, Some(&recipient))
+
+    // (a) Pure lagging-cut branch (`projected_seq < canonical_seq`, EMPTY overlay):
+    admit_calls.store(0, Ordering::SeqCst);
+    let lagging_hits = engine
+        .search_for(ctx.clone(), steady_req.clone(), Some(&recipient))
         .await
         .unwrap()
         .hits;
-    assert!(!lag_hits.is_empty());
+    assert_eq!(lagging_hits.len(), 1);
     assert!(
         admit_calls.load(Ordering::SeqCst) > 0,
-        "lagging cut / overlay must re-enable SearchRecipient preflight"
+        "pure lagging cut with empty overlay must re-enable SearchRecipient preflight"
     );
+
+    // (b) Non-empty overlay branch (`exact(lag_commit.last_seq)`):
+    admit_calls.store(0, Ordering::SeqCst);
+    let mut overlay_req = steady_req;
+    overlay_req.causal = exact(lag_commit.last_seq);
+    let overlay_hits = engine
+        .search_for(ctx.clone(), overlay_req, Some(&recipient))
+        .await
+        .unwrap()
+        .hits;
+    assert!(!overlay_hits.is_empty());
+    assert!(
+        admit_calls.load(Ordering::SeqCst) > 0,
+        "non-empty overlay must re-enable SearchRecipient preflight"
+    );
+
+    // Advance projection and release indexer back to steady state.
+    {
+        let mut view = projection.snapshot.write().unwrap();
+        view.index(lag_note.clone(), docs.clone());
+        view.advance(lag_commit.last_seq);
+    }
+    projection.live.write().unwrap().insert(lag_note.clone());
+    changes.release();
+    acknowledged(&store, &data, &scope, lag_commit.last_seq).await;
+
+    // (c) Mid-query `head_advanced` retry with `folder = None` and Space-wide grant:
+    //     starts at steady state (`preflight = false`), advances canonical head inside
+    //     `Projection::hydrate` before `finish_hits`, and verifies retry runs with
+    //     `preflight = true` and excludes the candidate rejected by `recipient.admit`.
+    let steady_before_retry = store.read_space(&scope.space_id).await.unwrap().last_seq;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    *hooked_projection.on_hydrate.lock().await = Some((entered_tx, proceed_rx));
+
+    admit_calls.store(0, Ordering::SeqCst);
+    let retry_recipient = PlacementOnlyRecipient {
+        admit_calls: Arc::clone(&admit_calls),
+        reject_note: Some(lag_note.clone()),
+    };
+    let mut retry_req = query("pathprobe");
+    retry_req.folder = None;
+    let unrelated_note = sample_note_id(tag + 6);
+    let (retry_res, _) = tokio::join!(
+        engine.search_for(ctx.clone(), retry_req, Some(&retry_recipient)),
+        async {
+            entered_rx.await.unwrap();
+            changes.hold(steady_before_retry);
+            let (advanced, _) = store
+                .commit_synthetic_note_batch_for_test(
+                    &scope,
+                    lease,
+                    &owner,
+                    vec![note(&unrelated_note, &root, "Unrelated", "otherword")],
+                )
+                .await
+                .unwrap();
+            assert!(advanced.last_seq > steady_before_retry);
+            let _ = proceed_tx.send(());
+        }
+    );
+    let retry_hits = retry_res.unwrap().hits;
+    assert!(
+        admit_calls.load(Ordering::SeqCst) > 0,
+        "mid-query head_advanced with folder=None must trigger preflight retry"
+    );
+    let retry_ids: BTreeSet<_> = retry_hits
+        .into_iter()
+        .map(|hit| hit.card.document.provenance().reference().note_id.clone())
+        .collect();
+    assert!(
+        retry_ids.contains(&nested) && !retry_ids.contains(&lag_note),
+        "preflight retry must exclude candidate rejected by recipient.admit, got {retry_ids:?}"
+    );
+    changes.release();
 
     engine.shutdown().await;
 }

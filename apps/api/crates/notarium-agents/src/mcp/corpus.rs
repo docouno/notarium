@@ -117,12 +117,24 @@ pub(super) async fn locate_note_preflight(
         _ => {
             if call.is_in_app() {
                 for (scope, note) in &admitted {
-                    let kind = if note.facts.class == DocClass::Skill {
-                        super::ForeignSpaceWitnessKind::Skill
+                    let space_id = &scope.scope().space_id;
+                    if call.auth.pinned_write_space() == Some(space_id)
+                        || matches!(
+                            call.auth.kind(),
+                            notarium_core::auth::PrincipalKind::Keeper(_)
+                        )
+                    {
+                        record_note_origin_by_id(call, scope, &note.reference.note_id)
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))?;
                     } else {
-                        super::ForeignSpaceWitnessKind::Metadata
-                    };
-                    call.witness_foreign_space_error(&scope.scope().space_id, kind)?;
+                        let kind = if note.facts.class == DocClass::Skill {
+                            super::ForeignSpaceWitnessKind::Skill
+                        } else {
+                            super::ForeignSpaceWitnessKind::Metadata
+                        };
+                        call.witness_foreign_space_error(space_id, kind)?;
+                    }
                 }
             }
             Err(invalid(ValidationReason::ScopeMismatch))

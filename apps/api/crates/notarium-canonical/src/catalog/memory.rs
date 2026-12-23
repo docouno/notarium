@@ -108,13 +108,19 @@ pub(crate) async fn authorized_slot(
     auth: &EngineAuthContext,
     rec: &SpaceRecord,
     target: &ResolvedMemoryTarget,
+    conditional: bool,
 ) -> Result<(FolderId, Option<crate::domain::common::NoteHeadRow>), PortError> {
     if target.note.space_id != rec.scope.space_id
         || target.note.note_id != fixed_note_id(&target.target, &target.category)?
     {
         return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
     }
-    auth.authorize_memory_target_in_space(&rec.space, Some(&rec.owner), &target.target, false)?;
+    auth.authorize_memory_target_in_space(
+        &rec.space,
+        Some(&rec.owner),
+        &target.target,
+        conditional,
+    )?;
     let binding = slot_binding(target);
     let (parent, facts) = match &target.target {
         MemoryTarget::User { .. } => {
@@ -207,7 +213,7 @@ pub(super) async fn inspect(
                     },
                     category,
                 };
-                let (parent, head) = authorized_slot(tx, &auth, &rec, &resolved).await?;
+                let (parent, head) = authorized_slot(tx, &auth, &rec, &resolved, false).await?;
                 Ok(MemoryTargetSnapshot {
                     resolved,
                     scope: rec.scope,

@@ -917,6 +917,9 @@ impl CanonicalStore {
             .read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
             .await?;
         space.scope.check(ctx.scope())?;
+        if ctx.canonical_effect().is_some() {
+            return Err(invalid(ValidationReason::InvalidAuthority));
+        }
         ctx.auth().authorize_job_write(&space.space, None)?;
         let fence = Arc::new(ImportFence::new(ctx.scope(), claim, plan));
         let byte_limit = self.inner.config.writer.staged_byte_limit();
@@ -931,9 +934,6 @@ impl CanonicalStore {
         {
             deadline.remaining(&ctx.budget)?;
             authority.check()?;
-            if let Some(effect) = ctx.canonical_effect() {
-                effect.check()?;
-            }
             if note.parent.as_ref() != Some(parent.folder()) {
                 return Err(invalid(ValidationReason::InvalidAuthority));
             }

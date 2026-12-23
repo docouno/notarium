@@ -941,7 +941,7 @@ async fn prepare_create_note_tx(
     )
     .await?;
     let binding = if let Some(target) = slot {
-        let (parent, head) = authorized_slot(tx, auth, space, target).await?;
+        let (parent, head) = authorized_slot(tx, auth, space, target, false).await?;
         if !planned.missing.is_empty()
             || parent != planned.nearest_folder
             || *note != target.note.note_id

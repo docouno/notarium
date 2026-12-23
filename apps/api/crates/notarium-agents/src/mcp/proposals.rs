@@ -185,12 +185,21 @@ async fn admit_proposal_targets(
                 )
                 .await
                 {
-                    if matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
-                        && owner_scope
+                    let witness_source = match &error {
+                        PortError::Domain(DomainError::SpaceReadOnly) => owner_scope
                             .auth()
                             .authorize_space_write(&owner_note.facts.space)
-                            .is_ok()
-                    {
+                            .is_ok(),
+                        PortError::Domain(DomainError::ValidationFailed { diagnostic }) => {
+                            matches!(
+                                diagnostic.reason,
+                                ValidationReason::InvalidPathComponent
+                                    | ValidationReason::InvalidAuthority
+                            )
+                        }
+                        _ => false,
+                    };
+                    if witness_source {
                         corpus::record_note_origin_by_id(call, &scope, &note_id)
                             .await
                             .map_err(|err| call.collapse_hidden(err))?;
@@ -1365,7 +1374,6 @@ async fn commit_memory(
     plan: PreparedMemory,
 ) -> Result<Value, PortError> {
     let (scope, identity) = authority(&plan.scope, "append-memory", 0)?;
-    let scope = owner.fence_confirmed_effect(scope).await?;
     let current = owner
         .registry
         .control
@@ -1385,6 +1393,7 @@ async fn commit_memory(
         MemoryWriteMode::RequireAbsent
     };
     let mutation = input.into_mutation(current.resolved, identity, mode)?;
+    let scope = owner.fence_confirmed_effect(scope).await?;
     let committed = owner.registry.engine.append_memory(scope, mutation).await?;
     owner.mark_committed();
     const LABEL: &str = "notarium.mcp.confirmed-memory-receipt.v1";

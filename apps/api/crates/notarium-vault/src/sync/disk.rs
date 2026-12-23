@@ -1209,7 +1209,13 @@ impl Worker<'_> {
                 continue;
             };
             let Some(displaced_owners) = self
-                .filter_handoffs(&relative, &observed.stamp, &carrier, claims)
+                .filter_handoffs(
+                    &relative,
+                    &observed.stamp,
+                    &carrier,
+                    claims,
+                    binding.as_ref().map(|b| &b.note),
+                )
                 .await?
             else {
                 continue;
@@ -1644,7 +1650,7 @@ impl Worker<'_> {
                 self.conflict(&candidate.relative, ConflictReason::InvalidCarrier, None)?;
                 return Ok(None);
             }
-            self.move_observed(
+            Box::pin(self.move_observed(
                 candidate.path,
                 candidate.relative,
                 old,
@@ -1653,7 +1659,7 @@ impl Worker<'_> {
                 text,
                 loss,
                 candidate.clear_quarantine,
-            )
+            ))
             .await?;
             Ok(None)
         } else {
@@ -1845,151 +1851,121 @@ impl Worker<'_> {
                 return self.conflict(&relative, ConflictReason::UnsafePath, None);
             }
         }
-        match self.reconcile_folder_spelling(&old.path, &path).await {
-            Ok(()) => {}
-            Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
-                return self.conflict(&relative, ConflictReason::NameCollision, None);
-            }
-            Err(VaultError::Filesystem(error)) if path_error(&error) => {
-                self.inventory_incomplete = true;
-                return self.conflict(&relative, ConflictReason::UnsafePath, None);
-            }
-            Err(error) => return Err(error),
+        if !head.writable {
+            return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
-        let Some((parent, slug)) = self.destination(&relative, head.class).await? else {
-            return Ok(());
-        };
-        if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
-            return Ok(());
-        }
-        let identity = self.identity("move", &path, &stamp, Some(&old.revision));
-        let request = Mutation {
-            identity,
-            preconditions: Preconditions {
-                revision: Some(old.revision.clone()),
-                ..Default::default()
-            },
-            input: MoveNote {
-                note: old.note.clone(),
-                parent,
-                slug,
-            },
-        };
-        let attached = match self
-            .store
-            .move_vault_note(
-                self.config.context.clone(),
-                &self.binding,
-                old.clone(),
-                path.clone(),
-                request,
-                self.watcher.path_fence(loss, watched.to_vec()),
-            )
-            .await
-        {
-            Ok(result) => {
-                self.clear_move_claims(&old.note)?;
-                if path.key != old.path.key {
-                    self.release_binding(&old.path.key);
-                } else {
-                    self.known.remove(&old.path.key);
+        let moved = if head.revision != old.revision {
+            None
+        } else {
+            match self.reconcile_folder_spelling(&old.path, &path).await {
+                Ok(()) => {}
+                Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
+                    return self.conflict(&relative, ConflictReason::NameCollision, None);
                 }
-                self.clear_disk_conflict(Path::new(&old.path.relative))?;
-                let current = self
-                    .store
-                    .vault_observation_for(&self.config.context, &self.binding, &old.note)
-                    .await?;
-                let Some(attached) = current else {
-                    return Ok(());
-                };
-                self.known
-                    .insert(attached.path.key.clone(), attached.clone());
-                // The canonical move itself updates the revision. A
-                // concurrent edit cannot borrow that revision as its base.
-                if attached.revision != result.value.revision {
-                    return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
+                Err(VaultError::Filesystem(error)) if path_error(&error) => {
+                    self.inventory_incomplete = true;
+                    return self.conflict(&relative, ConflictReason::UnsafePath, None);
                 }
-                if clear_quarantine {
-                    self.clear_quarantine(&relative)?;
-                }
-                attached
+                Err(error) => return Err(error),
             }
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                return self.conflict(&relative, ConflictReason::ClaimedPurgedIdentity, None);
-            }
-            Err(PortError::Domain(DomainError::PathConflict { .. })) => {
-                return self.wait_for_name(path.key, &relative);
-            }
-            Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
-                if diagnostic.reason == ValidationReason::CursorStale
-                    && !self.watcher.paths_quiet_since(loss, &watched) =>
-            {
-                self.retry_paths.insert(PathBuf::from(&old.path.relative));
-                self.retry_paths.insert(relative);
+            let Some((parent, slug)) = self.destination(&relative, head.class).await? else {
+                return Ok(());
+            };
+            if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
                 return Ok(());
             }
-            Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {
-                let Some(current) = self
-                    .store
-                    .read_vault_note(&self.config.context, &old.note)
-                    .await?
-                else {
-                    return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
-                };
-                if !note_path(&current.folders, &current.slug)
-                    .and_then(|target| vault_path(&target))
-                    .is_ok_and(|target| target.key == path.key)
-                {
-                    // A stale move cannot rename a newer head. Preserve both
-                    // versions only if the ciphertext diverged from both.
-                    if current.class == DocClass::EncryptedNote
-                        && let Ok(normalized) = carrier::for_observation(
-                            source,
-                            &current.carrier,
-                            current.class,
-                            &old.note,
-                        )
-                    {
-                        let external = digest(normalized.as_bytes());
-                        if external != old.carrier_digest && external != current.carrier_digest {
-                            return self
-                                .diverged(&relative, &old, &stamp, source, &current)
-                                .await;
-                        }
+            let identity = self.identity("move", &path, &stamp, Some(&old.revision));
+            let request = Mutation {
+                identity,
+                preconditions: Preconditions {
+                    revision: Some(old.revision.clone()),
+                    ..Default::default()
+                },
+                input: MoveNote {
+                    note: old.note.clone(),
+                    parent,
+                    slug,
+                },
+            };
+            match self
+                .store
+                .move_vault_note(
+                    self.config.context.clone(),
+                    &self.binding,
+                    old.clone(),
+                    path.clone(),
+                    request,
+                    self.watcher.path_fence(loss, watched.to_vec()),
+                )
+                .await
+            {
+                Ok(result) => {
+                    self.clear_move_claims(&old.note)?;
+                    if path.key != old.path.key {
+                        self.release_binding(&old.path.key);
+                    } else {
+                        self.known.remove(&old.path.key);
                     }
-                    return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
-                }
-                // Both sides chose this destination. Carry the last published
-                // witness across and admit any local edit through the normal
-                // path. Only a metadata-only update can advance its base.
-                if !self.verify_move_current(&old, &relative, &stamp, loss, &watched)? {
-                    return Ok(());
-                }
-                let mut attached = old.clone();
-                attached.path = path;
-                if current.carrier_digest == old.carrier_digest {
-                    attached.revision = current.note.revision;
-                }
-                match self
-                    .confirm_observation(Some(old.clone()), attached.clone())
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(VaultError::Canonical(PortError::Domain(_))) => {
+                    self.clear_disk_conflict(Path::new(&old.path.relative))?;
+                    let current = self
+                        .store
+                        .vault_observation_for(&self.config.context, &self.binding, &old.note)
+                        .await?;
+                    let Some(attached) = current else {
+                        return Ok(());
+                    };
+                    self.known
+                        .insert(attached.path.key.clone(), attached.clone());
+                    // The canonical move itself updates the revision. A
+                    // concurrent edit cannot borrow that revision as its base.
+                    if attached.revision != result.value.revision {
                         return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
                     }
-                    Err(error) => return Err(error),
+                    if clear_quarantine {
+                        self.clear_quarantine(&relative)?;
+                    }
+                    Some(attached)
                 }
-                if clear_quarantine {
-                    self.clear_quarantine(&relative)?;
+                Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                    return self.conflict(&relative, ConflictReason::ClaimedPurgedIdentity, None);
                 }
-                self.clear_disk_conflict(Path::new(&old.path.relative))?;
+                Err(PortError::Domain(DomainError::PathConflict { .. })) => {
+                    return self.wait_for_name(path.key, &relative);
+                }
+                Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == ValidationReason::CursorStale
+                        && !self.watcher.paths_quiet_since(loss, &watched) =>
+                {
+                    self.retry_paths.insert(PathBuf::from(&old.path.relative));
+                    self.retry_paths.insert(relative);
+                    return Ok(());
+                }
+                Err(PortError::Domain(DomainError::RevisionConflict { .. })) => None,
+                Err(PortError::Domain(_)) => {
+                    return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
+                }
+                Err(error) => return self.handle_room_rejection(old, error).await,
+            }
+        };
+        let attached = match moved {
+            Some(attached) => attached,
+            None => {
+                let Some(attached) = Box::pin(self.handle_stale_move_conflict(
+                    path,
+                    &relative,
+                    old,
+                    &stamp,
+                    source,
+                    loss,
+                    &watched,
+                    clear_quarantine,
+                ))
+                .await?
+                else {
+                    return Ok(());
+                };
                 attached
             }
-            Err(PortError::Domain(_)) => {
-                return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
-            }
-            Err(error) => return self.handle_room_rejection(old, error).await,
         };
         if let Some(write) = self
             .prepare_edit(&relative, attached, stamp, claimed, source, false)
@@ -1998,6 +1974,75 @@ impl Worker<'_> {
             self.write_batch(vec![write]).await?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_stale_move_conflict(
+        &mut self,
+        path: VaultPath,
+        relative: &Path,
+        old: VaultObservation,
+        stamp: &FileStamp,
+        source: &str,
+        loss: u64,
+        watched: &[PathBuf; 2],
+        clear_quarantine: bool,
+    ) -> Result<Option<VaultObservation>, VaultError> {
+        let Some(current) = self
+            .store
+            .read_vault_note(&self.config.context, &old.note)
+            .await?
+        else {
+            self.conflict(relative, ConflictReason::CanonicalDiverged, None)?;
+            return Ok(None);
+        };
+        if !note_path(&current.folders, &current.slug)
+            .and_then(|target| vault_path(&target))
+            .is_ok_and(|target| target.key == path.key)
+        {
+            // A stale move cannot rename a newer head. Preserve both
+            // versions only if the ciphertext diverged from both.
+            if current.class == DocClass::EncryptedNote
+                && let Ok(normalized) =
+                    carrier::for_observation(source, &current.carrier, current.class, &old.note)
+            {
+                let external = digest(normalized.as_bytes());
+                if external != old.carrier_digest && external != current.carrier_digest {
+                    self.diverged(relative, &old, stamp, source, &current)
+                        .await?;
+                    return Ok(None);
+                }
+            }
+            self.conflict(relative, ConflictReason::CanonicalDiverged, None)?;
+            return Ok(None);
+        }
+        // Both sides chose this destination. Carry the last published
+        // witness across and admit any local edit through the normal
+        // path. Only a metadata-only update can advance its base.
+        if !self.verify_move_current(&old, relative, stamp, loss, watched)? {
+            return Ok(None);
+        }
+        let mut attached = old.clone();
+        attached.path = path;
+        if current.carrier_digest == old.carrier_digest {
+            attached.revision = current.note.revision;
+        }
+        match self
+            .confirm_observation(Some(old.clone()), attached.clone())
+            .await
+        {
+            Ok(()) => {}
+            Err(VaultError::Canonical(PortError::Domain(_))) => {
+                self.conflict(relative, ConflictReason::CanonicalDiverged, None)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        if clear_quarantine {
+            self.clear_quarantine(relative)?;
+        }
+        self.clear_disk_conflict(Path::new(&old.path.relative))?;
+        Ok(Some(attached))
     }
 
     async fn prepare_edit(

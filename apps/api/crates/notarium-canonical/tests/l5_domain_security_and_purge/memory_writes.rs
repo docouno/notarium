@@ -1661,5 +1661,129 @@ async fn blind_provider_memory_ensure_suffix_and_chat_replay_hardening_sqlite() 
         PortError::Domain(DomainError::ResourceNotFound)
     );
 
+    // 7) `MemoryWriteMode::RequireAbsent` must revive a rolled-back (`Trashed` undone)
+    //    memory slot (e.g. a confirmed proposal after agent-run rollback), while
+    //    `RequireExisting`, revision-preconditioned writes, and manually trashed slots
+    //    still fail ResourceNotFound.
+    let ctx = owner_ctx(&scope, owner.clone(), true, true);
+    let restart_target = MemoryTarget::User {
+        owner: owner.clone(),
+    };
+    let restart_slot = store
+        .inspect_memory_target(account(&ctx), restart_target.clone(), "restart-slot".into())
+        .await
+        .unwrap()
+        .resolved;
+    let undo_run = sample_run_id(87);
+    let undo_agent_auth = ctx
+        .auth()
+        .for_agent_run(
+            undo_run.clone(),
+            ctx.scope().space_id.clone(),
+            ChatAudience::Personal,
+            ctx.auth().spaces().clone(),
+        )
+        .unwrap();
+    let undo_agent =
+        SpaceContext::new(undo_agent_auth, ctx.scope().clone(), make_budget()).unwrap();
+    let first = store
+        .append_memory(
+            undo_agent.clone(),
+            command(
+                &undo_agent,
+                AppendMemory {
+                    target: restart_slot.clone(),
+                    text: "Initial entry.".into(),
+                    summary: None,
+                    mode: MemoryWriteMode::RequireAbsent,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    store
+        .rollback_agent_run_by_id(ctx.clone(), next_mutation(ctx.scope(), &owner, undo_run))
+        .await
+        .unwrap();
+    assert_hidden(
+        store
+            .append_memory(
+                ctx.clone(),
+                command(
+                    &ctx,
+                    AppendMemory {
+                        target: restart_slot.clone(),
+                        text: "RequireExisting on undone must fail.".into(),
+                        summary: None,
+                        mode: MemoryWriteMode::RequireExisting,
+                    },
+                ),
+            )
+            .await,
+    );
+    let mut rev_prec_cmd = command(
+        &ctx,
+        AppendMemory {
+            target: restart_slot.clone(),
+            text: "Preconditioned write on undone must fail.".into(),
+            summary: None,
+            mode: MemoryWriteMode::CreateIfMissing,
+        },
+    );
+    rev_prec_cmd.preconditions.revision = Some(first.value.revision.revision.clone());
+    assert_hidden(store.append_memory(ctx.clone(), rev_prec_cmd).await);
+
+    let revived = store
+        .append_memory(
+            ctx.clone(),
+            command(
+                &ctx,
+                AppendMemory {
+                    target: restart_slot.clone(),
+                    text: "Revived entry after rollback.".into(),
+                    summary: None,
+                    mode: MemoryWriteMode::RequireAbsent,
+                },
+            ),
+        )
+        .await
+        .expect("RequireAbsent must revive a rolled-back memory slot");
+    assert_eq!(revived.value.revision.note, first.value.revision.note);
+    assert_ne!(
+        revived.value.revision.revision,
+        first.value.revision.revision
+    );
+
+    // Manual Trash (not agent rollback) must remain blocked even for RequireAbsent.
+    store
+        .delete_note(
+            ctx.clone(),
+            command(
+                &ctx,
+                DeleteNote {
+                    note: revived.value.revision.note,
+                    disposition: DeleteDisposition::Trash,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_hidden(
+        store
+            .append_memory(
+                ctx.clone(),
+                command(
+                    &ctx,
+                    AppendMemory {
+                        target: restart_slot,
+                        text: "Manual trash must not revive.".into(),
+                        summary: None,
+                        mode: MemoryWriteMode::RequireAbsent,
+                    },
+                ),
+            )
+            .await,
+    );
+
     runtime.shutdown().await.unwrap();
 }

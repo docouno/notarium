@@ -233,28 +233,14 @@ async fn build_ability_scan_plan(
         bound_ids.insert(proj.space_id.clone());
     }
 
-    let mut resolved_default_space: Option<SpaceId> = default_space;
-    if target_spaces.is_empty() && explicit_space_id.is_none() && !skip_implicit_project {
-        if resolved_default_space.is_none()
-            && let Some((space_id, project_root)) =
-                session::default_space_and_project_pin(call).await?
-        {
-            resolved_default_space = Some(space_id.clone());
-            if !system_only {
-                target_spaces.push((space_id.clone(), project_root));
-                bound_ids.insert(space_id);
-            }
-        } else if let Some(space_id) = &resolved_default_space
-            && !system_only
-        {
-            let project_root = call
-                .auth
-                .spaces()
-                .get(space_id)
-                .and_then(|g| g.project_root.clone());
-            target_spaces.push((space_id.clone(), project_root));
-            bound_ids.insert(space_id.clone());
-        }
+    let resolved_default_space: Option<SpaceId> = default_space;
+    if target_spaces.is_empty()
+        && explicit_space_id.is_none()
+        && !system_only
+        && let Some(space_id) = &resolved_default_space
+    {
+        target_spaces.push((space_id.clone(), None));
+        bound_ids.insert(space_id.clone());
     }
     let instance_space = if !system_only && include_instance {
         let inst = call.auth.instance_space().cloned();
@@ -850,15 +836,30 @@ async fn resolve_ability_target_scope(
         });
     }
 
+    let implicit_chat_episode_primary = !external
+        && loaded_episode.is_some_and(|ep| {
+            call.auth.chat_episode() == Some(&ep.id)
+                && !ep
+                    .diagnostics
+                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
+                && match &call.target {
+                    EgressTarget::InAppProvider {
+                        primary_project: Some(pp),
+                        ..
+                    } => ep.project_hint.as_ref() == Some(pp),
+                    _ => false,
+                }
+        });
     let has_explicit_project = project_ref.is_some()
         || admitted_project.is_some()
         || explicit_project.is_some()
-        || loaded_episode.is_some_and(|ep| {
-            ep.project_hint.is_some()
-                || ep
-                    .diagnostics
-                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
-        });
+        || (!implicit_chat_episode_primary
+            && loaded_episode.is_some_and(|ep| {
+                ep.project_hint.is_some()
+                    || ep
+                        .diagnostics
+                        .contains(&EpisodeDiagnostic::ProjectUnavailable)
+            }));
     let mut project = match (project_ref, admitted_project) {
         (Some(proj), _) => Some(proj.clone()),
         (_, Some((scope, slug))) => Some(
@@ -1724,11 +1725,9 @@ pub(super) async fn parse_explicit_identity(
     call: &ToolCallContext<'_>,
     raw: &str,
 ) -> Result<Option<AbilityIdentity>, PortError> {
-    Ok(
-        parse_explicit_identity_scoped(call, raw, None, None, true, false)
-            .await?
-            .map(ExplicitAbility::into_identity),
-    )
+    Ok(parse_explicit_identity_scoped(call, raw, None, None, true)
+        .await?
+        .map(ExplicitAbility::into_identity))
 }
 
 // Filter project membership before picking a Space. A matching ID in an
@@ -1786,7 +1785,6 @@ pub(super) async fn parse_explicit_identity_scoped(
     scoped_space: Option<&SpaceId>,
     project: Option<&FolderRef>,
     allow_any_project: bool,
-    implicit_default_project: bool,
 ) -> Result<Option<ExplicitAbility>, PortError> {
     let trimmed = raw.trim();
     if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
@@ -1823,13 +1821,7 @@ pub(super) async fn parse_explicit_identity_scoped(
                 AbilityScope::Project(folder) => {
                     allow_any_project
                         || project.is_some_and(|p| p == folder)
-                        || (grant_matches_project(call, folder)
-                            && match project {
-                                None => true,
-                                Some(p) => {
-                                    implicit_default_project && p.space_id != folder.space_id
-                                }
-                            })
+                        || (project.is_none() && grant_matches_project(call, folder))
                 }
                 AbilityScope::Space(_) | AbilityScope::Instance => true,
                 AbilityScope::System => false,
@@ -1888,21 +1880,10 @@ async fn resolve_ability(
         err_witnesses,
     )
     .await?;
-    let multi_space_external = external
-        && call
-            .auth
-            .spaces()
-            .keys()
-            .filter(|id| !call.auth.is_instance_space(id))
-            .nth(1)
-            .is_some();
-    let scoped_space = target_scope.explicit_space_id.as_ref().or_else(|| {
-        if target_scope.project_is_implicit_default && multi_space_external {
-            None
-        } else {
-            target_scope.project.as_ref().map(|p| &p.space_id)
-        }
-    });
+    let scoped_space = target_scope
+        .explicit_space_id
+        .as_ref()
+        .or_else(|| target_scope.project.as_ref().map(|p| &p.space_id));
 
     let allow_any_project = allow_muted && target_scope.project.is_none();
     if let Some(explicit) = parse_explicit_identity_scoped(
@@ -1911,10 +1892,25 @@ async fn resolve_ability(
         scoped_space,
         target_scope.project.as_ref(),
         allow_any_project,
-        target_scope.project_is_implicit_default,
     )
     .await?
     {
+        if let AbilityIdentity::Note { note } = explicit.identity()
+            && !call.auth.is_instance_space(&note.space_id)
+        {
+            let incompatible_space = target_scope
+                .explicit_space_id
+                .as_ref()
+                .is_some_and(|space_id| space_id != &note.space_id);
+            let incompatible_project = !target_scope.project_is_implicit_default
+                && target_scope
+                    .project
+                    .as_ref()
+                    .is_some_and(|proj| proj.space_id != note.space_id);
+            if incompatible_space || incompatible_project {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        }
         if !external && let AbilityIdentity::Note { note } = explicit.identity() {
             if is_foreign_non_instance(call, &note.space_id) {
                 let matching_proj = target_scope
@@ -1992,12 +1988,7 @@ async fn resolve_ability(
         }
         if let Some(target_project) = &target_scope.project {
             let in_target_project = match &summary.reference.scope {
-                AbilityScope::Project(owner_project) => {
-                    owner_project == target_project
-                        || (target_scope.project_is_implicit_default
-                            && owner_project.space_id != target_project.space_id
-                            && (allow_muted || grant_matches_project(call, owner_project)))
-                }
+                AbilityScope::Project(owner_project) => owner_project == target_project,
                 AbilityScope::Space(owner_space) => {
                     owner_space == &target_project.space_id
                         || target_scope.project_is_implicit_default
@@ -2015,24 +2006,15 @@ async fn resolve_ability(
         };
         if !allow_muted {
             validate_summary(&summary, summary.kind)?;
-            if let AbilityScope::Project(owner_project) = &summary.reference.scope {
-                let allowed_project = match &target_scope.project {
-                    Some(target) => {
-                        target == owner_project
-                            || (target_scope.project_is_implicit_default
-                                && owner_project.space_id != target.space_id
-                                && grant_matches_project(call, owner_project))
-                    }
-                    None => unscoped_external_grant_pin(owner_project),
-                };
-                if !allowed_project {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
+            if target_scope.project.is_none()
+                && let AbilityScope::Project(owner_project) = &summary.reference.scope
+                && !unscoped_external_grant_pin(owner_project)
+            {
+                return Err(DomainError::ResourceNotFound.into());
             }
         }
         let resolved_project = if target_scope.project_is_implicit_default {
             match &summary.reference.scope {
-                AbilityScope::Project(owner_project) => Some(owner_project.clone()),
                 AbilityScope::Space(owner_space)
                     if target_scope
                         .project

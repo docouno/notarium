@@ -97,9 +97,8 @@ pub(super) async fn append(
     ))?;
     let conditional = input.mode != MemoryWriteMode::CreateIfMissing
         || request.preconditions != Preconditions::default();
-    if conditional && !crate::catalog::memory::can_read_memory(ctx.auth(), &ctx.scope().space_id) {
-        return Err(DomainError::ResourceNotFound.into());
-    }
+    let requires_active = input.mode == MemoryWriteMode::RequireExisting
+        || request.preconditions != Preconditions::default();
     let idempotency =
         derive_command_identity_spec(&ctx, &request.identity, "append_memory", &fingerprint)
             .with_preconditions(&request.preconditions)
@@ -113,7 +112,9 @@ pub(super) async fn append(
             );
     let can_retry = !conditional;
     let mut conflicts = 0;
+    let tombstone_race = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
+        tombstone_race.store(false, std::sync::atomic::Ordering::Release);
         ctx.budget.remaining = deadline.remaining(&budget)?;
         let auth_pf = ctx.auth().clone();
         let target_pf = target.clone();
@@ -128,7 +129,8 @@ pub(super) async fn append(
                     move |tx, space| {
                         Box::pin(async move {
                             let (parent, head) =
-                                authorized_slot(tx, &auth_pf, &space, &target_pf).await?;
+                                authorized_slot(tx, &auth_pf, &space, &target_pf, conditional)
+                                    .await?;
                             let active = head
                                 .as_ref()
                                 .filter(|head| head.lifecycle == Lifecycle::Active);
@@ -240,6 +242,8 @@ pub(super) async fn append(
             prepared_revision,
             input.summary.is_some(),
             conditional,
+            requires_active,
+            std::sync::Arc::clone(&tombstone_race),
         );
         ctx.budget.remaining = deadline.remaining(&budget)?;
         match deadline
@@ -248,16 +252,18 @@ pub(super) async fn append(
         {
             Ok((stored, replayed)) => return Ok(stored.into_committed(replayed)),
             Err(PortError::Domain(DomainError::RevisionConflict { .. }))
-                if can_retry && conflicts < MAX_CONFLICT_RETRIES =>
+                if (can_retry || tombstone_race.load(std::sync::atomic::Ordering::Acquire))
+                    && conflicts < MAX_CONFLICT_RETRIES =>
             {
                 conflicts += 1;
             }
             Err(PortError::Domain(DomainError::RevisionConflict { .. }))
-                if can_retry
-                    && !crate::catalog::memory::can_read_memory(
-                        ctx.auth(),
-                        &ctx.scope().space_id,
-                    ) =>
+                if tombstone_race.load(std::sync::atomic::Ordering::Acquire)
+                    || (can_retry
+                        && !crate::catalog::memory::can_read_memory(
+                            ctx.auth(),
+                            &ctx.scope().space_id,
+                        )) =>
             {
                 return Err(crate::codec::unavailable_retryable(
                     "memory_write_contention",
@@ -334,6 +340,7 @@ fn prepare_carrier(
     Ok(patch::apply(&carrier, &plan)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_intent(
     mut intent: PreparedWriteIntent,
     auth: EngineAuthContext,
@@ -341,29 +348,35 @@ fn bind_intent(
     prepared_revision: Option<RevisionId>,
     summary_updated: bool,
     conditional: bool,
+    requires_active: bool,
+    tombstone_race: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> PreparedWriteIntent {
     let scope: HistoryScope = intent.scope.clone();
     let write_note = intent.execute;
     intent.execute = Box::new(move |tx, item| {
         Box::pin(async move {
-            if conditional && !crate::catalog::memory::can_read_memory(&auth, &scope.space_id) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            // Creation validates the binding inside the note writer. On edit
-            // the slot must still be the same revision we read for appending.
+            let space = load_space_record(tx, &scope.space_id).await?;
+            space.scope.check(&scope)?;
+            let (_, head) = authorized_slot(tx, &auth, &space, &target, conditional).await?;
             let created = if let Some(expected) = &prepared_revision {
-                let space = load_space_record(tx, &scope.space_id).await?;
-                space.scope.check(&scope)?;
-                let (_, head) = authorized_slot(tx, &auth, &space, &target).await?;
                 let head = head.ok_or(DomainError::ResourceNotFound)?;
-                if conditional && head.lifecycle != Lifecycle::Active {
+                if requires_active && head.lifecycle != Lifecycle::Active {
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 if head.head_rev_id != *expected {
+                    if head.lifecycle == Lifecycle::Trashed {
+                        tombstone_race.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     return Err(conflict(head.head_rev_id));
                 }
                 head.lifecycle == Lifecycle::Trashed
             } else {
+                if let Some(head) = head {
+                    if head.lifecycle == Lifecycle::Trashed {
+                        tombstone_race.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return Err(conflict(head.head_rev_id));
+                }
                 true
             };
             let mut artifacts = write_note(tx, item).await?;

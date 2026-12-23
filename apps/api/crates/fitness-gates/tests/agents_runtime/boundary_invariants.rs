@@ -5896,7 +5896,13 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             PortError::Domain(DomainError::ValidationFailed { diagnostic })
                 if diagnostic.reason == ValidationReason::InvalidPathComponent
         ));
-        assert!(egress.is_empty());
+        assert!(
+            egress.notes.is_empty()
+                && egress.space_metadata.is_empty()
+                && egress.skill_spaces.is_empty()
+                && !egress.folders.is_empty(),
+            "post-resolution depth rejection reveals anchor depth and must emit anchor FolderEgressWitness only, got {egress:?}"
+        );
         let batch_mixed_prop = local
             .registry
             .call_personal_tool_with_egress_for_test(

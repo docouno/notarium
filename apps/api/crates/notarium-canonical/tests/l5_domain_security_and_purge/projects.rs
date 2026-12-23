@@ -2740,6 +2740,43 @@ async fn cut_and_fingerprint_regressions(
         .await;
     assert_validation_err(&reversed_cut, ValidationReason::CursorStale);
 
+    // When the pinned project folder row itself changes after `from` (e.g. via
+    // `rename_project`), `check_project_folder_cut` must report `CursorStale` for
+    // `from < row.updated_seq` and succeed once `from >= row.updated_seq`.
+    let nested_before_rename = get(store, ctx, &nested.folder_id).await;
+    let rename_proj = next_mutation_rev(
+        scope,
+        owner,
+        nested_before_rename.revision,
+        notarium_core::ports::RenameProject {
+            folder: nested.folder_id.clone(),
+            project_slug: Some("nested-renamed-cut".into()),
+            display_name: None,
+        },
+    );
+    let renamed = store
+        .rename_project(ctx.clone(), rename_proj)
+        .await
+        .unwrap();
+    let stale_after_row_update = store
+        .check_project_folder_cut(
+            nested_pin_all.clone(),
+            nested.folder_id.clone(),
+            cut_now,
+            renamed.receipt.seq(),
+        )
+        .await;
+    assert_validation_err(&stale_after_row_update, ValidationReason::CursorStale);
+    store
+        .check_project_folder_cut(
+            nested_pin_all.clone(),
+            nested.folder_id.clone(),
+            renamed.receipt.seq(),
+            renamed.receipt.seq(),
+        )
+        .await
+        .expect("check_project_folder_cut must accept cut at updated project row seq");
+
     // `ReplayResource::Create` with mismatched command hash (`!hash_matches`) must NOT
     // probe `note_heads` / `revision_purge_fences`: both a hidden-project NoteId and a
     // nonexistent NoteId must return `IdempotencyKeyReused`.

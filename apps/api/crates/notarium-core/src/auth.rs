@@ -1199,7 +1199,7 @@ impl EngineAuthContext {
             .ok_or(DomainError::ResourceNotFound)?
             .clone();
         if !grant.allows_project(Some(&project.folder_id)) {
-            return Err(DomainError::SpaceReadOnly);
+            return Err(DomainError::ResourceNotFound);
         }
         grant.project_root = Some(project.folder_id.clone());
         let mut spaces = BTreeMap::from([(project.space_id.clone(), grant)]);
@@ -3265,17 +3265,11 @@ impl EngineAuthContext {
         self.authorize_direct_write_inner(before, after, true)
     }
 
-    /// Static pre-lookup authorization for `inspect_memory_target` before loading
-    /// the live `Space` record. Checks Space membership, wrong-owner `User`,
-    /// cross-space taint, `Instance`/project-pinned `User`, static Space writeability,
-    /// and `AgentMemory` write class while deferring `Project` pin matching and
-    /// `AgentMemory` read-class checks to [`Self::authorize_memory_target_in_space`]
-    /// so non-active Spaces always surface `SpaceReadOnly` before project-pin/read errors.
-    pub fn authorize_memory_target_static(
+    fn authorize_memory_target_preamble(
         &self,
         space: &SpaceId,
         target: &crate::ports::MemoryTarget,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<&SpaceGrant> {
         let grant = self
             .spaces
             .get(space)
@@ -3295,21 +3289,34 @@ impl EngineAuthContext {
         {
             return Err(DomainError::ResourceNotFound);
         }
-        self.authorize_space_write_static(space)?;
-        if !grant.write_classes.contains(&DocClass::AgentMemory) {
-            return Err(DomainError::SpaceReadOnly);
-        }
-        if let crate::ports::MemoryTarget::Project { folder } = target
-            && &folder.space_id != space
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        Ok(())
+        Ok(grant)
+    }
+
+    /// Static pre-lookup authorization for `inspect_memory_target` before loading
+    /// the live `Space` record. Strict prefix of
+    /// [`Self::authorize_memory_target_in_space`]: checks Space membership,
+    /// wrong-owner `User`, cross-space taint, `Instance`/project-pinned `User`,
+    /// and static Space writeability while deferring Space lifecycle, `Project`
+    /// pin matching, and `AgentMemory` read/write class checks to
+    /// [`Self::authorize_memory_target_in_space`].
+    pub fn authorize_memory_target_static(
+        &self,
+        space: &SpaceId,
+        target: &crate::ports::MemoryTarget,
+    ) -> DomainResult<()> {
+        let _ = self.authorize_memory_target_preamble(space, target)?;
+        self.authorize_space_write_static(space)
     }
 
     /// Live Space authorization for `inspect_memory_target`, `append_memory`, and
-    /// `ReplayPolicy::Memory`, enforcing the same precedence as
-    /// [`Self::authorize_memory_target_static`] against the loaded `Space` record.
+    /// `ReplayPolicy::Memory`.
+    /// Precedence (shared across control plane, canonical catalog, and replay):
+    /// 1. Space membership (`ResourceNotFound`) and wrong-owner `User` (`ResourceNotFound`)
+    /// 2. Cross-space taint (`CrossSpaceTainted`)
+    /// 3. `Instance` Spaces and project-pinned/non-personal `User` memory (`ResourceNotFound`)
+    /// 4. Space writeability & lifecycle (`SpaceReadOnly`)
+    /// 5. `Project` target Space/project-pin match (`ResourceNotFound`)
+    /// 6. `AgentMemory` read/write class access (`ResourceNotFound` / `SpaceReadOnly`)
     pub fn authorize_memory_target_in_space(
         &self,
         space: &Space,
@@ -3317,24 +3324,12 @@ impl EngineAuthContext {
         target: &crate::ports::MemoryTarget,
         conditional: bool,
     ) -> DomainResult<()> {
-        let grant = self
-            .spaces
-            .get(&space.id)
-            .ok_or(DomainError::ResourceNotFound)?;
-        if let crate::ports::MemoryTarget::User { owner } = target
-            && owner != self.principal()
-        {
-            return Err(DomainError::ResourceNotFound);
-        }
-        if self.taint.is_tainted() {
-            return Err(DomainError::CrossSpaceTainted);
-        }
+        let grant = self.authorize_memory_target_preamble(&space.id, target)?;
         if space.kind == SpaceKind::Instance {
             return Err(DomainError::ResourceNotFound);
         }
         if let crate::ports::MemoryTarget::User { owner } = target
             && (space_owner.is_some_and(|expected| owner != expected)
-                || grant.project_root.is_some()
                 || space.kind != SpaceKind::Personal)
         {
             return Err(DomainError::ResourceNotFound);

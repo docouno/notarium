@@ -1920,6 +1920,7 @@ impl Worker<'_> {
         stamp: &FileStamp,
         carrier: &NoteCarrier,
         claims: super::disk::Claims,
+        bound_note: Option<&NoteId>,
     ) -> Result<Option<BTreeSet<NoteId>>, VaultError> {
         let locator = vault_path(path)?;
         // The SQL handoff can already be complete while a displaced inode
@@ -1981,6 +1982,16 @@ impl Worker<'_> {
                 }
                 self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
             }
+            return Ok(None);
+        }
+        if let Some(note) = carrier.asserted_id.as_ref()
+            && bound_note != Some(note)
+            && self
+                .store
+                .vault_is_purge_fenced(&self.config.context, &self.binding, note)
+                .await?
+        {
+            self.conflict(path, ConflictReason::ClaimedPurgedIdentity, None)?;
             return Ok(None);
         }
         if self.has_prior_bindings
