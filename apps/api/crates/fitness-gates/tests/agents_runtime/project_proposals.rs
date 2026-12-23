@@ -1117,19 +1117,36 @@ async fn stale_assignments(
         metadata(&third).await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
-    // The new grant covers the live notes, but not the old Team log events.
+    // The new grant covers the live notes, but not the old Team log events or
+    // ancestor paths outside Loose. ID-only receipts replay under Loose, while
+    // Team-prefixed move receipts require Space-wide access (including replay
+    // of the previously Team-pinned move under a widened Space-wide grant).
     let scoped = AccountContext::new(
         ctx.auth().restrict_to_project(&tree.loose).unwrap(),
         budget(),
     );
     for (key, tool, args, first) in receipts {
-        assert_eq!(
-            first,
-            call(fixture, &scoped, key, tool, args)
-                .await
-                .unwrap()
-                .structured_content
-        );
+        if tool == "move_note" {
+            let Err(err) = call(fixture, &scoped, key, tool, args.clone()).await else {
+                panic!("expected resource_not_found for {tool} key {key}");
+            };
+            assert_eq!(err.code(), "resource_not_found");
+            assert_eq!(
+                first,
+                call(fixture, owner, key, tool, args)
+                    .await
+                    .unwrap()
+                    .structured_content
+            );
+        } else {
+            assert_eq!(
+                first,
+                call(fixture, &scoped, key, tool, args)
+                    .await
+                    .unwrap()
+                    .structured_content
+            );
+        }
     }
     Box::pin(retry_in_new_project(fixture, ctx, tree, local, &ids)).await;
     for path in [

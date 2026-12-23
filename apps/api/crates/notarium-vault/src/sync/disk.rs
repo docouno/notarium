@@ -1077,17 +1077,24 @@ impl Worker<'_> {
                 }
             }
             let may_be_purged = claims.purge || by_digest.purge;
-            let quarantined = self
+            let prior_reason = self
                 .journal
                 .conflicts()
                 .get(&path.relative)
-                .is_some_and(|issue| issue.reason == ConflictReason::ClaimedPurgedIdentity);
+                .map(|issue| issue.reason);
+            let quarantined = prior_reason == Some(ConflictReason::ClaimedPurgedIdentity);
             if let Some(binding) = &binding
                 && duplicate.is_none()
                 && same_file(&binding.file, &observed.stamp)
                 && !may_be_purged
                 && !quarantined
             {
+                // Reading the original file does not prove its stage fits.
+                if prior_reason == Some(ConflictReason::UnsafePath)
+                    && !self.publication_path_allowed(&relative)?
+                {
+                    continue;
+                }
                 // Wait until every spelling in this batch has been checked for
                 // collisions before clearing conflicts or republishing.
                 unchanged_bindings.push(DeferredResume {
@@ -1815,6 +1822,17 @@ impl Worker<'_> {
             self.retry_paths.insert(relative);
             return Ok(());
         }
+        let new_stem = relative.file_stem().and_then(|stem| stem.to_str());
+        if exceeds_folder_depth(&relative)
+            || new_stem.is_none_or(|stem| {
+                notarium_syntax::unicode::PortableFilename::note_slug(stem).is_err()
+            })
+        {
+            return self.conflict(&relative, ConflictReason::UnsafePath, None);
+        }
+        if !self.publication_path_allowed(&relative)? {
+            return Ok(());
+        }
         if !matches!(self.source_name(&old, &relative)?, SourceName::Missing) {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
@@ -1841,14 +1859,6 @@ impl Worker<'_> {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .is_some_and(notarium_syntax::ability::is_folder_cover_slug);
-        let new_stem = relative.file_stem().and_then(|stem| stem.to_str());
-        if exceeds_folder_depth(&relative)
-            || new_stem.is_none_or(|stem| {
-                notarium_syntax::unicode::PortableFilename::note_slug(stem).is_err()
-            })
-        {
-            return self.conflict(&relative, ConflictReason::UnsafePath, None);
-        }
         let new_is_index = new_stem.is_some_and(notarium_syntax::ability::is_folder_cover_slug);
         if old_disk_index || new_is_index {
             let canonical_is_index = notarium_syntax::ability::is_folder_cover_slug(&head.slug);
@@ -1864,16 +1874,11 @@ impl Worker<'_> {
         let moved = if head.revision != old.revision {
             None
         } else {
-            match self.reconcile_folder_spelling(&old.path, &path).await {
-                Ok(()) => {}
-                Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
-                    return self.conflict(&relative, ConflictReason::NameCollision, None);
-                }
-                Err(VaultError::Filesystem(error)) if path_error(&error) => {
-                    self.inventory_incomplete = true;
-                    return self.conflict(&relative, ConflictReason::UnsafePath, None);
-                }
-                Err(error) => return Err(error),
+            if !self
+                .reconcile_folder_spelling_or_conflict(&old.path, &path, &relative)
+                .await?
+            {
+                return Ok(());
             }
             let Some((parent, slug)) = self.destination(&relative, head.class).await? else {
                 return Ok(());
@@ -2029,18 +2034,11 @@ impl Worker<'_> {
         if !self.verify_move_current(&old, relative, stamp, loss, watched)? {
             return Ok(None);
         }
-        match self.reconcile_folder_spelling(&old.path, &path).await {
-            Ok(()) => {}
-            Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
-                self.conflict(relative, ConflictReason::NameCollision, None)?;
-                return Ok(None);
-            }
-            Err(VaultError::Filesystem(error)) if path_error(&error) => {
-                self.inventory_incomplete = true;
-                self.conflict(relative, ConflictReason::UnsafePath, None)?;
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
+        if !self
+            .reconcile_folder_spelling_or_conflict(&old.path, &path, relative)
+            .await?
+        {
+            return Ok(None);
         }
         let mut attached = old.clone();
         attached.path = path;
@@ -2657,6 +2655,27 @@ impl Worker<'_> {
         }
     }
 
+    async fn reconcile_folder_spelling_or_conflict(
+        &mut self,
+        old: &VaultPath,
+        path: &VaultPath,
+        relative: &Path,
+    ) -> Result<bool, VaultError> {
+        let reason = match self.reconcile_folder_spelling(old, path).await {
+            Ok(()) => return Ok(true),
+            Err(VaultError::Canonical(PortError::Domain(_)) | VaultError::Domain(_)) => {
+                ConflictReason::NameCollision
+            }
+            Err(VaultError::Filesystem(error)) if path_error(&error) => {
+                self.inventory_incomplete = true;
+                ConflictReason::UnsafePath
+            }
+            Err(error) => return Err(error),
+        };
+        self.conflict(relative, reason, None)?;
+        Ok(false)
+    }
+
     async fn reconcile_folder_spelling(
         &self,
         old: &VaultPath,
@@ -2751,6 +2770,9 @@ impl Worker<'_> {
             || notarium_syntax::unicode::PortableFilename::note_slug(slug).is_err()
         {
             self.conflict(relative, ConflictReason::UnsafePath, None)?;
+            return Ok(None);
+        }
+        if !self.publication_path_allowed(relative)? {
             return Ok(None);
         }
         let mut parent = None;

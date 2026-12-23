@@ -235,7 +235,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &draft.note,
             )
             .await?;
-            let relative_path = corpus::resolve_create_project_path_suffix(
+            let (relative_path, _) = corpus::resolve_create_project_path_suffix(
                 provider,
                 &place.project,
                 &draft.raw_path,

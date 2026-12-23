@@ -115,8 +115,9 @@ For a project-scoped provider, `move_note` requires the visible project prefix
 and strips it before resolving the destination. A Space-wide provider uses
 a Space-relative path. The direct move journal keeps the starting folder ID
 and prefix length alongside the original slug digest. If the grant changes,
-the same command can retrieve its receipt after current authorization. It
-cannot start a new move under a different base. A fixed memory slot cannot be moved directly or offered as a move proposal.
+the same command can retrieve its receipt after current authorization of the
+live note, destination and addressed path. It cannot start a new move under a
+different base. A fixed memory slot cannot be moved directly or offered as a move proposal.
 
 `project` accepts a Space slug for a marked root, or
 `<space>/<project-slug>` for any project in that Space. The project slug is

@@ -20,7 +20,7 @@ mod recovery;
 mod roots;
 #[cfg(test)]
 #[forbid(unsafe_code)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -672,17 +672,17 @@ impl VaultDir {
     }
 
     pub(crate) fn validate_publication_path(&self, path: &Path) -> io::Result<()> {
-        validate_relative_path(path)?;
-        let placeholder = "0".repeat(64);
-        let slot = Self::operation_slot(path, &placeholder)?;
-        #[cfg(target_os = "linux")]
+        const PLACEHOLDER: &str =
+            "0000000000000000000000000000000000000000000000000000000000000000";
+        let slot = Self::operation_slot(path, PLACEHOLDER)?;
+        #[cfg(unix)]
         {
             let length = |path: &Path| self.path.join(path).as_os_str().as_encoded_bytes().len();
             if length(path).max(length(&slot)) >= libc::PATH_MAX as usize {
                 return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         let _ = slot;
         Ok(())
     }
@@ -866,6 +866,7 @@ impl VaultDir {
         expected: &FileStamp,
         before_namespace_change: impl FnOnce(),
     ) -> io::Result<Withdrawal> {
+        self.validate_publication_path(target)?;
         let Some((parent, target_name, slot_name)) = present(self.publication_names(target, slot))?
         else {
             return Ok(Withdrawal::Missing);

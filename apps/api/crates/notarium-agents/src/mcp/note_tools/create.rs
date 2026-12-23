@@ -142,7 +142,7 @@ async fn placement(
 ) -> Result<CreatePlacement, PortError> {
     let (project, replayed): (ProjectRoute, bool) = call
         .journal_plan("create_project", || async {
-            let project = observe_project(call, handle).await?;
+            let mut project = observe_project(call, handle).await?;
             let read_scope = call.confined_space(project.scope.clone()).await?;
             read_scope
                 .auth()
@@ -150,7 +150,10 @@ async fn placement(
             let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
             let suffix = if let Some(raw) = precheck.as_ref().and_then(|p| p.draft_path) {
                 let cleaned = clean_path(raw)?;
-                corpus::resolve_create_project_path_suffix(call, &project, &cleaned).await?
+                let (suffix, probed) =
+                    corpus::resolve_create_project_path_suffix(call, &project, &cleaned).await?;
+                project.space_metadata_probed |= probed;
+                suffix
             } else {
                 String::new()
             };
@@ -184,8 +187,24 @@ async fn placement(
             Ok(project)
         })
         .await?;
-    if replayed && let Some(raw) = precheck.and_then(|p| p.draft_path) {
-        corpus::witness_create_prefix_probe(call, &project, &clean_path(raw)?).await?;
+    let read_scope = call.confined_space(project.scope.clone()).await?;
+    if call
+        .auth
+        .pinned_write_space()
+        .is_some_and(|pin| pin != &project.scope.space_id)
+    {
+        return Err(DomainError::SpaceReadOnly.into());
+    }
+    read_scope
+        .auth()
+        .authorize_space_write_static(&project.scope.space_id)?;
+    if replayed {
+        let path = precheck.and_then(|p| p.draft_path);
+        if project.space_metadata_probed || path.is_some() {
+            let cleaned = path.map(clean_path).transpose()?.unwrap_or_default();
+            witness_journaled_prefix(call, &project, &cleaned, project.space_metadata_probed)
+                .await?;
+        }
     }
     project_placement(call, None, project, replayed).await
 }
@@ -200,6 +219,17 @@ async fn project_placement(
         return Err(invalid(ValidationReason::ScopeMismatch));
     }
     let read_scope = call.confined_space(project.scope.clone()).await?;
+    if provider_ctx.is_none()
+        && call
+            .auth
+            .pinned_write_space()
+            .is_some_and(|pin| pin != &project.scope.space_id)
+    {
+        return Err(DomainError::SpaceReadOnly.into());
+    }
+    read_scope
+        .auth()
+        .authorize_space_write_static(&project.scope.space_id)?;
     let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
     let live_opt = match call
         .registry
@@ -233,8 +263,7 @@ async fn project_placement(
                 is_trashed_replay,
             )
         } else {
-            let trashed_account =
-                notarium_core::ports::AccountContext::new(read_scope.auth().clone(), call.budget());
+            let trashed_account = corpus::metadata_account(call, &read_scope);
             let trashed = call
                 .registry
                 .catalog
@@ -638,7 +667,7 @@ async fn prepare_links_journaled(
             || async {
                 let read_scope = call.refresh_space(&placement.read_scope)?;
                 let write_scope = call.refresh_space(&placement.write_scope)?;
-                let suffix = corpus::resolve_create_project_path_suffix(
+                let (suffix, probed) = corpus::resolve_create_project_path_suffix(
                     call,
                     &placement.project,
                     &draft.raw_path,
@@ -664,10 +693,11 @@ async fn prepare_links_journaled(
                     .collect();
                 Ok(JournaledCreateLinkTargets {
                     targets,
-                    space_metadata_probed: corpus::probes_prefix(
-                        usize::from(placement.project.project_prefix_digest.0),
-                        &draft.raw_path,
-                    ),
+                    space_metadata_probed: probed
+                        || corpus::probes_prefix(
+                            usize::from(placement.project.project_prefix_digest.0),
+                            &draft.raw_path,
+                        ),
                 })
             },
         )
@@ -810,7 +840,7 @@ async fn execute(
                 &prepared.command.key,
                 prepared.command.hash,
                 || async {
-                    let suffix = corpus::resolve_create_project_path_suffix(
+                    let (suffix, probed) = corpus::resolve_create_project_path_suffix(
                         call,
                         &placement.project,
                         &prepared.raw_path,
@@ -823,10 +853,11 @@ async fn execute(
                         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                     Ok(JournaledCreatePath {
                         stripped_segments,
-                        space_metadata_probed: corpus::probes_prefix(
-                            usize::from(placement.project.project_prefix_digest.0),
-                            &prepared.raw_path,
-                        ),
+                        space_metadata_probed: probed
+                            || corpus::probes_prefix(
+                                usize::from(placement.project.project_prefix_digest.0),
+                                &prepared.raw_path,
+                            ),
                         raw_path_digest,
                     })
                 },
@@ -840,22 +871,20 @@ async fn execute(
                 call,
                 &placement.project,
                 &prepared.raw_path,
-                planned.space_metadata_probed || planned.stripped_segments > 1,
+                planned.space_metadata_probed,
             )
             .await?;
         }
         let suffix = super::strip_leading_segments(&prepared.raw_path, planned.stripped_segments)?;
         (suffix, replayed)
     } else {
-        (
-            corpus::resolve_create_project_path_suffix(
-                call,
-                &placement.project,
-                &prepared.raw_path,
-            )
-            .await?,
-            false,
+        let (suffix, _) = corpus::resolve_create_project_path_suffix(
+            call,
+            &placement.project,
+            &prepared.raw_path,
         )
+        .await?;
+        (suffix, false)
     };
     super::admit_destination_anchor_for_replay(
         call,

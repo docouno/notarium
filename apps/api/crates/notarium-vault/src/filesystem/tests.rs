@@ -1735,31 +1735,70 @@ fn matches_file_metadata_rejects_file_renamed_after_open() {
     );
 }
 
+pub(crate) fn oversized_slot_target() -> PathBuf {
+    // The target is 32,716 bytes, but its sibling with a 64-digit ID needs 32,792.
+    let mut path: PathBuf = std::iter::repeat_n("a".repeat(231), 141).collect();
+    path.push("x.md");
+    assert_eq!(path.as_os_str().len(), 32_716);
+    assert!(validate_relative_path(&path).is_ok());
+    path
+}
+
 #[test]
 fn operation_slot_and_publication_path_reject_oversized_stage_slot() {
     let fixture = Fixture::new();
+    #[cfg(unix)]
     let roots = fixture.open();
+    #[cfg(unix)]
     let vault = roots.vault().unwrap();
-    // 141 segments of 231 bytes + slashes + `x.md` = 32_716 bytes (<= 32_760),
-    // while replacing `x.md` (4B) with `.notarium-stage-<64 hex>` (80B) = 32_792 (> 32_760).
-    let mut path = PathBuf::new();
-    let seg = "a".repeat(231);
-    for _ in 0..141 {
-        path.push(&seg);
+    #[cfg(windows)]
+    let vault = fixture.open_vault();
+    let path = oversized_slot_target();
+    assert!(VaultDir::operation_slot(&path, &"0".repeat(64)).is_err());
+    let err = vault.validate_publication_path(&path).unwrap_err();
+    assert!(err.raw_os_error().is_none());
+    assert_eq!(err.kind(), io::ErrorKind::InvalidFilename);
+}
+
+#[cfg(unix)]
+pub(crate) fn target_near_path_max(root: &Path, prefix: &str) -> PathBuf {
+    // Leave room for the note but not its 80-byte staging name.
+    let mut path = PathBuf::from(prefix);
+    let limit = libc::PATH_MAX as usize - root.as_os_str().len() - 1;
+    while path.as_os_str().len() < limit - 64 {
+        let remaining = limit - 64 - path.as_os_str().len();
+        path.push("d".repeat(remaining.saturating_sub(1).clamp(1, 200)));
     }
     path.push("x.md");
-    let raw_len = path.to_str().unwrap().len();
-    assert!(
-        (32_685..=32_760).contains(&raw_len),
-        "unexpected raw length {raw_len}"
+    assert!(validate_relative_path(&path).is_ok());
+    assert!(path.parent().unwrap().components().count() <= notarium_core::model::MAX_FOLDER_DEPTH);
+    assert!(path.as_os_str().len() < limit);
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn withdrawal_rejects_an_unreadable_stage_before_renaming_the_target() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    let target = target_near_path_max(&fixture.vault, "notes");
+    let slot = VaultDir::operation_slot(&target, &"0".repeat(64)).unwrap();
+    let parent = target.parent().unwrap();
+    fs::create_dir_all(fixture.vault.join(parent)).unwrap();
+    fs::write(fixture.vault.join(&target), b"keep").unwrap();
+    let original = vault.read(&target, 16).unwrap().unwrap();
+    let err = vault.withdraw(&target, &slot, &original.stamp).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
+    let dir = vault.open_dir(parent).unwrap();
+    assert_eq!(
+        dir.read(target.file_name().unwrap()).unwrap(),
+        original.bytes
     );
-    let op_id = "0".repeat(64);
-    assert!(
-        VaultDir::operation_slot(&path, &op_id).is_err(),
-        "operation_slot must reject a staging path exceeding MAX_RELATIVE_PATH_BYTES"
-    );
-    assert!(
-        vault.validate_publication_path(&path).is_err(),
-        "validate_publication_path must reject paths whose staging slot exceeds MAX_RELATIVE_PATH_BYTES"
+    assert_eq!(
+        dir.symlink_metadata(slot.file_name().unwrap())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
     );
 }

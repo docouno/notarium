@@ -3415,6 +3415,92 @@ mod tests {
             .join(worker.binding.generation.to_hex())
     }
 
+    async fn sync_until_watching(worker: &mut Worker<'_>) {
+        let mut dirty = Dirty::default();
+        for _ in 0..4 {
+            if !worker.sync_step(&mut dirty, true).await.unwrap() {
+                assert_eq!(worker.status.borrow().phase, SyncPhase::Watching);
+                return;
+            }
+        }
+        panic!("vault reconciliation did not settle");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_withdrawal_slot_is_local_to_its_active_owner() {
+        use crate::journal::CaptureOwner;
+
+        let env = TestEnv::open().await;
+        let note = env.create("owned", 167, "# Owned\n").await;
+        let mut worker = env.open_worker().await;
+        sync_until_watching(&mut worker).await;
+        let source = Path::new("owned.md");
+        let file = worker.read_disk(source).unwrap().unwrap();
+        let target = crate::filesystem::tests::oversized_slot_target();
+        let old = worker.known["owned.md"].clone();
+        let active = VaultObservation {
+            path: vault_path(&target).unwrap(),
+            ..old.clone()
+        };
+        worker
+            .confirm_observation(Some(old), active.clone())
+            .await
+            .unwrap();
+        let intent = Intent {
+            scope: env.scope.clone(),
+            generation: worker.binding.generation,
+            id: random_digest().unwrap(),
+            target: target.clone(),
+            action: Action::Withdraw {
+                expected: file.stamp,
+                owner: CaptureOwner::Note(note),
+            },
+            disposing: false,
+        };
+        let record = journal_dir(&env, &worker).join(format!("{}.intent", intent.id.to_hex()));
+        fs::write(&record, serde_json::to_vec(&intent).unwrap()).unwrap();
+        let root = worker.vault.open_dir(Path::new("")).unwrap();
+        drop(worker);
+
+        // A directory handle can reach this file even when the kernel cannot
+        // return its full physical name through /proc/self/fd.
+        let mut parent = root.try_clone().unwrap();
+        for name in target.parent().unwrap() {
+            parent.create_dir(name).unwrap();
+            parent = parent.open_dir(name).unwrap();
+        }
+        let leaf = target.file_name().unwrap();
+        root.rename(source, &parent, leaf).unwrap();
+        let healthy = env.create("healthy", 168, "# Healthy\n").await;
+        let mut worker = env.open_worker().await;
+        assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+        sync_until_watching(&mut worker).await;
+        assert_eq!(worker.known["healthy.md"].note, healthy);
+        assert!(env.root.join("healthy.md").is_file());
+        assert_eq!(worker.known[&active.path.key], active);
+        assert_eq!(
+            worker.journal.conflicts()[&active.path.relative].reason,
+            ConflictReason::UnsafePath
+        );
+        assert_eq!(parent.read(leaf).unwrap(), file.bytes);
+        if let Err(error) = worker.vault.entry_kind_exact(&target) {
+            assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+            // An inconclusive probe must retain the witness. Exercise the
+            // confirmed-present branch separately using the held directory.
+            assert!(record.is_file());
+            assert!(worker.cancel_withdrawal_at_present_target(&intent).unwrap());
+        }
+        assert!(!record.exists());
+        assert!(worker.journal.intent(intent.id).is_none());
+        assert_eq!(
+            worker.journal.conflicts()[&active.path.relative].reason,
+            ConflictReason::UnsafePath
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn first_publish_recovers_after_a_partial_stage_is_resolved() {
         for complete in [false, true] {
@@ -5162,6 +5248,84 @@ mod tests {
                 .map(|issue| issue.reason),
             Some(ConflictReason::ClaimedPurgedIdentity),
             "confirm_installation + complete_withdrawal must preserve ClaimedPurgedIdentity while unresolved purge work exists on another path"
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unpublishable_import_and_move_leave_canonical_folders_unchanged() {
+        use crate::filesystem::tests::target_near_path_max;
+
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let source = PathBuf::from("team/doc.md");
+        fs::create_dir(env.root.join("team")).unwrap();
+        fs::write(env.root.join(&source), "# Original\n").unwrap();
+        let mut worker = env.open_worker().await;
+        sync_until_watching(&mut worker).await;
+        let old = worker.known["team/doc.md"].clone();
+        let team = env
+            .store
+            .resolve_folder_path(ctx.clone(), None, "team".into())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(worker);
+
+        let import = target_near_path_max(&env.root, "incoming");
+        let moved = target_near_path_max(&env.root, "Team/new");
+        fs::rename(env.root.join("team"), env.root.join("Team")).unwrap();
+        for path in [&import, &moved] {
+            fs::create_dir_all(env.root.join(path.parent().unwrap())).unwrap();
+        }
+        fs::write(env.root.join(&import), "# Import\n").unwrap();
+        fs::rename(env.root.join("Team/doc.md"), env.root.join(&moved)).unwrap();
+
+        let mut worker = env.open_worker().await;
+        for path in [&import, &moved] {
+            assert!(worker.read_disk(path).unwrap().is_some());
+            let err = worker.vault.validate_publication_path(path).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
+        }
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([import.clone(), source.clone(), moved.clone()]),
+                renames: vec![(source, moved.clone())],
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        for path in [&import, &moved] {
+            assert_eq!(
+                worker.journal.conflicts()[path.to_str().unwrap()].reason,
+                ConflictReason::UnsafePath
+            );
+        }
+        assert_eq!(worker.work.folder_attempts, 0);
+        for path in ["incoming", "team/new"] {
+            assert!(
+                env.store
+                    .resolve_folder_path(ctx.clone(), None, path.into())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let unchanged = env
+            .store
+            .resolve_folder_path(ctx.clone(), None, "team".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.path, "team");
+        assert_eq!(unchanged.revision, team.revision);
+        assert_eq!(
+            env.store
+                .vault_observation_for(&ctx, &worker.binding, &old.note)
+                .await
+                .unwrap(),
+            Some(old)
         );
         drop(worker);
         env.runtime.shutdown().await.unwrap();

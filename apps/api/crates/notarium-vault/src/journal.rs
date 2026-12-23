@@ -25,7 +25,7 @@ use crate::{
     sync::PendingMint,
 };
 
-pub(crate) const MAX_ENTRY_BYTES: u64 = 96 * 1024;
+pub(crate) const MAX_ENTRY_BYTES: u64 = 128 * 1024;
 // Saving a stage adds one stamp to the original serialized intent.
 const STAGED_STAMP_HEADROOM: u64 = 512;
 
@@ -468,6 +468,7 @@ impl Journal {
             action,
             disposing: false,
         };
+        crate::publication::slot(&intent)?;
         if serde_json::to_vec(&intent)?.len() as u64 + STAGED_STAMP_HEADROOM > MAX_ENTRY_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidFilename,
@@ -1137,7 +1138,9 @@ impl Journal {
     pub fn revalidate_disposals(&mut self, vault: &crate::filesystem::VaultDir) -> io::Result<()> {
         let mut pending = Vec::new();
         for intent in self.intents.values().filter(|intent| intent.disposing) {
-            pending.push((intent.id, crate::publication::slot(intent)?));
+            if let Ok(slot) = crate::publication::slot(intent) {
+                pending.push((intent.id, slot));
+            }
         }
         pending.extend(
             self.captures
@@ -1389,6 +1392,46 @@ mod tests {
             generation: ContentDigest::from_bytes([4; 32]),
             cursor: SpaceSeq::ZERO,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planning_rejects_an_oversized_slot_without_saving_an_intent() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = Dir::open_ambient_dir(temp.path(), cap_std::ambient_authority()).unwrap();
+        let mut journal = Journal::open(&private, &binding()).unwrap();
+        let target = crate::filesystem::tests::oversized_slot_target();
+        let note = NoteId::from_bytes([6; 16]);
+        let expected = FileStamp {
+            identity: FileIdentity { volume: 1, file: 2 },
+            size: 10,
+            mtime_ns: 1,
+            digest: ContentDigest::from_bytes([5; 32]),
+        };
+        let publish = Action::Publish(Box::new(PublishAction {
+            desired: DesiredFile {
+                note: note.clone(),
+                revision: RevisionId::from_bytes([7; 16]),
+                carrier_digest: expected.digest,
+                disk_digest: expected.digest,
+                conversion_path: None,
+            },
+            purpose: PublishPurpose::Note,
+            expected: None,
+            staged: None,
+            retire: None,
+            abandoned: false,
+        }));
+        let withdraw = Action::Withdraw {
+            expected,
+            owner: CaptureOwner::Note(note),
+        };
+        for action in [publish, withdraw] {
+            let err = journal.plan_intent(target.clone(), action).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidFilename);
+        }
+        assert!(journal.intents().next().is_none());
+        assert!(journal.dir.entries().unwrap().next().is_none());
     }
 
     #[cfg(unix)]

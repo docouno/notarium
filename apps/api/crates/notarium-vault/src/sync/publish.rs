@@ -30,6 +30,15 @@ enum Abandon {
     Active(Option<PathBuf>),
 }
 
+// Degrade an unvalidatable staging slot during recovery to a local conflict.
+fn replay_slot(intent: &Intent) -> Result<Option<PathBuf>, VaultError> {
+    match publication::slot(intent) {
+        Ok(slot) => Ok(Some(slot)),
+        Err(error) if path_error(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl Worker<'_> {
     pub(super) async fn confirm_observation(
         &mut self,
@@ -558,7 +567,11 @@ impl Worker<'_> {
             };
             guards.push(guard);
         }
-        let intent = self.plan_withdrawal(Path::new(&old.path.relative), &stamp, &old.note)?;
+        let Some(intent) =
+            self.plan_withdrawal(Path::new(&old.path.relative), &stamp, &old.note)?
+        else {
+            return Ok(());
+        };
         let Some(captured) = self.take_withdrawal(&intent)? else {
             return Ok(());
         };
@@ -795,7 +808,7 @@ impl Worker<'_> {
         self.finish_publication_inner(intent, captured, owner_override, clear_quarantine)?;
         // During recovery, defer withdrawal execution to the post-loop pass so
         // a sibling conversion intent reuses the same planned withdrawal.
-        if !defer_withdrawal {
+        if !defer_withdrawal && let Some(withdrawal) = withdrawal {
             self.recover_withdrawal(&withdrawal).await?;
         }
         Ok(false)
@@ -931,6 +944,14 @@ impl Worker<'_> {
         }
     }
 
+    fn replay_slot_or_conflict(&mut self, intent: &Intent) -> Result<Option<PathBuf>, VaultError> {
+        let slot = replay_slot(intent)?;
+        if slot.is_none() {
+            self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
+        }
+        Ok(slot)
+    }
+
     // Before and after SQL confirmation, a successful probe can revoke
     // the location of this operation's displaced file. A different slot
     // or an inconclusive probe must not erase a retained location.
@@ -955,7 +976,8 @@ impl Worker<'_> {
         if owns_slot
             && let Some(previous) = self.journal.conflicts().get(path.as_ref())
             && let Some(saved) = &previous.preserved_path
-            && saved.file_name() == publication::slot(intent)?.file_name()
+            && let Some(slot) = replay_slot(intent)?
+            && saved.file_name() == slot.file_name()
         {
             self.journal.set_conflict(DiskConflict {
                 path: path.into_owned(),
@@ -1092,7 +1114,9 @@ impl Worker<'_> {
         let Action::Publish(action) = &intent.action else {
             unreachable!("checked above")
         };
-        let slot = publication::slot(intent)?;
+        let Some(slot) = self.replay_slot_or_conflict(intent)? else {
+            return Ok(Abandon::ConflictRecorded);
+        };
         let staged = if action.purpose == PublishPurpose::ConflictCopy
             && action.staged.is_some()
             && !intent.disposing
@@ -1206,10 +1230,9 @@ impl Worker<'_> {
         });
         // Make the withdrawal durable before retiring its parent. Only the
         // child may remain when the old name is actually removed.
-        let retirement = if let Some((path, stamp)) = &action.retire {
-            Some(self.plan_withdrawal_as(path, stamp, owner.clone())?)
-        } else {
-            None
+        let retirement = match &action.retire {
+            Some((path, stamp)) => self.plan_withdrawal_as(path, stamp, owner.clone())?,
+            None => None,
         };
         if let Some(captured) = captured {
             let cleaned = self.clean_captured(intent.id, &intent.target, captured, owner)?;
@@ -1232,8 +1255,21 @@ impl Worker<'_> {
         expected: &FileStamp,
         note: &NoteId,
     ) -> Result<bool, VaultError> {
-        let intent = self.plan_withdrawal(path, expected, note)?;
+        let Some(intent) = self.plan_withdrawal(path, expected, note)? else {
+            return Ok(false);
+        };
         self.finish_withdrawal(&intent)
+    }
+
+    pub(super) fn publication_path_allowed(&mut self, path: &Path) -> Result<bool, VaultError> {
+        match self.vault.validate_publication_path(path) {
+            Ok(()) => Ok(true),
+            Err(error) if path_error(&error) => {
+                self.conflict(path, ConflictReason::UnsafePath, None)?;
+                Ok(false)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn plan_withdrawal(
@@ -1241,7 +1277,7 @@ impl Worker<'_> {
         path: &Path,
         expected: &FileStamp,
         note: &NoteId,
-    ) -> Result<Intent, VaultError> {
+    ) -> Result<Option<Intent>, VaultError> {
         self.plan_withdrawal_as(path, expected, CaptureOwner::Note(note.clone()))
     }
 
@@ -1250,7 +1286,10 @@ impl Worker<'_> {
         path: &Path,
         expected: &FileStamp,
         owner: CaptureOwner,
-    ) -> Result<Intent, VaultError> {
+    ) -> Result<Option<Intent>, VaultError> {
+        if !self.publication_path_allowed(path)? {
+            return Ok(None);
+        }
         let existing = self
             .journal
             .intents_at(path)
@@ -1277,15 +1316,22 @@ impl Worker<'_> {
                     self.journal.save_intent(&intent)?;
                 }
             }
-            return Ok(intent);
+            return Ok(Some(intent));
         }
-        Ok(self.journal.plan_intent(
+        match self.journal.plan_intent(
             path.to_owned(),
             Action::Withdraw {
                 expected: expected.clone(),
                 owner,
             },
-        )?)
+        ) {
+            Ok(intent) => Ok(Some(intent)),
+            Err(error) if path_error(&error) => {
+                self.conflict(path, ConflictReason::UnsafePath, None)?;
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn take_withdrawal(&mut self, intent: &Intent) -> Result<Option<CapturedFile>, VaultError> {
@@ -1340,7 +1386,8 @@ impl Worker<'_> {
         let path = intent.target.to_string_lossy();
         if let Some(previous) = self.journal.conflicts().get(path.as_ref())
             && let Some(saved) = &previous.preserved_path
-            && saved.file_name() == publication::slot(intent)?.file_name()
+            && let Some(slot) = replay_slot(intent)?
+            && saved.file_name() == slot.file_name()
         {
             let reason = previous.reason;
             self.journal.set_conflict(DiskConflict {
@@ -1383,7 +1430,7 @@ impl Worker<'_> {
             .journal
             .intents_at(&intent.target)
             .all(|other| other.id == intent.id);
-        let own_slot = publication::slot(intent)?;
+        let own_slot = replay_slot(intent)?;
         let preserve_conflict = !clear_quarantine
             && self
                 .journal
@@ -1392,10 +1439,11 @@ impl Worker<'_> {
                 .is_some_and(|issue| {
                     issue.reason == ConflictReason::ClaimedPurgedIdentity
                         || (super::disk::is_blocking_conflict(issue.reason)
-                            && issue
-                                .preserved_path
-                                .as_ref()
-                                .is_some_and(|saved| saved.file_name() != own_slot.file_name()))
+                            && issue.preserved_path.as_ref().is_some_and(|saved| {
+                                own_slot
+                                    .as_ref()
+                                    .is_none_or(|slot| saved.file_name() != slot.file_name())
+                            }))
                 });
         // Preserve the last replay owner until the conflict unlink is durable.
         // A crash in the opposite order leaves a permanent publication barrier.
@@ -1433,10 +1481,22 @@ impl Worker<'_> {
     // Only an active owner at this exact path can cancel an unexecuted
     // withdrawal. A captured file still requires normal recovery.
     fn cancel_unapplied_withdrawal(&mut self, intent: &Intent) -> Result<bool, VaultError> {
-        let slot = publication::slot(intent)?;
-        if !intent.disposing
-            && matches!(self.vault.entry_kind_exact(&intent.target), Ok(Some(_)))
-            && matches!(self.vault.entry_kind(&slot), Ok(None))
+        if intent.disposing || !matches!(self.vault.entry_kind_exact(&intent.target), Ok(Some(_))) {
+            return Ok(false);
+        }
+        self.cancel_withdrawal_at_present_target(intent)
+    }
+
+    pub(super) fn cancel_withdrawal_at_present_target(
+        &mut self,
+        intent: &Intent,
+    ) -> Result<bool, VaultError> {
+        let Some(slot) = replay_slot(intent)? else {
+            self.finish_intent(intent, false)?;
+            self.conflict(&intent.target, ConflictReason::UnsafePath, None)?;
+            return Ok(true);
+        };
+        if matches!(self.vault.entry_kind(&slot), Ok(None))
             && matches!(self.vault.recovered_capture(&slot), Ok(None))
         {
             self.finish_intent(intent, false)?;
@@ -1683,7 +1743,9 @@ impl Worker<'_> {
         let relative = PathBuf::from(&old.path.relative);
         match self.read_retired_file(&relative) {
             Ok(Some(file)) if same_file(&old.file, &file.stamp) => {
-                let intent = self.plan_withdrawal(&relative, &file.stamp, &old.note)?;
+                let Some(intent) = self.plan_withdrawal(&relative, &file.stamp, &old.note)? else {
+                    return Ok(());
+                };
                 self.withdraw_bound(&intent, old).await
             }
             Ok(Some(_)) => {
@@ -2378,6 +2440,9 @@ impl Worker<'_> {
         {
             // Persist the successor conversion plan carrying the transferred
             // expected stamp before retiring any prior intent.
+            if !self.publication_path_allowed(target)? {
+                return Ok(ConversionPublication::Pending);
+            }
             publication::plan(
                 &mut self.journal,
                 target.to_owned(),
@@ -2540,12 +2605,14 @@ impl Worker<'_> {
         }) {
             return Ok(false);
         }
+        let Some(slot) = self.replay_slot_or_conflict(intent)? else {
+            return Ok(true);
+        };
         // Keep the plaintext witness until the conversion has a valid
         // encrypted destination. An absent path cannot authorize cleanup.
         if action.purpose == PublishPurpose::Conversion
             && !self.encrypted_destination(&intent.target, &desired.note)?
         {
-            let slot = publication::slot(intent)?;
             let reason = ConflictReason::UnresolvedPublication;
             match publication::capture_if_changed(self.vault, &slot, stage) {
                 Ok(path) => self.publication_conflict(intent, reason, path)?,
@@ -2554,7 +2621,6 @@ impl Worker<'_> {
             }
             return Ok(true);
         }
-        let slot = publication::slot(intent)?;
         match publication::recover_installation(
             self.vault,
             stage.clone(),
@@ -2706,7 +2772,8 @@ impl Worker<'_> {
                             && let Some(expected) = action.expected.as_ref()
                             && !same_file(&handoff.observation.file, expected)
                         {
-                            self.plan_withdrawal(&intent.target, expected, &handoff.old_note)?;
+                            let _ =
+                                self.plan_withdrawal(&intent.target, expected, &handoff.old_note)?;
                         }
                         if let Abandon::Active(preserved) = self.abandon_intent(&mut intent).await?
                         {
@@ -2729,9 +2796,9 @@ impl Worker<'_> {
                         if has_blocking {
                             match publication::stage_status(self.vault, &intent) {
                                 Ok(publication::StageStatus::Unapplied) => {
-                                    let slot_name = publication::slot(&intent)?
-                                        .file_name()
-                                        .map(std::ffi::OsStr::to_os_string);
+                                    let Some(slot) = self.replay_slot_or_conflict(&intent)? else {
+                                        continue;
+                                    };
                                     let own_reason = self
                                         .journal
                                         .conflicts()
@@ -2741,7 +2808,7 @@ impl Worker<'_> {
                                                 .preserved_path
                                                 .as_ref()
                                                 .and_then(|saved| saved.file_name())
-                                                == slot_name.as_deref()
+                                                == slot.file_name()
                                         })
                                         .map(|issue| issue.reason);
                                     if let Some(reason) = own_reason {

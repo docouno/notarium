@@ -470,59 +470,72 @@ pub(super) async fn resolve_create_project_path_suffix(
     call: &ToolCallContext<'_>,
     project: &super::note_tools::ProjectRoute,
     raw_path: &str,
-) -> Result<String, PortError> {
+) -> Result<(String, bool), PortError> {
     let (count, expected) = project.project_prefix_digest;
     if count == 0 || raw_path.is_empty() {
-        return Ok(raw_path.to_owned());
+        return Ok((raw_path.to_owned(), false));
     }
     let parts: Vec<_> = raw_path.split('/').collect();
     let count = usize::from(count);
     let Some((prefix, suffix)) = parts.split_at_checked(count) else {
-        return Ok(raw_path.to_owned());
+        return Ok((raw_path.to_owned(), false));
     };
     let scope = call.confined_space(project.scope.clone()).await?;
-    witness_prefix_probe(call, &scope, count, raw_path)?;
+    let mut probed = witness_prefix_probe(call, &scope, count, raw_path)?;
     if normalized_prefix_digest(prefix) != expected {
-        return Ok(raw_path.to_owned());
+        return Ok((raw_path.to_owned(), probed));
     }
+    let project_id = &project.reference.folder_id;
+    // Even the discarded interpretation can expose a nested project.
+    let mut witness_anchor = |folder: &FolderSnapshot| -> Result<(), PortError> {
+        if !probed && folder.project.as_ref() != Some(project_id) {
+            witness_space_metadata(call, &scope)?;
+            probed = true;
+        }
+        Ok(())
+    };
     // A historical alias is not a live child. Verify both the depth below
     // this project and the actual component names in one lookup.
-    let project_id = &project.reference.folder_id;
-    let prefix_live = lookup_folder_path(call, &scope, Some(project_id.clone()), &prefix.join("/"))
-        .await?
-        .is_some_and(|folder| {
-            use notarium_syntax::unicode::lookup_key;
-            folder.ancestor_folders.get(count) == Some(project_id)
-                && folder
-                    .path
-                    .rsplit('/')
-                    .take(count)
-                    .map(lookup_key)
-                    .eq(prefix.iter().rev().map(|part| lookup_key(part)))
-        });
+    let prefix_folder =
+        lookup_folder_path(call, &scope, Some(project_id.clone()), &prefix.join("/")).await?;
+    if let Some(folder) = &prefix_folder {
+        witness_anchor(folder)?;
+    }
+    let prefix_live = prefix_folder.is_some_and(|folder| {
+        use notarium_syntax::unicode::lookup_key;
+        folder.ancestor_folders.get(count) == Some(project_id)
+            && folder
+                .path
+                .rsplit('/')
+                .take(count)
+                .map(lookup_key)
+                .eq(prefix.iter().rev().map(|part| lookup_key(part)))
+    });
     let stripped = suffix.join("/");
     if !prefix_live {
-        return Ok(stripped);
+        return Ok((stripped, probed));
     }
     if stripped.is_empty() {
-        return Ok(raw_path.to_owned());
+        return Ok((raw_path.to_owned(), probed));
     }
-    let (_, raw_tail) =
+    let (raw_anchor, raw_tail) =
         resolve_nearest_live_folder(call, &scope, Some(project_id.clone()), raw_path).await?;
+    witness_anchor(&raw_anchor)?;
     let raw_missing = super::note_tools::segment_count(&raw_tail)?;
     if raw_missing == 0 {
-        return Ok(raw_path.to_owned());
+        return Ok((raw_path.to_owned(), probed));
     }
     if usize::from(raw_missing) > suffix.len() {
-        return Ok(stripped);
+        return Ok((stripped, probed));
     }
-    let (_, stripped_tail) =
+    let (stripped_anchor, stripped_tail) =
         resolve_nearest_live_folder(call, &scope, Some(project_id.clone()), &stripped).await?;
+    witness_anchor(&stripped_anchor)?;
     let stripped_missing = super::note_tools::segment_count(&stripped_tail)?;
     if raw_missing <= stripped_missing {
-        Ok(raw_path.to_owned())
+        Ok((raw_path.to_owned(), probed))
     } else {
-        Ok(stripped)
+        Ok((stripped, probed))
     }
 }
 
