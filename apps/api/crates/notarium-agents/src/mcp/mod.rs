@@ -2246,9 +2246,6 @@ fn merge_egress(
 ) -> Result<(), PortError> {
     record_egress_in_scope(auth, egress, overflowed, None, |scope| {
         scope.merge_from(&delta);
-        scope
-            .space_metadata
-            .retain(|id| !scope.skill_spaces.contains(id));
     })
 }
 

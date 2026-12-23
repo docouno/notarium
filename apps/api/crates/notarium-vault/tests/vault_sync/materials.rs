@@ -1660,7 +1660,7 @@ async fn polling_read_only_reserved_directory_does_not_churn_journal_and_recover
     fixture.runtime.shutdown().await.unwrap();
 }
 
-fn replace_body_plan(old: &str, new: &str) -> notarium_core::patch::CarrierPatchPlan {
+pub(super) fn replace_body_plan(old: &str, new: &str) -> notarium_core::patch::CarrierPatchPlan {
     let body_range = notarium_syntax::carrier::Carrier::scan(old).unwrap().body;
     let new_body = &new[notarium_syntax::carrier::Carrier::scan(new)
         .unwrap()

@@ -1226,7 +1226,9 @@ impl BranchEgressScope {
                 .folders
                 .iter()
                 .all(|f| self.folders.contains(f) || folder_keys.contains(&f.bucket_key()))
-            && other.space_metadata.is_subset(&self.space_metadata)
+            && other.space_metadata.iter().all(|space| {
+                self.space_metadata.contains(space) || self.skill_spaces.contains(space)
+            })
             && other.space_projects.is_subset(&self.space_projects)
             && other.skill_spaces.is_subset(&self.skill_spaces)
     }

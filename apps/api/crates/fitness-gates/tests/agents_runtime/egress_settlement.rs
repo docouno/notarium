@@ -285,6 +285,10 @@ async fn exercise(pg: bool) {
     let binding = case.binding(PROPOSAL, None).await;
     Box::pin(collisions(&case, &project, &binding)).await;
     Box::pin(path_probes(&case, &nested, &binding)).await;
+    Box::pin(folder_replay_paths(&case, &root, &project)).await;
+    Box::pin(nested_writes(&case, &nested)).await;
+    Box::pin(trashed_link_targets(&case, &project)).await;
+    Box::pin(viewer_writes(&case, &project)).await;
     Box::pin(locked_folder(&case, &nested, &binding)).await;
     Box::pin(folder_conflicts(&case, &project)).await;
     Box::pin(depth_limit(&case, &binding)).await;
@@ -293,7 +297,7 @@ async fn exercise(pg: bool) {
     Box::pin(full_memory(&case, &project, &nested)).await;
     Box::pin(blind_memory(&case, &root, &project, &nested)).await;
     Box::pin(shared_root_delete(&case)).await;
-    Box::pin(revoked_batch(&case)).await;
+    Box::pin(revoked_receipts(&case, &project)).await;
     drop(case);
     fixture.close().await;
 }
@@ -707,6 +711,200 @@ async fn path_probes(case: &Case<'_>, project: &FolderRef, binding: &PersonalToo
     }
 }
 
+async fn folder_replay_paths(case: &Case<'_>, root: &FolderRef, work: &FolderRef) {
+    let registry = &case.local.registry;
+    let handle = format!("{}/work", case.slug);
+    let folder = case.folder("work/old").await;
+    let rename = |tag, pin, args| {
+        registry.call_tool_with_egress_for_test(case.ctx(tag, pin), "rename_folder", args)
+    };
+    let args = json!({"project":handle,"folder":"old","name":"new"});
+    rename(120, None, args.clone()).await.unwrap();
+    rename(121, None, args.clone()).await.unwrap();
+    let local = rename(121, Some(work), args.clone()).await.unwrap();
+    assert_eq!(local.structured_content["outcome"], "unchanged");
+    assert!(has_folder(&local.egress, &folder, work));
+    assert!(local.egress.space_metadata.is_empty());
+
+    let store = &case.fixture.canonical;
+    let command = change(
+        store,
+        &case.scope,
+        &folder,
+        MoveFolder {
+            folder: folder.folder_id.clone(),
+            new_parent: Some(root.folder_id.clone()),
+        },
+    )
+    .await;
+    store
+        .move_folder(case.scope.clone(), command)
+        .await
+        .unwrap();
+
+    // The old route addressed Work. The new one reaches the same folder
+    // through Work's historical alias from the marked root.
+    for (tag, args) in [
+        (121, args),
+        (
+            122,
+            json!({"project":case.slug,"folder":"work/new","name":"new"}),
+        ),
+    ] {
+        let wide = rename(tag, None, args.clone()).await.unwrap();
+        assert_eq!(wide.structured_content["outcome"], "unchanged");
+        assert!(wide.egress.space_metadata.contains(&root.space_id));
+        let (error, _) = *rename(tag, Some(root), args)
+            .await
+            .err()
+            .expect("the root pin excludes Work");
+        assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
+    }
+    let missing = registry
+        .call_tool_with_egress_for_test(
+            case.ctx(123, None),
+            "list_notes",
+            json!({"project":case.slug,"path":"missing"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.structured_content["items"], json!([]));
+    assert!(missing.egress.space_metadata.contains(&root.space_id));
+}
+
+async fn nested_writes(case: &Case<'_>, project: &FolderRef) {
+    let registry = &case.local.registry;
+    let id = NoteId::from_bytes([124; 16]);
+    case.note(project, id.clone(), "movable", DocClass::UserDoc)
+        .await;
+    let args = json!({"ref":id,"toFolder":"team/docs/dest"});
+    let moved = registry
+        .call_tool_with_egress_for_test(case.ctx(124, None), "move_note", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(moved.structured_content["outcome"], "moved");
+    assert!(moved.egress.space_metadata.contains(&project.space_id));
+    let (error, _) = *registry
+        .call_tool_with_egress_for_test(case.ctx(124, Some(project)), "move_note", args)
+        .await
+        .err()
+        .expect("the destination used ancestors above the project");
+    assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
+
+    let batch = json!({
+        "project":format!("{}/docs", case.slug),
+        "notes":[
+            {"idempotencyKey":"stripped","title":"Stripped","body":"One","path":"team/docs"},
+            {"idempotencyKey":"compared","title":"Compared","body":"Two","path":"local/sub",
+             "links":[{"relation":"references","to":id}]},
+            {"idempotencyKey":"local","title":"Local","body":"Three","path":"dest"}
+        ]
+    });
+    let pinned = AccountContext::new(
+        case.scope.auth().restrict_to_project(project).unwrap(),
+        budget(),
+    );
+    let first = call(
+        case.fixture,
+        &case.fixture.human,
+        125,
+        "create_notes",
+        batch.clone(),
+    )
+    .await
+    .unwrap();
+    let replay = call(case.fixture, &pinned, 126, "create_notes", batch)
+        .await
+        .unwrap();
+    let first = &first.structured_content["results"];
+    let replay = &replay.structured_content["results"];
+    for index in 0..2 {
+        assert_eq!(first[index]["ok"], true);
+        assert_eq!(replay[index]["error"], DomainError::ResourceNotFound.code());
+    }
+    assert_eq!(replay[2]["ok"], true);
+    assert_eq!(replay[2]["noteId"], first[2]["noteId"]);
+}
+
+async fn trashed_link_targets(case: &Case<'_>, work: &FolderRef) {
+    let registry = &case.local.registry;
+    let peer = case.folder("peer").await;
+    case.mark(&peer, "peer").await;
+    let source = NoteId::from_bytes([130; 16]);
+    let target = NoteId::from_bytes([131; 16]);
+    case.note(work, source.clone(), "link-source", DocClass::UserDoc)
+        .await;
+    case.note(&peer, target.clone(), "link-target", DocClass::UserDoc)
+        .await;
+    let requests = [
+        (
+            130,
+            "link",
+            json!({"from":source,"relation":"references","to":target}),
+        ),
+        (
+            131,
+            "create_note",
+            json!({
+                "project":format!("{}/work",case.slug),"title":"Linked","body":"Text",
+                "links":[{"relation":"references","to":target}]
+            }),
+        ),
+    ];
+    for (tag, tool, args) in &requests {
+        registry
+            .call_tool_with_egress_for_test(case.ctx(*tag, None), tool, args.clone())
+            .await
+            .unwrap();
+    }
+    call(
+        case.fixture,
+        &case.fixture.human,
+        132,
+        "delete_note",
+        json!({"ref":target}),
+    )
+    .await
+    .unwrap();
+    for (tag, tool, args) in requests {
+        let replay = registry
+            .call_tool_with_egress_for_test(case.ctx(tag, None), tool, args)
+            .await
+            .unwrap();
+        assert!(has_folder(&replay.egress, &peer, &peer));
+        assert!(replay.egress.space_metadata.is_empty());
+        verify_narrowing(case, tag + 3, work, replay.egress, false).await;
+    }
+}
+
+async fn viewer_writes(case: &Case<'_>, work: &FolderRef) {
+    let existing = NoteId::from_bytes([135; 16]);
+    case.note(work, existing.clone(), "viewer", DocClass::UserDoc)
+        .await;
+    for (tag, id) in [(135, existing), (136, NoteId::from_bytes([136; 16]))] {
+        for (tool, args) in [
+            (
+                "edit_note",
+                json!({"ref":id,"operation":"append","content":"More."}),
+            ),
+            (
+                "link_many",
+                json!({"links":[{"from":id,"relation":"references","toTitle":"Other"}]}),
+            ),
+        ] {
+            let (error, egress) = *case
+                .local
+                .registry
+                .call_tool_with_egress_for_test(case.viewer(tag), tool, args)
+                .await
+                .err()
+                .expect("Viewer must be rejected before locating the source");
+            assert_eq!(error, PortError::Domain(DomainError::SpaceReadOnly));
+            assert!(egress.is_empty());
+        }
+    }
+}
+
 async fn locked_folder(case: &Case<'_>, project: &FolderRef, binding: &PersonalToolInvocation) {
     let store = &case.fixture.canonical;
     let locked = case.folder("team/docs/locked").await;
@@ -1032,14 +1230,37 @@ async fn catalog_failures(case: &Case<'_>, binding: &PersonalToolInvocation) {
     assert!(egress.space_projects.contains(&case.scope.scope().space_id));
 
     let work = case.folder("work").await;
-    for (tag, fault, pin, projects, skills) in [
-        (65, SettlementFault::ProjectsBudget, None, true, false),
-        (66, SettlementFault::SkillsBudget, None, false, true),
-        (67, SettlementFault::SkillsBudget, Some(&work), false, false),
+    let keeper = case
+        .scope
+        .auth()
+        .for_keeper(
+            AgentRunId::from_bytes([68; 16]),
+            primary.clone(),
+            None,
+            BTreeSet::new(),
+        )
+        .unwrap();
+    let keeper = invocation(&case.local, keeper, 68, None);
+    let pinned = case.ctx(67, Some(&work));
+    for (ctx, fault, projects, skills) in [
+        (
+            case.ctx(65, None),
+            SettlementFault::ProjectsBudget,
+            true,
+            false,
+        ),
+        (
+            case.ctx(66, None),
+            SettlementFault::SkillsBudget,
+            false,
+            true,
+        ),
+        (pinned, SettlementFault::SkillsBudget, false, false),
+        (keeper, SettlementFault::SkillsBudget, false, false),
     ] {
         let (error, egress) = *registry(&case.local, fault)
             .call_tool_with_egress_for_test(
-                case.ctx(tag, pin),
+                ctx,
                 "list_abilities",
                 json!({"view":"authoring","scope":"project"}),
             )
@@ -1258,7 +1479,23 @@ async fn revoke_personal(case: &Case<'_>, provider: &LoopbackProvider, tag: u8) 
         .unwrap();
 }
 
-async fn revoked_batch(case: &Case<'_>) {
+async fn revoked_receipts(case: &Case<'_>, project: &FolderRef) {
+    let folder = case.folder("work/unchanged").await;
+    let rename = || {
+        case.local.registry.call_tool_with_egress_for_test(
+            case.ctx(82, None),
+            "rename_folder",
+            json!({"project":format!("{}/work",case.slug),"folder":"unchanged","name":"unchanged"}),
+        )
+    };
+    let fresh = rename().await.unwrap();
+    assert_eq!(fresh.structured_content["outcome"], "unchanged");
+    case.trash(&folder).await;
+    let replay = rename().await.unwrap();
+    assert_eq!(replay.structured_content, json!({"outcome":"unchanged"}));
+    assert!(has_folder(&replay.egress, project, project));
+    assert!(replay.egress.space_metadata.is_empty());
+
     let (entered, release) = case.fixture.projections.pause_rejected_note_edit();
     let pending = case.local.registry.call_tool_with_egress_for_test(
         case.ctx(81, None),
@@ -1285,6 +1522,15 @@ async fn revoked_batch(case: &Case<'_>) {
     let (result, ()) = tokio::join!(pending, revoke);
     let (error, egress) = *result.err().expect("receipt after revocation");
     assert!(matches!(error, PortError::Unavailable(_)), "{error:?}");
+    assert!(egress.is_empty());
+
+    let (error, egress) = *rename().await.err().expect("revoked folder receipt");
+    assert_eq!(
+        error,
+        PortError::Domain(DomainError::validation(
+            ValidationReason::ProviderConsentRequired
+        ))
+    );
     assert!(egress.is_empty());
 }
 

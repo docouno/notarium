@@ -950,13 +950,22 @@ async fn collect_candidates_in_scope(
         let Some(Some(ctx)) = space_cache.get(&space_id).cloned() else {
             continue;
         };
-        let wide = call.is_in_app()
+        let wide_selection = if call.is_in_app()
             && proj_folder.is_none()
-            && ctx.auth().can_access_space_wide(&space_id);
-        let skills_allowed = wide
-            && call.provider_selection(&ctx).await?.is_some_and(|sel| {
-                sel.project_only.is_none() && sel.policy.allowed_classes.contains(&DocClass::Skill)
-            });
+            && ctx.auth().can_access_space_wide(&space_id)
+        {
+            match call.provider_selection(&ctx).await {
+                Ok(selection) => selection.filter(|sel| sel.project_only.is_none()),
+                Err(err) if corpus::hidden(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+        let wide = wide_selection.is_some();
+        let skills_allowed = !matches!(ctx.auth().kind(), PrincipalKind::Keeper(_))
+            && wide_selection
+                .is_some_and(|sel| sel.policy.allowed_classes.contains(&DocClass::Skill));
         let mut seen_ids = BTreeSet::new();
         let mut add_skills = |result: Result<Vec<AbilitySummary>, PortError>| {
             let items = match result {

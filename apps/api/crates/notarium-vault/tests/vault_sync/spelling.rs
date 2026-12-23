@@ -1428,3 +1428,118 @@ async fn third_casing_sibling_rejects_folder_spelling_reconcile() {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_revision_move_under_case_renamed_folder_reconciles_spelling_without_splitting() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let (team, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([189; 16]),
+            parent: None,
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let note_a = NoteId::from_bytes([190; 16]);
+    let note_z = NoteId::from_bytes([191; 16]);
+    for (tag, id, slug, body) in [
+        (190_u8, &note_a, "a", "# A\n\nv1\n"),
+        (191_u8, &note_z, "z", "# Z\n\nv1\n"),
+    ] {
+        fixture
+            .store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: identity(&fixture.scope, tag),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        folder_page: false,
+                        note: id.clone(),
+                        parent: Some(team.folder_id.clone()),
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: body.into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&fixture.root.join("team/a.md")) == Some(note_a.clone())
+            && disk_id(&fixture.root.join("team/z.md")) == Some(note_z.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Advance `a.md` canonically while offline and rename `team -> Team` on disk.
+    let updated = fixture
+        .store
+        .edit_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 192),
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::EditNote {
+                    note: note_a.clone(),
+                    plan: crate::material_cases::replace_body_plan("# A\n\nv1\n", "# A\n\nv2\n"),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fs::rename(fixture.root.join("team"), fixture.root.join("Team")).unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            state.cursor >= updated.receipt.seq()
+                && disk_id(&fixture.root.join("Team/a.md")) == Some(note_a.clone())
+                && disk_id(&fixture.root.join("Team/z.md")) == Some(note_z.clone())
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("expected Team/a.md and Team/z.md: {:?}", status.borrow()));
+    assert!(
+        settled.conflicts.is_empty(),
+        "stale-revision move under case-renamed folder must not split or conflict: {settled:?}"
+    );
+    assert!(
+        !fixture.root.join("team").exists(),
+        "lowercase `team/` sibling must not be recreated alongside `Team/`"
+    );
+    let team_snap = fixture
+        .store
+        .resolve_folder_path(ctx.clone(), Some(team.folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(team_snap.name, "Team");
+    assert!(
+        fs::read_to_string(fixture.root.join("Team/a.md"))
+            .unwrap()
+            .contains("v2")
+    );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

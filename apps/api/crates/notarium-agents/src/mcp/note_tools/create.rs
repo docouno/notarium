@@ -185,8 +185,7 @@ async fn placement(
         })
         .await?;
     if replayed && let Some(raw) = precheck.and_then(|p| p.draft_path) {
-        let scope = call.confined_space(project.scope.clone()).await?;
-        corpus::witness_create_prefix_probe(call, &scope, &project, &clean_path(raw)?)?;
+        corpus::witness_create_prefix_probe(call, &project, &clean_path(raw)?).await?;
     }
     project_placement(call, None, project, replayed).await
 }
@@ -591,6 +590,28 @@ fn carrier_with_links(
     Ok((carrier, Some(block)))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct JournaledCreateLinkTargets {
+    targets: Vec<NoteId>,
+    space_metadata_probed: bool,
+}
+
+// A per-item key can outlive the request's project route. A new pin
+// may hide the ancestors used in the original prefix comparison.
+async fn witness_journaled_prefix(
+    call: &ToolCallContext<'_>,
+    project: &ProjectRoute,
+    path: &str,
+    previously_probed: bool,
+) -> Result<(), PortError> {
+    if previously_probed {
+        let scope = call.confined_space(project.scope.clone()).await?;
+        return corpus::witness_space_metadata(call, &scope);
+    }
+    corpus::witness_create_prefix_probe(call, project, path).await
+}
+
 async fn prepare_links_journaled(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
@@ -609,7 +630,7 @@ async fn prepare_links_journaled(
             })
             .collect());
     }
-    let (targets, replayed): (Vec<NoteId>, bool) = call
+    let (planned, replayed) = call
         .journal_plan_with_key(
             "create_link_targets",
             &draft.command.key,
@@ -634,25 +655,33 @@ async fn prepare_links_journaled(
                 .await?;
                 let resolved =
                     resolve_draft_targets(call, None, &read_scope, source_project, draft).await?;
-                Ok(resolved
+                let targets = resolved
                     .into_iter()
                     .filter_map(|(target, _)| match target {
                         LinkTarget::Note(note) => Some(note),
                         LinkTarget::AuthoredName(_) | LinkTarget::Folder(_) => None,
                     })
-                    .collect())
+                    .collect();
+                Ok(JournaledCreateLinkTargets {
+                    targets,
+                    space_metadata_probed: corpus::probes_prefix(
+                        usize::from(placement.project.project_prefix_digest.0),
+                        &draft.raw_path,
+                    ),
+                })
             },
         )
         .await?;
     if replayed {
-        corpus::witness_create_prefix_probe(
+        witness_journaled_prefix(
             call,
-            &placement.read_scope,
             &placement.project,
             &draft.raw_path,
-        )?;
+            planned.space_metadata_probed,
+        )
+        .await?;
     }
-    let mut stable = targets.into_iter();
+    let mut stable = planned.targets.into_iter();
     let mut links = Vec::with_capacity(draft.draft.links.len());
     for link in &draft.draft.links {
         let scope = call.refresh_space(&placement.read_scope)?;
@@ -714,6 +743,10 @@ async fn prepare_links_journaled(
                             observed.metadata.listing(scope.auth())?;
                             corpus::admit_note_metadata_write(call, &scope, &observed.metadata)
                                 .await?;
+                            if call.is_in_app() {
+                                super::witness_hidden_note_container(call, &scope, &observed)
+                                    .await?;
+                            }
                             LinkTarget::Note(note)
                         }
                         Err(error) => return Err(error),
@@ -752,6 +785,7 @@ async fn prepare_links_journaled(
 #[serde(deny_unknown_fields)]
 struct JournaledCreatePath {
     stripped_segments: u16,
+    space_metadata_probed: bool,
     raw_path_digest: ContentDigest,
 }
 
@@ -789,6 +823,10 @@ async fn execute(
                         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                     Ok(JournaledCreatePath {
                         stripped_segments,
+                        space_metadata_probed: corpus::probes_prefix(
+                            usize::from(placement.project.project_prefix_digest.0),
+                            &prepared.raw_path,
+                        ),
                         raw_path_digest,
                     })
                 },
@@ -798,12 +836,13 @@ async fn execute(
             return Err(DomainError::IdempotencyKeyReused.into());
         }
         if replayed {
-            corpus::witness_create_prefix_probe(
+            witness_journaled_prefix(
                 call,
-                &placement.read_scope,
                 &placement.project,
                 &prepared.raw_path,
-            )?;
+                planned.space_metadata_probed || planned.stripped_segments > 1,
+            )
+            .await?;
         }
         let suffix = super::strip_leading_segments(&prepared.raw_path, planned.stripped_segments)?;
         (suffix, replayed)
@@ -1362,16 +1401,11 @@ pub(super) async fn create_many(
                         error
                     });
                 }
-                match batch_operational_error(LABEL, error, call.has_committed()) {
-                    PortError::Domain(domain)
-                        if !matches!(
-                            domain,
-                            DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                        ) =>
-                    {
+                match error {
+                    PortError::Domain(domain) if domain != DomainError::AuthenticationFailed => {
                         created.push(Err(domain))
                     }
-                    operational => return Err(operational),
+                    other => return Err(other),
                 }
             }
         }
@@ -1402,12 +1436,9 @@ pub(super) async fn create_many(
                         });
                     }
                     call.invalidate_provider_selection(&placement.project.scope.space_id);
-                    match batch_operational_error(LABEL, error, true) {
+                    match error {
                         PortError::Domain(domain)
-                            if !matches!(
-                                domain,
-                                DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                            ) =>
+                            if domain != DomainError::AuthenticationFailed =>
                         {
                             let post_scope = call
                                 .confined_space(placement.project.scope.clone())
@@ -1422,7 +1453,7 @@ pub(super) async fn create_many(
                                 })?;
                             (draft.committed, post_scope, Some(domain.code()))
                         }
-                        operational => return Err(operational),
+                        other => return Err(other),
                     }
                 }
             };

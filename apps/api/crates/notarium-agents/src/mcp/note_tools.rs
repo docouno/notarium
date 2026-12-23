@@ -75,6 +75,7 @@ enum DirectProof {
         slug_digest: ContentDigest,
         base: Option<FolderId>,
         stripped_segments: u16,
+        space_metadata_probed: bool,
     },
 }
 
@@ -134,6 +135,7 @@ async fn observe_note_with_class(
 ) -> Result<(NoteRoute, SpaceContext, NoteMetadataSnapshot), PortError> {
     let (scope, catalog) = if let Some(pin) = call.auth.pinned_write_space() {
         let scope = session::space(call, pin).await?;
+        scope.auth().authorize_space_write_static(pin)?;
         let catalog = corpus::note_in_space_preflight(call, &scope, note).await?;
         (scope, catalog)
     } else {
@@ -680,17 +682,30 @@ async fn route_inner(
                             return Err(error);
                         }
                     };
-                    if let Err(error) = note_destination_project(&scope, &anchor, &tail, class) {
-                        if crate::mcp::is_destination_validation_error(&error) {
-                            corpus::note_metadata(call, &scope, &current.metadata)
-                                .await
-                                .map_err(|err| call.collapse_hidden(err))?;
-                            corpus::record_folder_origin(call, &scope, &anchor.reference)
-                                .await
-                                .map_err(|err| call.collapse_hidden(err))?;
+                    let dest = note_destination_project(&scope, &anchor, &tail, class);
+                    let dest_project = match dest {
+                        Ok(project) => project,
+                        Err(error) => {
+                            if crate::mcp::is_destination_validation_error(&error) {
+                                corpus::note_metadata(call, &scope, &current.metadata)
+                                    .await
+                                    .map_err(|err| call.collapse_hidden(err))?;
+                                corpus::record_folder_origin(call, &scope, &anchor.reference)
+                                    .await
+                                    .map_err(|err| call.collapse_hidden(err))?;
+                            }
+                            return Err(error);
                         }
-                        return Err(error);
-                    }
+                    };
+                    let space_metadata_probed = base.is_none()
+                        && (dest_project != route.project.as_ref()
+                            || dest_project.is_none()
+                            || notarium_core::classes::project_path_requires_space_wide(
+                                &route.scope.space_id,
+                                dest_project,
+                                &anchor.ancestor_folders,
+                                scope.auth(),
+                            ));
                     let stripped_segments = segment_count(destination)?
                         .checked_sub(segment_count(&suffix)?)
                         .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?;
@@ -698,6 +713,7 @@ async fn route_inner(
                         slug_digest,
                         base,
                         stripped_segments,
+                        space_metadata_probed,
                     }
                 }
                 RoutePrecheck::Rename { title } => {
@@ -776,15 +792,23 @@ async fn route_inner(
         return Err(invalid(ValidationReason::SourceMismatch));
     }
     let mut trashed_replay = false;
-    if matches!(call.target, EgressTarget::InAppProvider { .. }) {
-        if call
-            .auth
-            .pinned_write_space()
-            .is_some_and(|pin| pin != &route.scope.space_id)
-        {
+    let scope = call.confined_space(route.scope.clone()).await?;
+    if let Some(pin) = call.auth.pinned_write_space() {
+        if pin != &route.scope.space_id {
             return Err(DomainError::SpaceReadOnly.into());
         }
-        let scope = call.confined_space(route.scope.clone()).await?;
+        scope.auth().authorize_space_write_static(pin)?;
+    }
+    if matches!(
+        saved.proof,
+        DirectProof::Move {
+            space_metadata_probed: true,
+            ..
+        }
+    ) {
+        corpus::witness_space_metadata(call, &scope)?;
+    }
+    if call.is_in_app() {
         match corpus::note_in_space(call, &scope, &route.note).await {
             Ok(catalog) => {
                 corpus::admit_note_write(call, &scope, &catalog).await?;
@@ -824,7 +848,6 @@ async fn route_inner(
             Err(error) => return Err(error),
         }
     } else if replayed {
-        let scope = call.confined_space(route.scope.clone()).await?;
         match corpus::note_in_space(call, &scope, &route.note).await {
             Ok(catalog) => {
                 authorize_note_write(&scope, &catalog.facts)?;
@@ -1178,6 +1201,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                 slug_digest,
                 base,
                 stripped_segments,
+                ..
             },
     } = route
     else {
@@ -1423,19 +1447,27 @@ pub(super) async fn witness_hidden_note_receipt(
         CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
     )
     .await?;
+    witness_hidden_note_container(call, &scope, &observed).await
+}
+
+pub(super) async fn witness_hidden_note_container(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    observed: &NoteMetadataSnapshot,
+) -> Result<(), PortError> {
     let space_id = &scope.scope().space_id;
     let project = observed.metadata.current_project();
     if project.is_none() {
         // Unbound memory remains a Space service even under a marked root.
-        corpus::admit_space_root_boundary(call, &scope, None).await?;
+        corpus::admit_space_root_boundary(call, scope, None).await?;
         call.record_space_metadata_witness(space_id)?;
     }
-    if let Some(folder_id) = observed.parent {
+    if let Some(folder_id) = observed.parent.clone() {
         let parent = FolderRef {
             space_id: space_id.clone(),
             folder_id,
         };
-        match corpus::record_folder_origin(call, &scope, &parent).await {
+        match corpus::record_folder_origin(call, scope, &parent).await {
             Ok(()) => return Ok(()),
             Err(error) if corpus::hidden(&error) => {}
             Err(error) => return Err(error),
@@ -1444,11 +1476,11 @@ pub(super) async fn witness_hidden_note_receipt(
     if let Some(project) = project {
         // Root children omit the parent. Replay can also outlive a folder
         // or the entire project, so require a currently admissible container.
-        match corpus::record_folder_origin(call, &scope, &project).await {
+        match corpus::record_folder_origin(call, scope, &project).await {
             Err(error)
                 if corpus::hidden(&error) && scope.auth().can_access_space_wide(space_id) =>
             {
-                corpus::admit_space_root_boundary(call, &scope, None).await?;
+                corpus::admit_space_root_boundary(call, scope, None).await?;
                 call.record_space_metadata_witness(space_id)?;
             }
             result => return result,

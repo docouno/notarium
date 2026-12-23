@@ -50,6 +50,7 @@ struct FolderRoute {
     folder: FolderId,
     revision: RevisionId,
     is_project: bool,
+    addressed_project: Option<FolderId>,
     space_metadata_probed: bool,
     operation: FolderOperation,
     ancestor_revisions: Vec<(FolderId, RevisionId)>,
@@ -103,6 +104,7 @@ impl FolderRoute {
         source: FolderSnapshot,
         operation: FolderOperation,
         destination: Option<&FolderSnapshot>,
+        addressed_project: Option<FolderId>,
         space_metadata_probed: bool,
     ) -> Result<Self, PortError> {
         // Each read contains the folder itself followed by its visible parents.
@@ -126,6 +128,7 @@ impl FolderRoute {
             folder: source.reference.folder_id,
             revision: source.revision,
             is_project: source.project_meta.is_some(),
+            addressed_project,
             space_metadata_probed,
             operation,
             ancestor_revisions,
@@ -650,6 +653,7 @@ async fn plan(
                     .await);
                 }
             };
+            let addressed_project = address.project.map(|p| p.reference.folder_id);
             match outcome {
                 FolderPreflightOutcome::Unchanged => FolderRoute::new(
                     source,
@@ -657,12 +661,14 @@ async fn plan(
                         move_parent: Some(parent),
                     },
                     None,
+                    addressed_project,
                     address.space_metadata_probed,
                 ),
                 FolderPreflightOutcome::WouldApply => FolderRoute::new(
                     source,
                     FolderOperation::Move { parent },
                     Some(&dest),
+                    addressed_project,
                     address.space_metadata_probed,
                 ),
             }
@@ -717,7 +723,13 @@ async fn plan(
                 }
                 FolderPreflightOutcome::WouldApply => FolderOperation::Rename,
             };
-            FolderRoute::new(source, operation, None, address.space_metadata_probed)
+            FolderRoute::new(
+                source,
+                operation,
+                None,
+                address.project.map(|p| p.reference.folder_id),
+                address.space_metadata_probed,
+            )
         }
         ParsedFolderArgs::RenameProject(args) => {
             let (scope, project) =
@@ -767,7 +779,8 @@ async fn plan(
                 }
                 FolderPreflightOutcome::WouldApply => FolderOperation::RenameProject,
             };
-            FolderRoute::new(source, operation, None, false)
+            let addressed_project = Some(source.reference.folder_id.clone());
+            FolderRoute::new(source, operation, None, addressed_project, false)
         }
     }
 }
@@ -784,7 +797,7 @@ async fn admit_trashed_replay_folder(
     let live = call
         .registry
         .catalog
-        .trashed_folder_ancestry(call.account(), reference.clone())
+        .trashed_folder_ancestry(corpus::metadata_account(call, scope), reference.clone())
         .await?;
     if live.reference != reference {
         return Err(DomainError::ResourceNotFound.into());
@@ -814,16 +827,7 @@ async fn witness_hidden_folder_receipt(
         Err(error) if corpus::hidden(&error) => {}
         Err(error) => return Err(error),
     }
-    let live = call
-        .registry
-        .catalog
-        .trashed_folder_ancestry(call.account(), reference.clone())
-        .await?;
-    if live.reference != reference {
-        return Err(DomainError::ResourceNotFound.into());
-    }
-    let class = scope.auth().folder_mutation_class(space_id)?;
-    corpus::admit_folder_write(call, &scope, &reference, live.project.as_ref(), class).await?;
+    let live = admit_trashed_replay_folder(call, &scope, folder_id).await?;
     if let Some(project_id) = live.project {
         let project = FolderRef {
             space_id: space_id.clone(),
@@ -869,9 +873,19 @@ pub(super) async fn handle(
         .journal_plan("folder-route", || async { plan(call, &parsed).await })
         .await?;
     let scope = call.confined_space(route.scope.clone()).await?;
-    if replayed && route.space_metadata_probed {
-        authorize_space_wide_project_folder_op(call, &scope).await?;
-        call.record_space_metadata_witness(&scope.scope().space_id)?;
+    let space_id = &scope.scope().space_id;
+    if replayed {
+        if let Some(addressed) = &route.addressed_project
+            && !scope.auth().can_access_project(space_id, addressed)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        if route.addressed_project.is_none() || route.space_metadata_probed {
+            authorize_space_wide_project_folder_op(call, &scope).await?;
+        }
+        if route.space_metadata_probed {
+            call.record_space_metadata_witness(space_id)?;
+        }
     }
     let target_is_project = route.is_project;
     let is_project_folder_op = matches!(name, ToolName::RenameFolder | ToolName::MoveFolder);
@@ -880,7 +894,7 @@ pub(super) async fn handle(
     }
     let in_app = call.is_in_app();
     if in_app || (is_project_folder_op && !target_is_project) {
-        match snapshot_by_id(call, &scope, &route.folder).await {
+        let live_project = match snapshot_by_id(call, &scope, &route.folder).await {
             Ok(source) => {
                 if source.project_meta.is_some() && is_project_folder_op {
                     authorize_space_wide_project_folder_op(call, &scope).await?;
@@ -888,6 +902,7 @@ pub(super) async fn handle(
                 if in_app {
                     admit_folder_snapshot(call, &scope, &source).await?;
                 }
+                source.project
             }
             Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {
                 let live = admit_trashed_replay_folder(call, &scope, &route.folder).await?;
@@ -897,8 +912,17 @@ pub(super) async fn handle(
                 {
                     authorize_space_wide_project_folder_op(call, &scope).await?;
                 }
+                live.project
             }
             Err(error) => return Err(error),
+        };
+        if replayed
+            && !route.space_metadata_probed
+            && route.addressed_project.is_some()
+            && live_project != route.addressed_project
+        {
+            authorize_space_wide_project_folder_op(call, &scope).await?;
+            call.record_space_metadata_witness(space_id)?;
         }
         let dest_parent = match &route.operation {
             FolderOperation::Move { parent } => Some(parent),
@@ -1195,6 +1219,9 @@ pub(super) async fn handle(
         Ok(proof) => Some(proof),
         Err(error) if in_app && corpus::hidden(&error) => {
             tracing::debug!(code = error.code(), "folder unchanged metadata unavailable");
+            witness_hidden_folder_receipt(call, &post_scope, &folder)
+                .await
+                .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
             return Ok(json!({"outcome": "unchanged"}));
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
@@ -1291,6 +1318,9 @@ async fn replay_folder_unchanged(
     };
     let Some(current) = current else {
         return if in_app {
+            witness_hidden_folder_receipt(call, &post_scope, folder)
+                .await
+                .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
             Ok(json!({"outcome":"unchanged"}))
         } else {
             Ok(result)
@@ -1300,6 +1330,9 @@ async fn replay_folder_unchanged(
         Ok(proof) => Some(proof),
         Err(error) if in_app && corpus::hidden(&error) => {
             tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
+            witness_hidden_folder_receipt(call, &post_scope, folder)
+                .await
+                .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
             return Ok(json!({"outcome": "unchanged"}));
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,

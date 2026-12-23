@@ -2055,6 +2055,17 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         verified_at_seq: SpaceSeq::new(99).unwrap(),
     });
     assert!(!scope.contains_all(&other_inc));
+    // Merging space_metadata into a scope that already holds skill_spaces for the same Space
+    // keeps space_metadata normalized out and still satisfies contains_all (anchor fast path).
+    let mut skill_scope = BranchEgressScope::default();
+    skill_scope.skill_spaces.insert(secondary.clone());
+    let mut meta_delta = BranchEgressScope::default();
+    meta_delta.space_metadata.insert(secondary.clone());
+    assert!(skill_scope.contains_all(&meta_delta));
+    skill_scope.merge_from(&meta_delta);
+    assert!(!skill_scope.space_metadata.contains(&secondary));
+    assert!(skill_scope.contains_all(&meta_delta));
+
     // EncryptedNote inside a collapsed bucket is still strictly rejected.
     let mut bad = BranchEgressScope::default();
     bad.note_buckets.insert(NoteBucketEgressWitness {

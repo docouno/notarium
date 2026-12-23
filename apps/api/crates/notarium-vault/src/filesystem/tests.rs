@@ -1734,3 +1734,32 @@ fn matches_file_metadata_rejects_file_renamed_after_open() {
         "file renamed away after open must fail file_name_matches / still_names"
     );
 }
+
+#[test]
+fn operation_slot_and_publication_path_reject_oversized_stage_slot() {
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let vault = roots.vault().unwrap();
+    // 141 segments of 231 bytes + slashes + `x.md` = 32_716 bytes (<= 32_760),
+    // while replacing `x.md` (4B) with `.notarium-stage-<64 hex>` (80B) = 32_792 (> 32_760).
+    let mut path = PathBuf::new();
+    let seg = "a".repeat(231);
+    for _ in 0..141 {
+        path.push(&seg);
+    }
+    path.push("x.md");
+    let raw_len = path.to_str().unwrap().len();
+    assert!(
+        (32_685..=32_760).contains(&raw_len),
+        "unexpected raw length {raw_len}"
+    );
+    let op_id = "0".repeat(64);
+    assert!(
+        VaultDir::operation_slot(&path, &op_id).is_err(),
+        "operation_slot must reject a staging path exceeding MAX_RELATIVE_PATH_BYTES"
+    );
+    assert!(
+        vault.validate_publication_path(&path).is_err(),
+        "validate_publication_path must reject paths whose staging slot exceeds MAX_RELATIVE_PATH_BYTES"
+    );
+}

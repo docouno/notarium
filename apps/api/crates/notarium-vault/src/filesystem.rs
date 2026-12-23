@@ -272,7 +272,9 @@ macro_rules! slot_methods {
             {
                 return Err(invalid("invalid filesystem operation id"));
             }
-            Ok(target.with_file_name(format!("{STAGE_PREFIX}{operation_id}")))
+            let slot = target.with_file_name(format!("{STAGE_PREFIX}{operation_id}"));
+            validate_relative_path(&slot)?;
+            Ok(slot)
         }
 
         /// Writes an exclusive sibling. The caller records the intent before calling
@@ -671,15 +673,17 @@ impl VaultDir {
 
     pub(crate) fn validate_publication_path(&self, path: &Path) -> io::Result<()> {
         validate_relative_path(path)?;
+        let placeholder = "0".repeat(64);
+        let slot = Self::operation_slot(path, &placeholder)?;
         #[cfg(target_os = "linux")]
         {
-            let placeholder = "0".repeat(64);
-            let slot = Self::operation_slot(path, &placeholder)?;
             let length = |path: &Path| self.path.join(path).as_os_str().as_encoded_bytes().len();
             if length(path).max(length(&slot)) >= libc::PATH_MAX as usize {
                 return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = slot;
         Ok(())
     }
 

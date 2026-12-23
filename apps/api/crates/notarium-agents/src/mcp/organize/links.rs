@@ -375,6 +375,7 @@ pub(in super::super) async fn plan_link(
     validate_single_link(&source, edge)?;
     let (scope, note) = if let Some(pin) = call.auth.pinned_write_space() {
         let scope = super::super::session::space(call, pin).await?;
+        scope.auth().authorize_space_write_static(pin)?;
         let note = corpus::note_in_space_preflight(call, &scope, &source).await?;
         (scope, note)
     } else {
@@ -599,6 +600,9 @@ async fn authorize(
     allow_trashed_replay: bool,
     hydrated_alias: Option<NoteMetadataSnapshot>,
 ) -> Result<DocClass, PortError> {
+    if let Some(pin) = call.auth.pinned_write_space() {
+        scope.auth().authorize_space_write_static(pin)?;
+    }
     let source_class = match corpus::note_in_space_preflight(call, scope, &plan.source).await {
         Ok(source) => {
             corpus::admit_note_write(call, scope, &source).await?;
@@ -658,6 +662,10 @@ async fn authorize(
                 }
                 live.metadata.listing(scope.auth())?;
                 corpus::admit_note_metadata_write(call, scope, &live.metadata).await?;
+                if call.is_in_app() {
+                    super::super::note_tools::witness_hidden_note_container(call, scope, &live)
+                        .await?;
+                }
                 target_trashed = true;
             }
             Err(error) => return Err(error),
@@ -738,6 +746,10 @@ async fn hydrate_journaled(
             }
             let alias = match (alias_revision, alias_title_digest) {
                 (Some(revision), Some(expected_digest)) => {
+                    // Label hydration reads the target before source authorization.
+                    if replayed && let Some(pin) = call.auth.pinned_write_space() {
+                        scope.auth().authorize_space_write_static(pin)?;
+                    }
                     hydrated_alias =
                         resolve_link_label(call, scope, &note, revision, expected_digest, replayed)
                             .await?;
@@ -1085,6 +1097,10 @@ struct Prepared {
 
 async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.link-many-batch.v1";
+    if let Some(pin) = call.auth.pinned_write_space() {
+        let scope = super::super::session::space(call, pin).await?;
+        scope.auth().authorize_space_write_static(pin)?;
+    }
     let mut results = vec![None; inputs.len()];
     let mut batches = BTreeMap::<SpaceId, Vec<Prepared>>::new();
     let mut source_counts = BTreeMap::<String, usize>::new();

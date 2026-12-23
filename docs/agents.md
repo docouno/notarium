@@ -58,7 +58,8 @@ with an empty edge list.
 List cards and ability catalogs each have a 128 MiB budget for batched
 metadata. Cards count the encoded title, slug, tags, raw fields and view
 blocks. Bucketed tag lookups also check the candidate scan before loading
-each page, skipping view blocks during tag verification. Ability catalog
+each page, counting only tag and raw-field payloads and skipping card
+fields during tag verification. Ability catalog
 scans count the revision snapshots they load. A small `limit` can still
 require scanning a large set of candidates. If a batch exceeds its budget,
 the call fails with `BudgetExceeded` and returns no partial page. Narrow the

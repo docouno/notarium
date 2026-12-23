@@ -289,6 +289,21 @@ pub(super) fn project_prefix_digest(
     Ok((count, normalized_prefix_digest(&segments)))
 }
 
+pub(super) fn witness_space_metadata(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+) -> Result<(), PortError> {
+    let id = &scope.scope().space_id;
+    if !scope.auth().can_access_space_wide(id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    call.record_space_metadata_witness(id)
+}
+
+pub(super) fn probes_prefix(count: usize, path: &str) -> bool {
+    count > 1 && path.split('/').count() >= count
+}
+
 // A multi-component visible prefix includes ancestors above the project.
 // Even a failed comparison discloses information about those ancestors.
 fn witness_prefix_probe(
@@ -297,29 +312,21 @@ fn witness_prefix_probe(
     count: usize,
     path: &str,
 ) -> Result<bool, PortError> {
-    let probe = count > 1 && path.split('/').count() >= count;
+    let probe = probes_prefix(count, path);
     if probe {
-        let id = &scope.scope().space_id;
-        if !scope.auth().can_access_space_wide(id) {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        call.record_space_metadata_witness(id)?;
+        witness_space_metadata(call, scope)?;
     }
     Ok(probe)
 }
 
-pub(super) fn witness_create_prefix_probe(
+pub(super) async fn witness_create_prefix_probe(
     call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
     project: &super::note_tools::ProjectRoute,
     path: &str,
 ) -> Result<(), PortError> {
-    witness_prefix_probe(
-        call,
-        scope,
-        usize::from(project.project_prefix_digest.0),
-        path,
-    )?;
+    let scope = call.confined_space(project.scope.clone()).await?;
+    let count = usize::from(project.project_prefix_digest.0);
+    witness_prefix_probe(call, &scope, count, path)?;
     Ok(())
 }
 
@@ -343,6 +350,31 @@ pub(super) async fn lookup_folder_path(
     Ok(folder)
 }
 
+// A historical path may pass through a nested project before landing
+// back in the addressed project. Recheck the same path under its pin.
+async fn alias_crossed_project(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderSnapshot,
+    path: &str,
+) -> Result<bool, PortError> {
+    let Some(project) = &folder.project else {
+        return Ok(true);
+    };
+    if !path.contains('/') {
+        return Ok(false);
+    }
+    let pinned = scope.clone().restrict_to_project(&FolderRef {
+        space_id: scope.scope().space_id.clone(),
+        folder_id: project.clone(),
+    })?;
+    Ok(
+        lookup_folder_path(call, &pinned, Some(project.clone()), path)
+            .await?
+            .is_none_or(|found| found.reference != folder.reference),
+    )
+}
+
 /// Return the resolved folder and whether replay must restore a Space probe.
 pub(super) async fn resolve_existing_project_folder(
     call: &ToolCallContext<'_>,
@@ -363,71 +395,68 @@ pub(super) async fn resolve_existing_project_folder(
         };
         let non_root_project =
             folder.project.is_some() && folder.ancestor_folders.last() != folder.project.as_ref();
-        let crossed = notarium_core::classes::project_path_requires_space_wide(
-            id,
-            folder.project.as_ref(),
-            &folder.ancestor_folders,
-            scope.auth(),
-        ) || (non_root_project && !same_folder_path(&folder.path, path));
+        let alias = !same_folder_path(&folder.path, path);
+        let crossed = non_root_project
+            || (alias && alias_crossed_project(call, scope, &folder, path).await?);
         if crossed {
             call.record_space_metadata_witness(id)?;
         }
-        let probed = crossed
-            || non_root_project
-            || (folder.project.is_none() && folder.ancestor_folders.len() > 2);
+        let probed = crossed || folder.project.is_none();
         return Ok((Some(folder), probed));
     };
     if path.is_empty() {
         return Ok((Some(home.clone()), false));
     }
     let project = &home.reference.folder_id;
-    // A live path and its historical aliases require the same replay authority.
-    let resolved = |folder: Option<FolderSnapshot>, probed| {
-        if let Some(target) = &folder
-            && target.project.as_ref() != Some(project)
-        {
-            if notarium_core::classes::project_path_requires_space_wide(
-                id,
-                target.project.as_ref(),
-                &target.ancestor_folders,
-                scope.auth(),
-            ) {
+    let wide = scope.auth().can_access_space_wide(id);
+    let resolved = |folder: FolderSnapshot, probed| {
+        if folder.project.as_ref() != Some(project) {
+            if wide {
                 call.record_space_metadata_witness(id)?;
             }
-            return Ok((folder, true));
+            return Ok((Some(folder), true));
         }
-        Ok((folder, probed))
+        Ok((Some(folder), probed))
     };
     let base = Some(project.clone());
-    let relative = lookup_folder_path(call, scope, base.clone(), path).await?;
-    if home.is_root
-        || relative.as_ref().is_some_and(|folder| {
-            same_folder_path(&folder.path, &join_folder_path(&home.path, path))
-        })
-    {
-        return resolved(relative, false);
-    }
-    let count = home.path.split('/').count();
-    let probed = witness_prefix_probe(call, scope, count, path)?;
-    let mut stripped = None;
-    if (count == 1 || probed)
-        && let Some(suffix) = strip_folder_prefix(path, &home.path)
-    {
-        stripped = lookup_folder_path(call, scope, base, &suffix).await?;
-        if stripped.as_ref().is_some_and(|folder| {
-            same_folder_path(&folder.path, &join_folder_path(&home.path, &suffix))
-        }) {
-            return resolved(stripped, probed);
+    let relative = match lookup_folder_path(call, scope, base.clone(), path).await? {
+        Some(folder) if same_folder_path(&folder.path, &join_folder_path(&home.path, path)) => {
+            return resolved(folder, false);
         }
+        other => other,
+    };
+    let count = home.path.split('/').count();
+    let mut probed = witness_prefix_probe(call, scope, count, path)?;
+    let mut alias = relative.map(|folder| (folder, path.to_owned()));
+    if !home.is_root
+        && (count == 1 || probed)
+        && let Some(suffix) = strip_folder_prefix(path, &home.path)
+        && let Some(folder) = lookup_folder_path(call, scope, base, &suffix).await?
+    {
+        if same_folder_path(&folder.path, &join_folder_path(&home.path, &suffix)) {
+            return resolved(folder, probed);
+        }
+        alias.get_or_insert((folder, suffix));
     }
     // Both live paths outrank either historical alias.
-    if let Some(folder) = relative.or(stripped) {
-        return resolved(Some(folder), probed);
+    if let Some((folder, lookup_path)) = alias {
+        if !probed
+            && wide
+            && folder.project.as_ref() == Some(project)
+            && alias_crossed_project(call, scope, &folder, &lookup_path).await?
+        {
+            call.record_space_metadata_witness(id)?;
+            probed = true;
+        }
+        return resolved(folder, probed);
     }
-    if !scope.auth().can_access_space_wide(id) {
+    if !wide {
         return Ok((None, probed));
     }
     call.record_space_metadata_witness(id)?;
+    if home.is_root {
+        return Ok((None, true));
+    }
     let alias = lookup_folder_path(call, scope, None, path)
         .await?
         .filter(|folder| folder.ancestor_folders.contains(project));
