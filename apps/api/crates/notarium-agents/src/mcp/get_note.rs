@@ -200,8 +200,8 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
     .await;
     if let Err(error) = outcome {
         if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            call.settle_rejected_egress(err_checkpoint)?;
             if !body_recorded {
-                call.rollback_egress(err_checkpoint);
                 call.witness_foreign_space_error(
                     &ctx.scope().space_id,
                     if located.facts.class == notarium_core::classes::DocClass::Skill {

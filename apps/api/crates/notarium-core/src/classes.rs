@@ -1163,6 +1163,12 @@ impl ProviderMessage {
 }
 
 impl BranchEgressScope {
+    fn insert_space_metadata(&mut self, space_id: SpaceId) {
+        if !self.skill_spaces.contains(&space_id) {
+            self.space_metadata.insert(space_id);
+        }
+    }
+
     fn record_note(&mut self, reference: &NoteRef, facts: &DocumentFacts) {
         let current = facts.current();
         // A historical disclosure crossing a project boundary cannot be
@@ -1171,7 +1177,7 @@ impl BranchEgressScope {
             .iter()
             .any(|placement| placement.project != current.project)
         {
-            self.space_metadata.insert(reference.space_id.clone());
+            self.insert_space_metadata(reference.space_id.clone());
         }
         self.insert_note_witness(NoteEgressWitness {
             reference: reference.clone(),
@@ -1195,7 +1201,7 @@ impl BranchEgressScope {
                 reference, project, ..
             } => {
                 if current.exposes_project_parents() {
-                    self.space_metadata.insert(reference.space_id.clone());
+                    self.insert_space_metadata(reference.space_id.clone());
                 }
                 self.insert_folder_witness(FolderEgressWitness {
                     reference: reference.clone(),
@@ -1203,7 +1209,7 @@ impl BranchEgressScope {
                 });
             }
             ProviderCurrentContent::Space { history, .. } => {
-                self.space_metadata.insert(history.space_id.clone());
+                self.insert_space_metadata(history.space_id.clone());
             }
             ProviderCurrentContent::SpaceProjects { history, .. } => {
                 self.space_projects.insert(history.space_id.clone());

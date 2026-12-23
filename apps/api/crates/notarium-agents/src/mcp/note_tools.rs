@@ -1408,7 +1408,7 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
     receipt_result(call, post_scope, &route.note, committed, "renamed").await
 }
 
-async fn witness_delete_receipt(
+pub(super) async fn witness_hidden_note_receipt(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     note: &NoteId,
@@ -1477,7 +1477,7 @@ async fn receipt_result(
     }
     if matches!(call.target, EgressTarget::InAppProvider { .. }) {
         if outcome == "trashed" {
-            witness_delete_receipt(call, &scope, note, &committed)
+            witness_hidden_note_receipt(call, &scope, note, &committed)
                 .await
                 .map_err(|error| post_commit_error(LABEL, error))?;
             return Ok(json!({ "outcome": outcome }));
@@ -1488,7 +1488,7 @@ async fn receipt_result(
                 &scope,
                 note,
                 Some(committed.value.revision.clone()),
-                CausalBasis::Exact(ReceiptSet::new([committed.receipt])?),
+                CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
             )
             .await?;
             corpus::note_metadata(call, &scope, &observed.metadata).await
@@ -1496,7 +1496,9 @@ async fn receipt_result(
         .await;
         if let Err(error) = read {
             if corpus::hidden(&error) {
-                tracing::debug!(code = error.code(), "note receipt metadata unavailable");
+                witness_hidden_note_receipt(call, &scope, note, &committed)
+                    .await
+                    .map_err(|err| post_commit_error(LABEL, err))?;
                 return Ok(json!({ "outcome": outcome }));
             }
             return Err(post_commit_error(LABEL, error));

@@ -253,12 +253,9 @@ pub(in crate::mcp::note_tools) async fn prepare(
             )
             .await?;
             if draft.folder_page {
-                let cover_scope = provider_scope
-                    .clone()
-                    .restrict_to_project(&place.project.reference)?;
                 super::check_cover_destination_with_witness(
                     provider,
-                    &cover_scope,
+                    &provider_scope,
                     &anchor,
                     &tail,
                     None,

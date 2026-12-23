@@ -38,6 +38,17 @@ pub(crate) trait GraphAdjacency {
             .collect::<Bitmap>();
         Ok((!members.is_empty()).then_some(members))
     }
+
+    fn visible_cluster_members(
+        &self,
+        cluster: &ClusterId,
+        authorized: &Bitmap,
+    ) -> DomainResult<Bitmap> {
+        // A cluster without an authorized member is indistinguishable from a missing one.
+        self.cluster_members(cluster)?
+            .filter(|members| authorized.and_cardinality(members) != 0)
+            .ok_or(DomainError::ResourceNotFound)
+    }
 }
 
 impl GraphAdjacency for IndexView {
@@ -266,14 +277,7 @@ pub(crate) fn plan_graph(
                 eligible.to_mut().and_inplace(scope);
             }
             if let Some(cluster) = cluster {
-                let members = adjacency
-                    .cluster_members(cluster)?
-                    .ok_or(DomainError::ResourceNotFound)?;
-                // Require at least one authorized note in the cluster so callers
-                // cannot probe existence of unauthorized clusters.
-                if authorized.and_cardinality(&members) == 0 {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
+                let members = adjacency.visible_cluster_members(cluster, authorized)?;
                 eligible.to_mut().and_inplace(&members);
             }
             let hidden = authorized.cardinality() - eligible.cardinality();

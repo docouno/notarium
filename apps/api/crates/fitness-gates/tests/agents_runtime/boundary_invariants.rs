@@ -6837,8 +6837,7 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
 
         // Foreign `search` and page-1 `list_notes` transient errors must roll back
         // egress AND avoid committing external taint; foreign `search` domain
-        // `BudgetExceeded` must roll back exact witnesses and emit `space_metadata`
-        // + external taint.
+        // `BudgetExceeded` retains the project witness alongside Space metadata and taint.
         let foreign_proj_handle = format!("{}/shared-ep-proj", consented_shared.slug);
         let foreign_transient_registry = ToolRegistry::new(
             Arc::new(ControlPlane::new(local.provider.clone())),
@@ -6906,7 +6905,11 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
                 human.auth().spaces().clone(),
             )
             .unwrap();
-        let (sb_err, sb_egress) = *budget_fail_registry
+        // Fail after the project disclosure so the exact witness is already staged.
+        *fixture.projections.fail_next_search.lock().unwrap() =
+            Some(DomainError::validation(ValidationReason::BudgetExceeded));
+        let (sb_err, sb_egress) = *local
+            .registry
             .call_tool_with_egress_for_test(
                 make_w_ctx(search_budget_auth.clone(), 101),
                 "search",
@@ -6931,14 +6934,43 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
             sb_egress
                 .space_metadata
                 .contains(&consented_shared.history.space_id)
-                && sb_egress.folders.is_empty()
+                && sb_egress.folders.iter().any(|w| {
+                    w.reference.space_id == consented_shared.history.space_id
+                        && &w.reference.folder_id == shared_proj
+                })
                 && sb_egress.notes.is_empty(),
-            "pg={pg}: foreign search domain BudgetExceeded must roll back exact witnesses and emit space_metadata, got {sb_egress:?}"
+            "pg={pg}: foreign search domain BudgetExceeded must retain the project and Space metadata, got {sb_egress:?}"
+        );
+
+        let (invalid, egress) = *local
+            .registry
+            .call_tool_with_egress_for_test(
+                make_w_ctx(search_budget_auth, 105),
+                "search",
+                json!({"query":"word ".repeat(65), "project":foreign_proj_handle}),
+            )
+            .await
+            .err()
+            .expect("search term limit");
+        assert_eq!(
+            invalid,
+            PortError::Domain(DomainError::validation(ValidationReason::InvalidQuery))
+        );
+        assert!(
+            egress
+                .space_metadata
+                .contains(&consented_shared.history.space_id)
+        );
+        assert!(
+            egress
+                .folders
+                .iter()
+                .any(|w| &w.reference.folder_id == shared_proj)
         );
 
         // Foreign `get_note` post-body failure (`readable_space` after `corpus::note_document`):
         // transient `Unavailable` must leave empty egress + clean caller taint;
-        // domain `BudgetExceeded` must roll back exact `NoteEgressWitness` to `space_metadata` + taint.
+        // domain `BudgetExceeded` must retain the read target alongside Space metadata and taint.
         let foreign_note_id =
             NoteId::from_bytes([0xD5, 9, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
         fixture
@@ -7818,6 +7850,8 @@ async fn exercise_authored_link_post_narrowing_and_incarnation(env: &AuthoredLin
 
 pub(super) enum SettlementFault {
     SpaceBudget(SpaceId),
+    ProjectsBudget,
+    SkillsBudget,
     OversizedProjects,
     NoteNotReady(Arc<std::sync::atomic::AtomicUsize>),
 }
@@ -7859,7 +7893,11 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
             return Box::pin(async { Err(DomainError::ResourceNotFound.into()) });
         }
         if let Some(SettlementFault::SpaceBudget(ref target)) = self.settlement
-            && matches!(source, CatalogDisclosure::Space(ref scope) if scope.space_id == *target)
+            && matches!(
+                source,
+                CatalogDisclosure::Space(ref scope) | CatalogDisclosure::SpaceProjects(ref scope)
+                    if scope.space_id == *target
+            )
         {
             return Box::pin(async move {
                 self.inner.disclosure(ctx, source).await?;
@@ -7906,6 +7944,11 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         visibility: notarium_core::ports::ProjectVisibility,
         page: ControlPageRequest,
     ) -> notarium_core::ports::PortFuture<'_, ControlPage<notarium_core::ports::ProjectInfo>> {
+        if matches!(self.settlement, Some(SettlementFault::ProjectsBudget)) {
+            return Box::pin(async {
+                Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
+            });
+        }
         self.inner.projects(ctx, visibility, page)
     }
     fn project(
@@ -7933,6 +7976,11 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         ctx: SpaceContext,
         project: Option<FolderId>,
     ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::AbilitySummary>> {
+        if matches!(self.settlement, Some(SettlementFault::SkillsBudget)) {
+            return Box::pin(async {
+                Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
+            });
+        }
         self.inner.list_space_abilities(ctx, project)
     }
     fn list_project_abilities(

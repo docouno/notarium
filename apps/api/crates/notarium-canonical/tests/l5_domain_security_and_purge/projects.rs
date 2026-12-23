@@ -2155,62 +2155,70 @@ async fn cut_and_fingerprint_regressions(
         ValidationReason::CursorStale,
     );
 
-    // External folder marked project after `cut_ext` and moved under `nested` must NOT
-    // invalidate a `nested`-pinned caller's cut or child-folder listing.
-    let (external, ext_rev, _) = store
-        .create_folder(folder(ctx, 188, Some(&sibling.folder_id), "external-leaf"))
-        .await
-        .unwrap();
+    // Two batches of external projects, each with a distinct pre-mark cut.
+    // Moving them under the pinned project must not invalidate either read.
+    use notarium_canonical::domain::common::count_folder_revision_queries;
+
+    let mut external = Vec::new();
+    for id in 140..180 {
+        let slug = format!("external-{id}");
+        let (reference, revision, _) = store
+            .create_folder(folder(ctx, id, Some(&sibling.folder_id), &slug))
+            .await
+            .unwrap();
+        external.push((reference.folder_id, revision, slug));
+    }
     let cut_ext = store.read_space(&scope.space_id).await.unwrap().last_seq;
-    store
-        .mark_project(
-            ctx.clone(),
-            mark(ctx, &external.folder_id, ext_rev, "external-proj"),
-        )
-        .await
-        .unwrap();
-    store
-        .move_folder(
-            ctx.clone(),
-            next_mutation(
-                scope,
-                owner,
-                MoveFolder {
-                    folder: external.folder_id.clone(),
-                    new_parent: Some(nested.folder_id.clone()),
-                },
-            ),
-        )
-        .await
-        .unwrap();
+    for (id, revision, slug) in &external {
+        store
+            .mark_project(ctx.clone(), mark(ctx, id, revision.clone(), slug))
+            .await
+            .unwrap();
+        store
+            .move_folder(
+                ctx.clone(),
+                next_mutation(
+                    scope,
+                    owner,
+                    MoveFolder {
+                        folder: id.clone(),
+                        new_parent: Some(nested.folder_id.clone()),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
     let through_ext = store.read_space(&scope.space_id).await.unwrap().last_seq;
-    store
-        .check_project_folder_cut(
-            nested_pin.clone(),
-            nested.folder_id.clone(),
-            cut_ext,
-            through_ext,
-        )
-        .await
-        .expect("external mark_project + move under nested must not stale nested cut");
-    let after_ext_children = store
-        .list_child_folders(
-            nested_pin,
-            ChildFoldersRequest::Open {
-                at_seq: Some(cut_ext),
-                folder: Some(nested.folder_id.clone()),
-                content: ChildFolderContent::Project,
-                limit: PageLimit::new(20).unwrap(),
-            },
-        )
-        .await
-        .expect("external mark_project + move under nested must not stale list_child_folders");
-    assert!(
-        after_ext_children
-            .items
-            .iter()
-            .all(|item| item.reference.folder_id != external.folder_id)
-    );
+    let (cut, queries) = count_folder_revision_queries(store.check_project_folder_cut(
+        nested_pin.clone(),
+        nested.folder_id.clone(),
+        cut_ext,
+        through_ext,
+    ))
+    .await;
+    cut.expect("external projects must not stale the pinned cut");
+    // Candidates, their common parent and the Space root per batch.
+    assert_eq!(queries, 6);
+    let (children, queries) = count_folder_revision_queries(store.list_child_folders(
+        nested_pin,
+        ChildFoldersRequest::Open {
+            at_seq: Some(cut_ext),
+            folder: Some(nested.folder_id.clone()),
+            content: ChildFolderContent::Project,
+            limit: PageLimit::new(20).unwrap(),
+        },
+    ))
+    .await;
+    let children = children.expect("external projects must not stale the pinned listing");
+    assert_eq!(queries, 2);
+    for item in &children.items {
+        assert!(
+            external
+                .iter()
+                .all(|(id, _, _)| id != &item.reference.folder_id)
+        );
+    }
 
     // Error-order non-oracle on project root: a project-pinned UserDoc-only actor
     // must receive `ResourceNotFound` (not `SpaceReadOnly`) even when the project

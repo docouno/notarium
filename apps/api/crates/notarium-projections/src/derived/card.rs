@@ -40,6 +40,16 @@ pub(crate) enum CardFields {
     Preview,
 }
 
+const TAG_SIZE: &str = "octet_length(n.tags_msgpack) + octet_length(n.raw_fields_msgpack)";
+const TAG_COLUMNS: &str = "n.tags_msgpack, n.raw_fields_msgpack";
+
+struct PayloadColumns {
+    size: String,
+    names: String,
+    kinds: Vec<Kind>,
+    join: &'static str,
+}
+
 impl DerivedStore {
     /// None means that the requested cut is no longer available in this generation.
     pub(crate) async fn hydrate_current_cards(
@@ -73,8 +83,25 @@ impl DerivedStore {
             .await
     }
 
-    /// The size query and payload query share a read snapshot. Charge the
-    /// requested slots, including duplicates but never SQLite padding.
+    pub(crate) async fn hydrate_tag_payloads(
+        &self,
+        scope: &HistoryScope,
+        cut: SpaceSeq,
+        ids: &[u32],
+        remaining: &mut usize,
+    ) -> Result<Vec<Option<Vec<String>>>, PortError> {
+        let columns = PayloadColumns {
+            size: TAG_SIZE.into(),
+            names: TAG_COLUMNS.into(),
+            kinds: vec![Kind::Integer, Kind::Bytes, Kind::Bytes],
+            join: "",
+        };
+        self.hydrate_rows(scope, cut, ids, remaining, columns, |_, cols| {
+            decode_tags(cols)
+        })
+        .await
+    }
+
     pub(crate) async fn hydrate_card_rows(
         &self,
         scope: &HistoryScope,
@@ -83,6 +110,108 @@ impl DerivedStore {
         remaining: &mut usize,
         fields: CardFields,
     ) -> Result<Vec<Option<CardRow>>, PortError> {
+        let mut kinds = vec![
+            Kind::Integer,
+            Kind::Text,
+            Kind::Text,
+            Kind::Text,
+            Kind::Text,
+            Kind::Text,
+            Kind::Bytes,
+            Kind::Text,
+            Kind::Text,
+            Kind::Bytes,
+        ];
+        let (extra_size, extra_cols, join) = match fields {
+            CardFields::Preview => {
+                kinds.extend([Kind::Text, Kind::Text]);
+                (
+                    "octet_length(n.preview) + octet_length(f.display_path_prefix)
+                     + CASE WHEN f.display_path_prefix = '' THEN 3 ELSE 4 END",
+                    "n.preview, f.display_path_prefix",
+                    "LEFT JOIN projected_folders f ON f.space_id = n.space_id
+                        AND f.folder_id = n.parent_folder_id",
+                )
+            }
+            CardFields::List => {
+                kinds.extend([Kind::Bytes; 3]);
+                (
+                    "octet_length(n.tags_msgpack) + octet_length(n.raw_fields_msgpack)
+                     + octet_length(n.view_blocks_msgpack)",
+                    "n.tags_msgpack, n.raw_fields_msgpack, n.view_blocks_msgpack",
+                    "",
+                )
+            }
+            CardFields::Tags => {
+                kinds.extend([Kind::Bytes; 2]);
+                (TAG_SIZE, TAG_COLUMNS, "")
+            }
+        };
+        let columns = PayloadColumns {
+            size: format!(
+                "CAST(octet_length(n.title) AS BIGINT) + octet_length(n.slug)
+                 + coalesce(octet_length(n.memory_slot), 0) + {extra_size}"
+            ),
+            names: format!(
+                "n.note_id, n.rev_id, n.parent_folder_id, n.doc_class, n.lifecycle,
+                 n.content_digest, n.title, n.slug, n.memory_slot, {extra_cols}"
+            ),
+            kinds,
+            join,
+        };
+        self.hydrate_rows(scope, cut, ids, remaining, columns, move |scope, cols| {
+            let mut row = CardRow {
+                space_id: scope.space_id.clone(),
+                note_id: take(cols)?,
+                rev_id: take(cols)?,
+                parent_folder_id: take(cols)?,
+                doc_class: take(cols)?,
+                lifecycle: take(cols)?,
+                content_digest: take(cols)?,
+                title: take(cols)?,
+                slug: take(cols)?,
+                memory_slot: take(cols)?,
+                tags: Vec::new(),
+                view_type: None,
+                preview: String::new(),
+                path: String::new(),
+            };
+            if fields == CardFields::Preview {
+                row.preview = take(cols)?;
+                let prefix = take::<String>(cols)?;
+                row.path = if prefix.is_empty() {
+                    format!("{}.md", row.slug)
+                } else {
+                    format!("{prefix}/{}.md", row.slug)
+                };
+            } else {
+                row.tags = decode_tags(cols)?;
+                if fields == CardFields::List {
+                    row.view_type = crate::nota::first_view_type(&take::<Vec<u8>>(cols)?)?;
+                }
+            }
+            Ok(row)
+        })
+        .await
+    }
+
+    /// The size query and payload query share a read snapshot. Charge the
+    /// requested slots, including duplicates but never SQLite padding.
+    async fn hydrate_rows<T, F>(
+        &self,
+        scope: &HistoryScope,
+        cut: SpaceSeq,
+        ids: &[u32],
+        remaining: &mut usize,
+        columns: PayloadColumns,
+        decode: F,
+    ) -> Result<Vec<Option<T>>, PortError>
+    where
+        T: Clone + Send + 'static,
+        F: Fn(&HistoryScope, &mut std::vec::IntoIter<SqlValue>) -> Result<T, PortError>
+            + Send
+            + 'static,
+    {
         if ids.is_empty() {
             self.check_cut(scope, cut).await?;
             return Ok(Vec::new());
@@ -113,52 +242,15 @@ impl DerivedStore {
                     for &id in &req_ids {
                         *counts.entry(id).or_default() += 1;
                     }
-                    let mut kinds = vec![
-                        Kind::Integer,
-                        Kind::Text,
-                        Kind::Text,
-                        Kind::Text,
-                        Kind::Text,
-                        Kind::Text,
-                        Kind::Bytes,
-                        Kind::Text,
-                        Kind::Text,
-                        Kind::Bytes,
-                    ];
-                    let (extra_size, extra_cols, join) = match fields {
-                        CardFields::Preview => {
-                            kinds.extend([Kind::Text, Kind::Text]);
-                            (
-                                "octet_length(n.preview) + octet_length(f.display_path_prefix)
-                                 + CASE WHEN f.display_path_prefix = '' THEN 3 ELSE 4 END",
-                                "n.preview, f.display_path_prefix",
-                                "LEFT JOIN projected_folders f ON f.space_id = n.space_id
-                                    AND f.folder_id = n.parent_folder_id",
-                            )
-                        }
-                        CardFields::List => {
-                            kinds.extend([Kind::Bytes; 3]);
-                            (
-                                "octet_length(n.tags_msgpack) + octet_length(n.raw_fields_msgpack)
-                                 + octet_length(n.view_blocks_msgpack)",
-                                "n.tags_msgpack, n.raw_fields_msgpack, n.view_blocks_msgpack",
-                                "",
-                            )
-                        }
-                        CardFields::Tags => {
-                            kinds.extend([Kind::Bytes; 2]);
-                            (
-                                "octet_length(n.tags_msgpack) + octet_length(n.raw_fields_msgpack)",
-                                "n.tags_msgpack, n.raw_fields_msgpack",
-                                "",
-                            )
-                        }
-                    };
+                    let PayloadColumns {
+                        size,
+                        names,
+                        kinds,
+                        join,
+                    } = columns;
                     let sizes = format!(
                         "SELECT w.history_incarnation, w.projected_seq, w.seed_in_progress,
-                                n.dense_id, CAST(octet_length(n.title) AS BIGINT)
-                                + octet_length(n.slug) + coalesce(octet_length(n.memory_slot), 0)
-                                + {extra_size}
+                                n.dense_id, CAST({size} AS BIGINT)
                          FROM space_projection_watermarks w
                          LEFT JOIN projected_notes n ON n.space_id = w.space_id AND {filter}
                          {join} WHERE w.space_id = ?"
@@ -199,10 +291,7 @@ impl DerivedStore {
                         charge_metadata(&mut budget, bytes.saturating_mul(count))?;
                     }
                     let sql = format!(
-                        "SELECT n.dense_id, n.note_id, n.rev_id, n.parent_folder_id,
-                                n.doc_class, n.lifecycle, n.content_digest, n.title, n.slug, n.memory_slot,
-                                {extra_cols}
-                         FROM projected_notes n {join}
+                        "SELECT n.dense_id, {names} FROM projected_notes n {join}
                          WHERE {filter} AND n.space_id = ?"
                     );
                     let rows = tx.select(&sql, params, &kinds).await?;
@@ -210,42 +299,7 @@ impl DerivedStore {
                     for raw in rows {
                         let mut cols = raw.into_iter();
                         let dense_id = take::<u32>(&mut cols)?;
-                        let mut row = CardRow {
-                            space_id: scope.space_id.clone(),
-                            note_id: take(&mut cols)?,
-                            rev_id: take(&mut cols)?,
-                            parent_folder_id: take(&mut cols)?,
-                            doc_class: take(&mut cols)?,
-                            lifecycle: take(&mut cols)?,
-                            content_digest: take(&mut cols)?,
-                            title: take(&mut cols)?,
-                            slug: take(&mut cols)?,
-                            memory_slot: take(&mut cols)?,
-                            tags: Vec::new(),
-                            view_type: None,
-                            preview: String::new(),
-                            path: String::new(),
-                        };
-                        if fields == CardFields::Preview {
-                            row.preview = take(&mut cols)?;
-                            let prefix = take::<String>(&mut cols)?;
-                            row.path = if prefix.is_empty() {
-                                format!("{}.md", row.slug)
-                            } else {
-                                format!("{prefix}/{}.md", row.slug)
-                            };
-                        } else {
-                            let inline: Vec<String> =
-                                super::decode_payload(&take::<Vec<u8>>(&mut cols)?)?;
-                            let raw =
-                                super::decode_payload::<Option<_>>(&take::<Vec<u8>>(&mut cols)?)?;
-                            row.tags =
-                                crate::runtime::records::effective_tags(&inline, raw.as_ref());
-                            if fields == CardFields::List {
-                                row.view_type =
-                                    crate::nota::first_view_type(&take::<Vec<u8>>(&mut cols)?)?;
-                            }
-                        }
+                        let row = decode(&scope, &mut cols)?;
                         if map.insert(dense_id, row).is_some() {
                             return Err(invalid_row());
                         }
@@ -267,6 +321,15 @@ impl DerivedStore {
         *remaining = left;
         Ok(rows)
     }
+}
+
+fn decode_tags(cols: &mut std::vec::IntoIter<SqlValue>) -> Result<Vec<String>, PortError> {
+    let inline: Vec<String> = super::decode_payload(&take::<Vec<u8>>(cols)?)?;
+    let raw = super::decode_payload::<Option<_>>(&take::<Vec<u8>>(cols)?)?;
+    Ok(crate::runtime::records::effective_tags(
+        &inline,
+        raw.as_ref(),
+    ))
 }
 
 fn take<T: SqlColumn>(values: &mut std::vec::IntoIter<SqlValue>) -> Result<T, PortError> {

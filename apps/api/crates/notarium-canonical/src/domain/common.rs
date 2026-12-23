@@ -2787,12 +2787,129 @@ pub(crate) struct LiveNoteFacts {
     pub ability_scope: Option<AbilityScope>,
 }
 
+#[cfg(feature = "test-support")]
+tokio::task_local! {
+    static FOLDER_REVISION_QUERIES: std::cell::Cell<usize>;
+}
+
+#[cfg(feature = "test-support")]
+pub async fn count_folder_revision_queries<T>(read: impl Future<Output = T>) -> (T, usize) {
+    FOLDER_REVISION_QUERIES
+        .scope(std::cell::Cell::new(0), async {
+            (
+                read.await,
+                FOLDER_REVISION_QUERIES.with(std::cell::Cell::get),
+            )
+        })
+        .await
+}
+
 impl FolderAncestryCache {
     pub(crate) fn at_cut(scope: &HistoryScope, cutoff: SpaceSeq) -> Self {
         Self {
             snapshot: Some((scope.clone(), cutoff)),
             ..Self::default()
         }
+    }
+
+    /// One indexed predecessor per (cut, folder), batched across all cuts at
+    /// each level. A child listing only needs the candidates themselves.
+    pub(super) async fn preload_at_cuts_tx(
+        tx: &mut BackendConn<'_>,
+        scope: &HistoryScope,
+        caches: &mut BTreeMap<SpaceSeq, Self>,
+        mut pending: BTreeSet<(SpaceSeq, FolderId)>,
+        ancestors: bool,
+    ) -> Result<(), PortError> {
+        // Share ancestor rows across chunks without retaining a full path
+        // and revision vector for every previously checked candidate.
+        for cache in caches.values_mut() {
+            cache.resolved.clear();
+        }
+        for depth in 0..=MAX_FOLDER_DEPTH {
+            if pending.is_empty() {
+                break;
+            }
+            let keys: Vec<_> = pending
+                .iter()
+                .map(|(seq, id)| (seq.get(), id.as_str()))
+                .collect();
+            let keys = serde_json::to_string(&keys)
+                .map_err(|err| internal_not_committed("folder_cut_keys", err.to_string()))?;
+            let sql = if tx.is_postgres() {
+                "SELECT (k.value->>0)::bigint, r.entity_key, r.rev_id,
+                        r.visibility_seq, r.metadata_msgpack
+                 FROM jsonb_array_elements($3::text::jsonb) k
+                 CROSS JOIN LATERAL (
+                     SELECT entity_key, rev_id, visibility_seq, metadata_msgpack FROM revisions
+                     WHERE space_id=$1 AND history_incarnation=$2 AND entity_type='folder'
+                       AND entity_key=(k.value->>1) AND visibility_seq<=(k.value->>0)::bigint
+                     ORDER BY visibility_seq DESC, space_seq DESC LIMIT 1
+                 ) r"
+            } else {
+                "SELECT json_extract(k.value, '$[0]'), r.entity_key, r.rev_id,
+                        r.visibility_seq, r.metadata_msgpack
+                 FROM json_each($3) k CROSS JOIN revisions r
+                 WHERE r.space_id=$1 AND r.rev_id=(
+                     SELECT rev_id FROM revisions
+                     WHERE space_id=$1 AND history_incarnation=$2 AND entity_type='folder'
+                       AND entity_key=json_extract(k.value, '$[1]')
+                       AND visibility_seq<=json_extract(k.value, '$[0]')
+                     ORDER BY visibility_seq DESC, space_seq DESC LIMIT 1
+                 )"
+            };
+            #[cfg(feature = "test-support")]
+            let _ = FOLDER_REVISION_QUERIES.try_with(|count| count.set(count.get() + 1));
+            let rows: Vec<(i64, String, String, i64, Vec<u8>)> =
+                crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as(sql)
+                    .bind(scope.space_id.as_str())
+                    .bind(scope.incarnation.as_bytes().as_slice())
+                    .bind(&keys)
+                    .fetch_all(&mut **conn)
+                    .await)
+                .map_err(|err| crate::runtime::pg_read_error("folder_cut_revisions", err))?;
+            let mut parents = BTreeSet::new();
+            for (cut, key, revision, visibility, metadata) in rows {
+                let seq = i64_to_space_seq(cut)?;
+                let row = AncestryRow::from_metadata(
+                    RevisionId::parse(&revision)?,
+                    i64_to_space_seq(visibility)?,
+                    RevisionMetadataEnvelope::decode(&metadata)?,
+                )?;
+                if row.folder_id.as_str() != key || !pending.remove(&(seq, row.folder_id.clone())) {
+                    return Err(internal_not_committed(
+                        "folder_cut_revisions",
+                        "invalid key",
+                    ));
+                }
+                if ancestors
+                    && (depth > 0 || (!row.is_project && row.lifecycle != Lifecycle::Purged))
+                    && let Some(parent) = &row.parent_folder_id
+                {
+                    parents.insert((seq, parent.clone()));
+                }
+                caches
+                    .entry(seq)
+                    .or_insert_with(|| Self::at_cut(scope, seq))
+                    .insert_preloaded_row(scope.space_id.clone(), row);
+            }
+            for (seq, id) in pending {
+                caches
+                    .entry(seq)
+                    .or_insert_with(|| Self::at_cut(scope, seq))
+                    .missing
+                    .insert((scope.space_id.clone(), id));
+            }
+            parents.retain(|(seq, id)| {
+                let cache = &caches[seq];
+                cache.cached_row(&scope.space_id, id).is_none()
+                    && !cache
+                        .missing
+                        .contains(&(scope.space_id.clone(), id.clone()))
+            });
+            pending = parents;
+        }
+        Ok(())
     }
 
     pub(crate) fn insert_preloaded_row(&mut self, space_id: SpaceId, row: impl Into<AncestryRow>) {
@@ -2825,6 +2942,8 @@ impl FolderAncestryCache {
         if &scope.space_id != space_id {
             return Err(DomainError::validation(ValidationReason::ScopeMismatch).into());
         }
+        #[cfg(feature = "test-support")]
+        let _ = FOLDER_REVISION_QUERIES.try_with(|count| count.set(count.get() + 1));
         let rev = crate::runtime::read_immutable_revision_tx(
             tx,
             scope,

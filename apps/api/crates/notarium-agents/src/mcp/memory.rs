@@ -369,7 +369,9 @@ pub(super) async fn handle(
                         )
                         .await?;
                     }
-                    PortError::Domain(DomainError::PathConflict { .. }) => {
+                    PortError::Domain(
+                        DomainError::PathConflict { .. } | DomainError::ValidationFailed { .. },
+                    ) if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
                         witness_memory_target_origin(call, provider_scope, &route.target).await?;
                     }
                     _ => {}

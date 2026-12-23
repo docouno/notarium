@@ -577,6 +577,17 @@ async fn authorize_move_parent_direct_write(
     }
 }
 
+async fn authorize_source_write(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    source: &FolderSnapshot,
+) -> Result<(), PortError> {
+    if let Err(error) = authorize_folder_direct_write(call, scope, source).await {
+        return Err(map_folder_error(call, scope, &source.reference, None, error).await);
+    }
+    Ok(())
+}
+
 async fn plan(
     call: &ToolCallContext<'_>,
     parsed: &ParsedFolderArgs,
@@ -590,7 +601,7 @@ async fn plan(
             if source.project_meta.is_some() {
                 authorize_space_wide_project_folder_op(call, &address.scope).await?;
             }
-            authorize_folder_direct_write(call, &address.scope, &source).await?;
+            authorize_source_write(call, &address.scope, &source).await?;
             if source.is_root {
                 return Err(map_folder_error(
                     call,
@@ -664,7 +675,7 @@ async fn plan(
             if source.project_meta.is_some() {
                 authorize_space_wide_project_folder_op(call, &address.scope).await?;
             }
-            authorize_folder_direct_write(call, &address.scope, &source).await?;
+            authorize_source_write(call, &address.scope, &source).await?;
             if source.is_root {
                 return Err(map_folder_error(
                     call,
@@ -728,7 +739,7 @@ async fn plan(
                 .await);
             }
             admit_folder_snapshot(call, &scope, &source).await?;
-            authorize_folder_direct_write(call, &scope, &source).await?;
+            authorize_source_write(call, &scope, &source).await?;
             let outcome = match call
                 .registry
                 .catalog
@@ -779,13 +790,57 @@ async fn admit_trashed_replay_folder(
         return Err(DomainError::ResourceNotFound.into());
     }
     if call.is_in_app() {
-        corpus::admit_folder_boundary(call, scope, &reference, live.project.as_ref(), None).await?;
         let class = scope
             .auth()
             .folder_mutation_class(&scope.scope().space_id)?;
         corpus::admit_folder_write(call, scope, &reference, live.project.as_ref(), class).await?;
     }
     Ok(live)
+}
+
+async fn witness_hidden_folder_receipt(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder_id: &FolderId,
+) -> Result<(), PortError> {
+    let scope = call.confined_space(scope.scope().clone()).await?;
+    let space_id = &scope.scope().space_id;
+    let reference = FolderRef {
+        space_id: space_id.clone(),
+        folder_id: folder_id.clone(),
+    };
+    match corpus::record_folder_origin(call, &scope, &reference).await {
+        Ok(()) => return Ok(()),
+        Err(error) if corpus::hidden(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let live = call
+        .registry
+        .catalog
+        .trashed_folder_ancestry(call.account(), reference.clone())
+        .await?;
+    if live.reference != reference {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let class = scope.auth().folder_mutation_class(space_id)?;
+    corpus::admit_folder_write(call, &scope, &reference, live.project.as_ref(), class).await?;
+    if let Some(project_id) = live.project {
+        let project = FolderRef {
+            space_id: space_id.clone(),
+            folder_id: project_id,
+        };
+        match corpus::record_folder_origin(call, &scope, &project).await {
+            Ok(()) => return Ok(()),
+            Err(error) if corpus::hidden(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if scope.auth().can_access_space_wide(space_id) {
+        corpus::admit_space_root_boundary(call, &scope, None).await?;
+        call.record_space_metadata_witness(space_id)?;
+        return Ok(());
+    }
+    Err(DomainError::ResourceNotFound.into())
 }
 
 fn include_folder_metadata(
@@ -814,7 +869,7 @@ pub(super) async fn handle(
         .journal_plan("folder-route", || async { plan(call, &parsed).await })
         .await?;
     let scope = call.confined_space(route.scope.clone()).await?;
-    if replayed && route.space_metadata_probed && call.is_in_app() {
+    if replayed && route.space_metadata_probed {
         authorize_space_wide_project_folder_op(call, &scope).await?;
         call.record_space_metadata_witness(&scope.scope().space_id)?;
     }
@@ -823,10 +878,7 @@ pub(super) async fn handle(
     if name == ToolName::RenameProject || (is_project_folder_op && target_is_project) {
         authorize_space_wide_project_folder_op(call, &scope).await?;
     }
-    let in_app = matches!(
-        call.target,
-        super::super::EgressTarget::InAppProvider { .. }
-    );
+    let in_app = call.is_in_app();
     if in_app || (is_project_folder_op && !target_is_project) {
         match snapshot_by_id(call, &scope, &route.folder).await {
             Ok(source) => {
@@ -997,7 +1049,9 @@ pub(super) async fn handle(
         let snapshot = match snapshot_by_id(call, &post_scope, &folder).await {
             Ok(current) => Some(current),
             Err(error) if in_app && corpus::hidden(&error) => {
-                tracing::debug!(code = error.code(), "folder receipt metadata unavailable");
+                witness_hidden_folder_receipt(call, &post_scope, &folder)
+                    .await
+                    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
                 return Ok(json!({"outcome": "applied"}));
             }
             Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
@@ -1012,7 +1066,9 @@ pub(super) async fn handle(
             let proof = match corpus::folder_metadata_proof(call, &post_scope, &current).await {
                 Ok(proof) => Some(proof),
                 Err(error) if in_app && corpus::hidden(&error) => {
-                    tracing::debug!(code = error.code(), "folder receipt metadata unavailable");
+                    witness_hidden_folder_receipt(call, &post_scope, &folder)
+                        .await
+                        .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
                     return Ok(json!({"outcome": "applied"}));
                 }
                 Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,

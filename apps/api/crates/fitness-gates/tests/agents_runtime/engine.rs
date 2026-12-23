@@ -78,6 +78,7 @@ pub struct ProjectionFixtures {
     pub(super) get_note_calls: AtomicUsize,
     pub(super) fail_next_project_counts: Mutex<Option<DomainError>>,
     pub(super) fail_next_query_graph: Mutex<Option<DomainError>>,
+    pub(super) fail_next_search: Mutex<Option<DomainError>>,
     pub(super) project_bootstraps: AtomicUsize,
     after_project_bootstrap: Mutex<Option<MutationPause>>,
     before_child_folders: Mutex<Option<MutationPause>>,
@@ -89,6 +90,7 @@ pub struct ProjectionFixtures {
     before_note_metadata: Mutex<Option<MutationPause>>,
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
+    rejected_note_edit: Mutex<Option<MutationPause>>,
     before_memory_append: Mutex<Option<MutationPause>>,
     after_memory_append: Mutex<Option<MutationPause>>,
     lose_note_edit_ack: Mutex<bool>,
@@ -218,6 +220,12 @@ impl ProjectionFixtures {
         &self,
     ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.arm_pause_chat_read_after_cleared)
+    }
+
+    pub fn pause_rejected_note_edit(
+        &self,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.rejected_note_edit)
     }
 
     pub fn pause_note_move(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
@@ -616,6 +624,14 @@ canonical_port!(NoteWritePort;
         request: Mutation<EditNote>,
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         Box::pin(async move {
+            let rejected = self.1.rejected_note_edit.lock().unwrap().take();
+            if let Some(pause) = rejected {
+                let cancel = ctx.budget.cancellation.clone();
+                drop(ctx);
+                let _ = pause.entered.send(cancel);
+                let _ = pause.release.await;
+                return Err(DomainError::SpaceReadOnly.into());
+            }
             let committed = NoteWritePort::edit_note(&self.0, ctx, request).await?;
             if std::mem::take(&mut *self.1.lose_note_edit_ack.lock().unwrap()) {
                 return Err(PortError::Unavailable(
@@ -1227,6 +1243,9 @@ impl SearchPort for TestEngine {
         request: SearchQuery,
         recipient: Option<&'a dyn SearchRecipient>,
     ) -> PortFuture<'a, SearchResult> {
+        if let Some(error) = self.1.fail_next_search.lock().unwrap().take() {
+            return Box::pin(async move { Err(error.into()) });
+        }
         if let Some(real) = self.1.real.get() {
             return real.search.search_for(ctx, request, recipient);
         }

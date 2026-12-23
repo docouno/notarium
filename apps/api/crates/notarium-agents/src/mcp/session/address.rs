@@ -231,6 +231,9 @@ pub(in super::super) async fn resolve_project_for_direct_write(
     } else {
         space_by_slug(call, space).await?
     };
+    scope
+        .auth()
+        .authorize_space_write_static(&scope.scope().space_id)?;
     let project = resolve_project_in(call, &scope, slug).await?;
     let mut scope = call.confine_scope(scope).await?;
     // The writer must keep the history that resolved this address.

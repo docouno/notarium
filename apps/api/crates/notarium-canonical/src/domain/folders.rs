@@ -1871,7 +1871,7 @@ pub(crate) async fn subtree_reaches_depth_tx(
             .bind(depth)
             .fetch_one(&mut **conn)
             .await
-            .map_err(|err| internal_not_committed("sqlite_subtree_depth", err.to_string())),
+            .map_err(|err| crate::runtime::pg_read_error("sqlite_subtree_depth", err)),
         BackendConn::Postgres(conn) => {
             sqlx::query_scalar(include_str!("folder_subtree.postgres.sql"))
                 .bind(space_id.as_str())

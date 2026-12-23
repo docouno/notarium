@@ -7,6 +7,7 @@ use notarium_canonical::{
 };
 use notarium_core::{
     DomainError,
+    document::MAX_BATCH_METADATA_BYTES,
     error::{PortError, ValidationReason},
     ids::{FolderId, NoteId, SpaceSeq},
     model::LifecycleMask,
@@ -21,9 +22,9 @@ use notarium_syntax::unicode::lookup_key;
 
 use crate::{
     derived::{LinkAddress, LinkPosition},
-    graph::{SettledGraph, plan_graph},
+    graph::{GraphAdjacency, SettledGraph, plan_graph},
     index::{IndexView, PostingKey},
-    query::{exact_filter, structural_universe, verify_bucketed_tags},
+    query::{exact_filter, structural_universe},
 };
 
 use super::{
@@ -244,33 +245,6 @@ impl ProjectionEngine {
             &query.filter.predicate,
         )
         .await?;
-        let lens = if let GraphTier::Lens {
-            project: Some(project),
-            ..
-        } = &query.tier
-            && !super::read::pinned_folder_matches_cut(&cut, ctx, head, project, true).await?
-        {
-            Some(Bitmap::new())
-        } else {
-            match (lens, lens_tags_need_exact) {
-                (Some(mut scope_bm), Some(req_tags)) => {
-                    scope_bm.and_inplace(&matched);
-                    Some(
-                        verify_bucketed_tags(
-                            &cut.store,
-                            &cut.cut.scope,
-                            cut.cut.projected_seq,
-                            &scope_bm,
-                            &req_tags,
-                        )
-                        .await?,
-                    )
-                }
-                (lens, _) => lens,
-            }
-        };
-        let mut issued_cut = cut.cut.clone();
-        issued_cut.canonical_seq = head;
         let durable_clusters = match (index.deferred_clusters(), &query.tier) {
             (Some(seq), GraphTier::Superclusters) => Some(
                 graph_settle::load_clusters(
@@ -302,9 +276,48 @@ impl ProjectionEngine {
             ),
             _ => None,
         };
+        let mut tier = query.tier.clone();
+        let lens = if let GraphTier::Lens {
+            project: Some(project),
+            ..
+        } = &query.tier
+            && !super::read::pinned_folder_matches_cut(&cut, ctx, head, project, true).await?
+        {
+            Some(Bitmap::new())
+        } else {
+            match (lens, lens_tags_need_exact) {
+                (Some(mut scope_bm), Some(req_tags)) => {
+                    scope_bm.and_inplace(&matched);
+                    // Apply the cluster here once, before reading any tag payloads.
+                    // The planner still needs the full authorized set for hidden_count.
+                    if let GraphTier::Lens { cluster, .. } = &mut tier
+                        && let Some(id) = cluster.take()
+                    {
+                        let graph = SettledGraph {
+                            index: &index,
+                            settlement: durable_clusters.as_ref(),
+                        };
+                        scope_bm.and_inplace(&graph.visible_cluster_members(&id, &authorized)?);
+                    }
+                    Some(
+                        cut.store
+                            .verify_bucketed_tags(
+                                &cut.cut.scope,
+                                cut.cut.projected_seq,
+                                &scope_bm,
+                                &req_tags,
+                                MAX_BATCH_METADATA_BYTES,
+                            )
+                            .await?,
+                    )
+                }
+                (lens, _) => lens,
+            }
+        };
+        let mut issued_cut = cut.cut.clone();
+        issued_cut.canonical_seq = head;
         // A two-hop neighborhood can scan a whole component even when its
         // output is capped. Dropping the receiver also stops an abandoned scan.
-        let tier = query.tier.clone();
         let (reply, result) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let graph = SettledGraph {

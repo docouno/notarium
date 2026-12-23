@@ -389,7 +389,8 @@ impl ExpectedEpisodeProject {
 pub struct StartEpisode {
     pub selector: EpisodeSelector,
     /// Initial hint for a new session. Resume retains the stored selection;
-    /// changing an existing selection requires EpisodeUpdate.
+    /// changing an existing selection requires `EpisodeMutation::Full` or
+    /// `EpisodeMutation::BindRole`.
     pub project_hint: Option<FolderRef>,
     /// Optional role to bind atomically in the same write transaction when
     /// starting or resuming this session (forbidden for `BearerScope::Read`).

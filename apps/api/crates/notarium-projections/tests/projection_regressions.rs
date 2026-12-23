@@ -3878,8 +3878,9 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
 
 #[tokio::test]
 async fn graph_lens_verifies_bucket_collisions_after_filtering_with_one_scan_budget() {
+    use croaring::Bitmap;
     use notarium_core::{
-        document::MAX_BATCH_METADATA_BYTES,
+        document::{MAX_BATCH_METADATA_BYTES, MAX_NOTE_TITLE_BYTES},
         error::ValidationReason,
         ports::{GraphNodeId, GraphQuery, GraphTier},
     };
@@ -3926,6 +3927,16 @@ async fn graph_lens_verifies_bucket_collisions_after_filtering_with_one_scan_bud
         "---\nweight: 1\n---\n# Target\n\n#alpha\n".into(),
     )
     .await;
+    // Only the target and its neighbor belong to a cluster.
+    create_note(
+        &store,
+        &owner,
+        None,
+        "neighbor",
+        DocClass::UserDoc,
+        format!("# Neighbor\nLinks to [[{}]].\n", target.note),
+    )
+    .await;
     let bucket = |tag: &str| {
         let hash = blake3::hash(tag.as_bytes());
         u16::from_be_bytes([hash.as_bytes()[0], hash.as_bytes()[1]]) & 0x0fff
@@ -3937,7 +3948,12 @@ async fn graph_lens_verifies_bucket_collisions_after_filtering_with_one_scan_bud
     // Force the checkpoint past 65,536 distinct tags and the candidate
     // bitmap past the 200-row hydration page boundary.
     for n in 0..202 {
-        let mut body = format!("# Other\n\n#{collision}");
+        let title = if n == 0 {
+            "x".repeat(MAX_NOTE_TITLE_BYTES)
+        } else {
+            "Other".into()
+        };
+        let mut body = format!("# {title}\n\n#{collision}");
         for slot in 0..330 {
             body.push_str(&format!(" #fill-{n}-{slot}"));
         }
@@ -3962,9 +3978,9 @@ async fn graph_lens_verifies_bucket_collisions_after_filtering_with_one_scan_bud
     .unwrap();
     sync(&store, &runtime, &scope).await;
     let engine = runtime.engine();
-    let lens = |filter| GraphQuery {
+    let lens = |cluster, filter| GraphQuery {
         tier: GraphTier::Lens {
-            cluster: None,
+            cluster,
             project: None,
             tags: vec!["Alpha".into()],
         },
@@ -3972,12 +3988,53 @@ async fn graph_lens_verifies_bucket_collisions_after_filtering_with_one_scan_bud
         causal: None,
     };
     let graph = engine
-        .query_graph(owner.clone(), lens(empty_filter()))
+        .query_graph(owner.clone(), lens(None, empty_filter()))
         .await
         .unwrap();
     assert_eq!(graph.nodes.len(), 1);
     assert_eq!(graph.nodes[0].id, GraphNodeId::Note(target.note.clone()));
     assert!(graph.hidden_count >= 202);
+
+    // The exact tag budget includes both payloads but no card fields.
+    {
+        let derived = notarium_projections::derived::DerivedStore::open_sqlite(&root, generation)
+            .await
+            .unwrap();
+        let seq = graph.cut.projected_seq;
+        let (dense, bytes): (u32, i64) = rusqlite::Connection::open(root.derived(generation))
+            .unwrap()
+            .query_row(
+                "SELECT dense_id, length(tags_msgpack) + length(raw_fields_msgpack)
+                 FROM projected_notes WHERE slug='other-0' AND length(title)=?1",
+                [i64::try_from(MAX_NOTE_TITLE_BYTES).unwrap()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let bytes = usize::try_from(bytes).unwrap();
+        let candidates = Bitmap::from([dense]);
+        let required = BTreeSet::from(["alpha".to_owned()]);
+        let verify =
+            |budget| derived.verify_bucketed_tags(&scope, seq, &candidates, &required, budget);
+        assert!(verify(bytes).await.unwrap().is_empty());
+        assert_eq!(
+            verify(bytes - 1).await.unwrap_err(),
+            PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))
+        );
+    }
+    let clusters = engine
+        .query_graph(
+            owner.clone(),
+            GraphQuery {
+                tier: GraphTier::Superclusters,
+                filter: empty_filter(),
+                causal: None,
+            },
+        )
+        .await
+        .unwrap();
+    let GraphNodeId::Cluster(cluster) = clusters.nodes[0].id.clone() else {
+        panic!("expected target cluster");
+    };
 
     // A single row on page two fits a fresh budget, but not the balance
     // after page one. The size check must reject it before decoding.
@@ -3994,19 +4051,42 @@ async fn graph_lens_verifies_bucket_collisions_after_filtering_with_one_scan_bud
             1
         );
     }
-    let selective = lens(FieldFilterAstV1 {
-        version: 1,
-        predicate: Predicate::Exists {
-            key: "weight".into(),
+    let clustered = engine
+        .query_graph(owner.clone(), lens(Some(cluster), empty_filter()))
+        .await
+        .unwrap();
+    assert_eq!(clustered.nodes.len(), 1);
+    assert_eq!(
+        clustered.nodes[0].id,
+        GraphNodeId::Note(target.note.clone())
+    );
+    assert_eq!(clustered.hidden_count, graph.hidden_count);
+    assert_eq!(
+        engine
+            .query_graph(
+                owner.clone(),
+                lens(Some(ClusterId::from_bytes(rand16())), empty_filter()),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    let selective = lens(
+        None,
+        FieldFilterAstV1 {
+            version: 1,
+            predicate: Predicate::Exists {
+                key: "weight".into(),
+            },
         },
-    });
+    );
     let narrowed = engine.query_graph(owner.clone(), selective).await.unwrap();
     assert_eq!(narrowed.nodes.len(), 1);
     assert_eq!(narrowed.nodes[0].id, GraphNodeId::Note(target.note));
     assert_eq!(narrowed.hidden_count, graph.hidden_count);
     assert_eq!(
         engine
-            .query_graph(owner, lens(empty_filter()))
+            .query_graph(owner, lens(None, empty_filter()))
             .await
             .unwrap_err(),
         PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))

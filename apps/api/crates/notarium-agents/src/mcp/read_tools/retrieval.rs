@@ -732,24 +732,20 @@ pub(super) async fn retrieve(
     }
     .await;
     if let Err(err) = outcome {
-        let observed_skill_spaces = call.observed_non_primary_skill_spaces_since(&err_checkpoint);
-        call.rollback_egress(err_checkpoint);
         if notarium_core::auth::PendingTaint::commits_on_error(&err) {
-            if let Some(space_id) = observed_foreign_space {
-                let kind =
-                    if observed_foreign_skill_space || observed_skill_spaces.contains(&space_id) {
-                        super::super::ForeignSpaceWitnessKind::Skill
-                    } else {
-                        super::super::ForeignSpaceWitnessKind::Metadata
-                    };
+            call.settle_rejected_egress(err_checkpoint)?;
+            if let Some(space_id) = observed_foreign_space
+                && !call.egress_overflowed()
+            {
+                let kind = if observed_foreign_skill_space {
+                    super::super::ForeignSpaceWitnessKind::Skill
+                } else {
+                    super::super::ForeignSpaceWitnessKind::Metadata
+                };
                 call.witness_foreign_space_error(&space_id, kind)?;
             }
-            for skill_space in observed_skill_spaces {
-                call.witness_foreign_space_error(
-                    &skill_space,
-                    super::super::ForeignSpaceWitnessKind::Skill,
-                )?;
-            }
+        } else {
+            call.rollback_egress(err_checkpoint);
         }
         return Err(err);
     }

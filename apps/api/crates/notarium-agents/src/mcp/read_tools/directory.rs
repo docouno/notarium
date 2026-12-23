@@ -633,7 +633,10 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     }
     .await;
     if let Err(error) = outcome {
-        if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+        let commit = notarium_core::auth::PendingTaint::commits_on_error(&error);
+        if commit {
+            call.settle_rejected_egress(err_checkpoint)?;
+        } else {
             call.rollback_egress(err_checkpoint);
         }
         let foreign_cursor_incarnation = foreign_space
@@ -643,10 +646,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 PortError::Domain(DomainError::ValidationFailed { diagnostic })
                     if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
             );
-        if foreign_space
-            && (foreign_cursor_incarnation
-                || notarium_core::auth::PendingTaint::commits_on_error(&error))
-        {
+        if foreign_space && (foreign_cursor_incarnation || commit) {
             if foreign_cursor_incarnation {
                 call.preserve_egress_on_transient_error();
             }

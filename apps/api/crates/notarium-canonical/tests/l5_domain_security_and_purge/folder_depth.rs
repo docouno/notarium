@@ -53,45 +53,43 @@ async fn skewed_parent_buckets_keep_recursive_folder_probes_indexed_on_pg16() {
         .execute(&mut conn)
         .await
         .unwrap();
-    for (locks, sql) in [
-        (
-            true,
-            include_str!("../../src/domain/folder_locks.postgres.sql"),
-        ),
-        (
-            false,
-            include_str!("../../src/domain/own_folder_cut_changed.postgres.sql"),
-        ),
-    ] {
-        let explain = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}");
-        let query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(explain))
-            .bind(scope.space_id.as_str());
-        let query = if locks {
-            query.bind("flat1").bind(1_i32)
-        } else {
-            query
-                .bind(1_i64)
-                .bind("flat1")
-                .bind(false)
-                .bind(".abilities")
-        };
-        let plan = query.fetch_all(&mut conn).await.unwrap().join("\n");
-        let mut lines = plan.lines();
-        let union = lines.find(|line| line.contains("Recursive Union")).unwrap();
-        assert!(union.contains("actual rows=513"), "{plan}");
-        let indent = |line: &str| line.len() - line.trim_start().len();
-        let recursive = lines
-            .take_while(|line| indent(line) > indent(union))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(recursive.contains("WorkTable Scan"), "{plan}");
-        assert!(
-            recursive
-                .lines()
-                .any(|line| line.contains("Index Cond:") && line.contains("parent_folder_id")),
-            "{plan}"
-        );
-        assert!(!recursive.contains("Seq Scan on folder_heads"), "{plan}");
+    const LOCKS: &str = include_str!("../../src/domain/folder_locks.postgres.sql");
+    const OWN: &str = include_str!("../../src/domain/own_folder_cut_changed.postgres.sql");
+    const CLASSES: &str = include_str!("../../src/domain/folder_classes.postgres.sql");
+    for (parent, rows) in [(root.as_str(), 8705), ("flat1", 513)] {
+        for sql in [LOCKS, OWN, CLASSES, PG_QUERY] {
+            let explain =
+                format!("EXPLAIN (ANALYZE, FORMAT TEXT, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}");
+            let query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(explain))
+                .bind(scope.space_id.as_str());
+            let query = match sql {
+                LOCKS => query.bind(parent).bind(1_i32),
+                OWN => query
+                    .bind(1_i64)
+                    .bind(parent)
+                    .bind(false)
+                    .bind(".abilities"),
+                CLASSES => query.bind(parent).bind(false),
+                _ => query.bind(parent).bind(257_i64),
+            };
+            let plan = query.fetch_all(&mut conn).await.unwrap().join("\n");
+            let mut lines = plan.lines();
+            let union = lines.find(|line| line.contains("Recursive Union")).unwrap();
+            assert!(union.contains(&format!("actual rows={rows} ")), "{plan}");
+            let indent = |line: &str| line.len() - line.trim_start().len();
+            let recursive = lines
+                .take_while(|line| indent(line) > indent(union))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(recursive.contains("WorkTable Scan"), "{plan}");
+            assert!(
+                recursive
+                    .lines()
+                    .any(|line| line.contains("Index Cond:") && line.contains("parent_folder_id")),
+                "{plan}"
+            );
+            assert!(!recursive.contains("Seq Scan on folder_heads"), "{plan}");
+        }
     }
     drop(conn);
     runtime.shutdown().await.unwrap();

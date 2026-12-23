@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::TryStreamExt;
 use notarium_core::{
@@ -2474,14 +2474,11 @@ impl PinnedCutProbe<'_> {
         tx: &mut BackendConn<'_>,
         scope: &notarium_core::model::HistoryScope,
         candidate: &FolderId,
-        seq: SpaceSeq,
+        at_cut: &mut FolderAncestryCache,
     ) -> Result<bool, PortError> {
-        let Some(rev) =
-            read_immutable_revision_tx(tx, scope, "folder", candidate.as_str(), seq).await?
-        else {
+        let Some(row) = at_cut.cached_row(&scope.space_id, candidate) else {
             return Ok(false);
         };
-        let row = AncestryRow::from_revision(rev)?;
         if row.is_project || row.lifecycle == Lifecycle::Purged {
             return Ok(false);
         }
@@ -2490,8 +2487,6 @@ impl PinnedCutProbe<'_> {
                 root,
                 expected_project,
             } => {
-                let mut at_cut = FolderAncestryCache::at_cut(scope, seq);
-                at_cut.insert_preloaded_row(scope.space_id.clone(), row);
                 match at_cut
                     .load_ancestry_tx(tx, &scope.space_id, candidate, false)
                     .await
@@ -2525,36 +2520,49 @@ async fn check_pinned_cut_rows_tx(
     probe: PinnedCutProbe<'_>,
 ) -> Result<(), PortError> {
     let stale = || DomainError::validation(ValidationReason::CursorStale);
-    for (candidate_raw, mark_seq_raw, min_alias_seq_raw) in rows {
-        let Some(candidate_raw) = candidate_raw else {
-            return Err(stale().into());
-        };
-        let mark_seq = mark_seq_raw
-            .and_then(|seq| u64::try_from(seq).ok())
-            .and_then(|seq| SpaceSeq::new(seq).ok())
-            .ok_or_else(stale)?;
-        if min_alias_seq_raw
-            .and_then(|seq| u64::try_from(seq).ok())
-            .is_some_and(|alias_seq| alias_seq < mark_seq.get())
-        {
-            return Err(stale().into());
+    // Keep the recursive candidate scan single-pass. Each chunk needs at
+    // most 64 revision keys, and only the original cut survives across chunks.
+    let mut caches = BTreeMap::new();
+    for chunk in rows.chunks(32) {
+        let mut keys = BTreeSet::new();
+        for (candidate, mark, alias) in chunk {
+            let candidate = candidate.as_deref().ok_or_else(stale)?;
+            let mark = mark
+                .and_then(|seq| u64::try_from(seq).ok())
+                .and_then(|seq| SpaceSeq::new(seq).ok())
+                .ok_or_else(stale)?;
+            if alias
+                .and_then(|seq| u64::try_from(seq).ok())
+                .is_some_and(|seq| seq < mark.get())
+            {
+                return Err(stale().into());
+            }
+            let id = FolderId::parse(candidate)?;
+            keys.insert((cut_seq, id.clone()));
+            if let Ok(before) = SpaceSeq::new(mark.get().saturating_sub(1))
+                && before > SpaceSeq::ZERO
+            {
+                keys.insert((before, id));
+            }
         }
-        let candidate = FolderId::parse(&candidate_raw)?;
-        if probe
-            .matches_at_seq_tx(tx, scope, &candidate, cut_seq)
-            .await?
-        {
-            return Err(stale().into());
-        }
-        if let Ok(before_mark) = SpaceSeq::new(mark_seq.get().saturating_sub(1))
-            && before_mark > SpaceSeq::ZERO
-            && before_mark != cut_seq
-            && probe
-                .matches_at_seq_tx(tx, scope, &candidate, before_mark)
+        FolderAncestryCache::preload_at_cuts_tx(
+            tx,
+            scope,
+            &mut caches,
+            keys.clone(),
+            matches!(probe, PinnedCutProbe::Subtree { .. }),
+        )
+        .await?;
+        for (seq, candidate) in keys {
+            let cache = caches.get_mut(&seq).ok_or_else(stale)?;
+            if probe
+                .matches_at_seq_tx(tx, scope, &candidate, cache)
                 .await?
-        {
-            return Err(stale().into());
+            {
+                return Err(stale().into());
+            }
         }
+        caches.retain(|seq, _| *seq == cut_seq);
     }
     Ok(())
 }

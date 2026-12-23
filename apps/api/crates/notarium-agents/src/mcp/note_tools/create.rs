@@ -165,7 +165,7 @@ async fn placement(
             .await?;
             if let Some(pre) = &precheck {
                 if pre.folder_page {
-                    check_cover_destination_with_witness(call, &write_scope, &anchor, &tail, None)
+                    check_cover_destination_with_witness(call, &read_scope, &anchor, &tail, None)
                         .await?;
                 }
                 for link in pre.links {
@@ -184,6 +184,10 @@ async fn placement(
             Ok(project)
         })
         .await?;
+    if replayed && let Some(raw) = precheck.and_then(|p| p.draft_path) {
+        let scope = call.confined_space(project.scope.clone()).await?;
+        corpus::witness_create_prefix_probe(call, &scope, &project, &clean_path(raw)?)?;
+    }
     project_placement(call, None, project, replayed).await
 }
 
@@ -640,6 +644,14 @@ async fn prepare_links_journaled(
             },
         )
         .await?;
+    if replayed {
+        corpus::witness_create_prefix_probe(
+            call,
+            &placement.read_scope,
+            &placement.project,
+            &draft.raw_path,
+        )?;
+    }
     let mut stable = targets.into_iter();
     let mut links = Vec::with_capacity(draft.draft.links.len());
     for link in &draft.draft.links {
@@ -786,7 +798,12 @@ async fn execute(
             return Err(DomainError::IdempotencyKeyReused.into());
         }
         if replayed {
-            corpus::witness_create_prefix_probe(call, &placement.project, &prepared.raw_path)?;
+            corpus::witness_create_prefix_probe(
+                call,
+                &placement.read_scope,
+                &placement.project,
+                &prepared.raw_path,
+            )?;
         }
         let suffix = super::strip_leading_segments(&prepared.raw_path, planned.stripped_segments)?;
         (suffix, replayed)
@@ -915,9 +932,12 @@ async fn execute(
                             }
                         }
                         if !witnessed_note {
+                            let origin_scope = call
+                                .confine_scope(call.refresh_space(&placement.read_scope)?)
+                                .await?;
                             corpus::witness_nearest_live_folder_readonly(
                                 call,
-                                &post_scope,
+                                &origin_scope,
                                 Some(project_id),
                                 &suffix,
                             )
@@ -1332,16 +1352,15 @@ pub(super) async fn create_many(
                 created.push(Ok(item));
             }
             Err(error) => {
-                if call.egress_overflowed() {
+                if call.egress_overflowed()
+                    || !notarium_core::auth::PendingTaint::commits_on_error(&error)
+                {
                     call.rollback_egress(item_checkpoint);
                     return Err(if call.has_committed() {
                         post_commit_error(LABEL, error)
                     } else {
                         error
                     });
-                }
-                if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                    call.rollback_egress(item_checkpoint);
                 }
                 match batch_operational_error(LABEL, error, call.has_committed()) {
                     PortError::Domain(domain)
@@ -1376,9 +1395,11 @@ pub(super) async fn create_many(
                         || !notarium_core::auth::PendingTaint::commits_on_error(&error)
                     {
                         call.rollback_egress(link_checkpoint);
-                    }
-                    if call.egress_overflowed() {
-                        return Err(post_commit_error(LABEL, error));
+                        return Err(if call.has_committed() {
+                            post_commit_error(LABEL, error)
+                        } else {
+                            error
+                        });
                     }
                     call.invalidate_provider_selection(&placement.project.scope.space_id);
                     match batch_operational_error(LABEL, error, true) {
@@ -1388,40 +1409,18 @@ pub(super) async fn create_many(
                                 DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                             ) =>
                         {
-                            let refreshed =
-                                match call.confined_space(placement.project.scope.clone()).await {
-                                    Ok(confined) => {
-                                        match confined
-                                            .restrict_to_project(&placement.project.reference)
-                                        {
-                                            Ok(narrowed) => Some(narrowed),
-                                            Err(err)
-                                                if call.is_in_app()
-                                                    && corpus::hidden(&err.clone().into()) =>
-                                            {
-                                                None
-                                            }
-                                            Err(err) => {
-                                                return Err(post_commit_error(LABEL, err.into()));
-                                            }
-                                        }
-                                    }
-                                    Err(err) if call.is_in_app() && corpus::hidden(&err) => None,
-                                    Err(err) => return Err(post_commit_error(LABEL, err)),
-                                };
-                            match refreshed {
-                                Some(post_scope) => {
-                                    (draft.committed, post_scope, Some(domain.code()))
-                                }
-                                None => {
-                                    results.push(json!({
-                                        "index": index,
-                                        "ok": true,
-                                        "outcome": "created",
-                                    }));
-                                    continue;
-                                }
-                            }
+                            let post_scope = call
+                                .confined_space(placement.project.scope.clone())
+                                .await
+                                .and_then(|scope| {
+                                    scope
+                                        .restrict_to_project(&placement.project.reference)
+                                        .map_err(PortError::from)
+                                })
+                                .map_err(|err| {
+                                    post_commit_error(LABEL, call.collapse_hidden(err))
+                                })?;
+                            (draft.committed, post_scope, Some(domain.code()))
                         }
                         operational => return Err(operational),
                     }

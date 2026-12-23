@@ -298,9 +298,7 @@ pub(super) async fn selected_project_for_direct_write(
     project: Option<&str>,
     episode: Option<&EpisodeId>,
 ) -> Result<Option<FolderRef>, PortError> {
-    let Some(pin) = call.auth.pinned_write_space() else {
-        return selected_project(call, project, episode).await;
-    };
+    let pin = call.auth.pinned_write_space();
     let loaded = match episode {
         Some(id) => Some(
             call.registry
@@ -329,9 +327,13 @@ pub(super) async fn selected_project_for_direct_write(
             .and_then(|value| value.project_hint.as_ref())
         {
             Some(folder) => {
-                if &folder.space_id != pin {
+                if pin.is_some_and(|id| id != &folder.space_id) {
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                space(call, &folder.space_id)
+                    .await?
+                    .auth()
+                    .authorize_space_write_static(&folder.space_id)?;
                 Some(project_for_folder(call, folder).await?.folder)
             }
             None => None,
@@ -343,9 +345,8 @@ pub(super) async fn selected_project_for_direct_write(
         } => target.or_else(|| primary_project.clone()),
         EgressTarget::ExternalMcp => target,
     };
-    if target
-        .as_ref()
-        .is_some_and(|folder| &folder.space_id != pin)
+    if let (Some(pin), Some(folder)) = (pin, &target)
+        && &folder.space_id != pin
     {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -731,9 +732,10 @@ fn commit_pending_taints_on_error(
     let pinned = call.auth.pinned_write_space();
     for taint in pending {
         let space_id = taint.scope.scope().space_id.clone();
-        let non_primary = pinned.is_some_and(|space| space != &space_id);
+        let witness = pinned.is_some_and(|space| space != &space_id)
+            && taint.scope.auth().can_access_space_wide(&space_id);
         let _ = taint.commit();
-        if non_primary {
+        if witness {
             call.witness_foreign_space_error(&space_id, kind)?;
         }
     }

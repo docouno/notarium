@@ -17173,6 +17173,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         }
         struct CountingDedupControl {
             inner: Arc<dyn ControlPort>,
+            selection_auth: Option<EngineAuthContext>,
             tentative_records: Arc<std::sync::atomic::AtomicUsize>,
             aborted_tentatives: Arc<std::sync::atomic::AtomicUsize>,
             get_episode_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -17313,6 +17314,9 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 ctx: AccountContext,
                 request: NarrowProviderAuth,
             ) -> PortFuture<'_, EngineAuthContext> {
+                if self.selection_auth.is_some() {
+                    return Box::pin(async move { Ok(ctx.auth().clone()) });
+                }
                 self.inner.narrow_auth_for_provider(ctx, request)
             }
             fn lookup_mcp_dedup(
@@ -17477,6 +17481,11 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 ctx: SpaceContext,
                 request: SelectProvider,
             ) -> PortFuture<'_, ProviderSelection> {
+                if let Some(auth) = &self.selection_auth {
+                    let ctx =
+                        SpaceContext::new(auth.clone(), ctx.scope().clone(), budget()).unwrap();
+                    return self.inner.select_provider(ctx, request);
+                }
                 self.inner.select_provider(ctx, request)
             }
             fn update_provider_preference(
@@ -17498,14 +17507,84 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         let aborted_tentatives = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let get_episode_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let lock_after_nth_tentative = Arc::new(std::sync::Mutex::new(None));
-        let counting_dedup_reg = ToolRegistry::new(
+        let counting_control = |selection_auth| {
             Arc::new(CountingDedupControl {
                 inner: real_control.clone(),
+                selection_auth,
                 tentative_records: tentative_writes.clone(),
                 aborted_tentatives: aborted_tentatives.clone(),
                 get_episode_calls: get_episode_calls.clone(),
                 lock_after_nth_tentative: lock_after_nth_tentative.clone(),
-            }),
+            })
+        };
+        // Production admission filters pinned secondary grants. Exercise settlement
+        // independently with Space-wide consent and a narrower catalog reader.
+        box_step(|| async {
+            use super::boundary_invariants::{SettlementFault, settlement_catalog};
+            let shared = FolderRef {
+                space_id: shared_s.history.space_id.clone(),
+                folder_id: shared_proj_id.clone(),
+            };
+            // The folder must be disclosed before the failing Space.
+            let (foreign, primary) = if personal_proj_ref.space_id < shared.space_id {
+                (&personal_proj_ref, &shared.space_id)
+            } else {
+                (&shared, &personal_proj_ref.space_id)
+            };
+            let run = |spaces| {
+                human
+                    .auth()
+                    .for_agent_run(
+                        AgentRunId::from_bytes([0xBC; 16]),
+                        primary.clone(),
+                        ChatAudience::Personal,
+                        spaces,
+                    )
+                    .unwrap()
+            };
+            let mut grants = human.auth().spaces().clone();
+            let registry = ToolRegistry::new(
+                counting_control(Some(run(grants.clone()))),
+                settlement_catalog(&fixture, SettlementFault::SpaceBudget(primary.clone())),
+                Arc::new(TestEngine(
+                    fixture.canonical.clone(),
+                    fixture.projections.clone(),
+                )),
+                fixture.control.clone(),
+            );
+            grants.get_mut(&foreign.space_id).unwrap().project_root =
+                Some(foreign.folder_id.clone());
+            let auth = run(grants);
+            let (err, egress) = *registry
+                .call_tool_with_egress_for_test(
+                    McpInvocationContext {
+                        account: AccountContext::new(auth.clone(), budget()),
+                        target: EgressTarget::InAppProvider {
+                            provider: local.resource.id.clone(),
+                            model: local.model.clone(),
+                            primary_project: None,
+                        },
+                        request_key: CommandKey::from_bytes([0xBC; 16]),
+                    },
+                    "get_my_projects",
+                    json!({}),
+                )
+                .await
+                .err()
+                .expect("primary project disclosure limit");
+            assert_eq!(
+                err,
+                PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))
+            );
+            assert!(auth.taint().has_external_read());
+            assert!(egress.folders.iter().any(|w| w.reference == *foreign));
+            assert!(egress.space_projects.contains(primary));
+            assert!(!egress.space_projects.contains(&foreign.space_id));
+            assert!(!egress.space_metadata.contains(&foreign.space_id));
+        })
+        .await;
+        let counting_dedup_reg = ToolRegistry::new(
+            counting_control(None),
             real_catalog.clone(),
             Arc::new(TestEngine(
                 fixture.canonical.clone(),

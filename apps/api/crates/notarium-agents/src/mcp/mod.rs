@@ -2025,26 +2025,6 @@ impl<'a> ToolCallContext<'a> {
         Ok(())
     }
 
-    pub(super) fn observed_non_primary_skill_spaces_since(
-        &self,
-        checkpoint: &BranchEgressScope,
-    ) -> std::collections::BTreeSet<SpaceId> {
-        self.observed_foreign_error_spaces_since(checkpoint)
-            .into_iter()
-            .filter_map(|(id, kind)| (kind == ForeignSpaceWitnessKind::Skill).then_some(id))
-            .collect()
-    }
-
-    pub(super) fn record_note_witness(
-        &self,
-        witness: notarium_core::ports::NoteEgressWitness,
-    ) -> Result<(), PortError> {
-        let space_id = witness.reference.space_id.clone();
-        self.record_egress_with(Some(&space_id), |scope| {
-            scope.insert_note_witness(witness);
-        })
-    }
-
     pub(super) fn clone_egress(&self) -> BranchEgressScope {
         self.egress
             .lock()

@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-use notarium_canonical::vault::{VaultFileStamp, VaultPath};
+use notarium_canonical::vault::{MAX_RELATIVE_PATH_BYTES, VaultFileStamp, VaultPath};
 use notarium_core::{
     DomainError, DomainResult,
     error::ValidationReason,
@@ -137,6 +137,7 @@ pub(crate) fn note_path(folders: &[String], slug: &str) -> DomainResult<PathBuf>
             ValidationReason::InvalidPathComponent,
         ));
     }
+    vault_path(&path)?;
     Ok(path)
 }
 
@@ -158,6 +159,9 @@ pub(crate) fn vault_path(path: &Path) -> DomainResult<VaultPath> {
         }
         relative.push_str(component);
         key.push_str(&lookup_key(component));
+        if relative.len() > MAX_RELATIVE_PATH_BYTES || key.len() > MAX_RELATIVE_PATH_BYTES {
+            return Err(invalid());
+        }
     }
     if relative.is_empty() {
         return Err(invalid());
@@ -201,9 +205,23 @@ pub(crate) fn same_file(recorded: &VaultFileStamp, actual: &FileStamp) -> bool {
 mod tests {
     use std::path::Path;
 
-    use notarium_core::ids::RevisionId;
+    use notarium_core::{DomainError, error::ValidationReason, ids::RevisionId};
 
-    use super::{PathUse, ReservedKind, is_note, path_use, reserved_kind, watcher_use};
+    use super::{
+        PathUse, ReservedKind, is_note, note_path, path_use, reserved_kind, vault_path, watcher_use,
+    };
+
+    #[test]
+    fn rejects_oversized_relative_paths_and_folded_keys() {
+        // U+0130 folds to three UTF-8 bytes while its spelling takes two.
+        for segment in ["a".repeat(255), "İ".repeat(100)] {
+            let folders = vec![segment; 128];
+            let path = Path::new(&folders.join("/")).join("note.md");
+            let invalid = DomainError::validation(ValidationReason::InvalidPathComponent);
+            assert_eq!(vault_path(&path).unwrap_err(), invalid);
+            assert_eq!(note_path(&folders, "note").unwrap_err(), invalid);
+        }
+    }
 
     #[test]
     fn path_use_classifies_root_project_and_nested_ability_directories() {

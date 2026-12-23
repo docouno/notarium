@@ -1257,6 +1257,9 @@ impl BranchEgressScope {
         self.space_metadata.extend(space_metadata.iter().cloned());
         self.space_projects.extend(space_projects.iter().cloned());
         self.skill_spaces.extend(skill_spaces.iter().cloned());
+        // `skill_spaces` strictly subsumes Space-level metadata for the same Space.
+        self.space_metadata
+            .retain(|space| !self.skill_spaces.contains(space));
         self.system_ability |= *system_ability;
     }
 

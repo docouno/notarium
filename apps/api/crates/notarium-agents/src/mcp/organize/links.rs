@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use notarium_core::{
     DomainError,
+    auth::PendingTaint,
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceId},
@@ -795,7 +796,7 @@ async fn render(
             invalid(ValidationReason::SourceMismatch),
         ));
     }
-    let exact_rev = committed.value.revision;
+    let exact_rev = committed.value.revision.clone();
     if matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
@@ -806,7 +807,7 @@ async fn render(
                 scope,
                 &plan.source,
                 Some(exact_rev.clone()),
-                ReceiptSet::new([committed.receipt])?,
+                ReceiptSet::new([committed.receipt.clone()])?,
                 true,
             )
             .await?;
@@ -816,7 +817,14 @@ async fn render(
         .await;
         if let Err(error) = admit {
             if corpus::hidden(&error) {
-                tracing::debug!(code = error.code(), "link receipt metadata unavailable");
+                super::super::note_tools::witness_hidden_note_receipt(
+                    call,
+                    scope,
+                    &plan.source,
+                    &committed,
+                )
+                .await
+                .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
                 return Ok(json!({"ok": true}));
             }
             return Err(super::super::note_tools::post_commit_error(LABEL, error));
@@ -949,52 +957,58 @@ async fn render_batch(
                 for ((index, prepared, committed), maybe_meta) in
                     committed_items.into_iter().zip(metas)
                 {
-                    let exact_rev = committed.value.revision;
+                    let exact_rev = committed.value.revision.clone();
                     let target_ok = match &prepared.plan.target {
                         Target::Stable { note, .. } => witnessed_targets.contains(note),
                         Target::Authored { .. } => true,
                     };
-                    let Some(current) = maybe_meta else {
-                        results[index] = Some(json!({"index": index, "ok": true}));
-                        continue;
-                    };
-                    if !target_ok
-                        || current.reference().space_id != scope.scope().space_id
-                        || current.reference().note_id != prepared.plan.source
-                        || current.revision() != &exact_rev
-                        || super::super::note_tools::is_note_metadata_hidden(&current, true)
-                    {
-                        results[index] = Some(json!({"index": index, "ok": true}));
-                        continue;
-                    }
-                    match corpus::note_metadata(call, scope, &current).await {
-                        Ok(()) => {
-                            results[index] = Some(json!({
-                                "index": index,
-                                "ok": true,
-                                "noteId": prepared.plan.source,
-                                "versionToken": exact_rev,
-                            }));
-                        }
-                        Err(error) if corpus::hidden(&error) => {
-                            tracing::debug!(
-                                code = error.code(),
-                                "link batch receipt metadata unavailable"
-                            );
-                            results[index] = Some(json!({"index": index, "ok": true}));
-                        }
-                        Err(error) => {
-                            return Err(super::super::note_tools::post_commit_error(LABEL, error));
+                    let visible = maybe_meta.filter(|current| {
+                        target_ok
+                            && current.reference().space_id == scope.scope().space_id
+                            && current.reference().note_id == prepared.plan.source
+                            && current.revision() == &exact_rev
+                            && !super::super::note_tools::is_note_metadata_hidden(current, true)
+                    });
+                    if let Some(current) = visible {
+                        match corpus::note_metadata(call, scope, &current).await {
+                            Ok(()) => {
+                                results[index] = Some(json!({
+                                    "index": index,
+                                    "ok": true,
+                                    "noteId": prepared.plan.source,
+                                    "versionToken": exact_rev,
+                                }));
+                                continue;
+                            }
+                            Err(error) if corpus::hidden(&error) => {}
+                            Err(error) => {
+                                return Err(super::super::note_tools::post_commit_error(
+                                    LABEL, error,
+                                ));
+                            }
                         }
                     }
+                    super::super::note_tools::witness_hidden_note_receipt(
+                        call,
+                        scope,
+                        &prepared.plan.source,
+                        &committed,
+                    )
+                    .await
+                    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
+                    results[index] = Some(json!({"index": index, "ok": true}));
                 }
             }
             Err(error) if corpus::hidden(&error) => {
-                tracing::debug!(
-                    code = error.code(),
-                    "link batch receipt metadata unavailable"
-                );
-                for (index, _, _) in committed_items {
+                for (index, prepared, committed) in committed_items {
+                    super::super::note_tools::witness_hidden_note_receipt(
+                        call,
+                        scope,
+                        &prepared.plan.source,
+                        &committed,
+                    )
+                    .await
+                    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
                     results[index] = Some(json!({"index": index, "ok": true}));
                 }
             }
@@ -1004,7 +1018,7 @@ async fn render_batch(
         }
     } else {
         for (index, prepared, committed) in committed_items {
-            let exact_rev = committed.value.revision;
+            let exact_rev = committed.value.revision.clone();
             results[index] = Some(json!({
                 "index": index,
                 "ok": true,
@@ -1077,8 +1091,11 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     for input in &inputs {
         *source_counts.entry(input.source.clone()).or_default() += 1;
     }
-    // A batch may return transient failures alongside committed items. Keep
-    // each ready item's disclosures separate until its outcome is known.
+    let item_error = |error: &DomainError| {
+        !matches!(error, DomainError::AuthenticationFailed)
+            && PendingTaint::commits_on_error(&PortError::Domain(error.clone()))
+    };
+    // Keep each ready item's disclosures separate until its outcome is known.
     let plan_checkpoint = call.egress_checkpoint();
     for (index, input) in inputs.into_iter().enumerate() {
         let ordinal = u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
@@ -1112,23 +1129,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         egress: call.take_egress_since(item_checkpoint),
                     });
             }
-            Err(PortError::Domain(error))
-                if !call.egress_overflowed()
-                    && !matches!(
-                        error,
-                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                    )
-                    && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
-                        error.clone(),
-                    )) =>
-            {
+            Err(PortError::Domain(error)) if !call.egress_overflowed() && item_error(&error) => {
                 call.abort_tentative_key(call.command_key(&label, 0)).await;
                 results[index] = Some(json!({"index": index, "ok": false, "error": error.code()}));
             }
             Err(error) => {
                 if call.egress_overflowed() {
                     call.rollback_egress(plan_checkpoint);
-                } else if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                } else if PendingTaint::commits_on_error(&error) {
                     for ready in batches.into_values().flatten() {
                         call.merge_egress(ready.egress)?;
                     }
@@ -1137,7 +1145,24 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }
         }
     }
-    for batch in batches.into_values() {
+    while let Some((_, batch)) = batches.pop_first() {
+        let batch_error = |error| {
+            if call.has_committed() {
+                super::super::note_tools::post_commit_error(LABEL, error)
+            } else {
+                super::super::note_tools::batch_operational_error(LABEL, error, false)
+            }
+        };
+        let abort = |error: PortError, current: &[Prepared]| {
+            if !call.egress_overflowed() && PendingTaint::commits_on_error(&error) {
+                for ready in current.iter().chain(batches.values().flatten()) {
+                    if let Err(overflow) = call.merge_egress(ready.egress.clone()) {
+                        return batch_error(overflow);
+                    }
+                }
+            }
+            batch_error(error)
+        };
         let (scope, writer, post_scope) = match async {
             let scope = call.confined_space(batch[0].plan.scope.clone()).await?;
             let writer = call.corpus_writer(scope.clone()).await?;
@@ -1147,41 +1172,23 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         .await
         {
             Ok(pair) => pair,
-            Err(error) => {
-                match super::super::note_tools::batch_operational_error(
-                    LABEL,
-                    error,
-                    call.has_committed(),
-                ) {
-                    PortError::Domain(error)
-                        if !matches!(
-                            error,
-                            DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                        ) =>
-                    {
-                        let disclose = notarium_core::auth::PendingTaint::commits_on_error(
-                            &PortError::Domain(error.clone()),
-                        );
-                        for prepared in batch {
-                            if disclose {
-                                call.merge_egress(prepared.egress)?;
-                            }
-                            call.abort_tentative_key(
-                                call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
-                            )
-                            .await;
-                            let index = usize::from(prepared.ordinal);
-                            results[index] = Some(json!({
-                                "index": index,
-                                "ok": false,
-                                "error": error.code(),
-                            }));
-                        }
-                        continue;
-                    }
-                    operational => return Err(operational),
+            Err(PortError::Domain(error)) if item_error(&error) => {
+                for prepared in batch {
+                    call.merge_egress(prepared.egress).map_err(batch_error)?;
+                    call.abort_tentative_key(
+                        call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
+                    )
+                    .await;
+                    let index = usize::from(prepared.ordinal);
+                    results[index] = Some(json!({
+                        "index": index,
+                        "ok": false,
+                        "error": error.code(),
+                    }));
                 }
+                continue;
             }
+            Err(error) => return Err(abort(error, &batch)),
         };
         let mut outcomes: Vec<Option<Result<Committed<NoteRevision>, DomainError>>> =
             vec![None; batch.len()];
@@ -1189,6 +1196,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         let mut mutations = Vec::new();
         for (pos, prepared) in batch.iter().enumerate() {
             if let Err(error) = scope.scope().check(&prepared.plan.scope) {
+                if !item_error(&error) {
+                    return Err(abort(error.into(), &batch));
+                }
                 outcomes[pos] = Some(Err(error));
                 continue;
             }
@@ -1213,24 +1223,8 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         Ok(committed)
                     }
                     Ok(None) => Err(DomainError::ResourceNotFound),
-                    Err(error) => {
-                        match super::super::note_tools::batch_operational_error(
-                            LABEL,
-                            error,
-                            call.has_committed(),
-                        ) {
-                            PortError::Domain(error)
-                                if !matches!(
-                                    error,
-                                    DomainError::AuthenticationFailed
-                                        | DomainError::RateLimited { .. }
-                                ) =>
-                            {
-                                Err(error)
-                            }
-                            operational => return Err(operational),
-                        }
-                    }
+                    Err(PortError::Domain(error)) if item_error(&error) => Err(error),
+                    Err(error) => return Err(abort(error, &batch)),
                 };
                 outcomes[pos] = Some(replayed);
             } else {
@@ -1262,38 +1256,19 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                 Err(_) => {}
                             }
                         }
-                        let err = invalid(ValidationReason::SourceMismatch);
-                        return Err(if call.has_committed() {
-                            super::super::note_tools::post_commit_error(LABEL, err)
-                        } else {
-                            err
-                        });
+                        return Err(abort(invalid(ValidationReason::SourceMismatch), &batch));
                     }
                     for (pos, item) in live_positions.into_iter().zip(response.items) {
                         outcomes[pos] = Some(item);
                     }
                 }
-                Err(error) => {
-                    match super::super::note_tools::batch_operational_error(
-                        LABEL,
-                        error,
-                        call.has_committed(),
-                    ) {
-                        PortError::Domain(error)
-                            if !matches!(
-                                error,
-                                DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                            ) =>
-                        {
-                            // Preserve outcomes of any proof-replayed items in the same
-                            // Space batch; only mark the unexecuted live items failed.
-                            for pos in live_positions {
-                                outcomes[pos] = Some(Err(error.clone()));
-                            }
-                        }
-                        operational => return Err(operational),
+                Err(PortError::Domain(error)) if item_error(&error) => {
+                    // Preserve proof replays when only the live mutations failed.
+                    for pos in live_positions {
+                        outcomes[pos] = Some(Err(error.clone()));
                     }
                 }
+                Err(error) => return Err(abort(error, &batch)),
             }
         } else {
             drop(writer);
@@ -1301,37 +1276,38 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         let items = outcomes
             .into_iter()
             .map(|item| item.ok_or_else(|| invalid(ValidationReason::SourceMismatch)))
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| abort(error, &batch))?;
         // Finalize every item's tentative dedup state before performing
         // response-rendering reads so a deadline/error while rendering one
         // committed item cannot strand another failed item's tentative route.
         let mut committed_items = Vec::with_capacity(batch.len());
         let mut failed_witnesses = Vec::new();
         let mut settled = BranchEgressScope::default();
+        let mut failure = None;
         for (prepared, outcome) in batch.into_iter().zip(items) {
             let route_key = call.command_key(&format!("link-route-{}", prepared.ordinal), 0);
             let index = usize::from(prepared.ordinal);
+            settled.merge_from(&prepared.egress);
             match outcome {
                 Ok(committed) => {
                     call.mark_batch_item_committed(&route_key);
-                    settled.merge_from(&prepared.egress);
                     committed_items.push((index, prepared, committed));
                 }
                 Err(error) => {
                     if crate::mcp::should_abort_tentative_plans(&PortError::Domain(error.clone())) {
                         call.abort_tentative_key(route_key).await;
                     }
+                    if !item_error(&error) {
+                        failure.get_or_insert(PortError::Domain(error));
+                        continue;
+                    }
                     results[index] = Some(json!({
                         "index": index,
                         "ok": false,
                         "error": error.code(),
                     }));
-                    if call.is_in_app()
-                        && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
-                            error.clone(),
-                        ))
-                    {
-                        settled.merge_from(&prepared.egress);
+                    if call.is_in_app() {
                         failed_witnesses.push((
                             index,
                             prepared.plan.source,
@@ -1342,7 +1318,12 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         }
-        call.merge_egress(settled)?;
+        if failure.as_ref().is_none_or(PendingTaint::commits_on_error) {
+            call.merge_egress(settled).map_err(batch_error)?;
+        }
+        if let Some(error) = failure {
+            return Err(abort(error, &[]));
+        }
         for (index, source, authored, error) in failed_witnesses {
             let err = PortError::Domain(error);
             match super::super::note_tools::witness_commit_note_error(
@@ -1363,13 +1344,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         "error": DomainError::ResourceNotFound.code(),
                     }));
                 }
-                Err(witness_err) => {
-                    return Err(if call.has_committed() {
-                        super::super::note_tools::post_commit_error(LABEL, witness_err)
-                    } else {
-                        super::super::note_tools::batch_operational_error(LABEL, witness_err, false)
-                    });
-                }
+                Err(witness_err) => return Err(abort(witness_err, &[])),
             }
         }
         render_batch(call, &post_scope, committed_items, &mut results).await?;
