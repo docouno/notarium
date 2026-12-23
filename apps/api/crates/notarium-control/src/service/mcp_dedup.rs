@@ -105,6 +105,7 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
+        let mut mutated = false;
         let shared = budget
             .run(
                 async {
@@ -153,6 +154,7 @@ impl ControlService {
                             &key.actor,
                             key.request_key.as_str()
                         )?;
+                        mutated = true;
                     }
                     let effect: AgentEffect = serde_json::from_value(serde_json::Value::String(
                         row.effect,
@@ -168,7 +170,7 @@ impl ControlService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        if shared.is_some() {
+        if mutated {
             budget.commit_tx(tx).await?;
         } else {
             budget
@@ -206,6 +208,7 @@ impl ControlService {
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
         let caller = record.key.caller.as_ref().map(|id| id.as_str());
+        let mut mutated = false;
         let hit = budget
             .run(
                 async {
@@ -290,6 +293,7 @@ impl ControlService {
                                         &record.key.actor,
                                         record.key.request_key.as_str()
                                     )?;
+                                    mutated = true;
                                 } else if existing.state == "tentative"
                                     && existing.owner_call.as_deref() != caller
                                 {
@@ -301,6 +305,7 @@ impl ControlService {
                                         &record.key.actor,
                                         record.key.request_key.as_str()
                                     )?;
+                                    mutated = true;
                                 }
                                 let effect: AgentEffect = serde_json::from_value(
                                     serde_json::Value::String(existing.effect),
@@ -321,6 +326,7 @@ impl ControlService {
                                 &record.key.actor,
                                 record.key.request_key.as_str()
                             )?;
+                            mutated = true;
                         }
                         let inserted = execute!(
                             tx.inner_mut(),
@@ -338,6 +344,7 @@ impl ControlService {
                             raw_row.owner_call.as_deref()
                         )?;
                         if inserted > 0 {
+                            mutated = true;
                             return Ok(McpDedupHit {
                                 operation: raw_row.operation,
                                 safe_result: raw_row.safe_result,
@@ -362,7 +369,13 @@ impl ControlService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        budget.commit_tx(tx).await?;
+        if mutated {
+            budget.commit_tx(tx).await?;
+        } else {
+            budget
+                .run(tx.rollback(), CommitEffect::NotCommitted)
+                .await?;
+        }
         Ok(hit)
     }
 

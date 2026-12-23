@@ -32,6 +32,7 @@ async fn project_mutations_on_both_drivers() {
         reserved_directories(&store, &ctx).await;
         hidden_profile(&store, &ctx, &root).await;
         mixed_classes(&store, &ctx).await;
+        hidden_sibling_collisions(&store, &ctx).await;
 
         let shared = store
             .create_space(CreateSpaceSpec {
@@ -706,6 +707,135 @@ async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Folder
         &store.move_folder(ctx.clone(), moving).await,
         ValidationReason::InvalidState,
     );
+}
+
+async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
+    use notarium_core::ports::{FolderChangePreflight, FolderPreflightOutcome};
+
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    let create = async |id, parent: Option<&FolderId>, name: &str, project: bool| {
+        let mut spec = folder(ctx, id, parent, name);
+        spec.is_project = project;
+        spec.project_slug = project.then(|| format!("collision-{id}"));
+        store.create_folder(spec).await.unwrap().0.folder_id
+    };
+    let project = create(100, None, "collision-tests", true).await;
+    let pin = pinned(ctx, &project);
+    let destination = create(101, Some(&project), "destination", false).await;
+    let origin = create(102, Some(&project), "origin", false).await;
+    let free = create(103, Some(&project), "free", false).await;
+
+    for (id, blocker) in [
+        (110, Some(DomainError::SpaceReadOnly)),
+        (120, Some(DomainError::ResourceNotFound)),
+        (130, None),
+    ] {
+        let taken = format!("occupied-{id}");
+        create(id, Some(&destination), &taken, true).await;
+        for moving in [false, true] {
+            let source = if moving {
+                create(id + 1, Some(&origin), &taken, false).await
+            } else {
+                create(id + 2, Some(&destination), &format!("source-{id}"), false).await
+            };
+            if let Some(reason) = &blocker {
+                let locked = *reason == DomainError::SpaceReadOnly;
+                let child =
+                    create(id + 3 + u8::from(moving), Some(&source), "child", !locked).await;
+                if locked {
+                    store
+                        .set_folder_write_lock(ctx.clone(), child, true)
+                        .await
+                        .unwrap();
+                }
+            }
+            let revision = get(store, ctx, &source).await.revision;
+            let seq = store.read_space(&scope.space_id).await.unwrap().last_seq;
+            // A visible collision wins even over a locked descendant. A
+            // hidden collision must preserve the same failure as a free path.
+            for (caller, occupied) in [(ctx, true), (&pin, true), (&pin, false)] {
+                let parent = if occupied { &destination } else { &free };
+                let name = if occupied {
+                    taken.clone()
+                } else {
+                    format!("free-{id}")
+                };
+                let change = if moving {
+                    FolderChangePreflight::Move {
+                        new_parent: Some(parent.clone()),
+                    }
+                } else {
+                    FolderChangePreflight::Rename { name: name.clone() }
+                };
+                let preview = store
+                    .preflight_folder_change(
+                        caller.clone(),
+                        source.clone(),
+                        revision.clone(),
+                        change,
+                    )
+                    .await;
+                assert_eq!(
+                    store.read_space(&scope.space_id).await.unwrap().last_seq,
+                    seq
+                );
+                let result = if moving {
+                    store
+                        .move_folder(
+                            caller.clone(),
+                            next_mutation_rev(
+                                scope,
+                                owner,
+                                revision.clone(),
+                                MoveFolder {
+                                    folder: source.clone(),
+                                    new_parent: Some(parent.clone()),
+                                },
+                            ),
+                        )
+                        .await
+                } else {
+                    store
+                        .rename_folder(
+                            caller.clone(),
+                            next_mutation_rev(
+                                scope,
+                                owner,
+                                revision.clone(),
+                                RenameFolder {
+                                    folder: source.clone(),
+                                    name,
+                                },
+                            ),
+                        )
+                        .await
+                };
+                if !occupied && blocker.is_none() {
+                    assert_eq!(preview.unwrap(), FolderPreflightOutcome::WouldApply);
+                    result.unwrap();
+                    continue;
+                }
+                let err = result.unwrap_err();
+                assert_eq!(preview.unwrap_err(), err);
+                if caller.auth().can_access_space_wide(&scope.space_id) {
+                    assert!(matches!(
+                        err,
+                        PortError::Domain(DomainError::PathConflict { .. })
+                    ));
+                } else {
+                    assert_eq!(
+                        err,
+                        PortError::Domain(blocker.clone().unwrap_or(DomainError::ResourceNotFound))
+                    );
+                }
+                assert_eq!(
+                    store.read_space(&scope.space_id).await.unwrap().last_seq,
+                    seq
+                );
+            }
+        }
+    }
 }
 
 async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &FolderId) {

@@ -223,9 +223,10 @@ pub(in crate::mcp::note_tools) async fn prepare(
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
     let place = project_placement(owner, Some((provider, &provider_scope)), project, false).await?;
-    let mut draft_plans = Vec::with_capacity(drafts.len());
+    let mut steps = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
-        let plan = async {
+        let item_checkpoint = provider.egress_checkpoint();
+        let proposed = async {
             let draft = PreparedDraft::new(owner, &place, draft?, folder_page, index as u16, None)?;
             assert_absent_id(
                 provider,
@@ -234,9 +235,12 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &draft.note,
             )
             .await?;
-            let relative_path =
-                super::super::resolve_create_path_suffix(provider, &place.project, &draft.raw_path)
-                    .await?;
+            let relative_path = corpus::resolve_create_project_path_suffix(
+                provider,
+                &place.project,
+                &draft.raw_path,
+            )
+            .await?;
             let (anchor, tail) = resolve_destination(
                 owner,
                 provider,
@@ -261,16 +265,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 )
                 .await?;
             }
-            Ok::<_, PortError>((draft, Destination::new(anchor, tail)))
-        }
-        .await;
-        draft_plans.push(plan);
-    }
-    let mut steps = Vec::with_capacity(draft_plans.len());
-    for plan in draft_plans {
-        let item_checkpoint = provider.egress_checkpoint();
-        let proposed = async {
-            let (draft, destination) = plan?;
+            let destination = Destination::new(anchor, tail);
             // Approval governs these exact create bytes. A title reference
             // stays authored until the target is known to exist.
             let targets = resolve_draft_targets(
@@ -316,46 +311,12 @@ pub(in crate::mcp::note_tools) async fn prepare(
                             | notarium_core::DomainError::RateLimited { .. }
                     ) =>
             {
-                let item_skill_spaces =
-                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint);
-                let item_out_of_project_spaces = provider
-                    .observed_non_primary_out_of_project_note_spaces_since(
-                        &item_checkpoint,
-                        &place.project.reference,
-                    );
-                provider.rollback_egress(item_checkpoint);
-                for skill_space in &item_skill_spaces {
-                    provider.witness_foreign_space_error(
-                        skill_space,
-                        super::super::super::ForeignSpaceWitnessKind::Skill,
-                    )?;
-                }
-                for out_space in &item_out_of_project_spaces {
-                    if !item_skill_spaces.contains(out_space) {
-                        provider.witness_foreign_space_error(
-                            out_space,
-                            super::super::super::ForeignSpaceWitnessKind::Metadata,
-                        )?;
-                    }
-                }
+                provider.settle_rejected_egress(item_checkpoint)?;
                 CreateStep::Invalid {
                     code: error.code().to_owned(),
                 }
             }
-            Err(error) => {
-                let item_skill_spaces =
-                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint);
-                provider.rollback_egress(item_checkpoint);
-                if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                    for skill_space in &item_skill_spaces {
-                        provider.witness_foreign_space_error(
-                            skill_space,
-                            super::super::super::ForeignSpaceWitnessKind::Skill,
-                        )?;
-                    }
-                }
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         });
     }
     if !steps

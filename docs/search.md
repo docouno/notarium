@@ -55,12 +55,11 @@ before shutting down canonical storage.
   revision becomes historical during a blob read, the reader adds its
   write-time placement and checks access again. A project filter matches
   the selected and current paths. The live check also enforces a requested
-  folder and the Space service exclusion for Space-wide readers. A filtering
-  recipient can trigger the same retry without a folder. An older write-time path still requires
-  read access, even if it falls outside the selected subtree. A rename alone
-  need not remove an authorized match. Search applies the exact taint masks of both
-  returned chats and any lookahead chat overflow witness that marks the result
-  `truncated = true`.
+  folder and the Space service exclusion for Space-wide readers. An older
+  write-time path still requires read access, even if it falls outside the
+  selected subtree. A rename alone need not remove an authorized match.
+  Search applies the exact taint masks of both returned chats and any
+  lookahead chat overflow witness that marks the result `truncated = true`.
 - For provider-recipient search and recall, the output limit counts notes
   admitted for that recipient. A single lexical and vector collection can
   inspect up to 800 distinct ranked notes per branch before graph expansion.
@@ -78,11 +77,12 @@ before shutting down canonical storage.
   note overflow witness, or chat candidate during hydration or final live
   verification, search repeats selection once from the same pinned ranking
   inputs under the original deadline and graph budget, refreshing exact receipt
-  placements and enabling canonical preflight. For unscoped queries, single-clause
-  lexical fallback triggers on the pinned cut when strict matches are below
-  `min(top_k, 10)` and keeps a bounded reserve for the retry; a second live
-  loss on the same query returns `CursorStale`. The retry reuses the query
-  embedding.
+  placements and enabling canonical preflight.
+  A filtering recipient can trigger this retry without a folder.
+  For unscoped queries, single-clause lexical fallback triggers on the pinned
+  cut when strict matches are below `min(top_k, 10)` and keeps a bounded
+  reserve for the retry. A second live loss on the same query returns
+  `CursorStale`. The retry reuses the query embedding.
 - The hybrid path fuses lexical and vector ranks with reciprocal rank fusion
   (`k = 60`). The vector branch ranks each note by its best matching chunk
   and also retains the leading chunks for recall. Recall can expand the

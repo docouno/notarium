@@ -306,6 +306,13 @@ struct QueueS3Audit {
     puts: Mutex<Vec<(blake3::Hash, String)>>,
     pause: Mutex<Option<(blake3::Hash, Arc<tokio::sync::Barrier>)>>,
     takeover: Mutex<Option<PausedQueuePut>>,
+    marker: Mutex<Option<PausedMarker>>,
+}
+
+#[derive(Debug)]
+struct PausedMarker {
+    reached: tokio::sync::oneshot::Sender<String>,
+    resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[derive(Debug)]
@@ -323,6 +330,7 @@ impl QueueS3Audit {
             puts: Mutex::default(),
             pause: Mutex::default(),
             takeover: Mutex::default(),
+            marker: Mutex::default(),
         }
     }
 }
@@ -332,8 +340,18 @@ impl S3Transport for QueueS3Audit {
         if req.method == http::Method::PUT
             && let Some(key) = &req.key
             && key.contains("/cas-v1/")
-            && !TerminalMarkerMeta::is_terminal_marker(&req.body)
         {
+            if TerminalMarkerMeta::is_terminal_marker(&req.body) {
+                if let Some(marker) = self.marker.lock().unwrap().take() {
+                    let key = key.clone();
+                    return Box::pin(async move {
+                        let _ = marker.reached.send(key);
+                        let _ = marker.resume.await;
+                        self.origin.send(req).await
+                    });
+                }
+                return self.origin.send(req);
+            }
             let hash = blake3::hash(&req.body);
             self.puts.lock().unwrap().push((hash, key.clone()));
             let pause = self.takeover.lock().unwrap().take_if(|p| p.hash == hash);
@@ -370,6 +388,34 @@ impl S3Transport for QueueS3Audit {
         }
         self.origin.send(req)
     }
+}
+
+fn publication_id(key: &str) -> &str {
+    key.rsplit('/').nth(1).expect("CAS publication key")
+}
+
+async fn wait_for_discard(
+    store: &CanonicalStore,
+    scope: &HistoryScope,
+    prepared: &notarium_canonical::blobs::PreparedBlobSource,
+    key: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !store
+            .blob_publication_physically_removed_for_test(
+                &scope.space_id,
+                publication_id(key),
+                prepared.digest(),
+                prepared.raw_size(),
+            )
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("background retirement did not finish for {key}"));
 }
 
 enum QueuePhysical<'a> {
@@ -423,6 +469,7 @@ impl QueuePhysical<'_> {
                     assert!(keys.is_empty(), "rejected input reached S3");
                 }
                 for key in keys {
+                    wait_for_discard(store, scope, &prepared, &key).await;
                     let observed = audit
                         .origin
                         .send(S3RawRequest {
@@ -1307,6 +1354,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         }
     }
 
+    let mut rejected_large = None;
     let mut full_count = 0usize;
     for (idx, h) in (1..).zip(handles) {
         match h.await.unwrap() {
@@ -1317,14 +1365,7 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
                 assert_eq!(limit, 16);
                 full_count += 1;
                 if idx % 2 == 0 {
-                    physical
-                        .assert_discarded(
-                            store,
-                            &scope,
-                            &format!("large-pending-{idx}-{}", "x".repeat(33_000)),
-                            false,
-                        )
-                        .await;
+                    rejected_large = Some(format!("large-pending-{idx}-{}", "x".repeat(33_000)));
                 }
             }
             SubmitUserChatOutcome::Changed | SubmitUserChatOutcome::Appended(_) => {
@@ -1355,6 +1396,10 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         actual_pending_refs, expected_pending_blobs,
         "17th Full submit_user_chat_input must leak zero CAS blob_refs"
     );
+
+    if let Some(body) = rejected_large {
+        physical.assert_discarded(store, &scope, &body, false).await;
+    }
 
     // Pick a >32 KiB queued item to verify CAS ref transfer on consume!
     let target_pending = queued_ids
@@ -1477,6 +1522,17 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
         }
         other => panic!("expected one queued input and one full result: {other:?}"),
     };
+    assert_eq!(
+        store
+            .execute_diagnostic_read_sql_for_test(
+                None,
+                "SELECT COUNT(*) FROM blob_references WHERE owner_kind='chat_pending_input'",
+            )
+            .await
+            .unwrap(),
+        expected_pending_blobs,
+        "the consumed reference is replaced by exactly one winning publication"
+    );
     let SubmitUserChatOutcome::Queued(replayed) = store
         .submit_user_chat_input(owner_ctx(&scope, owner.clone()), accepted)
         .await
@@ -1506,8 +1562,16 @@ async fn run_chat_skip_pointers_inline_cas_queue_and_redaction_suite(
             .map(|(_, key)| key.clone())
             .collect();
         assert_eq!(keys.len(), 2);
+        let winner = store
+            .active_blob_publication_id_for_test(&scope.space_id, prepared.digest())
+            .await
+            .unwrap()
+            .unwrap();
         let mut markers = 0;
         for key in keys {
+            if publication_id(&key) != winner {
+                wait_for_discard(store, &scope, &prepared, &key).await;
+            }
             let response = audit
                 .origin
                 .send(S3RawRequest {
@@ -4742,6 +4806,194 @@ async fn l7_postgres_s3_chats_jobs_and_collab_parity() {
     successor_runtime.shutdown().await.unwrap();
     runtime.shutdown().await.expect("shutdown PG+S3 runtime");
     fixtures.drop_pg_schema(&pg_schema).await;
+}
+
+#[tokio::test]
+async fn rejected_chat_uploads_commit_taint_before_terminal_put() {
+    use tokio::{sync::oneshot, time::timeout};
+
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let bucket = fixtures.fresh_s3_bucket("chat-discard");
+    let s3 = fixtures.s3_config(bucket, S3BucketModePolicy::DetectFromBucket);
+    admin_ensure_bucket(&s3, Some("Enabled")).await.unwrap();
+    let audit = Arc::new(QueueS3Audit::new(&s3));
+    let cfg = fixtures.pg_s3_config(sample_installation_id(177), &schema, s3);
+    let (store, runtime) = CanonicalRuntime::open_with_s3_transport(cfg, Some(audit.clone()))
+        .await
+        .unwrap();
+    let actor = sample_principal_id(177);
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(177),
+            incarnation: sample_incarnation(177),
+            root_folder_id: sample_folder_id(177),
+            slug: "chat-discard".into(),
+            kind: SpaceKind::Personal,
+            owner: actor.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let thread = sample_thread_id(177);
+    let caller = || owner_ctx(&scope, actor.clone());
+    let created = store
+        .create_chat(
+            caller(),
+            next_mutation(
+                &scope,
+                &actor,
+                CreateChat {
+                    thread: thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Discard".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+    let append = |parent, body| {
+        next_mutation(
+            &scope,
+            &actor,
+            AppendChat {
+                thread: thread.clone(),
+                parent,
+                kind: ChatEntryKind::Human,
+                body: ChatInputBody::Text(body),
+                referenced_notes: Vec::new(),
+                tainted: false,
+                tool_calls: Vec::new(),
+                compacts_through: None,
+                egress_delta: None,
+                interruption: None,
+                proposed_diff: None,
+                proposed_effect: None,
+            },
+        )
+    };
+    let tainted = caller();
+    tainted.auth().taint().mark_external_read();
+    let mask = tainted.auth().taint().bits();
+    let mut head = store
+        .append_chat(tainted, append(created.head, "seed".into()))
+        .await
+        .unwrap()
+        .value;
+    assert!(head.tainted);
+    let input = |expected_leaf, body| SubmitUserChatInput {
+        identity: next_mutation(&scope, &actor, ()).identity,
+        id: PendingInputId::from_bytes(random_bytes_16()),
+        thread: thread.clone(),
+        expected_leaf,
+        body,
+        mentions_agent: false,
+    };
+    let limit = Duration::from_secs(10);
+    for case in ["changed", "conflict", "full"] {
+        if case == "full" {
+            claim_run(
+                &store,
+                caller(),
+                ChatAudience::Personal,
+                &thread,
+                &sample_run_id(177),
+                head.seq,
+            )
+            .await;
+            for n in 0..15 {
+                assert!(matches!(
+                    store
+                        .submit_user_chat_input(caller(), input(head.seq, format!("slot {n}")))
+                        .await
+                        .unwrap(),
+                    SubmitUserChatOutcome::Queued(_)
+                ));
+            }
+        }
+        let ctx = caller();
+        assert_eq!(ctx.auth().taint().bits(), 0);
+        let body = format!("{case}-{}", "x".repeat(33_000));
+        let prepared = store.prepare_blob(body.as_bytes()).unwrap();
+        let hash = blake3::hash(&prepared.s3_parts()[0].compressed);
+        let (reached, marker) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *audit.marker.lock().unwrap() = Some(PausedMarker { reached, resume });
+        if case == "conflict" {
+            let mut request = append(head.seq, body);
+            request.preconditions.revision = Some(created.revision.clone());
+            assert_eq!(
+                timeout(limit, store.append_chat(ctx.clone(), request))
+                    .await
+                    .expect("append waited for retirement")
+                    .unwrap_err(),
+                PortError::Domain(DomainError::RevisionConflict {
+                    current: head.thread_revision.clone().unwrap(),
+                    lineage: None,
+                })
+            );
+        } else {
+            // Change the admission decision after preflight but before the writer.
+            let (reached, uploaded) = oneshot::channel();
+            let (proceed, resume) = oneshot::channel();
+            *audit.takeover.lock().unwrap() = Some(PausedQueuePut {
+                hash,
+                uploaded: true,
+                reached,
+                resume,
+            });
+            let mut submit = store.submit_user_chat_input(ctx.clone(), input(head.seq, body));
+            tokio::select! {
+                result = &mut submit => panic!("missing data PUT: {result:?}"),
+                result = timeout(limit, uploaded) => { result.unwrap().unwrap(); }
+            }
+            if case == "changed" {
+                head = store
+                    .append_chat(caller(), append(head.seq, "advance".into()))
+                    .await
+                    .unwrap()
+                    .value;
+            } else {
+                assert!(matches!(
+                    store
+                        .submit_user_chat_input(caller(), input(head.seq, "last slot".into()))
+                        .await
+                        .unwrap(),
+                    SubmitUserChatOutcome::Queued(_)
+                ));
+            }
+            proceed.send(()).unwrap();
+            let outcome = timeout(limit, submit)
+                .await
+                .expect("submission waited for retirement")
+                .unwrap();
+            match case {
+                "changed" => assert!(matches!(outcome, SubmitUserChatOutcome::Changed)),
+                "full" => assert!(matches!(outcome, SubmitUserChatOutcome::Full { limit: 16 })),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(ctx.auth().taint().bits(), mask, "{case}");
+        let key = timeout(limit, marker).await.unwrap().unwrap();
+        assert!(audit.puts.lock().unwrap().contains(&(hash, key.clone())));
+        assert_eq!(
+            store
+                .execute_diagnostic_read_sql_for_test(None, "SELECT COUNT(*) FROM blob_references")
+                .await
+                .unwrap(),
+            0
+        );
+        release.send(()).unwrap();
+        wait_for_discard(&store, &scope, &prepared, &key).await;
+    }
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
 }
 
 #[tokio::test]

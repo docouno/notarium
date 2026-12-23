@@ -5499,6 +5499,40 @@ mod tests {
             .expect("note must remain active");
         assert_eq!(moved_head.slug, "doc");
 
+        // A direct watcher event can reach a file below the inventory depth cap.
+        drop(worker);
+        let mut deep = PathBuf::from("Team");
+        for _ in 0..notarium_core::model::MAX_FOLDER_DEPTH {
+            deep.push("d");
+        }
+        fs::create_dir_all(env.root.join(&deep)).unwrap();
+        deep.push("doc.md");
+        fs::rename(env.root.join("Team/draft .md"), env.root.join(&deep)).unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([PathBuf::from("team/doc.md"), deep.clone()]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get(deep.to_str().unwrap())
+                .map(|issue| issue.reason),
+            Some(ConflictReason::UnsafePath)
+        );
+        let team = env
+            .store
+            .resolve_folder_path(ctx.clone(), None, "team".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(team.path, "team");
+        assert_eq!(team.revision, team_after.revision);
+
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }

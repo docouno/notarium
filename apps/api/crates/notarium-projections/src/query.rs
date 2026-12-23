@@ -734,6 +734,34 @@ pub async fn select_window(input: WindowInput<'_>) -> Result<Selection, PortErro
     select_view_window(input, None, None).await
 }
 
+/// The output limit does not bound the number of bucket collisions.
+/// Charge every page of the candidate scan against the same budget.
+pub(crate) async fn verify_bucketed_tags(
+    store: &DerivedStore,
+    scope: &HistoryScope,
+    cut: SpaceSeq,
+    candidates: &Bitmap,
+    required: &BTreeSet<String>,
+) -> Result<Bitmap, PortError> {
+    let mut verified = Bitmap::new();
+    let mut remaining = MAX_BATCH_METADATA_BYTES;
+    for page in dense_pages(candidates) {
+        let rows = store
+            .hydrate_tag_candidates(scope, cut, &page, &mut remaining)
+            .await?;
+        for (row, dense) in rows.into_iter().zip(page) {
+            let row = row.ok_or_else(stale_cut)?;
+            if required
+                .iter()
+                .all(|tag| row.tags.binary_search(tag).is_ok())
+            {
+                verified.add(dense);
+            }
+        }
+    }
+    Ok(verified)
+}
+
 pub(crate) async fn select_view_window(
     input: WindowInput<'_>,
     rank_view: Option<&ViewRef>,
@@ -765,26 +793,14 @@ pub(crate) async fn select_view_window(
     )
     .await?;
     if let Some(required_tags) = verify_tags.filter(|tags| !tags.is_empty()) {
-        let mut verified = Bitmap::new();
-        // The output limit does not bound the number of bucket collisions.
-        // Check the whole scan against one budget before reading each page.
-        let mut remaining = MAX_BATCH_METADATA_BYTES;
-        for page in dense_pages(&matching) {
-            let rows = input
-                .store
-                .hydrate_tag_candidates(input.scope, input.cut, &page, &mut remaining)
-                .await?;
-            for (note, dense) in rows.into_iter().zip(page) {
-                let note = note.ok_or_else(stale_cut)?;
-                if required_tags
-                    .iter()
-                    .all(|tag| note.tags.binary_search(tag).is_ok())
-                {
-                    verified.add(dense);
-                }
-            }
-        }
-        matching = verified;
+        matching = verify_bucketed_tags(
+            input.store,
+            input.scope,
+            input.cut,
+            &matching,
+            required_tags,
+        )
+        .await?;
     }
 
     let header_sort = input

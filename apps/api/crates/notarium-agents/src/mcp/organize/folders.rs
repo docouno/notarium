@@ -7,6 +7,7 @@ use notarium_core::{
     ports::{
         FolderChangePreflight, FolderPreflightOutcome, FolderSnapshot, FolderWriteCheck,
         MoveFolder, Mutation, Preconditions, RenameFolder, RenameProject, SpaceContext,
+        TrashedFolderAncestry,
     },
 };
 use notarium_syntax::ability::project_slug_key;
@@ -49,6 +50,7 @@ struct FolderRoute {
     folder: FolderId,
     revision: RevisionId,
     is_project: bool,
+    space_metadata_probed: bool,
     operation: FolderOperation,
     ancestor_revisions: Vec<(FolderId, RevisionId)>,
 }
@@ -101,6 +103,7 @@ impl FolderRoute {
         source: FolderSnapshot,
         operation: FolderOperation,
         destination: Option<&FolderSnapshot>,
+        space_metadata_probed: bool,
     ) -> Result<Self, PortError> {
         // Each read contains the folder itself followed by its visible parents.
         // For a move, the destination becomes the first parent on the receipt.
@@ -123,6 +126,7 @@ impl FolderRoute {
             folder: source.reference.folder_id,
             revision: source.revision,
             is_project: source.project_meta.is_some(),
+            space_metadata_probed,
             operation,
             ancestor_revisions,
         })
@@ -161,6 +165,7 @@ fn proof_ancestors_unchanged(
 struct FolderAddress {
     scope: SpaceContext,
     project: Option<FolderSnapshot>,
+    space_metadata_probed: bool,
 }
 
 impl FolderAddress {
@@ -184,6 +189,7 @@ impl FolderAddress {
             return Err(DomainError::SpaceReadOnly.into());
         }
         let scope = session::space(call, &space).await?;
+        scope.auth().authorize_space_write_static(&space)?;
         let grant = scope
             .auth()
             .spaces()
@@ -201,74 +207,29 @@ impl FolderAddress {
             Some(id) => Some(snapshot_by_id(call, &scope, &id).await?),
             None => None,
         };
-        Ok(Self { scope, project })
+        Ok(Self {
+            scope,
+            project,
+            space_metadata_probed: false,
+        })
     }
 
     async fn resolve(
-        &self,
+        &mut self,
         call: &ToolCallContext<'_>,
         path: &str,
     ) -> Result<FolderSnapshot, PortError> {
-        let path = path.trim_matches('/');
-        let Some(project) = &self.project else {
-            return resolve_snapshot(call, &self.scope, None, path).await;
-        };
-        if path.is_empty() {
-            return Ok(project.clone());
-        }
-        let base = Some(project.reference.folder_id.clone());
-        if project.is_root {
-            let folder = resolve_snapshot(call, &self.scope, base, path).await?;
-            if folder.project.is_none() {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            return Ok(folder);
-        }
-        let expected_rel = corpus::join_folder_path(&project.path, path);
-        let mut project_alias: Option<FolderSnapshot> = None;
-        match resolve_snapshot(call, &self.scope, base.clone(), path).await {
-            Ok(folder) => {
-                if corpus::same_folder_path(&folder.path, &expected_rel) {
-                    return Ok(folder);
-                }
-                project_alias = Some(folder);
-            }
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
-            Err(error) => return Err(error),
-        }
-        let mut stripped_alias: Option<FolderSnapshot> = None;
-        if let Some(suffix) = corpus::strip_folder_prefix(path, &project.path) {
-            let expected_stripped = corpus::join_folder_path(&project.path, &suffix);
-            match resolve_snapshot(call, &self.scope, base, &suffix).await {
-                Ok(folder) => {
-                    if corpus::same_folder_path(&folder.path, &expected_stripped) {
-                        return Ok(folder);
-                    }
-                    stripped_alias = Some(folder);
-                }
-                Err(PortError::Domain(DomainError::ResourceNotFound)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if let Some(folder) = project_alias.or(stripped_alias) {
-            return Ok(folder);
-        }
-        // A Space-wide caller can paste an older physical path, including
-        // one to a nested project in the selected subtree.
-        if self
-            .scope
-            .auth()
-            .can_access_space_wide(&project.reference.space_id)
-        {
-            let folder = resolve_snapshot(call, &self.scope, None, path).await?;
-            if folder
-                .ancestor_folders
-                .contains(&project.reference.folder_id)
-            {
-                return Ok(folder);
-            }
-        }
-        Err(DomainError::ResourceNotFound.into())
+        let (folder, probed) = corpus::resolve_existing_project_folder(
+            call,
+            &self.scope.with_preflight_taint(),
+            self.project.as_ref(),
+            path.trim_matches('/'),
+        )
+        .await?;
+        self.space_metadata_probed |= probed;
+        folder
+            .filter(|folder| self.project.is_none() || folder.project.is_some())
+            .ok_or_else(|| DomainError::ResourceNotFound.into())
     }
 }
 
@@ -298,31 +259,15 @@ async fn admit_folder_snapshot(
     .await
 }
 
-async fn resolve_snapshot(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    base: Option<FolderId>,
-    path: &str,
-) -> Result<FolderSnapshot, PortError> {
-    let resolved = call
-        .registry
-        .engine
-        .resolve_folder_path(scope.with_preflight_taint(), base, path.to_owned())
-        .await?
-        .ok_or(DomainError::ResourceNotFound)?;
-    scope.scope().check(&resolved.history)?;
-    if resolved.reference.space_id != scope.scope().space_id {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    Ok(resolved)
-}
-
 async fn snapshot_by_id(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     id: &FolderId,
 ) -> Result<FolderSnapshot, PortError> {
-    let resolved = resolve_snapshot(call, scope, Some(id.clone()), "").await?;
+    let resolved =
+        corpus::lookup_folder_path(call, &scope.with_preflight_taint(), Some(id.clone()), "")
+            .await?
+            .ok_or(DomainError::ResourceNotFound)?;
     if resolved.reference.folder_id != *id {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
@@ -427,34 +372,20 @@ async fn witness_ability_write_forbidden(
     DomainError::AbilityWriteForbidden.into()
 }
 
-async fn maybe_witness_nested_projects(
+async fn witness_space_wide_folder_projects(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
-    folder: &FolderRef,
-    include_rename_project: bool,
 ) -> Result<(), PortError> {
-    let tool_matches = matches!(call.tool, ToolName::MoveFolder | ToolName::RenameFolder)
-        || (include_rename_project && call.tool == ToolName::RenameProject);
-    if !call.is_in_app()
-        || !tool_matches
-        || !scope.auth().can_access_space_wide(&scope.scope().space_id)
-    {
-        return Ok(());
-    }
-    let Some(selection) = call.provider_selection(scope).await? else {
-        return Ok(());
-    };
-    if selection.project_only.is_some() {
-        return Ok(());
-    }
-    let refreshed = call.refresh_space(scope)?;
-    if call
-        .registry
-        .catalog
-        .folder_has_nested_project(refreshed.with_preflight_taint(), folder.clone())
-        .await?
-    {
-        call.record_space_projects_witness(&scope.scope().space_id)?;
+    let id = &scope.scope().space_id;
+    if call.is_in_app() && scope.auth().can_access_space_wide(id) {
+        if call
+            .provider_selection(scope)
+            .await?
+            .is_none_or(|sel| sel.project_only.is_some())
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        call.record_space_projects_witness(id)?;
     }
     Ok(())
 }
@@ -521,63 +452,31 @@ async fn map_folder_error(
                 if let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await {
                     return call.collapse_hidden(err);
                 }
-                if let Err(err) = maybe_witness_nested_projects(call, scope, folder, true).await {
+                if let Err(err) = witness_space_wide_folder_projects(call, scope).await {
                     return call.collapse_hidden(err);
                 }
             }
             DomainError::SpaceReadOnly.into()
         }
         PortError::Domain(DomainError::PathConflict { ref target }) => {
-            if call.tool == ToolName::RenameProject {
-                let selection = match call.provider_selection(scope).await {
-                    Ok(selection) => selection,
-                    Err(err) => return call.collapse_hidden(err),
-                };
-                if selection
-                    .as_ref()
-                    .is_none_or(|sel| sel.project_only.is_some())
-                {
-                    return DomainError::ResourceNotFound.into();
-                }
-                if let Err(err) = call.record_space_projects_witness(&scope.scope().space_id) {
-                    return call.collapse_hidden(err);
-                }
-                if let Err(err) = corpus::record_folder_origin(call, scope, folder).await {
-                    return call.collapse_hidden(err);
-                }
-                if let Some(parent_id) = &target.parent {
-                    let parent_ref = FolderRef {
-                        space_id: target.space_id.clone(),
-                        folder_id: parent_id.clone(),
-                    };
-                    if let Err(err) = corpus::record_folder_origin(call, scope, &parent_ref).await {
-                        return call.collapse_hidden(err);
-                    }
-                }
-            } else if let Some(dest) = dest_folder {
-                if let Err(err) = corpus::record_folder_origin(call, scope, dest).await {
-                    return call.collapse_hidden(err);
-                }
-                if let Err(err) = corpus::record_folder_origin(call, scope, folder).await {
-                    return call.collapse_hidden(err);
-                }
-            } else {
-                if let Some(parent_id) = &target.parent {
-                    let parent_ref = FolderRef {
-                        space_id: target.space_id.clone(),
-                        folder_id: parent_id.clone(),
-                    };
-                    if let Err(err) = corpus::record_folder_origin(call, scope, &parent_ref).await {
-                        return call.collapse_hidden(err);
-                    }
-                } else if let Err(err) =
+            // A conflicting sibling may itself be a nested project.
+            if let Err(err) = witness_space_wide_folder_projects(call, scope).await {
+                return call.collapse_hidden(err);
+            }
+            let parent = target.parent.as_ref().map(|id| FolderRef {
+                space_id: target.space_id.clone(),
+                folder_id: id.clone(),
+            });
+            let destination = dest_folder.or(parent.as_ref());
+            if let Err(err) = witness_folder_pair(call, scope, folder, destination).await {
+                return call.collapse_hidden(err);
+            }
+            if destination.is_none()
+                && call.tool != ToolName::RenameProject
+                && let Err(err) =
                     corpus::record_nearest_live_folder_origin(call, scope, None, "").await
-                {
-                    return call.collapse_hidden(err);
-                }
-                if let Err(err) = corpus::record_folder_origin(call, scope, folder).await {
-                    return call.collapse_hidden(err);
-                }
+            {
+                return call.collapse_hidden(err);
             }
             error
         }
@@ -594,7 +493,7 @@ async fn map_folder_error(
                 return call.collapse_hidden(err);
             }
             if diagnostic.reason == ValidationReason::InvalidState
-                && let Err(err) = maybe_witness_nested_projects(call, scope, folder, false).await
+                && let Err(err) = witness_space_wide_folder_projects(call, scope).await
             {
                 return call.collapse_hidden(err);
             }
@@ -684,7 +583,7 @@ async fn plan(
 ) -> Result<FolderRoute, PortError> {
     match parsed {
         ParsedFolderArgs::Move(args) => {
-            let address =
+            let mut address =
                 FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
             let source = address.resolve(call, &args.folder).await?;
             admit_folder_snapshot(call, &address.scope, &source).await?;
@@ -747,14 +646,18 @@ async fn plan(
                         move_parent: Some(parent),
                     },
                     None,
+                    address.space_metadata_probed,
                 ),
-                FolderPreflightOutcome::WouldApply => {
-                    FolderRoute::new(source, FolderOperation::Move { parent }, Some(&dest))
-                }
+                FolderPreflightOutcome::WouldApply => FolderRoute::new(
+                    source,
+                    FolderOperation::Move { parent },
+                    Some(&dest),
+                    address.space_metadata_probed,
+                ),
             }
         }
         ParsedFolderArgs::Rename(args) => {
-            let address =
+            let mut address =
                 FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
             let source = address.resolve(call, &args.folder).await?;
             admit_folder_snapshot(call, &address.scope, &source).await?;
@@ -803,7 +706,7 @@ async fn plan(
                 }
                 FolderPreflightOutcome::WouldApply => FolderOperation::Rename,
             };
-            FolderRoute::new(source, operation, None)
+            FolderRoute::new(source, operation, None, address.space_metadata_probed)
         }
         ParsedFolderArgs::RenameProject(args) => {
             let (scope, project) =
@@ -853,7 +756,7 @@ async fn plan(
                 }
                 FolderPreflightOutcome::WouldApply => FolderOperation::RenameProject,
             };
-            FolderRoute::new(source, operation, None)
+            FolderRoute::new(source, operation, None, false)
         }
     }
 }
@@ -862,7 +765,7 @@ async fn admit_trashed_replay_folder(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder_id: &FolderId,
-) -> Result<(), PortError> {
+) -> Result<TrashedFolderAncestry, PortError> {
     let reference = FolderRef {
         space_id: scope.scope().space_id.clone(),
         folder_id: folder_id.clone(),
@@ -875,11 +778,14 @@ async fn admit_trashed_replay_folder(
     if live.reference != reference {
         return Err(DomainError::ResourceNotFound.into());
     }
-    corpus::admit_folder_boundary(call, scope, &reference, live.project.as_ref(), None).await?;
-    let class = scope
-        .auth()
-        .folder_mutation_class(&scope.scope().space_id)?;
-    corpus::admit_folder_write(call, scope, &reference, live.project.as_ref(), class).await
+    if call.is_in_app() {
+        corpus::admit_folder_boundary(call, scope, &reference, live.project.as_ref(), None).await?;
+        let class = scope
+            .auth()
+            .folder_mutation_class(&scope.scope().space_id)?;
+        corpus::admit_folder_write(call, scope, &reference, live.project.as_ref(), class).await?;
+    }
+    Ok(live)
 }
 
 fn include_folder_metadata(
@@ -908,6 +814,10 @@ pub(super) async fn handle(
         .journal_plan("folder-route", || async { plan(call, &parsed).await })
         .await?;
     let scope = call.confined_space(route.scope.clone()).await?;
+    if replayed && route.space_metadata_probed && call.is_in_app() {
+        authorize_space_wide_project_folder_op(call, &scope).await?;
+        call.record_space_metadata_witness(&scope.scope().space_id)?;
+    }
     let target_is_project = route.is_project;
     let is_project_folder_op = matches!(name, ToolName::RenameFolder | ToolName::MoveFolder);
     if name == ToolName::RenameProject || (is_project_folder_op && target_is_project) {
@@ -928,24 +838,12 @@ pub(super) async fn handle(
                 }
             }
             Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {
-                if in_app {
-                    admit_trashed_replay_folder(call, &scope, &route.folder).await?;
-                }
-                if is_project_folder_op && !target_is_project {
-                    let live = call
-                        .registry
-                        .catalog
-                        .trashed_folder_ancestry(
-                            call.account(),
-                            FolderRef {
-                                space_id: scope.scope().space_id.clone(),
-                                folder_id: route.folder.clone(),
-                            },
-                        )
-                        .await?;
-                    if live.project.as_ref() == Some(&route.folder) {
-                        authorize_space_wide_project_folder_op(call, &scope).await?;
-                    }
+                let live = admit_trashed_replay_folder(call, &scope, &route.folder).await?;
+                if is_project_folder_op
+                    && !target_is_project
+                    && live.project.as_ref() == Some(&route.folder)
+                {
+                    authorize_space_wide_project_folder_op(call, &scope).await?;
                 }
             }
             Err(error) => return Err(error),

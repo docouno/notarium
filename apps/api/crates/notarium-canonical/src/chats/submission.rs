@@ -278,7 +278,6 @@ pub(super) async fn submit(
         None
     };
 
-    let discard = staged.as_ref().and_then(StagedBlobTicket::discard);
     let owned = store.clone();
     let auth = ctx.auth().clone();
     let tx_boundary = boundary.clone();
@@ -298,7 +297,6 @@ pub(super) async fn submit(
     let result = deadline
         .submit_with_replay::<StoredUserChatSubmissionV1>(store, &ctx.budget, intent)
         .await;
-    settle_queue_upload(deadline, &ctx.budget, discard, &result).await?;
     match result {
         Ok((stored, replayed)) => Ok(stored.into_outcome_with_replay(ctx.auth(), replayed)),
         Err(PortError::Domain(DomainError::RevisionConflict { .. })) => {

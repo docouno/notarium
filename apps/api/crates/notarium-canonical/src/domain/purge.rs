@@ -629,7 +629,7 @@ async fn purge_note_inner(
         {
             if let Some((pending, response, pending_taint)) = deadline
                 .prepare(&ctx.budget, || {
-                    load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp)
+                    load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp, &ctx.budget)
                 })
                 .await?
             {
@@ -649,7 +649,12 @@ async fn purge_note_inner(
             }
             if let Some((receipt, completed_epoch)) = deadline
                 .prepare(&ctx.budget, || {
-                    load_completed_receipt_for_idempotency(store, &space_rec.scope, &idemp)
+                    load_completed_receipt_for_idempotency(
+                        store,
+                        &space_rec.scope,
+                        &idemp,
+                        &ctx.budget,
+                    )
                 })
                 .await?
             {
@@ -908,7 +913,7 @@ pub(crate) async fn mint_and_purge_impl(
             let mut delivery_taint = receipt.pending_taint;
             if let Some((pending, _, resume_taint)) = deadline
                 .prepare(&ctx.budget, || {
-                    load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp)
+                    load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp, &ctx.budget)
                 })
                 .await
                 .map_err(|err| match err {
@@ -927,7 +932,12 @@ pub(crate) async fn mint_and_purge_impl(
                 receipt.pending_taint = delivery_taint;
             } else if let Some((completed, completed_epoch)) = deadline
                 .prepare(&ctx.budget, || {
-                    load_completed_receipt_for_idempotency(store, &space_rec.scope, &idemp)
+                    load_completed_receipt_for_idempotency(
+                        store,
+                        &space_rec.scope,
+                        &idemp,
+                        &ctx.budget,
+                    )
                 })
                 .await
                 .map_err(|err| match err {
@@ -1338,7 +1348,7 @@ pub(crate) async fn mint_and_purge_impl(
         {
             if let Some((pending, response, pending_taint)) = deadline
                 .prepare(&ctx.budget, || {
-                    load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp)
+                    load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp, &ctx.budget)
                 })
                 .await?
             {
@@ -1358,7 +1368,12 @@ pub(crate) async fn mint_and_purge_impl(
             }
             if let Some((receipt, completed_epoch)) = deadline
                 .prepare(&ctx.budget, || {
-                    load_completed_receipt_for_idempotency(store, &space_rec.scope, &idemp)
+                    load_completed_receipt_for_idempotency(
+                        store,
+                        &space_rec.scope,
+                        &idemp,
+                        &ctx.budget,
+                    )
                 })
                 .await?
             {
@@ -2139,6 +2154,7 @@ async fn load_pending_purge_for_idempotency(
     store: &CanonicalStore,
     scope: &HistoryScope,
     idemp: &CommandIdentitySpec,
+    budget: &notarium_core::ports::CallBudget,
 ) -> Result<
     Option<(
         PendingPurgeExecution,
@@ -2155,7 +2171,7 @@ async fn load_pending_purge_for_idempotency(
     let inner = std::sync::Arc::clone(&store.inner);
 
     let loaded = store
-        .with_read_tx(|tx| {
+        .with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
                 let srec = idemp_cl
                     .authorize_pre_lookup_tx(tx, &scope_cl, false)
@@ -2264,12 +2280,13 @@ async fn load_completed_receipt_for_idempotency(
     store: &CanonicalStore,
     scope: &HistoryScope,
     idemp: &CommandIdentitySpec,
+    budget: &notarium_core::ports::CallBudget,
 ) -> Result<Option<(crate::writer::StoredReceiptRow, LeaseEpoch)>, PortError> {
     let scope_cl = scope.clone();
     let idemp_cl = idemp.clone();
     let inner = std::sync::Arc::clone(&store.inner);
     store
-        .with_read_tx(|tx| {
+        .with_read_tx_budget(Some(budget), |tx| {
             Box::pin(async move {
                 let srec = load_space_record(tx, &scope_cl.space_id).await?;
                 srec.scope.check(&scope_cl)?;

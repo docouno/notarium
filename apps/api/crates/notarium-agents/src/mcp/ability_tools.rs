@@ -547,22 +547,8 @@ impl AbilityErrorWitnesses {
             if force_commit {
                 call.preserve_egress_on_transient_error();
             }
-            let (added_projects, added_skills, added_system_ability, added_note_spaces) =
-                call.added_ability_witnesses_since(&checkpoint);
-            call.rollback_egress(checkpoint);
-            for space_id in added_projects {
-                call.witness_foreign_space_error(
-                    &space_id,
-                    super::ForeignSpaceWitnessKind::Projects,
-                )?;
-            }
-            for space_id in added_skills {
-                self.record_skill_space(call, &space_id);
-            }
-            for space_id in added_note_spaces {
-                self.record_skill_space(call, &space_id);
-            }
-            if self.system_ability || added_system_ability {
+            call.settle_rejected_egress(checkpoint)?;
+            if self.system_ability {
                 call.record_system_ability("")?;
             }
             for space_id in &self.skill_spaces {
@@ -1551,13 +1537,8 @@ async fn list_with_project(
                 || async {
                     if let Some(meta) = &item.metadata {
                         let space_id = &meta.reference().space_id;
-                        let scope = match space_cache.get(space_id) {
-                            Some(Some(cached)) => cached.clone(),
-                            _ => {
-                                let fetched = session::space(call, space_id).await?;
-                                space_cache.insert(space_id.clone(), Some(fetched.clone()));
-                                fetched
-                            }
+                        let Some(scope) = cached_space_ctx(call, space_id, &mut space_cache).await? else {
+                            return Ok(None);
                         };
                         corpus::note_metadata(call, &scope, meta).await?;
                     } else if matches!(item.reference.identity, AbilityIdentity::System { .. })
@@ -2756,14 +2737,6 @@ async fn use_ability(
         return Err(invalid(ValidationReason::InvalidLimit));
     }
 
-    if kind == AbilityKind::Role
-        && args.session.is_some()
-        && call.auth.is_external_principal()
-        && call.auth.bearer_scope() == Some(notarium_core::ports::BearerScope::Read)
-    {
-        return Err(DomainError::AccessDenied.into());
-    }
-
     let can_replay_bind = kind == AbilityKind::Role
         && args.session.is_some()
         && !matches!(
@@ -3016,13 +2989,12 @@ fn role_scope_matches_project(scope: &AbilityScope, project: Option<&FolderRef>)
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct RoleBindPlan {
     already_active: bool,
     role: AbilityRef,
     project_hint: Option<FolderRef>,
-    #[serde(default)]
     clear_project_hint: bool,
-    #[serde(default)]
     expected_project_hint: ExpectedEpisodeProject,
 }
 

@@ -7,6 +7,7 @@ WITH RECURSIVE subtree(folder_id, depth, locked, is_project) AS (
     CROSS JOIN folder_heads AS child INDEXED BY idx_folder_heads_parent_lifecycle
     WHERE child.space_id = ?1 AND child.parent_folder_id = parent.folder_id
       AND child.lifecycle_state IN ('active', 'trashed')
+      AND parent.depth < 257
 )
 SELECT MAX(CASE WHEN depth = 0 AND ?3 = 0 THEN 0 ELSE locked END),
        MAX(is_project),

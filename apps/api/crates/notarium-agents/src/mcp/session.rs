@@ -382,7 +382,7 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
     let mut spaces = Vec::new();
     let mut pending_taints = Vec::new();
-    let mut failed_foreign: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
+    let mut failed_space: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
         None;
     let err_checkpoint = call.egress_checkpoint();
     let collected: Result<(), PortError> = async {
@@ -413,7 +413,7 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                     None => CatalogDisclosure::Space(ctx.scope().clone()),
                 };
                 let Some((proof, taint)) =
-                    project_metadata(call, ctx, source, &mut failed_foreign).await?
+                    project_metadata(call, ctx, source, &mut failed_space).await?
                 else {
                     continue;
                 };
@@ -446,14 +446,15 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     }
     .await;
     if let Err(error) = collected {
-        call.rollback_egress(err_checkpoint);
         if notarium_core::auth::PendingTaint::commits_on_error(&error) {
             commit_pending_taints_on_error(
                 call,
                 pending_taints,
                 super::ForeignSpaceWitnessKind::Metadata,
             )?;
-            record_failed_catalog_space_witness(call, failed_foreign)?;
+            record_failed_catalog_space_witness(call, failed_space)?;
+        } else {
+            call.rollback_egress(err_checkpoint);
         }
         return Err(error);
     }
@@ -557,7 +558,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     notarium_core::document::charge_metadata(&mut remaining, output.to_string().len())?;
     let mut items = Vec::new();
     let mut pending_taints = Vec::new();
-    let mut failed_foreign: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
+    let mut failed_space: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
         None;
     let err_checkpoint = call.egress_checkpoint();
     let collected: Result<(), PortError> = async {
@@ -621,7 +622,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                             call,
                             scope,
                             CatalogDisclosure::Folder(folder.clone()),
-                            &mut failed_foreign,
+                            &mut failed_space,
                         )
                         .await?
                         {
@@ -643,7 +644,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                                 call,
                                 scope,
                                 CatalogDisclosure::SpaceProjects(space.history.clone()),
-                                &mut failed_foreign,
+                                &mut failed_space,
                             )
                             .await?
                         }
@@ -686,14 +687,15 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     }
     .await;
     if let Err(error) = collected {
-        call.rollback_egress(err_checkpoint);
         if notarium_core::auth::PendingTaint::commits_on_error(&error) {
             commit_pending_taints_on_error(
                 call,
                 pending_taints,
                 super::ForeignSpaceWitnessKind::Projects,
             )?;
-            record_failed_catalog_space_witness(call, failed_foreign)?;
+            record_failed_catalog_space_witness(call, failed_space)?;
+        } else {
+            call.rollback_egress(err_checkpoint);
         }
         return Err(error);
     }
@@ -764,7 +766,7 @@ async fn project_metadata(
     call: &mut ToolCallContext<'_>,
     scope: SpaceContext,
     source: CatalogDisclosure,
-    failed_foreign: &mut Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
+    failed_space: &mut Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
 ) -> Result<Option<(Value, PendingMetadataTaint)>, PortError> {
     let witness_kind = match &source {
         CatalogDisclosure::SpaceProjects(_) => super::ForeignSpaceWitnessKind::Projects,
@@ -794,6 +796,7 @@ async fn project_metadata(
         && selection
             .as_ref()
             .is_none_or(|sel| sel.project_only.is_none());
+    let witness_on_error = foreign_space || witness_primary_space_wide;
     let proof = match call
         .registry
         .catalog
@@ -803,10 +806,8 @@ async fn project_metadata(
         Ok(proof) => proof,
         Err(error) if corpus::hidden(&error) => return Ok(None),
         Err(error) => {
-            if (foreign_space || witness_primary_space_wide)
-                && notarium_core::auth::PendingTaint::commits_on_error(&error)
-            {
-                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
+            if witness_on_error && notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                *failed_space = Some((scope.scope().space_id.clone(), witness_kind));
             }
             return Err(error);
         }
@@ -816,9 +817,9 @@ async fn project_metadata(
         scope,
         proof,
         selection,
-        foreign_space,
+        witness_on_error,
         witness_kind,
-        failed_foreign,
+        failed_space,
     )
 }
 
@@ -827,11 +828,16 @@ fn admit_project_metadata_proof(
     scope: SpaceContext,
     proof: notarium_core::classes::CanonicalMetadataContent,
     selection: Option<notarium_core::ports::ProviderSelection>,
-    foreign_space: bool,
+    witness_on_error: bool,
     witness_kind: super::ForeignSpaceWitnessKind,
-    failed_foreign: &mut Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
+    failed_space: &mut Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
 ) -> Result<Option<(Value, PendingMetadataTaint)>, PortError> {
     let preflight_auth = scope.auth().with_preflight_taint();
+    let mut on_error = |error: &PortError| {
+        if witness_on_error && notarium_core::auth::PendingTaint::commits_on_error(error) {
+            *failed_space = Some((scope.scope().space_id.clone(), witness_kind));
+        }
+    };
     let mut deferred_policy = None;
     if let Some(selection) = selection {
         if let Some(project) = &selection.project_only
@@ -843,42 +849,22 @@ fn admit_project_metadata_proof(
             ClassEgressFence::provider_metadata(proof.clone(), &preflight_auth, &selection.policy)
         {
             let error = PortError::from(error);
-            return if corpus::hidden(&error) {
-                Ok(None)
-            } else {
-                if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                    *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
-                }
-                Err(error)
-            };
-        }
-        if let Err(error) = call.record_current(proof.current()) {
-            if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
+            if corpus::hidden(&error) {
+                return Ok(None);
             }
+            on_error(&error);
             return Err(error);
         }
+        call.record_current(proof.current())
+            .inspect_err(&mut on_error)?;
         deferred_policy = Some(selection.policy);
     }
-    let text = match ClassEgressFence::mcp_metadata(&proof, &preflight_auth) {
-        Ok(text) => text,
-        Err(error) => {
-            let error = PortError::from(error);
-            if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
-            }
-            return Err(error);
-        }
-    };
-    let value = match serde_json::from_str(text) {
-        Ok(value) => value,
-        Err(_) => {
-            if foreign_space {
-                *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
-            }
-            return Err(invalid(ValidationReason::InvalidState));
-        }
-    };
+    let text = ClassEgressFence::mcp_metadata(&proof, &preflight_auth)
+        .map_err(PortError::from)
+        .inspect_err(&mut on_error)?;
+    let value = serde_json::from_str(text)
+        .map_err(|_| invalid(ValidationReason::InvalidState))
+        .inspect_err(on_error)?;
     Ok(Some((
         value,
         PendingMetadataTaint {

@@ -356,7 +356,6 @@ pub(super) async fn handle(
                 provider_scope.budget = call.budget();
                 match &error {
                     PortError::Domain(DomainError::RevisionConflict { .. }) => {
-                        call.invalidate_provider_selection(&provider_scope.scope().space_id);
                         corpus::record_note_origin_by_id(call, provider_scope, &note.note_id)
                             .await
                             .map_err(|err| call.collapse_hidden(err))?;
@@ -395,12 +394,13 @@ pub(super) async fn handle(
         (&call.target, post_scope)
     {
         provider_scope.budget = call.budget();
-        call.invalidate_provider_selection(&provider_scope.scope().space_id);
         let receipt_check =
-            admit_receipt_metadata(call, provider_scope, &route.target, &note, &committed).await;
+            admit_receipt_metadata(call, &provider_scope, &route.target, &note, &committed).await;
         if let Err(error) = receipt_check {
             if corpus::hidden(&error) {
-                tracing::debug!(code = error.code(), "memory receipt metadata unavailable");
+                witness_memory_target_origin(call, &provider_scope, &route.target)
+                    .await
+                    .map_err(|err| super::note_tools::post_commit_error(LABEL, err))?;
                 return Ok(json!({
                     "outcome": "recorded",
                     "summaryUpdated": committed.value.summary_updated,
@@ -421,7 +421,7 @@ pub(super) async fn handle(
 
 async fn admit_receipt_metadata(
     call: &mut ToolCallContext<'_>,
-    scope: SpaceContext,
+    scope: &SpaceContext,
     target: &MemoryTarget,
     note: &NoteRef,
     committed: &Committed<MemoryAppendResult>,
@@ -430,7 +430,7 @@ async fn admit_receipt_metadata(
         return Err(DomainError::AccessDenied.into());
     }
     let selection = call
-        .provider_selection(&scope)
+        .provider_selection(scope)
         .await?
         .ok_or(DomainError::AccessDenied)?;
     let revision = &committed.value.revision.revision;

@@ -1842,8 +1842,10 @@ impl Worker<'_> {
             .and_then(|stem| stem.to_str())
             .is_some_and(notarium_syntax::ability::is_folder_cover_slug);
         let new_stem = relative.file_stem().and_then(|stem| stem.to_str());
-        if new_stem
-            .is_none_or(|stem| notarium_syntax::unicode::PortableFilename::note_slug(stem).is_err())
+        if exceeds_folder_depth(&relative)
+            || new_stem.is_none_or(|stem| {
+                notarium_syntax::unicode::PortableFilename::note_slug(stem).is_err()
+            })
         {
             return self.conflict(&relative, ConflictReason::UnsafePath, None);
         }
@@ -2732,16 +2734,14 @@ impl Worker<'_> {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Markdown filename")
             })?;
-        if notarium_syntax::unicode::PortableFilename::note_slug(slug).is_err() {
+        if exceeds_folder_depth(relative)
+            || notarium_syntax::unicode::PortableFilename::note_slug(slug).is_err()
+        {
             self.conflict(relative, ConflictReason::UnsafePath, None)?;
             return Ok(None);
         }
         let mut parent = None;
         let folders = relative.parent().unwrap_or(Path::new(""));
-        if folders.components().count() > notarium_core::model::MAX_FOLDER_DEPTH {
-            self.conflict(relative, ConflictReason::NameCollision, None)?;
-            return Ok(None);
-        }
         for (index, component) in folders.components().enumerate() {
             let name = component.as_os_str().to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid vault folder name")
@@ -2971,6 +2971,12 @@ struct RenameStep {
     index: usize,
     before: usize,
     from: PathBuf,
+}
+
+fn exceeds_folder_depth(relative: &Path) -> bool {
+    relative
+        .parent()
+        .is_some_and(|parent| parent.components().count() > notarium_core::model::MAX_FOLDER_DEPTH)
 }
 
 fn covered_by(path: &Path, prefixes: &HashSet<PathBuf>) -> bool {

@@ -51,10 +51,9 @@ use sqlx::Row;
 use crate::{
     CanonicalStore,
     blobs::{
-        BlobOwnerKind, BlobReferenceClaim, PreparedBlobSource, PublicationDiscard,
-        RetirementReason, StagedBlobTicket, activate_and_bind_blob_ref_tx,
-        bind_existing_active_blob_ref_tx, release_owner_blob_refs_tx,
-        release_owners_blob_refs_batch_tx,
+        BlobOwnerKind, BlobReferenceClaim, PreparedBlobSource, RetirementReason, StagedBlobTicket,
+        activate_and_bind_blob_ref_tx, bind_existing_active_blob_ref_tx,
+        release_owner_blob_refs_tx, release_owners_blob_refs_batch_tx,
     },
     changes::{EffectBodyV1, StoredAwaitReasonV1, build_effect_payload_draft},
     codec::{
@@ -2083,7 +2082,6 @@ async fn append_chat_impl(
     #[cfg(feature = "test-support")]
     crate::test_pause::pause().await;
 
-    let discard = large_text.as_ref().and_then(StagedBlobTicket::discard);
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
     let auth = ctx.auth().clone();
@@ -2126,7 +2124,6 @@ async fn append_chat_impl(
     let result: Result<(StoredCommittedChatEntryV1, bool), PortError> = deadline
         .submit_with_replay(store, &ctx.budget, intent)
         .await;
-    settle_queue_upload(deadline, &ctx.budget, discard, &result).await?;
     let (stored, replayed) = match result {
         Ok(ok) => ok,
         Err(err) => {
@@ -3327,38 +3324,6 @@ async fn queue_admission_count_tx(
         return Err(DomainError::validation(ValidationReason::DuplicateKey).into());
     }
     Ok(pending)
-}
-
-async fn settle_queue_upload<T>(
-    deadline: CommandDeadline,
-    budget: &notarium_core::ports::CallBudget,
-    discard: Option<Arc<PublicationDiscard>>,
-    result: &Result<T, PortError>,
-) -> Result<(), PortError> {
-    if let Some(discard) = discard {
-        // A pending writer may still commit after an ambiguous response. Its ticket
-        // retains cleanup ownership until the writer resolves its transaction.
-        let definitive = match result {
-            Ok(_) | Err(PortError::Domain(_)) => true,
-            Err(
-                PortError::Cancelled(f)
-                | PortError::DeadlineExceeded(f)
-                | PortError::Unavailable(f)
-                | PortError::Internal(f),
-            ) => f.effect() == notarium_core::error::CommitEffect::NotCommitted,
-        };
-        if definitive {
-            let cleanup = deadline.wait(budget, || discard.finish()).await;
-            // The accepted receipt is already durable. A failed cleanup of an unused
-            // private upload stays recorded for recovery.
-            if result.is_err()
-                && let Ok(cleanup) = cleanup
-            {
-                cleanup?;
-            }
-        }
-    }
-    Ok(())
 }
 
 async fn enqueue_chat_tx(

@@ -633,7 +633,9 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     }
     .await;
     if let Err(error) = outcome {
-        call.rollback_egress(err_checkpoint);
+        if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            call.rollback_egress(err_checkpoint);
+        }
         let foreign_cursor_incarnation = foreign_space
             && has_previous
             && matches!(
@@ -664,83 +666,22 @@ async fn directory(
     scope: &SpaceContext,
     path: &str,
 ) -> Result<Option<FolderSnapshot>, PortError> {
-    let engine = &call.registry.engine;
-    let Some(project) = &target.project else {
-        return engine
-            .resolve_folder_path(call.refresh_space(scope)?, None, path.to_owned())
-            .await;
-    };
-    let base = Some(project.folder_id.clone());
-    let Some(home) = engine
-        .resolve_folder_path(call.refresh_space(scope)?, base.clone(), String::new())
-        .await?
-    else {
-        return Ok(None);
-    };
-    scope.scope().check(&home.history)?;
-    if home.reference != *project {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    if path.is_empty() {
-        return Ok(Some(home));
-    }
-    if home.is_root {
-        // Project-relative and Space-relative paths coincide at the root.
-        return engine
-            .resolve_folder_path(call.refresh_space(scope)?, base, path.to_owned())
-            .await;
-    }
-    // Prefer live canonical paths over stale aliases: check live project-relative
-    // first (so `p/p` addressed as `path = "p"` wins over stripping the prefix),
-    // then live Space-relative after stripping the project prefix, and only fall
-    // back to alias matches (project-relative, stripped, then whole-Space) if no
-    // live path matched.
-    let expected_rel = corpus::join_folder_path(&home.path, path);
-    let mut project_alias: Option<FolderSnapshot> = None;
-    if let Some(folder) = engine
-        .resolve_folder_path(call.refresh_space(scope)?, base.clone(), path.to_owned())
-        .await?
-    {
-        if corpus::same_folder_path(&folder.path, &expected_rel) {
-            return Ok(Some(folder));
+    let home = if let Some(project) = &target.project {
+        let Some(home) =
+            corpus::lookup_folder_path(call, scope, Some(project.folder_id.clone()), "").await?
+        else {
+            return Ok(None);
+        };
+        if home.reference != *project {
+            return Err(invalid(ValidationReason::SourceMismatch));
         }
-        project_alias = Some(folder);
-    }
-
-    let mut stripped_alias: Option<FolderSnapshot> = None;
-    if let Some(relative) = corpus::strip_folder_prefix(path, &home.path) {
-        let expected_stripped = corpus::join_folder_path(&home.path, &relative);
-        if let Some(folder) = engine
-            .resolve_folder_path(call.refresh_space(scope)?, base, relative)
-            .await?
-        {
-            if corpus::same_folder_path(&folder.path, &expected_stripped) {
-                return Ok(Some(folder));
-            }
-            stripped_alias = Some(folder);
-        }
-    }
-
-    if let Some(folder) = project_alias.or(stripped_alias) {
-        return Ok(Some(folder));
-    }
-
-    // A whole-Space credential can fall back to an older Space-relative alias
-    // (e.g. a renamed project's former slug), provided the resolved folder
-    // remains inside the selected subtree.
-    if scope
-        .auth()
-        .spaces()
-        .get(&project.space_id)
-        .is_some_and(|grant| grant.project_root.is_none())
-        && let Some(folder) = engine
-            .resolve_folder_path(call.refresh_space(scope)?, None, path.to_owned())
-            .await?
-        && folder.ancestor_folders.contains(&project.folder_id)
-    {
-        return Ok(Some(folder));
-    }
-    Ok(None)
+        Some(home)
+    } else {
+        None
+    };
+    let (folder, _) =
+        corpus::resolve_existing_project_folder(call, scope, home.as_ref(), path).await?;
+    Ok(folder)
 }
 
 fn check_child(parent: &FolderSnapshot, child: &FolderSnapshot) -> Result<(), PortError> {

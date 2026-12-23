@@ -1063,12 +1063,6 @@ pub(super) enum ForeignSpaceWitnessKind {
     Skill,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum PreserveErrorNotes {
-    All,
-    None,
-}
-
 pub(in crate::mcp) fn is_destination_validation_error(error: &PortError) -> bool {
     matches!(
         error,
@@ -1939,249 +1933,94 @@ impl<'a> ToolCallContext<'a> {
         *guard = checkpoint;
     }
 
-    pub(super) fn observed_foreign_error_spaces_since(
+    fn take_egress_since(&self, checkpoint: BranchEgressScope) -> BranchEgressScope {
+        take_egress_since(&self.egress, checkpoint)
+    }
+
+    fn merge_egress(&self, delta: BranchEgressScope) -> Result<(), PortError> {
+        if !self.is_in_app() {
+            return Ok(());
+        }
+        merge_egress(&self.auth, &self.egress, &self.egress_overflowed, delta)
+    }
+
+    fn observed_foreign_error_spaces_since(
         &self,
         checkpoint: &BranchEgressScope,
     ) -> std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind> {
         let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
+        self.foreign_error_spaces(&guard.difference(checkpoint))
+    }
+
+    fn foreign_error_spaces(
+        &self,
+        delta: &BranchEgressScope,
+    ) -> std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind> {
+        use ForeignSpaceWitnessKind::{Metadata, Projects, Skill};
+        let BranchEgressScope {
+            notes,
+            note_buckets,
+            folders,
+            folder_buckets,
+            space_metadata,
+            space_projects,
+            skill_spaces,
+            system_ability: _,
+        } = delta;
         let mut spaces = std::collections::BTreeMap::new();
-        let mut record = |space_id: &SpaceId, kind: ForeignSpaceWitnessKind| {
-            if self.auth.pinned_write_space() != Some(space_id) {
+        let mut record = |id: &SpaceId, kind| {
+            if self.auth.pinned_write_space() != Some(id) {
                 spaces
-                    .entry(space_id.clone())
+                    .entry(id.clone())
                     .and_modify(|cur: &mut ForeignSpaceWitnessKind| *cur = (*cur).max(kind))
                     .or_insert(kind);
             }
         };
-        for space_id in guard.space_metadata.difference(&checkpoint.space_metadata) {
-            record(space_id, ForeignSpaceWitnessKind::Metadata);
+        for id in space_metadata
+            .iter()
+            .chain(folders.iter().map(|w| &w.reference.space_id))
+            .chain(folder_buckets.iter().map(|w| &w.space_id))
+        {
+            record(id, Metadata);
         }
-        for space_id in guard.space_projects.difference(&checkpoint.space_projects) {
-            record(space_id, ForeignSpaceWitnessKind::Projects);
+        for id in space_projects {
+            record(id, Projects);
         }
-        for space_id in guard.skill_spaces.difference(&checkpoint.skill_spaces) {
-            record(space_id, ForeignSpaceWitnessKind::Skill);
+        for id in skill_spaces {
+            record(id, Skill);
         }
-        for note in guard.notes.difference(&checkpoint.notes) {
-            let kind = if note.class == notarium_core::classes::DocClass::Skill {
-                ForeignSpaceWitnessKind::Skill
-            } else {
-                ForeignSpaceWitnessKind::Metadata
-            };
-            record(&note.reference.space_id, kind);
-        }
-        for bucket in guard.note_buckets.difference(&checkpoint.note_buckets) {
-            let kind = if bucket.class == notarium_core::classes::DocClass::Skill {
-                ForeignSpaceWitnessKind::Skill
-            } else {
-                ForeignSpaceWitnessKind::Metadata
-            };
-            record(&bucket.space_id, kind);
-        }
-        for folder in guard.folders.difference(&checkpoint.folders) {
+        for (id, class) in notes
+            .iter()
+            .map(|w| (&w.reference.space_id, w.class))
+            .chain(note_buckets.iter().map(|w| (&w.space_id, w.class)))
+        {
             record(
-                &folder.reference.space_id,
-                ForeignSpaceWitnessKind::Metadata,
+                id,
+                if class == notarium_core::classes::DocClass::Skill {
+                    Skill
+                } else {
+                    Metadata
+                },
             );
         }
         spaces
     }
 
-    pub(super) fn observed_note_witnesses_since(
-        &self,
-        checkpoint: &BranchEgressScope,
-    ) -> Vec<notarium_core::ports::NoteEgressWitness> {
-        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
-        guard.notes.difference(&checkpoint.notes).cloned().collect()
-    }
-
-    pub(super) fn observed_folder_witnesses_since(
-        &self,
-        checkpoint: &BranchEgressScope,
-    ) -> Vec<notarium_core::ports::FolderEgressWitness> {
-        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
-        guard
-            .folders
-            .difference(&checkpoint.folders)
-            .cloned()
-            .collect()
-    }
-
-    pub(super) fn record_folder_witness(
-        &self,
-        witness: notarium_core::ports::FolderEgressWitness,
-    ) -> Result<(), PortError> {
-        let space_id = witness.reference.space_id.clone();
-        self.record_egress_with(Some(&space_id), |scope| {
-            scope.insert_folder_witness(witness);
-        })
-    }
-
-    /// Returns whether an already-recorded note witness should survive a
-    /// branch egress rollback when the operation fails with `error`.
-    ///
-    /// Foreign `DocClass::Skill` rejections stay Space-level (`skill_spaces`
-    /// only) rather than emitting exact note witnesses across Spaces. `Link` /
-    /// `LinkMany` handle commit-time source `RevisionConflict` witnesses
-    /// explicitly so pre-commit target witnesses are never preserved.
-    pub(super) fn should_preserve_error_note_witness(
-        &self,
-        witness: &notarium_core::ports::NoteEgressWitness,
-        error: &PortError,
-    ) -> bool {
-        match error {
-            PortError::Domain(DomainError::AbilityWriteForbidden) => {
-                witness.class == notarium_core::classes::DocClass::Skill
-                    && self.auth.pinned_write_space() == Some(&witness.reference.space_id)
-            }
-            PortError::Domain(DomainError::SpaceReadOnly | DomainError::PathConflict { .. }) => {
-                true
-            }
-            PortError::Domain(DomainError::RevisionConflict { .. }) => {
-                !matches!(self.tool, ToolName::Link | ToolName::LinkMany)
-            }
-            PortError::Domain(DomainError::ValidationFailed { diagnostic }) => {
-                match diagnostic.reason {
-                    ValidationReason::InvalidState => {
-                        witness.class == notarium_core::classes::DocClass::AgentMemory
-                    }
-                    ValidationReason::InvalidQuery => {
-                        matches!(self.tool, ToolName::Link | ToolName::LinkMany)
-                    }
-                    ValidationReason::InvalidPathComponent => {
-                        matches!(
-                            self.tool,
-                            ToolName::CreateNote
-                                | ToolName::CreateNotes
-                                | ToolName::RenameNote
-                                | ToolName::MoveNote
-                        )
-                    }
-                    ValidationReason::InvalidAuthority => matches!(
-                        self.tool,
-                        ToolName::CreateNote | ToolName::CreateNotes | ToolName::MoveNote
-                    ),
-                    ValidationReason::ScopeMismatch => true,
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    pub(super) fn preserved_error_note_witnesses_since(
-        &self,
-        checkpoint: &BranchEgressScope,
-        error: &PortError,
-    ) -> Vec<notarium_core::ports::NoteEgressWitness> {
-        self.observed_note_witnesses_since(checkpoint)
-            .into_iter()
-            .filter(|witness| self.should_preserve_error_note_witness(witness, error))
-            .collect()
-    }
-
-    pub(super) fn observed_space_metadata_since(
-        &self,
-        checkpoint: &BranchEgressScope,
-    ) -> Vec<SpaceId> {
-        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
-        guard
-            .space_metadata
-            .difference(&checkpoint.space_metadata)
-            .cloned()
-            .collect()
-    }
-
-    pub(super) fn preserved_error_folder_witnesses_since(
-        &self,
-        checkpoint: &BranchEgressScope,
-        error: &PortError,
-    ) -> Vec<notarium_core::ports::FolderEgressWitness> {
-        let preserve = match error {
-            PortError::Domain(DomainError::SpaceReadOnly | DomainError::PathConflict { .. }) => {
-                true
-            }
-            error if is_destination_validation_error(error) => matches!(
-                self.tool,
-                ToolName::CreateNote | ToolName::CreateNotes | ToolName::MoveNote
-            ),
-            _ => false,
+    // Collapse only newly rejected foreign Skills. An earlier ready item can
+    // independently require an exact witness for the same note.
+    fn settle_rejected_egress(&self, checkpoint: BranchEgressScope) -> Result<(), PortError> {
+        let mut delta = self.take_egress_since(checkpoint);
+        let foreign = self.foreign_error_spaces(&delta);
+        let keep = |id: &SpaceId, class| {
+            class != notarium_core::classes::DocClass::Skill
+                || self.auth.pinned_write_space() == Some(id)
+                || matches!(self.auth.kind(), PrincipalKind::Keeper(_))
         };
-        if preserve {
-            self.observed_folder_witnesses_since(checkpoint)
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub(super) fn preserved_error_space_metadata_since(
-        &self,
-        checkpoint: &BranchEgressScope,
-        error: &PortError,
-    ) -> Vec<SpaceId> {
-        let preserve = match error {
-            PortError::Domain(
-                DomainError::SpaceReadOnly
-                | DomainError::PathConflict { .. }
-                | DomainError::AbilityWriteForbidden,
-            ) => true,
-            PortError::Domain(DomainError::RevisionConflict { .. }) => {
-                !matches!(self.tool, ToolName::Link | ToolName::LinkMany)
-            }
-            error if is_destination_validation_error(error) => matches!(
-                self.tool,
-                ToolName::CreateNote
-                    | ToolName::CreateNotes
-                    | ToolName::MoveNote
-                    | ToolName::RenameNote
-            ),
-            PortError::Domain(DomainError::ValidationFailed { diagnostic }) => {
-                match diagnostic.reason {
-                    ValidationReason::ScopeMismatch | ValidationReason::InvalidState => true,
-                    ValidationReason::InvalidQuery => {
-                        matches!(self.tool, ToolName::Link | ToolName::LinkMany)
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
-        };
-        if preserve {
-            self.observed_space_metadata_since(checkpoint)
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub(super) fn rollback_egress_preserving_error_witnesses(
-        &self,
-        checkpoint: BranchEgressScope,
-        error: &PortError,
-        notes_policy: PreserveErrorNotes,
-    ) -> Result<(), PortError> {
-        let (preserved_notes, preserved_folders, preserved_space_metadata) =
-            if notarium_core::auth::PendingTaint::commits_on_error(error) {
-                let notes = match notes_policy {
-                    PreserveErrorNotes::All => {
-                        self.preserved_error_note_witnesses_since(&checkpoint, error)
-                    }
-                    PreserveErrorNotes::None => Vec::new(),
-                };
-                let folders = self.preserved_error_folder_witnesses_since(&checkpoint, error);
-                let space_metadata = self.preserved_error_space_metadata_since(&checkpoint, error);
-                (notes, folders, space_metadata)
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
-        self.rollback_egress(checkpoint);
-        for witness in preserved_notes {
-            self.record_note_witness(witness)?;
-        }
-        for witness in preserved_folders {
-            self.record_folder_witness(witness)?;
-        }
-        for space_id in preserved_space_metadata {
-            self.record_space_metadata_witness(&space_id)?;
+        delta.notes.retain(|w| keep(&w.reference.space_id, w.class));
+        delta.note_buckets.retain(|w| keep(&w.space_id, w.class));
+        self.merge_egress(delta)?;
+        for (id, kind) in foreign {
+            self.witness_foreign_space_error(&id, kind)?;
         }
         Ok(())
     }
@@ -2190,83 +2029,10 @@ impl<'a> ToolCallContext<'a> {
         &self,
         checkpoint: &BranchEgressScope,
     ) -> std::collections::BTreeSet<SpaceId> {
-        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
-        let mut spaces = std::collections::BTreeSet::new();
-        for note in guard.notes.difference(&checkpoint.notes) {
-            if note.class == notarium_core::classes::DocClass::Skill
-                && self.auth.pinned_write_space() != Some(&note.reference.space_id)
-            {
-                spaces.insert(note.reference.space_id.clone());
-            }
-        }
-        for bucket in guard.note_buckets.difference(&checkpoint.note_buckets) {
-            if bucket.class == notarium_core::classes::DocClass::Skill
-                && self.auth.pinned_write_space() != Some(&bucket.space_id)
-            {
-                spaces.insert(bucket.space_id.clone());
-            }
-        }
-        for space_id in guard.skill_spaces.difference(&checkpoint.skill_spaces) {
-            if self.auth.pinned_write_space() != Some(space_id) {
-                spaces.insert(space_id.clone());
-            }
-        }
-        spaces
-    }
-
-    pub(super) fn observed_non_primary_out_of_project_note_spaces_since(
-        &self,
-        checkpoint: &BranchEgressScope,
-        project: &notarium_core::model::FolderRef,
-    ) -> std::collections::BTreeSet<SpaceId> {
-        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
-        let mut spaces = std::collections::BTreeSet::new();
-        for note in guard.notes.difference(&checkpoint.notes) {
-            if self.auth.pinned_write_space() != Some(&note.reference.space_id)
-                && !note.matches_project(project)
-            {
-                spaces.insert(note.reference.space_id.clone());
-            }
-        }
-        for bucket in guard.note_buckets.difference(&checkpoint.note_buckets) {
-            if self.auth.pinned_write_space() != Some(&bucket.space_id)
-                && (bucket.space_id != project.space_id
-                    || bucket.project.as_ref() != Some(&project.folder_id))
-            {
-                spaces.insert(bucket.space_id.clone());
-            }
-        }
-        spaces
-    }
-
-    #[allow(clippy::type_complexity)]
-    pub(super) fn added_ability_witnesses_since(
-        &self,
-        checkpoint: &BranchEgressScope,
-    ) -> (
-        std::collections::BTreeSet<SpaceId>,
-        std::collections::BTreeSet<SpaceId>,
-        bool,
-        std::collections::BTreeSet<SpaceId>,
-    ) {
-        let guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
-        let projects = guard
-            .space_projects
-            .difference(&checkpoint.space_projects)
-            .cloned()
-            .collect();
-        let skills = guard
-            .skill_spaces
-            .difference(&checkpoint.skill_spaces)
-            .cloned()
-            .collect();
-        let system_ability = guard.system_ability && !checkpoint.system_ability;
-        let note_spaces = guard
-            .notes
-            .difference(&checkpoint.notes)
-            .map(|note| note.reference.space_id.clone())
-            .collect();
-        (projects, skills, system_ability, note_spaces)
+        self.observed_foreign_error_spaces_since(checkpoint)
+            .into_iter()
+            .filter_map(|(id, kind)| (kind == ForeignSpaceWitnessKind::Skill).then_some(id))
+            .collect()
     }
 
     pub(super) fn record_note_witness(
@@ -2482,6 +2248,30 @@ fn decode<T: DeserializeOwned>(value: Value) -> Result<T, PortError> {
     serde_json::from_value(value).map_err(|_| invalid(ValidationReason::InvalidQuery))
 }
 
+fn take_egress_since(
+    egress: &std::sync::Mutex<BranchEgressScope>,
+    checkpoint: BranchEgressScope,
+) -> BranchEgressScope {
+    let mut guard = egress.lock().unwrap_or_else(|err| err.into_inner());
+    let delta = guard.difference(&checkpoint);
+    *guard = checkpoint;
+    delta
+}
+
+fn merge_egress(
+    auth: &EngineAuthContext,
+    egress: &std::sync::Mutex<BranchEgressScope>,
+    overflowed: &std::sync::atomic::AtomicBool,
+    delta: BranchEgressScope,
+) -> Result<(), PortError> {
+    record_egress_in_scope(auth, egress, overflowed, None, |scope| {
+        scope.merge_from(&delta);
+        scope
+            .space_metadata
+            .retain(|id| !scope.skill_spaces.contains(id));
+    })
+}
+
 fn record_egress_in_scope(
     auth: &EngineAuthContext,
     egress: &std::sync::Mutex<BranchEgressScope>,
@@ -2508,7 +2298,7 @@ fn record_egress_in_scope(
     {
         drop(guard);
         egress_overflowed.store(true, std::sync::atomic::Ordering::Release);
-        if has_foreign {
+        if has_foreign || total_spaces.iter().any(is_foreign) {
             auth.taint().mark_external_read();
         }
         return Err(invalid(ValidationReason::BudgetExceeded));
@@ -2690,6 +2480,76 @@ mod tests {
     }
 
     #[test]
+    fn egress_delta_round_trips_every_witness_and_promotes_skills() {
+        use notarium_core::{classes::DocClass, model::NoteRef};
+        let space = SpaceId::from_bytes([1; 16]);
+        let skill = SpaceId::from_bytes([2; 16]);
+        let project = FolderId::from_bytes([3; 16]);
+        let incarnation = HistoryIncarnation::from_bytes([4; 16]);
+        let mut checkpoint = BranchEgressScope {
+            space_metadata: [skill.clone()].into(),
+            space_projects: [skill.clone()].into(),
+            ..Default::default()
+        };
+        let expected = BranchEgressScope {
+            notes: [NoteEgressWitness {
+                reference: NoteRef {
+                    space_id: space.clone(),
+                    note_id: NoteId::from_bytes([5; 16]),
+                },
+                class: DocClass::UserDoc,
+                project: Some(project.clone()),
+            }]
+            .into(),
+            note_buckets: [NoteBucketEgressWitness {
+                space_id: space.clone(),
+                class: DocClass::AgentMemory,
+                project: None,
+                verified_incarnation: incarnation,
+                verified_at_seq: SpaceSeq::new(8).unwrap(),
+                all_space_service: false,
+            }]
+            .into(),
+            folders: [FolderEgressWitness {
+                reference: FolderRef {
+                    space_id: space.clone(),
+                    folder_id: project.clone(),
+                },
+                project: Some(project),
+            }]
+            .into(),
+            folder_buckets: [FolderBucketEgressWitness {
+                space_id: space.clone(),
+                project: None,
+                verified_incarnation: incarnation,
+                verified_at_seq: SpaceSeq::new(9).unwrap(),
+            }]
+            .into(),
+            space_metadata: [space.clone()].into(),
+            space_projects: [space].into(),
+            skill_spaces: [skill.clone()].into(),
+            system_ability: true,
+        };
+        checkpoint.insert_note_bucket(NoteBucketEgressWitness {
+            verified_at_seq: SpaceSeq::new(14).unwrap(),
+            all_space_service: true,
+            ..expected.note_buckets.first().unwrap().clone()
+        });
+        let mut current = expected.clone();
+        current.space_projects.insert(skill.clone());
+        assert_eq!(current.difference(&checkpoint), expected);
+        let scope = std::sync::Mutex::new(current.clone());
+        let delta = take_egress_since(&scope, checkpoint.clone());
+        assert_eq!(delta, expected);
+        assert_eq!(*scope.lock().unwrap(), checkpoint);
+        let auth = bearer(BearerScope::Read);
+        let overflowed = std::sync::atomic::AtomicBool::new(false);
+        merge_egress(&auth, &scope, &overflowed, delta).unwrap();
+        merge_egress(&auth, &scope, &overflowed, checkpoint).unwrap();
+        assert_eq!(*scope.lock().unwrap(), current);
+    }
+
+    #[test]
     fn record_egress_with_counts_pinned_primary_space_and_sets_overflow_flag() {
         let primary = SpaceId::from_bytes([0x01; 16]);
         let mut grants = std::collections::BTreeMap::from([(
@@ -2730,6 +2590,24 @@ mod tests {
             grants,
         )
         .unwrap();
+
+        // A bulk delta has no single source ID. Count all incoming Spaces
+        // together with the pin, and leave the destination untouched on overflow.
+        let bulk_auth = run_auth.with_preflight_taint();
+        let empty = std::sync::Mutex::new(BranchEgressScope::default());
+        let sticky = std::sync::atomic::AtomicBool::new(false);
+        let incoming = BranchEgressScope {
+            space_metadata: foreign_spaces.iter().cloned().collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_egress(&bulk_auth, &empty, &sticky, incoming),
+            Err(invalid(ValidationReason::BudgetExceeded)),
+        );
+        assert!(empty.lock().unwrap().is_empty());
+        assert!(bulk_auth.taint().has_external_read());
+        merge_egress(&bulk_auth, &empty, &sticky, BranchEgressScope::default()).unwrap();
+        assert!(sticky.load(std::sync::atomic::Ordering::Acquire));
 
         // Exercise the exact production `record_egress_in_scope` helper used by
         // `ToolCallContext::record_egress_with`:

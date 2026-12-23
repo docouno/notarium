@@ -3722,33 +3722,36 @@ pub(crate) async fn active_folder_sibling_exists(
     parent_folder_id: &FolderId,
     slug_fold: &str,
 ) -> Result<bool, PortError> {
-    let exists: Option<i64> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "SELECT 1 FROM folder_heads
-             WHERE space_id = ? AND parent_folder_id = ? AND slug_fold = ?
-               AND lifecycle_state = 'active' AND is_root = 0
-             LIMIT 1",
-        )
+    Ok(
+        active_folder_sibling_info(tx, space_id, parent_folder_id, slug_fold)
+            .await?
+            .is_some(),
+    )
+}
+
+pub(crate) async fn active_folder_sibling_info(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    parent_folder_id: &FolderId,
+    slug_fold: &str,
+) -> Result<Option<(FolderId, bool)>, PortError> {
+    let sql = "SELECT folder_id, is_project FROM folder_heads
+               WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
+                 AND lifecycle_state = 'active' AND is_root = 0
+               LIMIT 1";
+    let row: Option<(String, i32)> = crate::sql_exec::on_backend!(tx, |conn| sqlx::query_as(sql)
         .bind(space_id.as_str())
         .bind(parent_folder_id.as_str())
         .bind(slug_fold)
         .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("sqlite_folder_sibling", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "SELECT 1::BIGINT FROM folder_heads
-             WHERE space_id = $1 AND parent_folder_id = $2 AND slug_fold = $3
-               AND lifecycle_state = 'active' AND is_root = 0
-             LIMIT 1",
-        )
-        .bind(space_id.as_str())
-        .bind(parent_folder_id.as_str())
-        .bind(slug_fold)
-        .fetch_optional(&mut **conn)
-        .await
-        .map_err(|err| internal_not_committed("pg_folder_sibling", err.to_string()))?,
-    };
-    Ok(exists.is_some())
+        .await)
+    .map_err(|err| pg_read_error("folder_sibling", err))?;
+    row.map(|(id, project)| {
+        let id = FolderId::parse(&id)
+            .map_err(|_| internal_not_committed("folder_sibling", "invalid folder_id"))?;
+        Ok((id, project != 0))
+    })
+    .transpose()
 }
 
 pub(crate) async fn active_project_slug_exists(

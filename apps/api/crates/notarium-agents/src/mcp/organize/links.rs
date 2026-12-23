@@ -14,8 +14,8 @@ use notarium_core::{
     ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceId},
     model::{HistoryScope, Lifecycle},
     ports::{
-        Committed, GetNote, Link, LinkBatch, LinkTarget, Mutation, NoteMetadataSnapshot,
-        NoteRevision, Preconditions, SpaceContext,
+        BranchEgressScope, Committed, GetNote, Link, LinkBatch, LinkTarget, Mutation,
+        NoteMetadataSnapshot, NoteRevision, Preconditions, SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
 };
@@ -1017,49 +1017,18 @@ async fn render_batch(
 }
 
 async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Value, PortError> {
-    let pre_commit = call.egress_checkpoint();
-    let planned: Result<(SpaceContext, LinkPlan, Option<ContentDigest>), PortError> = async {
-        let (journaled, replayed): (JournaledLinkPlan, bool) = call
-            .journal_plan("link-route", || async {
-                let source = NoteId::parse(&input.source)?;
-                let plan = plan_link(call, source, &input.edge, true).await?;
-                Ok(plan.to_journaled())
-            })
-            .await?;
-        call.rollback_egress(pre_commit.clone());
-        let scope = call.confined_space(journaled.scope.clone()).await?;
-        let (plan, proof) =
-            hydrate_journaled(call, &scope, journaled, &input.edge, replayed).await?;
-        Ok((scope, plan, proof))
-    }
-    .await;
-    let (scope, plan, proof) = match planned {
-        Ok(ok) => ok,
-        Err(error) => {
-            call.rollback_egress_preserving_error_witnesses(
-                pre_commit,
-                &error,
-                crate::mcp::PreserveErrorNotes::All,
-            )?;
-            return Err(error);
-        }
-    };
+    let (journaled, replayed): (JournaledLinkPlan, bool) = call
+        .journal_plan("link-route", || async {
+            let source = NoteId::parse(&input.source)?;
+            let plan = plan_link(call, source, &input.edge, true).await?;
+            Ok(plan.to_journaled())
+        })
+        .await?;
+    let scope = call.confined_space(journaled.scope.clone()).await?;
+    let (plan, proof) = hydrate_journaled(call, &scope, journaled, &input.edge, replayed).await?;
     let identity = call.command_identity(&plan.scope, "link", 0);
-    let writer = match call.corpus_writer(scope.clone()).await {
-        Ok(writer) => writer,
-        Err(error) => {
-            call.rollback_egress(pre_commit);
-            return Err(error);
-        }
-    };
-    let post_scope = match call.post_write_scope(&writer) {
-        Ok(post_scope) => post_scope,
-        Err(error) => {
-            drop(writer);
-            call.rollback_egress(pre_commit);
-            return Err(error);
-        }
-    };
+    let writer = call.corpus_writer(scope).await?;
+    let post_scope = call.post_write_scope(&writer)?;
     let committed = match if let Some(digest) = proof {
         call.registry
             .engine
@@ -1077,7 +1046,6 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
     } {
         Ok(committed) => committed,
         Err(error) => {
-            call.rollback_egress(pre_commit);
             super::super::note_tools::witness_commit_note_error(
                 call,
                 &post_scope,
@@ -1098,8 +1066,7 @@ struct Prepared {
     ordinal: u16,
     proof: Option<ContentDigest>,
     plan: LinkPlan,
-    witnesses: Vec<notarium_core::ports::NoteEgressWitness>,
-    space_metadata: Vec<SpaceId>,
+    egress: BranchEgressScope,
 }
 
 async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<Value, PortError> {
@@ -1110,9 +1077,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     for input in &inputs {
         *source_counts.entry(input.source.clone()).or_default() += 1;
     }
+    // A batch may return transient failures alongside committed items. Keep
+    // each ready item's disclosures separate until its outcome is known.
     let plan_checkpoint = call.egress_checkpoint();
-    let mut preserved_error_notes = Vec::new();
-    let mut preserved_error_space_metadata = Vec::new();
     for (index, input) in inputs.into_iter().enumerate() {
         let ordinal = u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
         let label = format!("link-route-{ordinal}");
@@ -1127,7 +1094,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     Ok(plan.to_journaled())
                 })
                 .await?;
-            call.rollback_egress(item_checkpoint.clone());
             let scope = call.confined_space(journaled.scope.clone()).await?;
             let (plan, proof) =
                 hydrate_journaled(call, &scope, journaled, &input.edge, replayed).await?;
@@ -1136,9 +1102,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         .await;
         match planned {
             Ok((plan, proof)) => {
-                let witnesses = call.observed_note_witnesses_since(&item_checkpoint);
-                let space_metadata = call.observed_space_metadata_since(&item_checkpoint);
-                call.rollback_egress(item_checkpoint);
                 batches
                     .entry(plan.scope.space_id.clone())
                     .or_default()
@@ -1146,8 +1109,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         ordinal,
                         plan,
                         proof,
-                        witnesses,
-                        space_metadata,
+                        egress: call.take_egress_since(item_checkpoint),
                     });
             }
             Err(PortError::Domain(error))
@@ -1160,41 +1122,20 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         error.clone(),
                     )) =>
             {
-                let domain_err = PortError::Domain(error.clone());
-                for witness in
-                    call.preserved_error_note_witnesses_since(&item_checkpoint, &domain_err)
-                {
-                    if !preserved_error_notes.contains(&witness) {
-                        preserved_error_notes.push(witness);
-                    }
-                }
-                for space_id in
-                    call.preserved_error_space_metadata_since(&item_checkpoint, &domain_err)
-                {
-                    if !preserved_error_space_metadata.contains(&space_id) {
-                        preserved_error_space_metadata.push(space_id);
-                    }
-                }
-                call.rollback_egress(item_checkpoint);
                 call.abort_tentative_key(call.command_key(&label, 0)).await;
                 results[index] = Some(json!({"index": index, "ok": false, "error": error.code()}));
             }
             Err(error) => {
-                call.rollback_egress(plan_checkpoint);
+                if call.egress_overflowed() {
+                    call.rollback_egress(plan_checkpoint);
+                } else if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                    for ready in batches.into_values().flatten() {
+                        call.merge_egress(ready.egress)?;
+                    }
+                }
                 return Err(error);
             }
         }
-    }
-    // Roll back pre-commit planning target witnesses before executing batches:
-    // committed items record fresh post-commit source and target witnesses in
-    // `render_batch`, while failed batches/items emit zero stale target witnesses
-    // (preserving only confirmed self-claim content and class-error source witnesses).
-    call.rollback_egress(plan_checkpoint);
-    for witness in preserved_error_notes {
-        call.record_note_witness(witness)?;
-    }
-    for space_id in preserved_error_space_metadata {
-        call.record_space_metadata_witness(&space_id)?;
     }
     for batch in batches.into_values() {
         let (scope, writer, post_scope) = match async {
@@ -1218,7 +1159,13 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                         ) =>
                     {
+                        let disclose = notarium_core::auth::PendingTaint::commits_on_error(
+                            &PortError::Domain(error.clone()),
+                        );
                         for prepared in batch {
+                            if disclose {
+                                call.merge_egress(prepared.egress)?;
+                            }
                             call.abort_tentative_key(
                                 call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
                             )
@@ -1360,12 +1307,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         // committed item cannot strand another failed item's tentative route.
         let mut committed_items = Vec::with_capacity(batch.len());
         let mut failed_witnesses = Vec::new();
+        let mut settled = BranchEgressScope::default();
         for (prepared, outcome) in batch.into_iter().zip(items) {
             let route_key = call.command_key(&format!("link-route-{}", prepared.ordinal), 0);
             let index = usize::from(prepared.ordinal);
             match outcome {
                 Ok(committed) => {
                     call.mark_batch_item_committed(&route_key);
+                    settled.merge_from(&prepared.egress);
                     committed_items.push((index, prepared, committed));
                 }
                 Err(error) => {
@@ -1377,7 +1326,12 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         "ok": false,
                         "error": error.code(),
                     }));
-                    if call.is_in_app() {
+                    if call.is_in_app()
+                        && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
+                            error.clone(),
+                        ))
+                    {
+                        settled.merge_from(&prepared.egress);
                         failed_witnesses.push((
                             index,
                             prepared.plan.source,
@@ -1388,16 +1342,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         }
-        for (_, prepared, _) in &committed_items {
-            for witness in &prepared.witnesses {
-                call.record_note_witness(witness.clone())
-                    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
-            }
-            for space_id in &prepared.space_metadata {
-                call.record_space_metadata_witness(space_id)
-                    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
-            }
-        }
+        call.merge_egress(settled)?;
         for (index, source, authored, error) in failed_witnesses {
             let err = PortError::Domain(error);
             match super::super::note_tools::witness_commit_note_error(

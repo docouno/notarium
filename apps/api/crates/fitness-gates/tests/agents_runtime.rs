@@ -11,6 +11,8 @@ mod compaction_cases;
 mod content_cases;
 #[path = "agents_runtime/directory_contracts.rs"]
 mod directory_contracts;
+#[path = "agents_runtime/egress_settlement.rs"]
+mod egress_settlement;
 #[path = "agents_runtime/engine.rs"]
 mod engine;
 #[path = "agents_runtime/group_wire.rs"]

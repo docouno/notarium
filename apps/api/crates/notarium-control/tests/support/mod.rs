@@ -195,9 +195,6 @@ impl ControlCatalogPort for Catalog {
     fn agent_run_has_head(&self, _: CallBudget, _: SpaceId, _: AgentRunId) -> PortFuture<'_, bool> {
         Box::pin(async { Ok(false) })
     }
-    fn folder_has_nested_project(&self, _: SpaceContext, _: FolderRef) -> PortFuture<'_, bool> {
-        Box::pin(async { Ok(false) })
-    }
     fn ensure_space(
         &self,
         _: CallBudget,

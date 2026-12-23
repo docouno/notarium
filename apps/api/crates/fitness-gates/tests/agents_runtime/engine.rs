@@ -96,6 +96,7 @@ pub struct ProjectionFixtures {
     fail_nth_create_note_not_committed: Mutex<Option<usize>>,
     fail_next_move_note_not_committed: Mutex<bool>,
     fail_nth_link_many_not_committed: Mutex<Option<usize>>,
+    pub fail_create_at: Mutex<Option<(NoteId, DomainError)>>,
     pub fail_next_link_domain: Mutex<Option<DomainError>>,
     pub fail_link_many_item_domain: Mutex<Option<(usize, DomainError)>>,
     lose_chat_append_acks: Mutex<usize>,
@@ -428,6 +429,13 @@ canonical_port!(NoteWritePort;
             {
                 let mut filtered = request.items;
                 filtered.remove(fail_idx);
+                if filtered.is_empty() {
+                    let space = self.0.read_space(&ctx.scope().space_id).await?;
+                    return Ok(BatchResult {
+                        items: vec![Err(domain_err)],
+                        committed_high_watermark: space.last_seq,
+                    });
+                }
                 let mut batch = NoteWritePort::link_many(
                     &self.0,
                     ctx,
@@ -494,6 +502,10 @@ canonical_port!(NoteWritePort;
         request: Mutation<CreateNoteAt>,
     ) -> PortFuture<'_, Committed<NotePlacement>> {
         Box::pin(async move {
+            if let Some((note, error)) = self.1.fail_create_at.lock().unwrap().take() {
+                assert_eq!(request.input.note, note);
+                return Err(error.into());
+            }
             let should_fail = {
                 let mut slot = self.1.fail_nth_create_note_not_committed.lock().unwrap();
                 match *slot {

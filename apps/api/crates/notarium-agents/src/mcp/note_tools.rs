@@ -33,7 +33,7 @@ pub(super) use proposal::{
 pub(super) struct ProjectRoute {
     pub(super) reference: FolderRef,
     pub(super) scope: HistoryScope,
-    project_prefix_digest: (u16, notarium_core::ids::ContentDigest),
+    pub(super) project_prefix_digest: (u16, notarium_core::ids::ContentDigest),
 }
 
 impl ProjectRoute {
@@ -44,7 +44,7 @@ impl ProjectRoute {
         Ok(Self {
             reference: project.folder,
             scope: scope.scope().clone(),
-            project_prefix_digest: project_prefix_digest(&project.path)?,
+            project_prefix_digest: corpus::project_prefix_digest(&project.path)?,
         })
     }
 }
@@ -963,31 +963,6 @@ fn preconditions(route: &NoteRoute) -> Preconditions {
 async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Value, PortError> {
     let route = route_for_delete(call, &input.note).await?;
     let scope = call.confined_space(route.scope.clone()).await?;
-    let (parent_id, live_project) = if matches!(call.target, EgressTarget::InAppProvider { .. }) {
-        match metadata_snapshot(
-            call,
-            &scope,
-            &route.note,
-            None,
-            CausalBasis::Await(Default::default()),
-        )
-        .await
-        {
-            Ok(observed) => (
-                observed.parent,
-                Some(
-                    observed
-                        .metadata
-                        .current_project()
-                        .map(|project| project.folder_id),
-                ),
-            ),
-            Err(error) if corpus::hidden(&error) => (None, None),
-            Err(error) => return Err(error),
-        }
-    } else {
-        (None, None)
-    };
     let command = Mutation {
         identity: call.command_identity(&route.scope, "trash_note", 0),
         preconditions: preconditions(&route),
@@ -1006,41 +981,6 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
         }
     };
     call.mark_committed();
-    if call.is_in_app() {
-        let effective_project = live_project.unwrap_or_else(|| route.project.clone());
-        let mut emit_parent = true;
-        if effective_project.is_none() {
-            match corpus::admit_space_root_boundary(call, &post_scope, None).await {
-                Ok(()) => {
-                    if let Err(error) =
-                        call.record_space_metadata_witness(&post_scope.scope().space_id)
-                    {
-                        return Err(post_commit_error("notarium.mcp.note-receipt.v1", error));
-                    }
-                }
-                Err(error) if corpus::hidden(&error) => {
-                    emit_parent = false;
-                }
-                Err(error) => {
-                    return Err(post_commit_error("notarium.mcp.note-receipt.v1", error));
-                }
-            }
-        }
-        // Direct children of a marked Space root have `observed.parent == None`
-        // (`note_parent` omits the Space root), so witness the root project folder
-        // itself when `effective_project` is `Some(root)`.
-        if emit_parent && let Some(witness_folder_id) = parent_id.or(effective_project) {
-            let parent_ref = FolderRef {
-                space_id: post_scope.scope().space_id.clone(),
-                folder_id: witness_folder_id,
-            };
-            if let Err(error) = corpus::record_folder_origin(call, &post_scope, &parent_ref).await
-                && !corpus::hidden(&error)
-            {
-                return Err(post_commit_error("notarium.mcp.note-receipt.v1", error));
-            }
-        }
-    }
     receipt_result(call, post_scope, &route.note, committed, "trashed").await
 }
 
@@ -1162,115 +1102,6 @@ async fn admit_destination_anchor(
         }
     };
     corpus::admit_folder_write(call, scope, &anchor.reference, project, class).await
-}
-
-fn normalized_prefix_digest(segments: &[&str]) -> notarium_core::ids::ContentDigest {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"notarium.mcp.project-prefix.v1\0");
-    hasher.update(&(segments.len() as u64).to_le_bytes());
-    for seg in segments {
-        let key = notarium_syntax::unicode::lookup_key(seg);
-        hasher.update(&(key.len() as u64).to_le_bytes());
-        hasher.update(key.as_bytes());
-    }
-    notarium_core::ids::ContentDigest::from_bytes(*hasher.finalize().as_bytes())
-}
-
-fn project_prefix_digest(
-    path: &str,
-) -> Result<(u16, notarium_core::ids::ContentDigest), PortError> {
-    let segments: Vec<&str> = path.split('/').filter(|seg| !seg.is_empty()).collect();
-    let count = u16::try_from(segments.len())
-        .map_err(|_| invalid(ValidationReason::InvalidPathComponent))?;
-    Ok((count, normalized_prefix_digest(&segments)))
-}
-
-/// Comparing a caller-supplied path against a multi-segment `project_prefix_digest`
-/// consults parent folder names above the nested project (Space-wide metadata), so
-/// in-app providers must record a `space_metadata` witness whenever that check runs.
-fn witness_nested_project_prefix_probe(
-    call: &ToolCallContext<'_>,
-    project: &ProjectRoute,
-    raw_path: &str,
-) -> Result<(), PortError> {
-    let count = usize::from(project.project_prefix_digest.0);
-    if call.is_in_app() && count > 1 && !raw_path.is_empty() && raw_path.split('/').count() >= count
-    {
-        call.record_space_metadata_witness(&project.scope.space_id)?;
-    }
-    Ok(())
-}
-
-/// Prefer a live relative folder over stripping an optional pasted prefix.
-/// Resolve ambiguity with the original reader's visibility. A narrower
-/// writer grant can hide a live nested project and redirect a write.
-async fn resolve_create_path_suffix(
-    call: &ToolCallContext<'_>,
-    project: &ProjectRoute,
-    raw_path: &str,
-) -> Result<String, PortError> {
-    let (count, expected) = project.project_prefix_digest;
-    if count == 0 || raw_path.is_empty() {
-        return Ok(raw_path.to_owned());
-    }
-    let parts: Vec<_> = raw_path.split('/').collect();
-    let count = usize::from(count);
-    let Some((prefix, suffix)) = parts.split_at_checked(count) else {
-        return Ok(raw_path.to_owned());
-    };
-    witness_nested_project_prefix_probe(call, project, raw_path)?;
-    if normalized_prefix_digest(prefix) != expected {
-        return Ok(raw_path.to_owned());
-    }
-    // A historical alias is not a live child. Verify both the depth below
-    // this project and the actual component names in one lookup.
-    let scope = &call.confined_space(project.scope.clone()).await?;
-    let project_id = &project.reference.folder_id;
-    let prefix_live = call
-        .registry
-        .engine
-        .resolve_folder_path(
-            call.refresh_space(scope)?,
-            Some(project_id.clone()),
-            prefix.join("/"),
-        )
-        .await?
-        .is_some_and(|folder| {
-            use notarium_syntax::unicode::lookup_key;
-            folder.ancestor_folders.get(count) == Some(project_id)
-                && folder
-                    .path
-                    .rsplit('/')
-                    .take(count)
-                    .map(lookup_key)
-                    .eq(prefix.iter().rev().map(|part| lookup_key(part)))
-        });
-    let stripped = suffix.join("/");
-    if !prefix_live {
-        return Ok(stripped);
-    }
-    if stripped.is_empty() {
-        return Ok(raw_path.to_owned());
-    }
-    let (_, raw_tail) =
-        corpus::resolve_nearest_live_folder(call, scope, Some(project_id.clone()), raw_path)
-            .await?;
-    let raw_missing = segment_count(&raw_tail)?;
-    if raw_missing == 0 {
-        return Ok(raw_path.to_owned());
-    }
-    if usize::from(raw_missing) > suffix.len() {
-        return Ok(stripped);
-    }
-    let (_, stripped_tail) =
-        corpus::resolve_nearest_live_folder(call, scope, Some(project_id.clone()), &stripped)
-            .await?;
-    let stripped_missing = segment_count(&stripped_tail)?;
-    if raw_missing <= stripped_missing {
-        Ok(raw_path.to_owned())
-    } else {
-        Ok(stripped)
-    }
 }
 
 pub(super) fn segment_count(path: &str) -> Result<u16, PortError> {
@@ -1577,6 +1408,55 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
     receipt_result(call, post_scope, &route.note, committed, "renamed").await
 }
 
+async fn witness_delete_receipt(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &NoteId,
+    committed: &Committed<NoteRevision>,
+) -> Result<(), PortError> {
+    let scope = call.confined_space(scope.scope().clone()).await?;
+    let observed = metadata_snapshot(
+        call,
+        &scope,
+        note,
+        None,
+        CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
+    )
+    .await?;
+    let space_id = &scope.scope().space_id;
+    let project = observed.metadata.current_project();
+    if project.is_none() {
+        // Unbound memory remains a Space service even under a marked root.
+        corpus::admit_space_root_boundary(call, &scope, None).await?;
+        call.record_space_metadata_witness(space_id)?;
+    }
+    if let Some(folder_id) = observed.parent {
+        let parent = FolderRef {
+            space_id: space_id.clone(),
+            folder_id,
+        };
+        match corpus::record_folder_origin(call, &scope, &parent).await {
+            Ok(()) => return Ok(()),
+            Err(error) if corpus::hidden(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(project) = project {
+        // Root children omit the parent. Replay can also outlive a folder
+        // or the entire project, so require a currently admissible container.
+        match corpus::record_folder_origin(call, &scope, &project).await {
+            Err(error)
+                if corpus::hidden(&error) && scope.auth().can_access_space_wide(space_id) =>
+            {
+                corpus::admit_space_root_boundary(call, &scope, None).await?;
+                call.record_space_metadata_witness(space_id)?;
+            }
+            result => return result,
+        }
+    }
+    Ok(())
+}
+
 async fn receipt_result(
     call: &mut ToolCallContext<'_>,
     scope: SpaceContext,
@@ -1597,6 +1477,9 @@ async fn receipt_result(
     }
     if matches!(call.target, EgressTarget::InAppProvider { .. }) {
         if outcome == "trashed" {
+            witness_delete_receipt(call, &scope, note, &committed)
+                .await
+                .map_err(|error| post_commit_error(LABEL, error))?;
             return Ok(json!({ "outcome": outcome }));
         }
         let read = async {

@@ -2314,14 +2314,14 @@ pub(crate) async fn try_insert_child(
     }))
 }
 
-const OWN_FOLDER_CUT_CHANGED_SQLITE: &str = "WITH RECURSIVE own(folder_id) AS MATERIALIZED (
-        SELECT CAST($3 AS TEXT)
+const OWN_FOLDER_CUT_CHANGED_SQLITE: &str = "WITH RECURSIVE own(folder_id, depth) AS MATERIALIZED (
+        SELECT CAST($3 AS TEXT), 0
         UNION ALL
-        SELECT f.folder_id
+        SELECT f.folder_id, o.depth + 1
         FROM own o
         CROSS JOIN folder_heads f
           ON f.space_id=$1 AND f.parent_folder_id=o.folder_id
-        WHERE f.lifecycle_state IN ('active', 'trashed')
+        WHERE o.depth < 257 AND f.lifecycle_state IN ('active', 'trashed')
           AND f.is_project=0
           AND NOT ($4 AND f.parent_folder_id=$3 AND f.slug_fold=$5)
     ),
@@ -2329,7 +2329,7 @@ const OWN_FOLDER_CUT_CHANGED_SQLITE: &str = "WITH RECURSIVE own(folder_id) AS MA
         SELECT 1 FROM own o
         CROSS JOIN folder_heads f
           ON f.space_id=$1 AND f.folder_id=o.folder_id
-        WHERE f.updated_seq>$2
+        WHERE o.depth >= 257 OR f.updated_seq>$2
         UNION ALL
         SELECT 1 FROM own o
         CROSS JOIN folder_aliases a
@@ -2373,80 +2373,7 @@ const OWN_FOLDER_CUT_CHANGED_SQLITE: &str = "WITH RECURSIVE own(folder_id) AS MA
     FROM touched t
     GROUP BY t.folder_id";
 
-const OWN_FOLDER_CUT_CHANGED_PG: &str = "WITH RECURSIVE own(folder_id) AS MATERIALIZED (
-        SELECT CAST($3 AS TEXT)
-        UNION ALL
-        SELECT f.folder_id
-        FROM own o
-        CROSS JOIN LATERAL (
-            SELECT f.folder_id
-            FROM folder_heads f
-            WHERE f.space_id=$1 AND f.parent_folder_id=o.folder_id
-              AND f.lifecycle_state IN ('active', 'trashed')
-              AND f.is_project=0
-              AND NOT ($4 AND f.parent_folder_id=$3 AND f.slug_fold=$5)
-            OFFSET 0
-        ) f
-    ),
-    direct AS MATERIALIZED (
-        SELECT 1 FROM own o
-        CROSS JOIN LATERAL (
-            SELECT 1
-            FROM folder_heads f
-            WHERE f.space_id=$1 AND f.folder_id=o.folder_id
-              AND f.updated_seq>$2
-            OFFSET 0
-        ) hit
-        UNION ALL
-        SELECT 1 FROM own o
-        CROSS JOIN LATERAL (
-            SELECT 1
-            FROM folder_aliases a
-            JOIN folder_heads f
-              ON f.space_id=$1 AND f.folder_id=a.target_folder_id
-            WHERE a.space_id=$1 AND a.old_parent_folder_id=o.folder_id
-              AND a.created_seq>$2
-              AND NOT ($4 AND a.old_parent_folder_id=$3 AND a.old_slug_fold=$5)
-              AND f.is_project=0
-            OFFSET 0
-        ) hit
-        LIMIT 1
-    ),
-    touched(folder_id, mark_seq, alias_seq) AS (
-        SELECT f.folder_id, f.project_marked_seq, CAST(NULL AS BIGINT)
-        FROM own o
-        CROSS JOIN LATERAL (
-            SELECT f.folder_id, f.project_marked_seq
-            FROM folder_heads f
-            WHERE f.space_id=$1 AND f.parent_folder_id=o.folder_id
-              AND f.updated_seq>$2 AND f.is_project=1
-              AND f.project_marked_seq>$2 AND f.project_marked_seq>f.created_seq
-            OFFSET 0
-        ) f
-        UNION ALL
-        SELECT a.target_folder_id, a.project_marked_seq, a.created_seq
-        FROM own o
-        CROSS JOIN LATERAL (
-            SELECT a.target_folder_id, f.project_marked_seq, a.created_seq
-            FROM folder_aliases a
-            JOIN folder_heads f
-              ON f.space_id=$1 AND f.folder_id=a.target_folder_id
-            WHERE a.space_id=$1 AND a.old_parent_folder_id=o.folder_id
-              AND a.created_seq>$2 AND f.is_project=1
-              AND f.project_marked_seq>$2 AND f.project_marked_seq>f.created_seq
-              AND NOT ($4 AND a.old_parent_folder_id=$3 AND a.old_slug_fold=$5)
-            OFFSET 0
-        ) a
-    )
-    SELECT CAST(NULL AS TEXT) AS folder_id,
-           CAST(NULL AS BIGINT) AS mark_seq,
-           CAST(NULL AS BIGINT) AS min_alias_seq
-    FROM direct
-    UNION ALL
-    SELECT t.folder_id, MIN(t.mark_seq) AS mark_seq, MIN(t.alias_seq) AS min_alias_seq
-    FROM touched t
-    WHERE NOT EXISTS (SELECT 1 FROM direct)
-    GROUP BY t.folder_id";
+const OWN_FOLDER_CUT_CHANGED_PG: &str = include_str!("own_folder_cut_changed.postgres.sql");
 
 const CHILD_FOLDERS_CUT_PINNED_SQLITE: &str = "WITH direct AS MATERIALIZED (
         SELECT 1 FROM folder_heads f INDEXED BY idx_folder_heads_parent_updated
@@ -2778,6 +2705,45 @@ async fn own_folder_cut_plan_uses_indexes_before_and_after_analyze() {
             .await
             .unwrap();
     assert_eq!(direct_hit, vec![(None, None, None)]);
+
+    // All heads predate the cut. Only the overflow sentinel can make the
+    // second walk stale, even when the malformed branch contains a cycle.
+    sqlx::query(
+        "UPDATE folder_heads SET parent_folder_id = 'q_4'
+         WHERE space_id = 's1' AND folder_id = 'q_3'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    for cycle in [false, true] {
+        if cycle {
+            sqlx::query(
+                "UPDATE folder_heads SET parent_folder_id = 'q_3'
+                 WHERE space_id = 's1' AND folder_id = 'q_4'",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let rows: Vec<(Option<String>, Option<i64>, Option<i64>)> =
+            sqlx::query_as(OWN_FOLDER_CUT_CHANGED_SQLITE)
+                .bind("s1")
+                .bind(20_000_i64)
+                .bind("q_4")
+                .bind(false)
+                .bind(ABILITIES_FOLDER_SLUG)
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            if cycle {
+                vec![(None, None, None)]
+            } else {
+                vec![]
+            }
+        );
+    }
 }
 
 #[tokio::test]

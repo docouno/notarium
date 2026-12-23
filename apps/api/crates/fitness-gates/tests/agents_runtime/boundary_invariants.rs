@@ -3493,7 +3493,8 @@ async fn exercise_authored_link_and_in_app_error_collapse(pg: bool) {
             AccountMutation {
                 identity: identity(&fixture, &human, 0xEC).await,
                 input: CreateSpace {
-                    id: SpaceId::from_bytes([0xEC; 16]),
+                    // Sort after the primary disclosure for deterministic error settlement.
+                    id: SpaceId::from_bytes([0xFF; 16]),
                     kind: SpaceKind::Shared,
                     name: "Consented Shared Target".into(),
                 },
@@ -5292,9 +5293,7 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             "pg={pg}: primary create_notes hitting write-locked folder must emit FolderEgressWitness without NoteEgressWitness, got {:?}",
             batch_res.egress
         );
-        // Mixed primary batches keep succeeded item witnesses while rolling back
-        // pre-failure witnesses recorded by failed items (item 1 resolves `src_id`
-        // in `prepare_links` before `admit_destination_anchor_for_replay` fails).
+        // A locked destination fails before its link targets are resolved.
         let mixed_create = local
             .registry
             .call_tool_with_egress_for_test(
@@ -5335,7 +5334,7 @@ async fn exercise_authored_link_sec7_f1_to_f3(
                 .notes
                 .iter()
                 .any(|w| w.reference.note_id == *src_id),
-            "pg={pg}: mixed create_notes must roll back failed item link witness `src_id`, got {:?}",
+            "pg={pg}: mixed create_notes must not resolve links of a locked item, got {:?}",
             mixed_create.egress.notes
         );
         assert!(
@@ -5344,13 +5343,13 @@ async fn exercise_authored_link_sec7_f1_to_f3(
                 .folders
                 .iter()
                 .any(|w| w.reference.folder_id == locked_folder_id),
-            "pg={pg}: mixed create_notes must preserve locked-folder FolderEgressWitness on SpaceReadOnly while rolling back link witnesses, got {:?}",
+            "pg={pg}: mixed create_notes must preserve locked-folder FolderEgressWitness on SpaceReadOnly, got {:?}",
             mixed_create.egress.folders
         );
         // Create a target note titled `"emphasis*"`: in `mixed_links`, item 1
         // resolves and witnesses `emphasis_target` via `corpus::note_metadata`
         // before `format_link_line("*rel", ..., Some("emphasis*"))` rejects it,
-        // proving per-item `rollback_egress(item_checkpoint)` is non-vacuous.
+        // so a formatting rejection must retain that exact witness.
         let emphasis_target = local
             .registry
             .call_tool_with_egress_for_test(
@@ -5397,12 +5396,12 @@ async fn exercise_authored_link_sec7_f1_to_f3(
                 .notes
                 .iter()
                 .any(|w| w.reference.note_id == *src_id)
-                && !mixed_links
+                && mixed_links
                     .egress
                     .notes
                     .iter()
                     .any(|w| w.reference.note_id == emphasis_target),
-            "pg={pg}: mixed link_many must keep succeeded source witness and roll back failed item's witnessed target, got {:?}",
+            "pg={pg}: mixed link_many must keep the source and the rejected item's admitted target, got {:?}",
             mixed_links.egress.notes
         );
 
@@ -5591,12 +5590,7 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             "pg={pg}: move_note into write-locked folder in a writable Space must emit both source NoteEgressWitness and locked destination FolderEgressWitness, got {move_locked_egress:?}"
         );
 
-        // Direct `create_note`, `link`, and `link_many` must roll back pre-commit
-        // target `NoteEgressWitness`es when execution fails so stale witnesses
-        // never leak into error egress or failed batch items.
-        // Use an unlocked folder so link 0 genuinely witnesses `emphasis_target`
-        // via `organize::resolve_target`, then link 1 fails `ResourceNotFound`
-        // after witnessing.
+        // A missing second link still reveals the first admitted target.
         let missing_link_target = NoteId::from_bytes([0xFE; 16]);
         let (create_fail_err, create_fail_egress) = *local
             .registry
@@ -5624,8 +5618,15 @@ async fn exercise_authored_link_sec7_f1_to_f3(
             "pg={pg}: expected ResourceNotFound on create_note with missing second link, got {create_fail_err:?}"
         );
         assert!(
-            create_fail_egress.is_empty(),
-            "pg={pg}: failed direct create_note must roll back pre-commit target witnesses, got {create_fail_egress:?}"
+            create_fail_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == emphasis_target)
+                && !create_fail_egress
+                    .notes
+                    .iter()
+                    .any(|w| w.reference.note_id == missing_link_target),
+            "pg={pg}: failed direct create_note must retain the resolved target, got {create_fail_egress:?}"
         );
         *fixture.projections.fail_next_link_domain.lock().unwrap() =
             Some(DomainError::RevisionConflict {
@@ -5658,16 +5659,13 @@ async fn exercise_authored_link_sec7_f1_to_f3(
                 .notes
                 .iter()
                 .any(|w| w.reference.note_id == *src_id)
-                && !link_fail_egress
+                && link_fail_egress
                     .notes
                     .iter()
                     .any(|w| w.reference.note_id == emphasis_target),
-            "pg={pg}: failed direct link RevisionConflict must roll back pre-commit target witness while witnessing src_id, got {link_fail_egress:?}"
+            "pg={pg}: failed direct link RevisionConflict must keep the target and source witnesses, got {link_fail_egress:?}"
         );
-        // Direct `link_many` where item 0 succeeds and item 1 passes planning
-        // (witnessing `emphasis_target`) then fails inside `engine.link_many`
-        // with `ResourceNotFound`: item 1's failed target witness must NOT
-        // appear in returned egress.
+        // A commit rejection cannot undo target resolution during planning.
         *fixture
             .projections
             .fail_link_many_item_domain
@@ -5701,12 +5699,12 @@ async fn exercise_authored_link_sec7_f1_to_f3(
                 .notes
                 .iter()
                 .any(|w| w.reference.note_id == *src_id)
-                && !lm_exec_mixed
+                && lm_exec_mixed
                     .egress
                     .notes
                     .iter()
                     .any(|w| w.reference.note_id == emphasis_target),
-            "pg={pg}: link_many item failing inside engine.link_many must not leak pre-commit target witness, got {:?}",
+            "pg={pg}: link_many item failing inside engine.link_many must retain the admitted target, got {:?}",
             lm_exec_mixed.egress.notes
         );
 
@@ -6405,7 +6403,7 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
         //      pre-error witnesses deterministically (always failing on the
         //      lexicographically second Space so at least one prior Space
         //      disclosure succeeds first), while foreign domain `BudgetExceeded`
-        //      errors roll back prior witnesses and emit the failing foreign
+        //      errors retain prior witnesses and emit the failing foreign
         //      Space witness + external taint; `list_abilities` transient errors
         //      on a consented foreign Space roll back both egress and taint.
         struct TransientFailCatalog {
@@ -6545,13 +6543,6 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
             ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo>
             {
                 self.inner.project_by_slug(ctx, slug)
-            }
-            fn folder_has_nested_project(
-                &self,
-                ctx: SpaceContext,
-                folder: notarium_core::model::FolderRef,
-            ) -> notarium_core::ports::PortFuture<'_, bool> {
-                self.inner.folder_has_nested_project(ctx, folder)
             }
             fn list_space_abilities(
                 &self,
@@ -6830,16 +6821,16 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
                     b_egress
                         .space_projects
                         .contains(&consented_shared.history.space_id)
-                        && !b_egress.space_projects.contains(&personal.scope().space_id),
-                    "pg={pg}: get_my_projects foreign BudgetExceeded must witness only foreign space_projects, got {b_egress:?}"
+                        && b_egress.space_projects.contains(&personal.scope().space_id),
+                    "pg={pg}: get_my_projects foreign BudgetExceeded must retain primary and foreign space_projects, got {b_egress:?}"
                 );
             } else {
                 assert!(
                     b_egress
                         .space_metadata
                         .contains(&consented_shared.history.space_id)
-                        && !b_egress.space_metadata.contains(&personal.scope().space_id),
-                    "pg={pg}: whoami foreign BudgetExceeded must witness only foreign space_metadata, got {b_egress:?}"
+                        && b_egress.space_metadata.contains(&personal.scope().space_id),
+                    "pg={pg}: whoami foreign BudgetExceeded must retain primary and foreign space_metadata, got {b_egress:?}"
                 );
             }
         }
@@ -6989,7 +6980,7 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
                     inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
                         fixture.canonical.clone(),
                     ))),
-                    fail_space: SpaceId::from_bytes([0xFF; 16]),
+                    fail_space: SpaceId::from_bytes([0xFE; 16]),
                     succeeded_disclosures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     domain_budget_error: is_domain,
                     fail_abilities_space: None,
@@ -7825,12 +7816,35 @@ async fn exercise_authored_link_post_narrowing_and_incarnation(env: &AuthoredLin
     }
 }
 
+pub(super) enum SettlementFault {
+    SpaceBudget(SpaceId),
+    OversizedProjects,
+    NoteNotReady(Arc<std::sync::atomic::AtomicUsize>),
+}
+
 struct HookedCatalog {
     inner: Arc<dyn notarium_core::ports::ControlCatalogPort>,
     hide_folder_space: Option<SpaceId>,
     fail_system_skill_budget: bool,
     fail_locate_note_transient: Option<NoteId>,
+    settlement: Option<SettlementFault>,
 }
+
+pub(super) fn settlement_catalog(
+    fixture: &RuntimeFixture,
+    fault: SettlementFault,
+) -> Arc<dyn notarium_core::ports::ControlCatalogPort> {
+    Arc::new(HookedCatalog {
+        inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        hide_folder_space: None,
+        fail_system_skill_budget: false,
+        fail_locate_note_transient: None,
+        settlement: Some(fault),
+    })
+}
+
 impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
     fn disclosure(
         &self,
@@ -7843,6 +7857,31 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
             && f.space_id == *hide_space
         {
             return Box::pin(async { Err(DomainError::ResourceNotFound.into()) });
+        }
+        if let Some(SettlementFault::SpaceBudget(ref target)) = self.settlement
+            && matches!(source, CatalogDisclosure::Space(ref scope) if scope.space_id == *target)
+        {
+            return Box::pin(async move {
+                self.inner.disclosure(ctx, source).await?;
+                Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
+            });
+        }
+        if matches!(self.settlement, Some(SettlementFault::OversizedProjects))
+            && matches!(
+                source,
+                notarium_core::ports::CatalogDisclosure::SpaceProjects(_)
+            )
+        {
+            return Box::pin(async move {
+                let proof = self.inner.disclosure(ctx, source).await?;
+                let text = json!({"slug": "home", "projects": vec![0; 4097]}).to_string();
+                Ok(
+                    notarium_core::classes::CanonicalMetadataContent::from_canonical(
+                        proof.into_current(),
+                        text,
+                    )?,
+                )
+            });
         }
         self.inner.disclosure(ctx, source)
     }
@@ -7888,13 +7927,6 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         slug: String,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
         self.inner.project_by_slug(ctx, slug)
-    }
-    fn folder_has_nested_project(
-        &self,
-        ctx: SpaceContext,
-        folder: notarium_core::model::FolderRef,
-    ) -> notarium_core::ports::PortFuture<'_, bool> {
-        self.inner.folder_has_nested_project(ctx, folder)
     }
     fn list_space_abilities(
         &self,
@@ -7949,6 +7981,12 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         ctx: AccountContext,
         note: notarium_core::model::NoteRef,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogNote> {
+        if let Some(SettlementFault::NoteNotReady(reads)) = &self.settlement {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Box::pin(async {
+                Err(DomainError::validation(ValidationReason::NotReady).into())
+            });
+        }
         self.inner.note(ctx, note)
     }
     fn visible_notes_batch(
@@ -8092,6 +8130,7 @@ async fn exercise_session_role_catalog_budget(pg: bool) {
             hide_folder_space: None,
             fail_system_skill_budget: true,
             fail_locate_note_transient: None,
+            settlement: None,
         }),
         Arc::new(TestEngine(
             fixture.canonical.clone(),
@@ -8645,6 +8684,7 @@ async fn exercise_ability_egress_step_4(
             hide_folder_space: None,
             fail_system_skill_budget: true,
             fail_locate_note_transient: None,
+            settlement: None,
         }),
         Arc::new(TestEngine(
             fixture.canonical.clone(),
@@ -9239,6 +9279,7 @@ async fn exercise_ability_egress_step_6_to_7(
             hide_folder_space: Some(consented_shared_space.clone()),
             fail_system_skill_budget: false,
             fail_locate_note_transient: None,
+            settlement: None,
         }),
         Arc::new(TestEngine(
             fixture.canonical.clone(),
@@ -9678,6 +9719,7 @@ async fn exercise_ability_egress_step_8(
             hide_folder_space: None,
             fail_system_skill_budget: false,
             fail_locate_note_transient: Some(foreign_note_id.clone()),
+            settlement: None,
         }),
         Arc::new(TestEngine(
             fixture.canonical.clone(),

@@ -1561,7 +1561,8 @@ pub(super) async fn resolve_destination(
     if usize::from(visible_anchor.depth) + usize::from(super::segment_count(&tail)?)
         > MAX_FOLDER_DEPTH
     {
-        corpus::record_folder_error_origin(provider, &confined_provider, &visible_anchor).await?;
+        corpus::record_folder_origin(provider, &confined_provider, &visible_anchor.reference)
+            .await?;
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
     // Missing suffix segments are already validated by `PortableFilename::parse`
@@ -1572,10 +1573,10 @@ pub(super) async fn resolve_destination(
             Ok(project) => project,
             Err(error) => {
                 if crate::mcp::is_destination_validation_error(&error) {
-                    corpus::record_folder_error_origin(
+                    corpus::record_folder_origin(
                         provider,
                         &confined_provider,
-                        &visible_anchor,
+                        &visible_anchor.reference,
                     )
                     .await?;
                 }
@@ -1593,7 +1594,8 @@ pub(super) async fn resolve_destination(
     .map_err(|err| provider.collapse_hidden(err))?;
     if !tail.is_empty() && project != visible_anchor.project.as_ref() {
         // A missing suffix cannot introduce a new project boundary after approval.
-        corpus::record_folder_error_origin(provider, &confined_provider, &visible_anchor).await?;
+        corpus::record_folder_origin(provider, &confined_provider, &visible_anchor.reference)
+            .await?;
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
     super::authorize_proposal_note_class(class)?;

@@ -143,10 +143,8 @@ pub(in crate::mcp) async fn plan_links(
                 .and_modify(|cur| *cur = (*cur).max(kind))
                 .or_insert(kind);
         };
-    let plan_checkpoint = provider.egress_checkpoint();
     let mut observed_non_primary_spaces =
         std::collections::BTreeMap::<SpaceId, super::super::super::ForeignSpaceWitnessKind>::new();
-    let mut preserved_error_notes = Vec::new();
     let mut observed = BTreeMap::<Source, (RevisionId, Option<FolderId>)>::new();
     let mut planned = Vec::with_capacity(links.len());
     for link in links {
@@ -245,15 +243,6 @@ pub(in crate::mcp) async fn plan_links(
                 if let Some((space_id, kind)) = item_non_primary_space {
                     record_foreign(&mut observed_non_primary_spaces, space_id, kind);
                 }
-                for skill_space in
-                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint)
-                {
-                    record_foreign(
-                        &mut observed_non_primary_spaces,
-                        skill_space,
-                        super::super::super::ForeignSpaceWitnessKind::Skill,
-                    );
-                }
                 planned.push(ProposalLink::Ready(Box::new(plan)));
             }
             Err(PortError::Domain(error))
@@ -267,59 +256,20 @@ pub(in crate::mcp) async fn plan_links(
                         error.clone(),
                     )) =>
             {
-                let item_observed_spaces =
-                    provider.observed_foreign_error_spaces_since(&item_checkpoint);
-                let item_error_notes = provider.preserved_error_note_witnesses_since(
-                    &item_checkpoint,
-                    &PortError::Domain(error.clone()),
-                );
-                provider.rollback_egress(item_checkpoint);
-                let mut item_witnesses = std::collections::BTreeMap::new();
-                if let Some((space_id, kind)) = item_non_primary_space {
-                    record_foreign(&mut observed_non_primary_spaces, space_id.clone(), kind);
-                    record_foreign(&mut item_witnesses, space_id, kind);
-                }
-                for (space_id, kind) in item_observed_spaces {
-                    record_foreign(&mut observed_non_primary_spaces, space_id.clone(), kind);
-                    record_foreign(&mut item_witnesses, space_id, kind);
-                }
-                for (space_id, kind) in item_witnesses {
-                    if let Err(witness_err) = provider.witness_foreign_space_error(&space_id, kind)
-                    {
-                        provider.rollback_egress(plan_checkpoint);
-                        for (foreign_space, foreign_kind) in &observed_non_primary_spaces {
-                            provider.witness_foreign_space_error(foreign_space, *foreign_kind)?;
-                        }
-                        return Err(witness_err);
-                    }
-                }
-                for witness in item_error_notes {
-                    preserved_error_notes.push(witness.clone());
-                    provider.record_note_witness(witness)?;
+                provider.settle_rejected_egress(item_checkpoint)?;
+                if let Some((id, kind)) = item_non_primary_space {
+                    provider.witness_foreign_space_error(&id, kind)?;
+                    record_foreign(&mut observed_non_primary_spaces, id, kind);
                 }
                 planned.push(ProposalLink::Rejected {
                     error: error.code().to_owned(),
                 });
             }
             Err(error) => {
-                let observed_spaces =
-                    provider.observed_foreign_error_spaces_since(&plan_checkpoint);
-                let item_error_notes =
-                    provider.preserved_error_note_witnesses_since(&item_checkpoint, &error);
-                provider.rollback_egress(plan_checkpoint);
-                if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                    if let Some((space_id, kind)) = item_non_primary_space {
-                        record_foreign(&mut observed_non_primary_spaces, space_id, kind);
-                    }
-                    for (space_id, kind) in observed_spaces {
-                        record_foreign(&mut observed_non_primary_spaces, space_id, kind);
-                    }
-                    for (space_id, kind) in &observed_non_primary_spaces {
-                        provider.witness_foreign_space_error(space_id, *kind)?;
-                    }
-                    for witness in preserved_error_notes.into_iter().chain(item_error_notes) {
-                        provider.record_note_witness(witness)?;
-                    }
+                if notarium_core::auth::PendingTaint::commits_on_error(&error)
+                    && let Some((id, kind)) = item_non_primary_space
+                {
+                    provider.witness_foreign_space_error(&id, kind)?;
                 }
                 return Err(error);
             }
@@ -329,13 +279,6 @@ pub(in crate::mcp) async fn plan_links(
         .iter()
         .all(|item| matches!(item, ProposalLink::Rejected { .. }))
     {
-        provider.rollback_egress(plan_checkpoint);
-        for (space_id, kind) in &observed_non_primary_spaces {
-            provider.witness_foreign_space_error(space_id, *kind)?;
-        }
-        for witness in preserved_error_notes {
-            provider.record_note_witness(witness)?;
-        }
         return Err(DomainError::ResourceNotFound.into());
     }
     Ok((planned, observed_non_primary_spaces))

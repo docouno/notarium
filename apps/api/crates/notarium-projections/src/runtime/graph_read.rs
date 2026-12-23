@@ -23,7 +23,7 @@ use crate::{
     derived::{LinkAddress, LinkPosition},
     graph::{SettledGraph, plan_graph},
     index::{IndexView, PostingKey},
-    query::{exact_filter, structural_universe},
+    query::{exact_filter, structural_universe, verify_bucketed_tags},
 };
 
 use super::{
@@ -235,21 +235,6 @@ impl ProjectionEngine {
                 origins,
             )
         };
-        let lens = if let GraphTier::Lens {
-            project: Some(project),
-            ..
-        } = &query.tier
-            && !super::read::pinned_folder_matches_cut(&cut, ctx, head, project, true).await?
-        {
-            Some(Bitmap::new())
-        } else {
-            match (lens, lens_tags_need_exact) {
-                (Some(scope_bm), Some(req_tags)) => {
-                    Some(exact_tag_filter(&cut, &scope_bm, &req_tags).await?)
-                }
-                (lens, _) => lens,
-            }
-        };
         let matched = exact_filter(
             &index,
             &cut.store,
@@ -259,6 +244,31 @@ impl ProjectionEngine {
             &query.filter.predicate,
         )
         .await?;
+        let lens = if let GraphTier::Lens {
+            project: Some(project),
+            ..
+        } = &query.tier
+            && !super::read::pinned_folder_matches_cut(&cut, ctx, head, project, true).await?
+        {
+            Some(Bitmap::new())
+        } else {
+            match (lens, lens_tags_need_exact) {
+                (Some(mut scope_bm), Some(req_tags)) => {
+                    scope_bm.and_inplace(&matched);
+                    Some(
+                        verify_bucketed_tags(
+                            &cut.store,
+                            &cut.cut.scope,
+                            cut.cut.projected_seq,
+                            &scope_bm,
+                            &req_tags,
+                        )
+                        .await?,
+                    )
+                }
+                (lens, _) => lens,
+            }
+        };
         let mut issued_cut = cut.cut.clone();
         issued_cut.canonical_seq = head;
         let durable_clusters = match (index.deferred_clusters(), &query.tier) {
@@ -398,7 +408,7 @@ impl ProjectionEngine {
         // Stage Space-boundary taint BEFORE comparing against live erasure/head cuts
         // so stale-cut probes against foreign Spaces cannot act as zero-taint oracles.
         let (issued_cut, dense, universe) = {
-            let permit = cut.live.try_read()?;
+            let permit = self.await_admission(cut.live.read(&ctx.budget)).await?;
             if !boundary_staged {
                 super::read::can_view_space_entry(&permit, ctx, &cut.root_folder_id, true)?;
                 ctx.auth()
@@ -462,10 +472,12 @@ impl ProjectionEngine {
                     fetch_limit,
                 )
                 .await?;
+            #[cfg(any(test, feature = "test-support"))]
+            super::read::pause_after_read_payload(&cut, ctx).await;
             let page_exhausted = rows.len() < usize::from(fetch_limit);
             let last_scanned = rows.last().map(LinkPosition::from);
 
-            let permit = cut.live.try_read()?;
+            let permit = self.await_admission(cut.live.read(&ctx.budget)).await?;
             if cut.cut.projected_seq < permit.required_erasure_seq() {
                 return Err(stale());
             }
@@ -667,35 +679,6 @@ fn lens_scope(
         }
     }
     Ok((Some(scope), exact_tags, pending_taint))
-}
-
-async fn exact_tag_filter(
-    cut: &PublishedCut,
-    candidates: &Bitmap,
-    required: &std::collections::BTreeSet<String>,
-) -> Result<Bitmap, PortError> {
-    let mut resolved = Bitmap::new();
-    let mut pending = candidates.iter().peekable();
-    while pending.peek().is_some() {
-        let page: Vec<_> = pending.by_ref().take(MAX_ROWS).collect();
-        let rows = cut
-            .store
-            .hydrate(&cut.cut.scope, cut.cut.projected_seq, &page)
-            .await?;
-        for row in rows {
-            let note = row.ok_or_else(stale)?;
-            let inline: Vec<String> = crate::derived::decode_payload(&note.tags_msgpack)?;
-            let raw = super::records::note_raw_fields(&note)?;
-            let effective: std::collections::BTreeSet<String> =
-                super::records::effective_tags(&inline, raw.as_ref())
-                    .into_iter()
-                    .collect();
-            if required.is_subset(&effective) {
-                resolved.add(note.dense_id);
-            }
-        }
-    }
-    Ok(resolved)
 }
 
 fn authorize_plain_note(

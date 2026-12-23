@@ -268,21 +268,18 @@ branch taint while still enforcing `DocClass::Skill` egress consent. Under
 hidden disclosure/consent failures (`ClassEgressForbidden`,
 `ProviderConsentRequired`, `AccessDenied`, `SpaceReadOnly`,
 `Provider::Unavailable`) to `ResourceNotFound` to eliminate existence oracles.
-Primary-Space note/folder-discriminating rejections (`RevisionConflict`,
-`AbilityWriteForbidden`, `PathConflict`, per-note/per-folder `SpaceReadOnly` in
-a writable Space, folder-state `InvalidState`/`BudgetExceeded`, fixed-memory/cover-name
-validation errors, and self-claimed authored wikilinks) preserve exact
-`NoteEgressWitness`, `FolderEgressWitness`, Space-wide `space_metadata`/`space_projects`,
-or Space-wide `skill_spaces` error witnesses (alongside `edit_note` body-read
-witnesses) while rolling back unrelated pre-commit link-target witnesses;
-consented foreign-Space rejections roll back partial witnesses to a
-Space-level witness (`space_metadata`, `space_projects`, or `skill_spaces`)
-with external-read taint (retaining exact `NoteEgressWitness`/`FolderEgressWitness`
-for note/folder-discriminating rejections such as `SpaceReadOnly`, `PathConflict`,
-`RevisionConflict`, or fixed-memory `InvalidState`, while keeping foreign
-`Skill` rejections Space-level), and transient operational errors roll back
-pre-error egress at the single tool exit unless completed-read egress was
-explicitly preserved.
+A domain error for which `PendingTaint::commits_on_error` holds retains every
+admitted disclosure. This includes primary Space metadata and project listings,
+resolved link targets, historical paths, and Space-wide probes of nested project
+prefixes or aliases, even on a miss or a rejected batch item. Folder origins
+track the owning project. A visible path above that project also requires
+`space_metadata`. A Space-wide folder conflict can involve a nested project
+and conservatively requires `space_projects`.
+Rejected foreign Skills use `skill_spaces` in place of exact Skill witnesses
+and redundant Space metadata. Ready items retain their exact targets.
+Foreign reads commit external-read taint except for the Instance Space.
+Transient errors discard pending egress and taint at tool exit unless the
+tool explicitly preserves completed reads. Witness overflow fails closed.
 Encrypted notes are excluded from both surfaces.
 
 Search and recall use the configured embedding provider for clean query text

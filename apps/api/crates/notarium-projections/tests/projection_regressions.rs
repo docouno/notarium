@@ -3877,6 +3877,225 @@ async fn backlink_lookahead_taints_and_tainted_mutation_hides_foreign_personal_c
 }
 
 #[tokio::test]
+async fn graph_lens_verifies_bucket_collisions_after_filtering_with_one_scan_budget() {
+    use notarium_core::{
+        document::MAX_BATCH_METADATA_BYTES,
+        error::ValidationReason,
+        ports::{GraphNodeId, GraphQuery, GraphTier},
+    };
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let generation = ProjectionGeneration::new(1).unwrap();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    store
+        .update_space_schema(
+            owner.clone(),
+            mutation(
+                &owner,
+                UpdateSpaceSchema {
+                    schema_note: NoteId::from_bytes(rand16()),
+                    parent: None,
+                    slug: "schema".into(),
+                    carrier: "# Schema\n".into(),
+                    schema: BTreeMap::from([(
+                        "weight".into(),
+                        FieldSchema {
+                            kind: FieldType::Scalar(ScalarType::Number),
+                            nullable: false,
+                        },
+                    )]),
+                    expected_schema_revision: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let target = create_note(
+        &store,
+        &owner,
+        None,
+        "target",
+        DocClass::UserDoc,
+        "---\nweight: 1\n---\n# Target\n\n#alpha\n".into(),
+    )
+    .await;
+    let bucket = |tag: &str| {
+        let hash = blake3::hash(tag.as_bytes());
+        u16::from_be_bytes([hash.as_bytes()[0], hash.as_bytes()[1]]) & 0x0fff
+    };
+    let collision = (0..200_000)
+        .map(|n| format!("other-{n}"))
+        .find(|tag| bucket(tag) == bucket("alpha"))
+        .unwrap();
+    // Force the checkpoint past 65,536 distinct tags and the candidate
+    // bitmap past the 200-row hydration page boundary.
+    for n in 0..202 {
+        let mut body = format!("# Other\n\n#{collision}");
+        for slot in 0..330 {
+            body.push_str(&format!(" #fill-{n}-{slot}"));
+        }
+        create_note(
+            &store,
+            &owner,
+            None,
+            &format!("other-{n}"),
+            DocClass::UserDoc,
+            body,
+        )
+        .await;
+    }
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root.clone(),
+        generation,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let engine = runtime.engine();
+    let lens = |filter| GraphQuery {
+        tier: GraphTier::Lens {
+            cluster: None,
+            project: None,
+            tags: vec!["Alpha".into()],
+        },
+        filter,
+        causal: None,
+    };
+    let graph = engine
+        .query_graph(owner.clone(), lens(empty_filter()))
+        .await
+        .unwrap();
+    assert_eq!(graph.nodes.len(), 1);
+    assert_eq!(graph.nodes[0].id, GraphNodeId::Note(target.note.clone()));
+    assert!(graph.hidden_count >= 202);
+
+    // A single row on page two fits a fresh budget, but not the balance
+    // after page one. The size check must reject it before decoding.
+    {
+        let db = rusqlite::Connection::open(root.derived(generation)).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE projected_notes SET tags_msgpack = zeroblob(?1)
+                 WHERE dense_id = (SELECT MAX(dense_id) FROM projected_notes
+                                   WHERE slug LIKE 'other-%')",
+                [i64::try_from(MAX_BATCH_METADATA_BYTES - 64 * 1024).unwrap()],
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let selective = lens(FieldFilterAstV1 {
+        version: 1,
+        predicate: Predicate::Exists {
+            key: "weight".into(),
+        },
+    });
+    let narrowed = engine.query_graph(owner.clone(), selective).await.unwrap();
+    assert_eq!(narrowed.nodes.len(), 1);
+    assert_eq!(narrowed.nodes[0].id, GraphNodeId::Note(target.note));
+    assert_eq!(narrowed.hidden_count, graph.hidden_count);
+    assert_eq!(
+        engine
+            .query_graph(owner, lens(empty_filter()))
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))
+    );
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn note_links_waits_for_visibility_commit_after_reading_the_page() {
+    use notarium_core::error::ValidationReason;
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (store, canonical) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(rand16()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let (scope, owner) = open_space(&store, SpaceKind::Personal).await;
+    let (folder, revision) = create_folder(&store, &owner, None, "unrelated", false).await;
+    let note = create_note(
+        &store,
+        &owner,
+        None,
+        "source",
+        DocClass::UserDoc,
+        "# Source\n".into(),
+    )
+    .await;
+    let runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_ctx(),
+        root,
+        ProjectionGeneration::new(1).unwrap(),
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope).await;
+    let engine = runtime.engine();
+    let mut pause = engine.pause_after_read_payload_for_test(&scope).unwrap();
+    let mut links = Box::pin(engine.note_links(
+        owner.clone(),
+        &note.note,
+        NoteLinkDirection::Outgoing,
+        None,
+        PageLimit::new(1).unwrap(),
+    ));
+    tokio::select! {
+        result = &mut links => panic!("missing page pause: {result:?}"),
+        reached = pause.reached_feed_boundary_for_test() => reached.unwrap(),
+    }
+    let (locked, release) = store.pause_next_visibility_commit_for_test();
+    let writer = tokio::spawn(async move {
+        store
+            .set_folder_lifecycle(
+                &scope,
+                LeaseEpoch::new(1).unwrap(),
+                &folder,
+                &revision,
+                Lifecycle::Trashed,
+                owner.auth().principal(),
+                None,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), locked)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(pause);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut links)
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    writer.await.unwrap().unwrap();
+    assert_eq!(
+        links.await.unwrap_err(),
+        PortError::Domain(DomainError::validation(ValidationReason::CursorStale))
+    );
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn snapshot_outgoing_and_incoming_enforce_live_fence_and_propagate_not_ready() {
     use notarium_core::error::ValidationReason;
 

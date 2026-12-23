@@ -1232,24 +1232,72 @@ impl BranchEgressScope {
     }
 
     pub fn merge_from(&mut self, other: &Self) {
-        for bucket in &other.note_buckets {
+        let Self {
+            notes,
+            note_buckets,
+            folders,
+            folder_buckets,
+            space_metadata,
+            space_projects,
+            skill_spaces,
+            system_ability,
+        } = other;
+        for bucket in note_buckets {
             self.insert_note_bucket(bucket.clone());
         }
-        for note in &other.notes {
+        for note in notes {
             self.notes.insert(note.clone());
         }
-        for bucket in &other.folder_buckets {
+        for bucket in folder_buckets {
             self.insert_folder_bucket(bucket.clone());
         }
-        for folder in &other.folders {
+        for folder in folders {
             self.folders.insert(folder.clone());
         }
-        self.space_metadata
-            .extend(other.space_metadata.iter().cloned());
-        self.space_projects
-            .extend(other.space_projects.iter().cloned());
-        self.skill_spaces.extend(other.skill_spaces.iter().cloned());
-        self.system_ability |= other.system_ability;
+        self.space_metadata.extend(space_metadata.iter().cloned());
+        self.space_projects.extend(space_projects.iter().cloned());
+        self.skill_spaces.extend(skill_spaces.iter().cloned());
+        self.system_ability |= *system_ability;
+    }
+
+    /// Return the witnesses added or tightened in `self` relative to `checkpoint`,
+    /// covering every field exhaustively so new witness categories cannot be skipped.
+    pub fn difference(&self, checkpoint: &Self) -> Self {
+        let Self {
+            notes,
+            note_buckets,
+            folders,
+            folder_buckets,
+            space_metadata,
+            space_projects,
+            skill_spaces,
+            system_ability,
+        } = self;
+        Self {
+            notes: notes.difference(&checkpoint.notes).cloned().collect(),
+            note_buckets: note_buckets
+                .difference(&checkpoint.note_buckets)
+                .cloned()
+                .collect(),
+            folders: folders.difference(&checkpoint.folders).cloned().collect(),
+            folder_buckets: folder_buckets
+                .difference(&checkpoint.folder_buckets)
+                .cloned()
+                .collect(),
+            space_metadata: space_metadata
+                .difference(&checkpoint.space_metadata)
+                .cloned()
+                .collect(),
+            space_projects: space_projects
+                .difference(&checkpoint.space_projects)
+                .cloned()
+                .collect(),
+            skill_spaces: skill_spaces
+                .difference(&checkpoint.skill_spaces)
+                .cloned()
+                .collect(),
+            system_ability: *system_ability && !checkpoint.system_ability,
+        }
     }
 
     pub fn validate(&self, max_witnesses: usize) -> DomainResult<()> {

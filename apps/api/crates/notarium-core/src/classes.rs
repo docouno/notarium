@@ -59,6 +59,28 @@ struct DocumentFacts {
     original: Option<Box<(ResourceFacts, Lifecycle)>>,
     current: Option<Box<(ResourceFacts, Lifecycle)>>,
 }
+/// Whether a Space-relative path inside `project` exposes non-root ancestor
+/// folder segments above `project` under `auth`.
+///
+/// A root project (`[root]`) and top-level projects (`[..., P, root]`) have no
+/// non-root parent segments in a Space-relative path, whereas nested projects
+/// (`[..., P, Team, root]`) do.
+pub fn project_path_requires_space_wide(
+    space_id: &SpaceId,
+    project: Option<&FolderId>,
+    ancestor_folders: &[FolderId],
+    auth: &EngineAuthContext,
+) -> bool {
+    auth.can_access_space_wide(space_id)
+        && project.is_some_and(|project| {
+            !ancestor_folders
+                .iter()
+                .rev()
+                .take(2)
+                .any(|id| id == project)
+        })
+}
+
 impl DocumentFacts {
     fn new(recorded: ResourceFacts) -> Self {
         Self {
@@ -170,17 +192,12 @@ impl DocumentFacts {
 
     fn path_requires_space_wide(&self, auth: &EngineAuthContext) -> bool {
         let facts = &self.recorded;
-        // A root project and projects directly under the root have no
-        // parent segments in a Space-relative note path.
-        auth.can_access_space_wide(&facts.space.id)
-            && facts.project.as_ref().is_some_and(|project| {
-                !facts
-                    .ancestor_folders
-                    .iter()
-                    .rev()
-                    .take(2)
-                    .any(|id| id == project)
-            })
+        project_path_requires_space_wide(
+            &facts.space.id,
+            facts.project.as_ref(),
+            &facts.ancestor_folders,
+            auth,
+        )
     }
 
     fn check_taint(&self, auth: &EngineAuthContext) -> DomainResult<crate::auth::PendingTaint> {

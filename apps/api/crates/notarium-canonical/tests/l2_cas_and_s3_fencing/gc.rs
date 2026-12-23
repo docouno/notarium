@@ -172,17 +172,25 @@ async fn s3_confirmation_recovers_missing_put_versions_and_pins_the_held_read() 
             .unwrap(),
         0
     );
-    // Both failed attempts are fenced even though neither returned a ticket.
-    assert_eq!(
-        store
-            .execute_diagnostic_read_sql_for_test(
-                None,
-                "SELECT COUNT(*) FROM blob_publications WHERE state='retired'"
-            )
-            .await
-            .unwrap(),
-        2
-    );
+    // Both failed attempts are fenced asynchronously by retirement handoff
+    // even though neither returned a ticket.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let retired = store
+                .execute_diagnostic_read_sql_for_test(
+                    None,
+                    "SELECT COUNT(*) FROM blob_publications WHERE state='retired'",
+                )
+                .await
+                .unwrap();
+            if retired == 2 && store.storage_cleanup_idle_for_test() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both failed staging publications must retire");
     let failed_key = audit.recorded_cas_put_keys.lock().unwrap()[0].clone();
     assert!(matches!(
         origin

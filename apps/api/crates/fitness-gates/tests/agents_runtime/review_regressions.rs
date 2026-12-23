@@ -31,7 +31,7 @@ use notarium_search::{
 use std::time::Duration;
 use tokio::{net::TcpListener, time::timeout};
 
-const AGE_ARMOR: &str = "---\nclass: encrypted-note\n---\n# Secret Age Note\n\n```age\n\
+pub(super) const AGE_ARMOR: &str = "---\nclass: encrypted-note\n---\n# Secret Age Note\n\n```age\n\
 -----BEGIN AGE ENCRYPTED FILE-----\n\
 YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBURWlGMHlwcXIrYnB2Y3FY\n\
 TnlDVkpwTDdPdXdQZFZ3UEw3S1FFYkZET0NjCmhqYWJHWHdTTFE5YzNTNkx3Mmkr\n\
@@ -2685,13 +2685,6 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
         slug: String,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
         self.inner.project_by_slug(ctx, slug)
-    }
-    fn folder_has_nested_project(
-        &self,
-        ctx: SpaceContext,
-        folder: notarium_core::model::FolderRef,
-    ) -> notarium_core::ports::PortFuture<'_, bool> {
-        self.inner.folder_has_nested_project(ctx, folder)
     }
     fn list_space_abilities(
         &self,
@@ -15523,13 +15516,6 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
         fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo> {
             self.inner.project_by_slug(ctx, slug)
         }
-        fn folder_has_nested_project(
-            &self,
-            ctx: SpaceContext,
-            folder: FolderRef,
-        ) -> PortFuture<'_, bool> {
-            self.inner.folder_has_nested_project(ctx, folder)
-        }
         fn list_space_abilities(
             &self,
             ctx: SpaceContext,
@@ -26569,7 +26555,7 @@ async fn exercise_root_and_nested_witness_and_parity_regressions(pg: bool) {
 
     // (g) `delete_note` on a root-project `UserDoc` and a root-project `AgentMemory` sitting
     //     directly in Space root `R` emits `FolderEgressWitness(R)` under InAppProvider
-    //     (both Space-wide and `project_only = Some(R)`).
+    //     with Space-wide consent.
     let root_doc_res = local
         .registry
         .call_tool_with_egress_for_test(
@@ -26821,7 +26807,7 @@ async fn exercise_root_and_nested_witness_and_parity_regressions(pg: bool) {
         "pg={pg}: nested project create_note PathConflict must retain space_metadata, got {nested_egress:?}"
     );
 
-    // (j) `maybe_witness_nested_projects` via single O(|subtree|) catalog check covers both
+    // (j) Conservative project witnesses cover both
     //     (1) `rename_project` SpaceReadOnly from a write-locked nested project and
     //     (2) `rename_folder` InvalidState/SpaceReadOnly from a TRASHED nested project.
     fixture
@@ -27004,7 +26990,7 @@ async fn exercise_root_and_nested_witness_and_parity_regressions(pg: bool) {
         .unwrap();
 
     // (k) `link_many` replay on a cross-project historical target alias retains
-    //     `space_metadata(personal_space_id)` across Ok-branch checkpoint rollback.
+    //     the original Space-wide disclosure.
     let hist_move_dir_id =
         FolderId::from_bytes([0xE2, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x74]);
     let hist_move_dir_created = fixture
@@ -27219,42 +27205,7 @@ async fn exercise_root_and_nested_witness_and_parity_regressions(pg: bool) {
     // (m) Colliding `NoteId` regression coverage for `assert_absent_id` confinement and
     //     direct `create_note` `RevisionConflict` witnessing.
     let run_actor_id = AgentRunId::from_bytes([0xE2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-    let derive_created_note_id = |actor: &AgentRunId,
-                                  request_key: &CommandKey,
-                                  project: &notarium_core::model::FolderRef|
-     -> NoteId {
-        let mut call_h = blake3::Hasher::new_derive_key("notarium.mcp.call.v1");
-        for part in [
-            b"create_note".as_slice(),
-            actor.as_str().as_bytes(),
-            request_key.as_str().as_bytes(),
-        ] {
-            call_h.update(&(part.len() as u64).to_be_bytes());
-            call_h.update(part);
-        }
-        let call_key =
-            CommandKey::from_bytes(call_h.finalize().as_bytes()[..16].try_into().unwrap());
-        let mut sub = blake3::Hasher::new_derive_key("notarium.mcp.subcommand.v1");
-        for part in [
-            call_key.as_str().as_bytes(),
-            b"create_note".as_slice(),
-            &0u16.to_be_bytes(),
-        ] {
-            sub.update(&(part.len() as u64).to_be_bytes());
-            sub.update(part);
-        }
-        let sub_key = CommandKey::from_bytes(sub.finalize().as_bytes()[..16].try_into().unwrap());
-        let mut id = blake3::Hasher::new_derive_key("notarium.mcp.created-note.v1");
-        for part in [
-            project.space_id.as_str().as_bytes(),
-            project.folder_id.as_str().as_bytes(),
-            sub_key.as_str().as_bytes(),
-        ] {
-            id.update(&(part.len() as u64).to_be_bytes());
-            id.update(part);
-        }
-        NoteId::from_bytes(id.finalize().as_bytes()[..16].try_into().unwrap())
-    };
+    use super::egress_settlement::derive_created_note_id;
     let root_proj_ref = notarium_core::model::FolderRef {
         space_id: personal_space_id.clone(),
         folder_id: root_folder_id.clone(),

@@ -393,11 +393,9 @@ pub struct StartEpisode {
     pub project_hint: Option<FolderRef>,
     /// Optional role to bind atomically in the same write transaction when
     /// starting or resuming this session (forbidden for `BearerScope::Read`).
-    #[serde(default)]
     pub active_role: Option<AbilityRef>,
     /// Optimistic precondition on the session's stored `project_hint` so
     /// bare-name role resolution cannot race a concurrent project switch.
-    #[serde(default)]
     pub expected_project_hint: ExpectedEpisodeProject,
 }
 #[derive(Clone, Debug)]
@@ -417,11 +415,9 @@ pub struct BindEpisodeRole {
     pub episode: EpisodeId,
     pub active_role: AbilityRef,
     pub project_hint: Option<FolderRef>,
-    #[serde(default)]
     pub clear_project_hint: bool,
     /// Optimistic precondition on the stored `project_hint` when inheriting the
     /// session's project during bare-name role resolution.
-    #[serde(default)]
     pub expected_project_hint: ExpectedEpisodeProject,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

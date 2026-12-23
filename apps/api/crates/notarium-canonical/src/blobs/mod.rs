@@ -494,7 +494,7 @@ impl Drop for RetirementHandoff {
 /// Owns a provisionally registered S3 publication until the last uploader or writer
 /// releases it. SQL removes the discard intent atomically when that publication wins.
 #[derive(Debug)]
-pub(crate) struct PublicationDiscard {
+struct PublicationDiscard {
     store: crate::CanonicalStore,
     scope: HistoryScope,
     epoch: LeaseEpoch,
@@ -503,16 +503,9 @@ pub(crate) struct PublicationDiscard {
     selected_for_bind: AtomicBool,
 }
 
-impl PublicationDiscard {
-    pub(crate) async fn finish(&self) -> Result<(), PortError> {
-        if self.armed.load(Ordering::Acquire) {
-            self.store
-                .discard_publication(&self.scope, self.epoch, &self.publication)
-                .await?;
-            self.armed.store(false, Ordering::Release);
-        }
-        Ok(())
-    }
+#[cfg(test)]
+tokio::task_local! {
+    static INLINE_RETIREMENTS: std::cell::Cell<usize>;
 }
 
 impl Drop for PublicationDiscard {
@@ -613,10 +606,6 @@ pub struct StagedBlobTicket {
 }
 
 impl StagedBlobTicket {
-    pub(crate) fn discard(&self) -> Option<Arc<PublicationDiscard>> {
-        self.discard.clone()
-    }
-
     /// Only a confirmed outer commit can release a pin or settle a winning private upload.
     /// A successful command may have bound another publication of this digest.
     pub(crate) fn confirm_publication(&self) {
@@ -2049,31 +2038,13 @@ impl crate::runtime::CanonicalStore {
             armed: AtomicBool::new(false),
             selected_for_bind: AtomicBool::new(false),
         });
-        let staged = self
-            .stage_s3_publication(s3, prepared, discard.clone(), sql_budget, guard.clone())
-            .await;
-        match staged {
-            Ok(mut ticket) => {
-                if discard.armed.load(Ordering::Acquire) {
-                    ticket.discard = Some(discard);
-                }
-                Ok(ticket)
-            }
-            Err(error) => {
-                let skip_inline_discard =
-                    matches!(
-                        error,
-                        PortError::Cancelled(_) | PortError::DeadlineExceeded(_)
-                    ) || guard.as_ref().is_some_and(|guard| guard.check().is_err());
-                if !skip_inline_discard {
-                    // Best-effort bounded inline retirement; any failure or timeout
-                    // leaves `discard.armed == true` so `Drop` hands off durable
-                    // retirement without masking the primary staging error.
-                    let _ = run_blob_io_with_budget(sql_budget, discard.finish()).await;
-                }
-                Err(error)
-            }
+        let mut ticket = self
+            .stage_s3_publication(s3, prepared, discard.clone(), sql_budget, guard)
+            .await?;
+        if discard.armed.load(Ordering::Acquire) {
+            ticket.discard = Some(discard);
         }
+        Ok(ticket)
     }
 
     pub(crate) fn retirement_handoff(
@@ -2090,22 +2061,6 @@ impl crate::runtime::CanonicalStore {
             ids,
             first_attempt,
             sweep_slot: None,
-        }
-    }
-
-    async fn discard_publication(
-        &self,
-        scope: &HistoryScope,
-        epoch: LeaseEpoch,
-        publication: &str,
-    ) -> Result<(), PortError> {
-        match self
-            .drive_retirement_to_completion(scope, epoch, publication)
-            .await
-        {
-            // A successful bind removed the provisional discard in the same transaction.
-            Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(()),
-            result => result,
         }
     }
 
@@ -2562,6 +2517,8 @@ impl crate::runtime::CanonicalStore {
         active_epoch: LeaseEpoch,
         retirement_id: &str,
     ) -> Result<(), PortError> {
+        #[cfg(test)]
+        let _ = INLINE_RETIREMENTS.try_with(|count| count.set(count.get() + 1));
         self.inner
             .check_writer_epoch(&scope.space_id, active_epoch)?;
 
@@ -6052,7 +6009,7 @@ async fn s3_stage_publication_checks_staging_guard_and_arms_discard() {
                     }
                     if key.contains("/cas-v1/") {
                         let n = self.puts.fetch_add(1, Ordering::SeqCst);
-                        if n == 0 {
+                        if n == 0 && !self.fail_second_put.load(Ordering::SeqCst) {
                             self.revoke_after_first_put.store(true, Ordering::SeqCst);
                         } else if n >= 1 && self.fail_second_put.load(Ordering::SeqCst) {
                             return Err(PortError::Unavailable(
@@ -6295,91 +6252,83 @@ async fn s3_stage_publication_checks_staging_guard_and_arms_discard() {
     assert_eq!(puts.load(Ordering::SeqCst), 0);
     assert!(!cancel_discard.armed.load(Ordering::Acquire));
 
-    // 4. `stage_owned_s3_blob` must preserve the primary `ResourceNotFound` error from a
-    //    tripped `StagingGuard` and skip inline retirement (even when inline retirement on
-    //    a non-S3/failing backend would error), leaving background retirement scheduled.
-    puts.store(0, Ordering::SeqCst);
-    revoked.store(false, Ordering::SeqCst);
-    fail_second_put.store(false, Ordering::SeqCst);
-    let owned_guard = StagingGuard::Effect(AuthorityGuard::new(
-        Cancellation::default(),
-        None,
-        Arc::new(ToggleEffectLease(Arc::clone(&revoked))),
-    ));
-    let owned_err = store
-        .stage_owned_s3_blob(
-            &s3,
-            &scope,
-            active_epoch,
-            &prepared,
-            None,
-            Some(owned_guard),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        owned_err,
-        PortError::Domain(DomainError::ResourceNotFound),
-        "stage_owned_s3_blob must not mask StagingGuard revocation with discard cleanup errors"
-    );
-    assert_eq!(puts.load(Ordering::SeqCst), 1);
-
-    // 5. `stage_owned_s3_blob` with an expired `sql_budget` must preserve `DeadlineExceeded`
-    //    without overwriting it with discard cleanup errors.
-    let expired_budget = CallBudget {
-        request: notarium_core::ids::RequestId::from_bytes([0xE9; 16]),
-        cancellation: Cancellation::default(),
-        remaining: Duration::ZERO,
+    // Only the caller runs in this task-local scope. A spawned retirement
+    // worker must never delay staging or replace its primary failure.
+    let pending = || {
+        store.with_read_tx(|tx| {
+            Box::pin(async move {
+                let BackendConn::Sqlite(conn) = tx else {
+                    unreachable!()
+                };
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM blob_retirements WHERE status = 'pending'",
+                )
+                .fetch_one(&mut **conn)
+                .await
+                .map_err(|err| internal_not_committed("pending_discards", err.to_string()))
+            })
+        })
     };
-    puts.store(0, Ordering::SeqCst);
-    revoked.store(false, Ordering::SeqCst);
-    let budget_err = store
-        .stage_owned_s3_blob(
-            &s3,
-            &scope,
-            active_epoch,
-            &prepared,
-            Some(&expired_budget),
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(budget_err, PortError::DeadlineExceeded(_)),
-        "stage_owned_s3_blob must preserve DeadlineExceeded from sql_budget, got {budget_err:?}"
-    );
-
-    // 6. On a non-guard part-2 transport error after the staging publication is registered
-    //    (`skip_inline_discard == false`), bounded inline `discard.finish()` runs and fails
-    //    against the local-only store, yet `stage_owned_s3_blob` must preserve the primary
-    //    `Unavailable` staging error instead of masking it.
-    puts.store(0, Ordering::SeqCst);
-    revoked.store(false, Ordering::SeqCst);
-    fail_second_put.store(true, Ordering::SeqCst);
     let active_budget = CallBudget {
         request: notarium_core::ids::RequestId::from_bytes([0xEA; 16]),
         cancellation: Cancellation::default(),
         remaining: Duration::from_secs(5),
     };
-    let transport_err = store
-        .stage_owned_s3_blob(
-            &s3,
-            &scope,
-            active_epoch,
-            &prepared,
-            Some(&active_budget),
+    let expired_budget = CallBudget {
+        remaining: Duration::ZERO,
+        ..active_budget.clone()
+    };
+    // 4. Revocation after PUT 1. 5-6. Transport failure on PUT 2 with a
+    // live guard, with and without a SQL budget. Expiry prevents registration.
+    for (expected_puts, budget) in [
+        (1, None),
+        (2, None),
+        (2, Some(&active_budget)),
+        (0, Some(&expired_budget)),
+    ] {
+        let before = pending().await.unwrap();
+        puts.store(0, Ordering::SeqCst);
+        revoked.store(false, Ordering::SeqCst);
+        fail_second_put.store(expected_puts == 2, Ordering::SeqCst);
+        let guard = StagingGuard::Effect(AuthorityGuard::new(
+            Cancellation::default(),
             None,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            transport_err,
-            PortError::Unavailable(u) if u.diagnostic_ref() == ContentDigest::from_bytes([0xEE; 32])
-        ),
-        "stage_owned_s3_blob must preserve primary part-2 Unavailable error, got {transport_err:?}"
-    );
-    assert_eq!(puts.load(Ordering::SeqCst), 2);
+            Arc::new(ToggleEffectLease(Arc::clone(&revoked))),
+        ));
+        let error = INLINE_RETIREMENTS
+            .scope(std::cell::Cell::new(0), async {
+                let error = store
+                    .stage_owned_s3_blob(&s3, &scope, active_epoch, &prepared, budget, Some(guard))
+                    .await
+                    .unwrap_err();
+                assert_eq!(INLINE_RETIREMENTS.with(std::cell::Cell::get), 0);
+                error
+            })
+            .await;
+        assert_eq!(puts.load(Ordering::SeqCst), expected_puts);
+        match expected_puts {
+            0 => assert!(matches!(error, PortError::DeadlineExceeded(_))),
+            1 => assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound)),
+            2 => assert_eq!(
+                error,
+                PortError::Unavailable(
+                    notarium_core::error::OperationalFailure::new(
+                        ContentDigest::from_bytes([0xEE; 32]),
+                        CommitEffect::NotCommitted,
+                        notarium_core::error::RetryAdvice::Never,
+                        false,
+                    )
+                    .unwrap()
+                )
+            ),
+            _ => unreachable!(),
+        }
+        // This local runtime cannot retire the mock S3 parts.
+        assert_eq!(
+            pending().await.unwrap(),
+            before + i64::from(expected_puts > 0)
+        );
+    }
 
     runtime.shutdown().await.unwrap();
     drop(store);

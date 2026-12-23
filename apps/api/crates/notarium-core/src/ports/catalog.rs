@@ -417,14 +417,6 @@ pub trait ControlCatalogPort: Send + Sync {
     /// Look up the active project handle in one admitted Space. A current
     /// exact slug takes precedence over an authorized historical alias.
     fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo>;
-    /// Whether any strict descendant folder (active or trashed, matching
-    /// subtree write authorization) below `folder` is marked as a project.
-    /// Requires Space-wide read authority in `folder.space_id`.
-    fn folder_has_nested_project(
-        &self,
-        ctx: SpaceContext,
-        folder: FolderRef,
-    ) -> PortFuture<'_, bool>;
     /// List permitted Space abilities and those of the selected project.
     /// A root project owns `.project-abilities/` alongside the Space's `.abilities/`.
     fn list_space_abilities(

@@ -310,44 +310,15 @@ fn rollback_proposal_error_egress(
     call: &ToolCallContext<'_>,
     checkpoint: notarium_core::ports::BranchEgressScope,
     error: &PortError,
-    keep_plan_egress: bool,
-    mut merged_foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
     touched_foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
 ) -> Result<(), PortError> {
     if !notarium_core::auth::PendingTaint::commits_on_error(error) {
         call.rollback_egress(checkpoint);
         return Ok(());
     }
-    let observed_foreign_spaces = call.observed_foreign_error_spaces_since(&checkpoint);
-    let preserved_notes = call.preserved_error_note_witnesses_since(&checkpoint, error);
-    let preserved_folders = call.preserved_error_folder_witnesses_since(&checkpoint, error);
-    let preserved_space_metadata = call.preserved_error_space_metadata_since(&checkpoint, error);
-    if !keep_plan_egress {
-        call.rollback_egress(checkpoint);
-    }
-    for (space_id, kind) in touched_foreign.into_iter().chain(observed_foreign_spaces) {
-        let effective_kind =
-            if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
-                kind.max(super::ForeignSpaceWitnessKind::Skill)
-            } else {
-                kind
-            };
-        merged_foreign
-            .entry(space_id)
-            .and_modify(|cur| *cur = (*cur).max(effective_kind))
-            .or_insert(effective_kind);
-    }
-    for (space_id, kind) in &merged_foreign {
-        call.witness_foreign_space_error(space_id, *kind)?;
-    }
-    for witness in preserved_notes {
-        call.record_note_witness(witness)?;
-    }
-    for witness in preserved_folders {
-        call.record_folder_witness(witness)?;
-    }
-    for space_id in preserved_space_metadata {
-        call.record_space_metadata_witness(&space_id)?;
+    call.settle_rejected_egress(checkpoint)?;
+    for (space_id, kind) in touched_foreign {
+        call.witness_foreign_space_error(&space_id, kind)?;
     }
     Ok(())
 }
@@ -394,14 +365,7 @@ pub(super) async fn prepare(
     {
         Ok(target) => target,
         Err(error) => {
-            rollback_proposal_error_egress(
-                call,
-                checkpoint,
-                &error,
-                false,
-                std::collections::BTreeMap::new(),
-                touched_foreign,
-            )?;
+            rollback_proposal_error_egress(call, checkpoint, &error, touched_foreign)?;
             return Err(error);
         }
     };
@@ -420,8 +384,7 @@ pub(super) async fn prepare(
     {
         call.auth.taint().mark_external_read();
     }
-    let plan_checkpoint = call.egress_checkpoint();
-    let mut plan_completed = false;
+    let mut plan_checkpoint = call.egress_checkpoint();
     let mut extra_foreign_spaces: std::collections::BTreeMap<
         SpaceId,
         super::ForeignSpaceWitnessKind,
@@ -452,7 +415,6 @@ pub(super) async fn prepare(
             .await
             .map(ProposedAction::Notes)?,
         };
-        plan_completed = true;
         for space_id in proposal_target_spaces(&action) {
             if call.auth.pinned_write_space() != Some(&space_id)
                 && !touched_foreign.contains_key(&space_id)
@@ -463,14 +425,18 @@ pub(super) async fn prepare(
             }
         }
         let observed_plan_foreign = call.observed_foreign_error_spaces_since(&plan_checkpoint);
-        if extra_foreign_spaces
-            .keys()
-            .chain(observed_plan_foreign.keys())
-            .any(|space_id| {
-                call.auth.pinned_write_space() != Some(space_id)
-                    && !call.auth.is_instance_space(space_id)
-            })
-        {
+        // Ready items keep their exact targets even if preview or sizing fails.
+        plan_checkpoint = call.egress_checkpoint();
+        for (space, kind) in observed_plan_foreign {
+            extra_foreign_spaces
+                .entry(space)
+                .and_modify(|cur| *cur = (*cur).max(kind))
+                .or_insert(kind);
+        }
+        if extra_foreign_spaces.keys().any(|space_id| {
+            call.auth.pinned_write_space() != Some(space_id)
+                && !call.auth.is_instance_space(space_id)
+        }) {
             call.auth.taint().mark_external_read();
         }
         // If `needs_proposal` routed here because of an external Space that
@@ -479,7 +445,6 @@ pub(super) async fn prepare(
         if let Some(space_id) = &trigger_foreign_space
             && call.auth.pinned_write_space() != Some(space_id)
             && !extra_foreign_spaces.contains_key(space_id)
-            && !observed_plan_foreign.contains_key(space_id)
         {
             call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Metadata)?;
         }
@@ -534,34 +499,13 @@ pub(super) async fn prepare(
     match draft_res {
         Ok(draft) => Ok(draft),
         Err(error) => {
-            // Preserve `EditNote` body witnesses (e.g. failed `findReplace` /
-            // `replaceSection` after `corpus::note_document` read body text) and
-            // all post-plan witnesses (`plan_completed`, e.g. `BudgetExceeded` or
-            // `preview_proposal` failures after planning probed link targets or
-            // `versionToken`-matched memory notes). If `LinkMany` failed inside
-            // `organize::plan_links` (`!plan_completed`), `plan_links` already
-            // rolled back partial `Ready` witnesses and emitted Space-level error
-            // witnesses. Deduplicate Space-level error witnesses per Space using
-            // monotonic kind promotion (`Metadata < Projects < Skill`).
-            let keep_plan_egress = (call.tool == ToolName::EditNote
-                && !matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)))
-                || plan_completed
-                || (call.tool == ToolName::LinkMany && !plan_completed)
-                || (call.tool == ToolName::CreateNotes
-                    && !plan_completed
-                    && matches!(
-                        &error,
-                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                            if diagnostic.reason == ValidationReason::InvalidQuery
-                    ));
-            rollback_proposal_error_egress(
-                call,
-                plan_checkpoint,
-                &error,
-                keep_plan_egress,
-                extra_foreign_spaces,
-                touched_foreign,
-            )?;
+            for (space, kind) in extra_foreign_spaces {
+                touched_foreign
+                    .entry(space)
+                    .and_modify(|cur| *cur = (*cur).max(kind))
+                    .or_insert(kind);
+            }
+            rollback_proposal_error_egress(call, plan_checkpoint, &error, touched_foreign)?;
             Err(error)
         }
     }
@@ -1258,15 +1202,11 @@ async fn plan_memory(
         Err(error) => {
             if matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
                 let provider_scope = if let Some(project) = &project {
-                    provider.invalidate_provider_selection(&project.scope.space_id);
                     provider
                         .confined_space(project.scope.clone())
                         .await
                         .map_err(|err| provider.collapse_hidden(err))?
                 } else {
-                    if let Some(pin) = provider.auth.pinned_write_space() {
-                        provider.invalidate_provider_selection(pin);
-                    }
                     super::memory::admit_user_boundary(provider, input.version_token.is_some())
                         .await?
                 };

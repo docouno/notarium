@@ -128,7 +128,7 @@ pub(super) async fn check_cover_destination_with_witness(
 ) -> Result<(), PortError> {
     if let Err(error) = check_cover_destination(anchor, tail, moving) {
         if matches!(error, PortError::Domain(DomainError::PathConflict { .. })) {
-            corpus::record_folder_error_origin(witness_call, witness_scope, anchor).await?;
+            corpus::record_folder_origin(witness_call, witness_scope, &anchor.reference).await?;
         }
         return Err(error);
     }
@@ -140,15 +140,17 @@ async fn placement(
     handle: &str,
     precheck: Option<CreatePrecheck<'_>>,
 ) -> Result<CreatePlacement, PortError> {
-    let pre_journal = call.egress_checkpoint();
     let (project, replayed): (ProjectRoute, bool) = call
         .journal_plan("create_project", || async {
             let project = observe_project(call, handle).await?;
             let read_scope = call.confined_space(project.scope.clone()).await?;
+            read_scope
+                .auth()
+                .authorize_space_write_static(&project.scope.space_id)?;
             let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
             let suffix = if let Some(raw) = precheck.as_ref().and_then(|p| p.draft_path) {
                 let cleaned = clean_path(raw)?;
-                super::resolve_create_path_suffix(call, &project, &cleaned).await?
+                corpus::resolve_create_project_path_suffix(call, &project, &cleaned).await?
             } else {
                 String::new()
             };
@@ -182,9 +184,6 @@ async fn placement(
             Ok(project)
         })
         .await?;
-    // Clear pre-commit `CreatePrecheck` link-target witnesses before running
-    // live `project_placement` so a subsequent error never inherits them.
-    call.rollback_egress(pre_journal);
     project_placement(call, None, project, replayed).await
 }
 
@@ -614,9 +613,12 @@ async fn prepare_links_journaled(
             || async {
                 let read_scope = call.refresh_space(&placement.read_scope)?;
                 let write_scope = call.refresh_space(&placement.write_scope)?;
-                let suffix =
-                    super::resolve_create_path_suffix(call, &placement.project, &draft.raw_path)
-                        .await?;
+                let suffix = corpus::resolve_create_project_path_suffix(
+                    call,
+                    &placement.project,
+                    &draft.raw_path,
+                )
+                .await?;
                 corpus::authorize_nearest_folder_write(
                     call,
                     &read_scope,
@@ -762,7 +764,7 @@ async fn execute(
                 &prepared.command.key,
                 prepared.command.hash,
                 || async {
-                    let suffix = super::resolve_create_path_suffix(
+                    let suffix = corpus::resolve_create_project_path_suffix(
                         call,
                         &placement.project,
                         &prepared.raw_path,
@@ -784,17 +786,18 @@ async fn execute(
             return Err(DomainError::IdempotencyKeyReused.into());
         }
         if replayed {
-            super::witness_nested_project_prefix_probe(
-                call,
-                &placement.project,
-                &prepared.raw_path,
-            )?;
+            corpus::witness_create_prefix_probe(call, &placement.project, &prepared.raw_path)?;
         }
         let suffix = super::strip_leading_segments(&prepared.raw_path, planned.stripped_segments)?;
         (suffix, replayed)
     } else {
         (
-            super::resolve_create_path_suffix(call, &placement.project, &prepared.raw_path).await?,
+            corpus::resolve_create_project_path_suffix(
+                call,
+                &placement.project,
+                &prepared.raw_path,
+            )
+            .await?,
             false,
         )
     };
@@ -925,9 +928,13 @@ async fn execute(
                         if matches!(error, PortError::Domain(DomainError::PathConflict { .. }))
                             || crate::mcp::is_destination_validation_error(error) =>
                     {
+                        // Physical depth includes the ancestors above the write pin.
+                        let origin_scope = call
+                            .confine_scope(call.refresh_space(&placement.read_scope)?)
+                            .await?;
                         corpus::record_nearest_live_folder_origin(
                             call,
-                            &post_scope,
+                            &origin_scope,
                             Some(project_id),
                             &suffix,
                         )
@@ -1019,12 +1026,11 @@ pub(super) async fn create_one(
     let (prepared, committed, parent, post_scope) = match prepared_commit {
         Ok(ok) => ok,
         Err(error) => {
-            if !call.has_real_commit() {
-                call.rollback_egress_preserving_error_witnesses(
-                    pre_commit,
-                    &error,
-                    crate::mcp::PreserveErrorNotes::All,
-                )?;
+            if !call.has_real_commit()
+                && (call.egress_overflowed()
+                    || !notarium_core::auth::PendingTaint::commits_on_error(&error))
+            {
+                call.rollback_egress(pre_commit);
             }
             return Err(error);
         }
@@ -1311,18 +1317,7 @@ pub(super) async fn create_many(
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
     let input: BatchInput = decode(raw)?;
-    let pre_placement = call.egress_checkpoint();
-    let placement = match placement(call, &input.project, None).await {
-        Ok(placement) => placement,
-        Err(error) => {
-            call.rollback_egress_preserving_error_witnesses(
-                pre_placement,
-                &error,
-                crate::mcp::PreserveErrorNotes::None,
-            )?;
-            return Err(error);
-        }
-    };
+    let placement = placement(call, &input.project, None).await?;
     let mut titles: BTreeMap<String, BTreeSet<NoteId>> = BTreeMap::new();
     let mut created = Vec::with_capacity(input.notes.len());
     // Commit independently before treating any generated ID as a valid target.
@@ -1345,6 +1340,9 @@ pub(super) async fn create_many(
                         error
                     });
                 }
+                if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                    call.rollback_egress(item_checkpoint);
+                }
                 match batch_operational_error(LABEL, error, call.has_committed()) {
                     PortError::Domain(domain)
                         if !matches!(
@@ -1352,24 +1350,9 @@ pub(super) async fn create_many(
                             DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                         ) =>
                     {
-                        let domain_err = PortError::Domain(domain.clone());
-                        if let Err(err) = call.rollback_egress_preserving_error_witnesses(
-                            item_checkpoint,
-                            &domain_err,
-                            crate::mcp::PreserveErrorNotes::All,
-                        ) {
-                            return Err(if call.has_committed() {
-                                post_commit_error(LABEL, err)
-                            } else {
-                                err
-                            });
-                        }
-                        created.push(Err(domain));
+                        created.push(Err(domain))
                     }
-                    operational => {
-                        call.rollback_egress(item_checkpoint);
-                        return Err(operational);
-                    }
+                    operational => return Err(operational),
                 }
             }
         }
@@ -1389,7 +1372,11 @@ pub(super) async fn create_many(
                 Ok(Some((committed, post_scope))) => (committed, post_scope, None),
                 Ok(None) => (draft.committed, draft.post_scope, None),
                 Err(error) => {
-                    call.rollback_egress(link_checkpoint);
+                    if call.egress_overflowed()
+                        || !notarium_core::auth::PendingTaint::commits_on_error(&error)
+                    {
+                        call.rollback_egress(link_checkpoint);
+                    }
                     if call.egress_overflowed() {
                         return Err(post_commit_error(LABEL, error));
                     }

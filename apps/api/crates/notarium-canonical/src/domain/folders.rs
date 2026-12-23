@@ -43,8 +43,8 @@ use crate::{
         load_note_head_row_opt_tx, upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{
-        FolderHeadRow, active_folder_sibling_exists, active_project_slug_exists,
-        insert_revision_row, is_note_purge_fenced_tx, load_folder_head_row, load_space_record,
+        FolderHeadRow, active_folder_sibling_info, active_project_slug_exists, insert_revision_row,
+        is_note_purge_fenced_tx, load_folder_head_row, load_space_record,
     },
     sql_exec::{BackendConn, on_backend},
     writer::{
@@ -385,11 +385,17 @@ async fn apply_change(
     }
     let parent_or_slug_changed =
         after.slug_fold != prev.slug_fold || after.parent_folder_id != prev.parent_folder_id;
+    let mut hidden_sibling_collision = false;
     if parent_or_slug_changed
         && let Some(parent) = &after.parent_folder_id
-        && active_folder_sibling_exists(tx, &space.id, parent, &after.slug_fold).await?
+        && let Some((sibling, is_project)) =
+            active_folder_sibling_info(tx, &space.id, parent, &after.slug_fold).await?
     {
-        return Err(conflict(Some(parent.clone()), after.slug.clone()).into());
+        if !is_project || auth.can_view_folder(space, Some(&sibling)).is_ok() {
+            return Err(conflict(Some(parent.clone()), after.slug.clone()).into());
+        }
+        // A hidden project must not change the error for an inadmissible source.
+        hidden_sibling_collision = true;
     }
 
     // P4: Subtree authority (nested projects, locks, classes, ability cap).
@@ -418,6 +424,9 @@ async fn apply_change(
         if count_active_skill_notes_capped_tx(tx, &space.id, folder, None, cap + 1).await? > cap {
             return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
         }
+    }
+    if hidden_sibling_collision {
+        return Err(DomainError::ResourceNotFound.into());
     }
     let after_root_name = after
         .root_project_display_name
@@ -763,6 +772,40 @@ fn folder_classes_sql_uses_non_user_doc_index_and_detects_classes() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert!(found.is_empty());
+
+    // Depth 256 is legal. The next level must be reported, even if a
+    // corrupt cycle would otherwise keep both authorization walks running.
+    skewed.execute_batch(
+        "WITH RECURSIVE f(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM f WHERE i<257)
+         INSERT INTO folder_heads(space_id,folder_id,parent_folder_id,is_root,slug,slug_fold,display_name,
+             is_project,lifecycle_state,rev_seq,head_rev_id,created_seq,updated_seq,updated_at_sec,updated_at_nsec)
+         SELECT 's','d'||i,CASE WHEN i=1 THEN 'work' ELSE 'd'||(i-1) END,
+                0,'d','d','d',0,'active',1,'r',1,1,0,0 FROM f;",
+    ).unwrap();
+    for (root, height) in [("d1", 256), ("work", 257), ("d2", 257)] {
+        if root == "d2" {
+            skewed
+                .execute(
+                    "UPDATE folder_heads SET parent_folder_id='d257' WHERE folder_id='d2'",
+                    [],
+                )
+                .unwrap();
+        }
+        let depth: i32 = skewed
+            .query_row(
+                include_str!("folder_locks.sqlite.sql"),
+                params!["s", root, true],
+                |r| r.get(2),
+            )
+            .unwrap();
+        assert_eq!(depth, height);
+        let rows = stmt
+            .query_map(params!["s", root, true], |r| r.get::<_, Option<String>>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, if height == 257 { vec![None] } else { vec![] });
+    }
 }
 
 async fn check_mark_ability_directory(
@@ -1726,6 +1769,9 @@ pub(crate) async fn authorize_folder_subtree_tx(
             .await)
         .map_err(|err| crate::runtime::pg_read_error("folder_subtree_lock", err))?
     };
+    if height as usize > MAX_FOLDER_DEPTH {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
     if grant.project_root.is_some() && contains_project != 0 {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -1791,7 +1837,8 @@ async fn subtree_classes_tx(
         BackendConn::Sqlite(_) => include_str!("folder_classes.sqlite.sql"),
         BackendConn::Postgres(_) => include_str!("folder_classes.postgres.sql"),
     };
-    let rows: Vec<String> = on_backend!(tx, |conn| sqlx::query_scalar(sql)
+    // NULL is the overflow sentinel, never a document class.
+    let rows: Vec<Option<String>> = on_backend!(tx, |conn| sqlx::query_scalar(sql)
         .bind(space_id.as_str())
         .bind(root_folder.as_str())
         .bind(can_write_user_docs)
@@ -1799,7 +1846,12 @@ async fn subtree_classes_tx(
         .await)
     .map_err(|err| crate::runtime::pg_read_error("folder_subtree_classes", err))?;
     rows.iter()
-        .map(|value| crate::codec::doc_class_from_db(value))
+        .map(|value| {
+            let class = value
+                .as_deref()
+                .ok_or_else(|| DomainError::validation(ValidationReason::InvalidState))?;
+            crate::codec::doc_class_from_db(class)
+        })
         .collect()
 }
 
