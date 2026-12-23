@@ -87,7 +87,8 @@ The store implements
 `ChangeBroadcast` and `BackupParticipantPort`, alongside canonical point reads
 (`get_note`, `get_note_metadata`, `get_note_metadata_batch`, `hydrate_cards`,
 `read_changes`, `recent_activity`, `note_claims_authored_link`,
-`resolve_folder_path`, `list_child_folders`, `space_schema_snapshot`),
+`resolve_folder_path`, `list_child_folders`, `project_bootstrap_snapshot`,
+`space_schema_snapshot`),
 `move_board_card`,
 `rollback_agent_run_by_id`,
 `accept_external_observation`, and peer session/job persistence. Full query

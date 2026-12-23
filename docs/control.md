@@ -764,8 +764,10 @@ arbitrary tie-breaking; under stateless external MCP, unscoped ability tools
 `use_skill`, and `get_ability`) default to the caller's Personal Space (or
 pinned write Space when set, or sole non-Instance project-pinned Space carrying
 its `project_root` pin), `Instance`, and `System`, whereas unscoped
-`start_session` requires a Space-wide Personal or pinned Space without a
-`project_root` pin (project-pinned callers must pass an explicit `project`).
+`start_session` requires an external caller without a `project_root` pin and
+with at least one readable non-Instance Space (or, for Space-narrowed callers,
+a Space-wide Personal Space; project-pinned callers must pass an explicit
+`project`).
 Explicit `space`/`project` selectors inspect that target plus
 `Instance`/`System`, and explicit cross-Space `note:<space>:<id>` or multi-Space
 bare `NoteId` references remain addressable across all authorized Spaces; owners may clear (`muted: false`) an existing mute entry for a deleted or purged ability by exact `ref` without requiring the note to remain active. Under in-app provider execution, unscoped `list_abilities` and

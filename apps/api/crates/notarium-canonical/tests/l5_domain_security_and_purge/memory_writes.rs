@@ -1083,17 +1083,15 @@ async fn memory_slots_and_moving_boundaries_postgres() {
     fixtures.drop_pg_schema(&schema).await;
 }
 
-#[tokio::test]
-async fn blind_provider_memory_ensure_suffix_and_chat_replay_hardening_sqlite() {
+async fn check_blind_provider_memory_ensure_suffix_and_chat_replay_hardening(
+    store: &CanonicalStore,
+) {
     use notarium_core::{
         auth::{InAppProviderScope, ProviderSpaceGrant},
         ids::{ChatThreadId, ModelProfileId, ProviderResourceId},
         ports::{ChatPort, ChatThreadKind, CreateChat},
     };
 
-    let root = TempDataRoot::new("blind-memory-and-replay");
-    let config = CanonicalConfig::local_default(sample_installation_id(77), root.data_root());
-    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
     let owner = sample_principal_id(77);
     let space_id = sample_space_id(77);
     let root_folder = sample_folder_id(77);
@@ -1784,6 +1782,26 @@ async fn blind_provider_memory_ensure_suffix_and_chat_replay_hardening_sqlite() 
             )
             .await,
     );
+}
 
+#[tokio::test]
+async fn blind_provider_memory_ensure_suffix_and_chat_replay_hardening_sqlite() {
+    let root = TempDataRoot::new("blind-memory-and-replay");
+    let config = CanonicalConfig::local_default(sample_installation_id(77), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    Box::pin(check_blind_provider_memory_ensure_suffix_and_chat_replay_hardening(&store)).await;
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn blind_provider_memory_ensure_suffix_and_chat_replay_hardening_postgres() {
+    let fixtures = StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let config = fixtures
+        .open_pg_s3_config(sample_installation_id(78), &schema)
+        .await;
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    Box::pin(check_blind_provider_memory_ensure_suffix_and_chat_replay_hardening(&store)).await;
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
 }

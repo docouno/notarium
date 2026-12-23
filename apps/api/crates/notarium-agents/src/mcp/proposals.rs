@@ -190,14 +190,7 @@ async fn admit_proposal_targets(
                             .auth()
                             .authorize_space_write(&owner_note.facts.space)
                             .is_ok(),
-                        PortError::Domain(DomainError::ValidationFailed { diagnostic }) => {
-                            matches!(
-                                diagnostic.reason,
-                                ValidationReason::InvalidPathComponent
-                                    | ValidationReason::InvalidAuthority
-                            )
-                        }
-                        _ => false,
+                        _ => super::is_destination_validation_error(&error),
                     };
                     if witness_source {
                         corpus::record_note_origin_by_id(call, &scope, &note_id)
@@ -328,11 +321,7 @@ fn rollback_proposal_error_egress(
     let observed_foreign_spaces = call.observed_foreign_error_spaces_since(&checkpoint);
     let preserved_notes = call.preserved_error_note_witnesses_since(&checkpoint, error);
     let preserved_folders = call.preserved_error_folder_witnesses_since(&checkpoint, error);
-    let preserved_space_metadata = if call.tool == ToolName::RememberAboutUser {
-        call.preserved_error_space_metadata_since(&checkpoint, error)
-    } else {
-        Vec::new()
-    };
+    let preserved_space_metadata = call.preserved_error_space_metadata_since(&checkpoint, error);
     if !keep_plan_egress {
         call.rollback_egress(checkpoint);
     }

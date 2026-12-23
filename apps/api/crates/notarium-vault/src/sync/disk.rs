@@ -1842,6 +1842,11 @@ impl Worker<'_> {
             .and_then(|stem| stem.to_str())
             .is_some_and(notarium_syntax::ability::is_folder_cover_slug);
         let new_stem = relative.file_stem().and_then(|stem| stem.to_str());
+        if new_stem
+            .is_none_or(|stem| notarium_syntax::unicode::PortableFilename::note_slug(stem).is_err())
+        {
+            return self.conflict(&relative, ConflictReason::UnsafePath, None);
+        }
         let new_is_index = new_stem.is_some_and(notarium_syntax::ability::is_folder_cover_slug);
         if old_disk_index || new_is_index {
             let canonical_is_index = notarium_syntax::ability::is_folder_cover_slug(&head.slug);
@@ -2727,6 +2732,10 @@ impl Worker<'_> {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Markdown filename")
             })?;
+        if notarium_syntax::unicode::PortableFilename::note_slug(slug).is_err() {
+            self.conflict(relative, ConflictReason::UnsafePath, None)?;
+            return Ok(None);
+        }
         let mut parent = None;
         let folders = relative.parent().unwrap_or(Path::new(""));
         if folders.components().count() > notarium_core::model::MAX_FOLDER_DEPTH {

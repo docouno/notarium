@@ -1561,53 +1561,27 @@ pub(super) async fn resolve_destination(
     if usize::from(visible_anchor.depth) + usize::from(super::segment_count(&tail)?)
         > MAX_FOLDER_DEPTH
     {
-        corpus::record_folder_origin(provider, &confined_provider, &visible_anchor.reference)
-            .await
-            .map_err(|err| provider.collapse_hidden(err))?;
+        corpus::record_folder_error_origin(provider, &confined_provider, &visible_anchor).await?;
         return Err(invalid(ValidationReason::InvalidPathComponent));
     }
-    // Only missing folders derive a display name from their physical slug.
-    if !tail.is_empty() {
-        for segment in tail.split('/') {
-            if let Err(error) = notarium_syntax::ability::validate_project_display_name(segment) {
-                corpus::record_folder_origin(
-                    provider,
-                    &confined_provider,
-                    &visible_anchor.reference,
-                )
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
-                return Err(error.into());
-            }
-        }
-    }
-    let project = match super::note_destination_project(
-        &confined_provider,
-        &visible_anchor,
-        &tail,
-        class,
-    ) {
-        Ok(project) => project,
-        Err(error) => {
-            if matches!(
-                error,
-                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                    if matches!(
-                        diagnostic.reason,
-                        ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority
+    // Missing suffix segments are already validated by `PortableFilename::parse`
+    // (<=255 UTF-8/UTF-16, non-empty after trim, no control characters), which
+    // strictly implies valid folder display names.
+    let project =
+        match super::note_destination_project(&confined_provider, &visible_anchor, &tail, class) {
+            Ok(project) => project,
+            Err(error) => {
+                if crate::mcp::is_destination_validation_error(&error) {
+                    corpus::record_folder_error_origin(
+                        provider,
+                        &confined_provider,
+                        &visible_anchor,
                     )
-            ) {
-                corpus::record_folder_origin(
-                    provider,
-                    &confined_provider,
-                    &visible_anchor.reference,
-                )
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
+                    .await?;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     corpus::admit_folder_write(
         provider,
         &confined_provider,
@@ -1619,9 +1593,7 @@ pub(super) async fn resolve_destination(
     .map_err(|err| provider.collapse_hidden(err))?;
     if !tail.is_empty() && project != visible_anchor.project.as_ref() {
         // A missing suffix cannot introduce a new project boundary after approval.
-        corpus::record_folder_origin(provider, &confined_provider, &visible_anchor.reference)
-            .await
-            .map_err(|err| provider.collapse_hidden(err))?;
+        corpus::record_folder_error_origin(provider, &confined_provider, &visible_anchor).await?;
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
     super::authorize_proposal_note_class(class)?;
@@ -2111,15 +2083,10 @@ pub(super) async fn assert_absent_id(
     if catalog.facts.project.as_ref() != Some(project_id) {
         return Ok(());
     }
-    if let Err(error) = corpus::admit_provider_note_read(provider, provider_scope, &catalog).await {
-        if corpus::hidden(&error) {
-            return Ok(());
-        }
-        return Err(error);
-    }
+    let preflight_scope = provider_scope.with_preflight_taint();
     let current = match metadata_snapshot(
         provider,
-        provider_scope,
+        &preflight_scope,
         note,
         None,
         CausalBasis::Await(Default::default()),
@@ -2130,18 +2097,21 @@ pub(super) async fn assert_absent_id(
         Err(error) if corpus::hidden(&error) => return Ok(()),
         Err(error) => return Err(error),
     };
-    if current
-        .metadata
-        .current_project()
-        .as_ref()
-        .map(|p| &p.folder_id)
-        != Some(project_id)
+    if current.metadata.lifecycle() != notarium_core::model::Lifecycle::Active
+        || current
+            .metadata
+            .current_project()
+            .as_ref()
+            .map(|p| &p.folder_id)
+            != Some(project_id)
     {
         return Ok(());
     }
-    corpus::note_metadata(provider, provider_scope, &current.metadata)
-        .await
-        .map_err(|err| provider.collapse_hidden(err))?;
+    match corpus::note_metadata(provider, provider_scope, &current.metadata).await {
+        Ok(()) => {}
+        Err(err) if corpus::hidden(&err) => return Ok(()),
+        Err(err) => return Err(provider.collapse_hidden(err)),
+    }
     Err(DomainError::RevisionConflict {
         current: current.metadata.revision().clone(),
         lineage: None,
@@ -2169,7 +2139,7 @@ pub(in crate::mcp) async fn apply_proposal(
             let schema_label = edited_view
                 .as_ref()
                 .map(|_| "confirmed-edit-note-view-schema");
-            if let Some(schema_revision) =
+            if let super::edit::EditReplaySchema::Ready(schema_revision) =
                 super::edit::lookup_edit_schema_revision(owner, schema_label).await?
             {
                 let replay_ctx = owner.fence_confirmed_effect(scope.clone()).await?;
@@ -2358,6 +2328,7 @@ pub(in crate::mcp) async fn apply_proposal(
             )
             .await?;
             let fenced = owner.fence_confirmed_effect(scope.clone()).await?;
+            let post_scope = owner.post_write_scope(&fenced)?;
             let result = owner
                 .registry
                 .engine
@@ -2376,7 +2347,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_committed();
-            receipt_result(owner, scope, &route.note, result, "renamed")
+            receipt_result(owner, post_scope, &route.note, result, "renamed")
                 .await
                 .map_err(|error| {
                     super::post_commit_error("notarium.mcp.confirmed-rename-note.v1", error)

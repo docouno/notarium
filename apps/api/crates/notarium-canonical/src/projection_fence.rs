@@ -180,11 +180,18 @@ impl VisibilityChanges {
         let mut out = Self::default();
         for ev in events {
             match (ev.entity_type.as_str(), ev.op_kind.as_str()) {
-                ("note", "edit" | "rename") => match NoteId::parse(&ev.entity_id) {
+                ("note", "edit" | "rename") if !out.notes => match NoteId::parse(&ev.entity_id) {
                     Ok(id) => out.edits.push(id),
-                    Err(_) => out.notes = true,
+                    Err(_) => {
+                        out.notes = true;
+                        out.edits.clear();
+                    }
                 },
-                ("note", _) => out.notes = true,
+                ("note", "edit" | "rename") => {}
+                ("note", _) => {
+                    out.notes = true;
+                    out.edits.clear();
+                }
                 ("folder", _) => out.folders = true,
                 _ => {}
             }

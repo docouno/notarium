@@ -868,6 +868,21 @@ async fn concurrent_bootstrap(
             .unwrap();
     })
     .await;
-    assert!(revoked.is_err(), "{revoked:?}");
-    assert!(start(37).await.is_err());
+    assert!(
+        matches!(
+            revoked,
+            Err(PortError::Domain(
+                DomainError::AuthenticationFailed | DomainError::ResourceNotFound
+            ))
+        ),
+        "interleaved revoked PAT bootstrap must fail AuthenticationFailed or ResourceNotFound, got {revoked:?}"
+    );
+    let after_revoke = start(37).await;
+    assert!(
+        matches!(
+            after_revoke,
+            Err(PortError::Domain(DomainError::AuthenticationFailed))
+        ),
+        "post-revocation PAT bootstrap must fail AuthenticationFailed"
+    );
 }

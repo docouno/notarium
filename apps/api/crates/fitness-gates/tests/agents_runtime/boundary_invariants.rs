@@ -6546,6 +6546,13 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
             {
                 self.inner.project_by_slug(ctx, slug)
             }
+            fn folder_has_nested_project(
+                &self,
+                ctx: SpaceContext,
+                folder: notarium_core::model::FolderRef,
+            ) -> notarium_core::ports::PortFuture<'_, bool> {
+                self.inner.folder_has_nested_project(ctx, folder)
+            }
             fn list_space_abilities(
                 &self,
                 ctx: SpaceContext,
@@ -7881,6 +7888,13 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         slug: String,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
         self.inner.project_by_slug(ctx, slug)
+    }
+    fn folder_has_nested_project(
+        &self,
+        ctx: SpaceContext,
+        folder: notarium_core::model::FolderRef,
+    ) -> notarium_core::ports::PortFuture<'_, bool> {
+        self.inner.folder_has_nested_project(ctx, folder)
     }
     fn list_space_abilities(
         &self,

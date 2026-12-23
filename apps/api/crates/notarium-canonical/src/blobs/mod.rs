@@ -2050,7 +2050,7 @@ impl crate::runtime::CanonicalStore {
             selected_for_bind: AtomicBool::new(false),
         });
         let staged = self
-            .stage_s3_publication(s3, prepared, discard.clone(), sql_budget, guard)
+            .stage_s3_publication(s3, prepared, discard.clone(), sql_budget, guard.clone())
             .await;
         match staged {
             Ok(mut ticket) => {
@@ -2060,7 +2060,17 @@ impl crate::runtime::CanonicalStore {
                 Ok(ticket)
             }
             Err(error) => {
-                discard.finish().await?;
+                let skip_inline_discard =
+                    matches!(
+                        error,
+                        PortError::Cancelled(_) | PortError::DeadlineExceeded(_)
+                    ) || guard.as_ref().is_some_and(|guard| guard.check().is_err());
+                if !skip_inline_discard {
+                    // Best-effort bounded inline retirement; any failure or timeout
+                    // leaves `discard.armed == true` so `Drop` hands off durable
+                    // retirement without masking the primary staging error.
+                    let _ = run_blob_io_with_budget(sql_budget, discard.finish()).await;
+                }
                 Err(error)
             }
         }
@@ -6008,6 +6018,7 @@ async fn s3_stage_publication_checks_staging_guard_and_arms_discard() {
         objects: std::sync::Mutex<BTreeMap<String, Bytes>>,
         puts: Arc<AtomicUsize>,
         revoke_after_first_put: Arc<AtomicBool>,
+        fail_second_put: Arc<AtomicBool>,
     }
 
     impl S3Transport for RevokingPutTransport {
@@ -6039,13 +6050,23 @@ async fn s3_stage_publication_checks_staging_guard_and_arms_discard() {
                             body: Bytes::new(),
                         });
                     }
-                    guard.insert(key.clone(), req.body);
                     if key.contains("/cas-v1/") {
                         let n = self.puts.fetch_add(1, Ordering::SeqCst);
                         if n == 0 {
                             self.revoke_after_first_put.store(true, Ordering::SeqCst);
+                        } else if n >= 1 && self.fail_second_put.load(Ordering::SeqCst) {
+                            return Err(PortError::Unavailable(
+                                notarium_core::error::OperationalFailure::new(
+                                    ContentDigest::from_bytes([0xEE; 32]),
+                                    CommitEffect::NotCommitted,
+                                    notarium_core::error::RetryAdvice::Never,
+                                    false,
+                                )
+                                .unwrap(),
+                            ));
                         }
                     }
+                    guard.insert(key.clone(), req.body);
                     return Ok(S3RawResponse {
                         status: 200,
                         headers: BTreeMap::new(),
@@ -6113,10 +6134,12 @@ async fn s3_stage_publication_checks_staging_guard_and_arms_discard() {
     let root = DataRoot::new(&path);
     let puts = Arc::new(AtomicUsize::new(0));
     let revoked = Arc::new(AtomicBool::new(false));
+    let fail_second_put = Arc::new(AtomicBool::new(false));
     let transport: Arc<dyn S3Transport> = Arc::new(RevokingPutTransport {
         objects: std::sync::Mutex::new(BTreeMap::new()),
         puts: Arc::clone(&puts),
         revoke_after_first_put: Arc::clone(&revoked),
+        fail_second_put: Arc::clone(&fail_second_put),
     });
 
     let cfg = CanonicalConfig::local_default(InstallationId::from_bytes([9; 16]), root);
@@ -6271,6 +6294,92 @@ async fn s3_stage_publication_checks_staging_guard_and_arms_discard() {
     ));
     assert_eq!(puts.load(Ordering::SeqCst), 0);
     assert!(!cancel_discard.armed.load(Ordering::Acquire));
+
+    // 4. `stage_owned_s3_blob` must preserve the primary `ResourceNotFound` error from a
+    //    tripped `StagingGuard` and skip inline retirement (even when inline retirement on
+    //    a non-S3/failing backend would error), leaving background retirement scheduled.
+    puts.store(0, Ordering::SeqCst);
+    revoked.store(false, Ordering::SeqCst);
+    fail_second_put.store(false, Ordering::SeqCst);
+    let owned_guard = StagingGuard::Effect(AuthorityGuard::new(
+        Cancellation::default(),
+        None,
+        Arc::new(ToggleEffectLease(Arc::clone(&revoked))),
+    ));
+    let owned_err = store
+        .stage_owned_s3_blob(
+            &s3,
+            &scope,
+            active_epoch,
+            &prepared,
+            None,
+            Some(owned_guard),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        owned_err,
+        PortError::Domain(DomainError::ResourceNotFound),
+        "stage_owned_s3_blob must not mask StagingGuard revocation with discard cleanup errors"
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), 1);
+
+    // 5. `stage_owned_s3_blob` with an expired `sql_budget` must preserve `DeadlineExceeded`
+    //    without overwriting it with discard cleanup errors.
+    let expired_budget = CallBudget {
+        request: notarium_core::ids::RequestId::from_bytes([0xE9; 16]),
+        cancellation: Cancellation::default(),
+        remaining: Duration::ZERO,
+    };
+    puts.store(0, Ordering::SeqCst);
+    revoked.store(false, Ordering::SeqCst);
+    let budget_err = store
+        .stage_owned_s3_blob(
+            &s3,
+            &scope,
+            active_epoch,
+            &prepared,
+            Some(&expired_budget),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(budget_err, PortError::DeadlineExceeded(_)),
+        "stage_owned_s3_blob must preserve DeadlineExceeded from sql_budget, got {budget_err:?}"
+    );
+
+    // 6. On a non-guard part-2 transport error after the staging publication is registered
+    //    (`skip_inline_discard == false`), bounded inline `discard.finish()` runs and fails
+    //    against the local-only store, yet `stage_owned_s3_blob` must preserve the primary
+    //    `Unavailable` staging error instead of masking it.
+    puts.store(0, Ordering::SeqCst);
+    revoked.store(false, Ordering::SeqCst);
+    fail_second_put.store(true, Ordering::SeqCst);
+    let active_budget = CallBudget {
+        request: notarium_core::ids::RequestId::from_bytes([0xEA; 16]),
+        cancellation: Cancellation::default(),
+        remaining: Duration::from_secs(5),
+    };
+    let transport_err = store
+        .stage_owned_s3_blob(
+            &s3,
+            &scope,
+            active_epoch,
+            &prepared,
+            Some(&active_budget),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            transport_err,
+            PortError::Unavailable(u) if u.diagnostic_ref() == ContentDigest::from_bytes([0xEE; 32])
+        ),
+        "stage_owned_s3_blob must preserve primary part-2 Unavailable error, got {transport_err:?}"
+    );
+    assert_eq!(puts.load(Ordering::SeqCst), 2);
 
     runtime.shutdown().await.unwrap();
     drop(store);

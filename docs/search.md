@@ -34,10 +34,11 @@ before shutting down canonical storage.
 - A Space-wide reader's folder filter includes nested projects. A grant
   pinned to one project stops at every nested project, including archived
   projects. Paths in pinned results start with that project's directory.
-  At the Space root, paths remain relative to the root. When filtering by
-  the root project, set `SearchQuery.exclude_space_service` to remove Space
-  services such as profiles, personal memory and the root `.abilities/` tree
-  from the candidate set before ranking, including exact receipt overlays.
+  At the Space root, paths remain relative to the root. When filtering by a
+  project subtree, set `SearchQuery.exclude_space_service` to remove Space
+  services (profiles at any depth, plus personal memory, unbound root agent
+  memory and the root `.abilities/` tree under the root project) from the
+  candidate set before ranking, including exact receipt overlays.
   A raw folder filter can still cover those notes for Space-wide readers.
   A project-scoped Keeper using a Space-wide provider can search explicitly
   pinned Space skills outside the project when no folder is requested.
@@ -57,11 +58,7 @@ before shutting down canonical storage.
   folder and the Space service exclusion for Space-wide readers. A filtering
   recipient can trigger the same retry without a folder. An older write-time path still requires
   read access, even if it falls outside the selected subtree. A rename alone
-  need not remove an authorized match. If a folder or project move removes
-  candidates during selection or delivery, search retries once against the
-  original ranking inputs and refreshes the placement of exact receipt
-  revisions. Both passes share the deadline and graph budget.
-  Search applies the exact taint masks of both
+  need not remove an authorized match. Search applies the exact taint masks of both
   returned chats and any lookahead chat overflow witness that marks the result
   `truncated = true`.
 - For provider-recipient search and recall, the output limit counts notes

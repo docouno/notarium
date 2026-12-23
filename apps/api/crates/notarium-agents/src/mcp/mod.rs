@@ -1064,10 +1064,20 @@ pub(super) enum ForeignSpaceWitnessKind {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum PreserveErrorNotes<'a> {
+pub(super) enum PreserveErrorNotes {
     All,
     None,
-    Only(&'a NoteId),
+}
+
+pub(in crate::mcp) fn is_destination_validation_error(error: &PortError) -> bool {
+    matches!(
+        error,
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if matches!(
+                diagnostic.reason,
+                ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority
+            )
+    )
 }
 
 struct ToolCallContext<'a> {
@@ -2039,9 +2049,18 @@ impl<'a> ToolCallContext<'a> {
                         matches!(self.tool, ToolName::Link | ToolName::LinkMany)
                     }
                     ValidationReason::InvalidPathComponent => {
-                        matches!(self.tool, ToolName::RenameNote | ToolName::MoveNote)
+                        matches!(
+                            self.tool,
+                            ToolName::CreateNote
+                                | ToolName::CreateNotes
+                                | ToolName::RenameNote
+                                | ToolName::MoveNote
+                        )
                     }
-                    ValidationReason::InvalidAuthority => self.tool == ToolName::MoveNote,
+                    ValidationReason::InvalidAuthority => matches!(
+                        self.tool,
+                        ToolName::CreateNote | ToolName::CreateNotes | ToolName::MoveNote
+                    ),
                     ValidationReason::ScopeMismatch => true,
                     _ => false,
                 }
@@ -2082,12 +2101,9 @@ impl<'a> ToolCallContext<'a> {
             PortError::Domain(DomainError::SpaceReadOnly | DomainError::PathConflict { .. }) => {
                 true
             }
-            PortError::Domain(DomainError::ValidationFailed { diagnostic }) => matches!(
-                (self.tool, diagnostic.reason),
-                (
-                    ToolName::CreateNote | ToolName::CreateNotes | ToolName::MoveNote,
-                    ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority,
-                )
+            error if is_destination_validation_error(error) => matches!(
+                self.tool,
+                ToolName::CreateNote | ToolName::CreateNotes | ToolName::MoveNote
             ),
             _ => false,
         };
@@ -2103,10 +2119,34 @@ impl<'a> ToolCallContext<'a> {
         checkpoint: &BranchEgressScope,
         error: &PortError,
     ) -> Vec<SpaceId> {
-        if matches!(
-            error,
-            PortError::Domain(DomainError::SpaceReadOnly | DomainError::PathConflict { .. })
-        ) {
+        let preserve = match error {
+            PortError::Domain(
+                DomainError::SpaceReadOnly
+                | DomainError::PathConflict { .. }
+                | DomainError::AbilityWriteForbidden,
+            ) => true,
+            PortError::Domain(DomainError::RevisionConflict { .. }) => {
+                !matches!(self.tool, ToolName::Link | ToolName::LinkMany)
+            }
+            error if is_destination_validation_error(error) => matches!(
+                self.tool,
+                ToolName::CreateNote
+                    | ToolName::CreateNotes
+                    | ToolName::MoveNote
+                    | ToolName::RenameNote
+            ),
+            PortError::Domain(DomainError::ValidationFailed { diagnostic }) => {
+                match diagnostic.reason {
+                    ValidationReason::ScopeMismatch | ValidationReason::InvalidState => true,
+                    ValidationReason::InvalidQuery => {
+                        matches!(self.tool, ToolName::Link | ToolName::LinkMany)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if preserve {
             self.observed_space_metadata_since(checkpoint)
         } else {
             Vec::new()
@@ -2117,25 +2157,21 @@ impl<'a> ToolCallContext<'a> {
         &self,
         checkpoint: BranchEgressScope,
         error: &PortError,
-        notes_policy: PreserveErrorNotes<'_>,
+        notes_policy: PreserveErrorNotes,
     ) -> Result<(), PortError> {
-        let (preserved_notes, preserved_folders) =
+        let (preserved_notes, preserved_folders, preserved_space_metadata) =
             if notarium_core::auth::PendingTaint::commits_on_error(error) {
                 let notes = match notes_policy {
                     PreserveErrorNotes::All => {
                         self.preserved_error_note_witnesses_since(&checkpoint, error)
                     }
                     PreserveErrorNotes::None => Vec::new(),
-                    PreserveErrorNotes::Only(id) => self
-                        .preserved_error_note_witnesses_since(&checkpoint, error)
-                        .into_iter()
-                        .filter(|witness| &witness.reference.note_id == id)
-                        .collect(),
                 };
                 let folders = self.preserved_error_folder_witnesses_since(&checkpoint, error);
-                (notes, folders)
+                let space_metadata = self.preserved_error_space_metadata_since(&checkpoint, error);
+                (notes, folders, space_metadata)
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             };
         self.rollback_egress(checkpoint);
         for witness in preserved_notes {
@@ -2143,6 +2179,9 @@ impl<'a> ToolCallContext<'a> {
         }
         for witness in preserved_folders {
             self.record_folder_witness(witness)?;
+        }
+        for space_id in preserved_space_metadata {
+            self.record_space_metadata_witness(&space_id)?;
         }
         Ok(())
     }

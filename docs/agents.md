@@ -144,7 +144,7 @@ Folder listing, moves and renames resolve relative paths using the explicit
 project, then the project bound to the session. A missing cover's
 `folderPage.createWith` identifies the nearest writable project by its
 current handle and supplies a path relative to it. This hint is omitted when
-the canonical path exceeds the tool input limit of 4096 UTF-8 bytes.
+that project-relative path exceeds the tool input limit of 4096 UTF-8 bytes.
 
 Opening the selected project with `list_notes` lists its immediate folders
 and user documents across its visible subtree. Project searches and counts

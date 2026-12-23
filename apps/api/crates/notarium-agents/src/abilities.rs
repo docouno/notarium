@@ -141,6 +141,14 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         self.owned.project_by_slug(ctx, slug)
     }
 
+    fn folder_has_nested_project(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderRef,
+    ) -> PortFuture<'_, bool> {
+        self.owned.folder_has_nested_project(ctx, folder)
+    }
+
     fn root_project(&self, ctx: SpaceContext) -> PortFuture<'_, ProjectInfo> {
         self.owned.root_project(ctx)
     }

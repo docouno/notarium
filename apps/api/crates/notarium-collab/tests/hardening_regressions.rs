@@ -3915,12 +3915,26 @@ async fn interceptor_checks_canonical_effect_and_bounds_reserve_rollback() {
         error::CommitEffect,
         ports::{AuthorityGuard, Cancellation, LiveCollabInterceptor, RevocationLease},
     };
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     struct ToggleLease(Arc<AtomicBool>);
     impl RevocationLease for ToggleLease {
         fn check(&self) -> Result<(), PortError> {
             if self.0.load(Ordering::SeqCst) {
+                return Err(PortError::Domain(DomainError::ResourceNotFound));
+            }
+            Ok(())
+        }
+    }
+
+    struct CountdownLease {
+        calls: Arc<AtomicUsize>,
+        fail_on: usize,
+    }
+    impl RevocationLease for CountdownLease {
+        fn check(&self) -> Result<(), PortError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= self.fail_on {
                 return Err(PortError::Domain(DomainError::ResourceNotFound));
             }
             Ok(())
@@ -3947,28 +3961,28 @@ async fn interceptor_checks_canonical_effect_and_bounds_reserve_rollback() {
     let cred_owner =
         SpaceContext::new(cred_auth.clone(), scope.clone(), owner.budget.clone()).unwrap();
     let owner_account = notarium_core::ports::AccountContext::new(cred_auth, owner.budget.clone());
-    // 1. Revoked AuthorityGuard must abort `filename_pin` and `reserve_rollback`
-    //    immediately with NotCommitted (no room recovery or fence leak).
+
+    // 1. Revoked AuthorityGuard aborts `filename_pin` and `reserve_rollback` immediately.
     let revoked = Arc::new(AtomicBool::new(true));
-    let guard_cancel = Cancellation::default();
     let revoked_ctx = cred_owner
         .clone()
         .with_canonical_effect(
             &owner_account,
             AuthorityGuard::new(
-                guard_cancel.clone(),
+                Cancellation::default(),
                 None,
                 Arc::new(ToggleLease(Arc::clone(&revoked))),
             ),
         )
         .unwrap();
-    let pin_err = hub
-        .filename_pin(revoked_ctx.clone(), note.clone())
-        .await
-        .unwrap_err();
-    assert_eq!(pin_err, PortError::Domain(DomainError::ResourceNotFound));
-    let rr_err = hub
-        .reserve_rollback(
+    assert_eq!(
+        hub.filename_pin(revoked_ctx.clone(), note.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert_eq!(
+        hub.reserve_rollback(
             revoked_ctx,
             note.clone(),
             CommandIdentity {
@@ -3979,30 +3993,64 @@ async fn interceptor_checks_canonical_effect_and_bounds_reserve_rollback() {
             },
         )
         .await
-        .unwrap_err();
-    assert_eq!(rr_err, PortError::Domain(DomainError::ResourceNotFound));
+        .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
 
-    // 2. When the room fence mutex is held (via an active room/fence), cancelling
-    //    `guard.cancellation()` or hitting deadline in `reserve_rollback` must return
-    //    promptly with CommitEffect::NotCommitted (never CommitEffect::Unknown).
+    // 2. Post-I/O canonical-effect rechecks in `filename_pin` (after `recover()` and after
+    //    `read_active_room_pin_info()`): mark room active in local fence table so
+    //    `local_fast_unpinned` is false and `filename_pin` executes `recover_checked` then
+    //    `read_active_room_pin_info`, failing on the exact post-recover (call #5) and
+    //    post-pin-info (call #6) checks.
+    store.room_fences().open_room(&scope, &note).await.unwrap();
+    for (label, fail_on) in [
+        ("post-recover", 5usize),
+        ("post-read-active-room-pin-info", 6),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let countdown_ctx = cred_owner
+            .clone()
+            .with_canonical_effect(
+                &owner_account,
+                AuthorityGuard::new(
+                    Cancellation::default(),
+                    None,
+                    Arc::new(CountdownLease {
+                        calls: Arc::clone(&calls),
+                        fail_on,
+                    }),
+                ),
+            )
+            .unwrap();
+        let err = hub
+            .filename_pin(countdown_ctx, note.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PortError::Domain(DomainError::ResourceNotFound),
+            "{label} check_canonical_effect must reject revoked lease"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            fail_on,
+            "{label} must reach exactly check #{fail_on}"
+        );
+    }
+    store.room_fences().close_room(&scope, &note).await.unwrap();
+
+    // 3. Contended room fence mutex inside `reserve_rollback_checked`:
+    //    host the room via `synced_client` so `lock_slot_checked` succeeds immediately and
+    //    `reserve_rollback` enters `reserve_rollback_checked` and blocks on `fence.lock()`.
     let (peer, _) = synced_client(&hub, &owner, &note, 1).await;
-    let live_cancel = Cancellation::default();
-    let live_revoked = Arc::new(AtomicBool::new(false));
-    let mut short_ctx = cred_owner
-        .clone()
-        .with_canonical_effect(
-            &owner_account,
-            AuthorityGuard::new(
-                live_cancel.clone(),
-                None,
-                Arc::new(ToggleLease(Arc::clone(&live_revoked))),
-            ),
-        )
-        .unwrap();
-    short_ctx.budget.remaining = Duration::from_millis(25);
-    // Cancel the guard before calling `reserve_rollback` and verify CommitEffect::NotCommitted.
-    live_cancel.cancel();
-    let cancelled_err = hub
+    let fence = store.room_fences().get_or_init(&scope, &note);
+    let held_fence = fence.lock().await;
+
+    // 3a. Contended `DeadlineExceeded` via short `ctx.budget.remaining` (not pre-cancelled).
+    let mut short_ctx = cred_owner.clone();
+    short_ctx.budget.cancellation = Cancellation::default();
+    short_ctx.budget.remaining = Duration::from_millis(40);
+    let deadline_err = hub
         .reserve_rollback(
             short_ctx,
             note.clone(),
@@ -4017,43 +4065,119 @@ async fn interceptor_checks_canonical_effect_and_bounds_reserve_rollback() {
         .unwrap_err();
     assert!(
         matches!(
-            cancelled_err,
-            PortError::Cancelled(ref op) if op.effect() == CommitEffect::NotCommitted
+            deadline_err,
+            PortError::DeadlineExceeded(ref op) if op.effect() == CommitEffect::NotCommitted
         ),
-        "cancelled guard must fail reserve_rollback with NotCommitted, got {cancelled_err:?}"
+        "contended reserve_rollback must return DeadlineExceeded(NotCommitted), got {deadline_err:?}"
     );
 
-    // 3. When the room slot mutex is contended, `reserve_rollback` respects `ctx.budget.remaining`
-    //    and returns DeadlineExceeded with CommitEffect::NotCommitted.
-    let mut tiny_ctx = owner.clone();
-    tiny_ctx.budget.remaining = Duration::ZERO;
-    let mut deadline_hit = false;
-    for attempt in 0..4u8 {
-        let ctx_try = owner.clone();
-        ctx_try.budget.cancellation.cancel();
-        let err = hub
-            .reserve_rollback(
-                ctx_try,
-                note.clone(),
-                CommandIdentity {
-                    scope: scope.clone(),
-                    actor: owner_id.clone(),
-                    key: CommandKey::from_bytes([0xE7 + attempt; 16]),
-                    hash: ContentDigest::from_bytes([0xE7 + attempt; 32]),
-                },
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                PortError::Cancelled(ref op) if op.effect() == CommitEffect::NotCommitted
+    // 3b. Contended mid-wait `guard.cancellation().cancel()`.
+    let guard_cancel = Cancellation::default();
+    let mut guard_ctx = cred_owner
+        .clone()
+        .with_canonical_effect(
+            &owner_account,
+            AuthorityGuard::new(
+                guard_cancel.clone(),
+                None,
+                Arc::new(ToggleLease(Arc::new(AtomicBool::new(false)))),
             ),
-            "cancelled budget must fail reserve_rollback with NotCommitted, got {err:?}"
-        );
-        deadline_hit = true;
-    }
-    assert!(deadline_hit);
+        )
+        .unwrap();
+    guard_ctx.budget.cancellation = Cancellation::default();
+    guard_ctx.budget.remaining = Duration::from_secs(5);
+    let (guard_res, ()) = tokio::join!(
+        hub.reserve_rollback(
+            guard_ctx,
+            note.clone(),
+            CommandIdentity {
+                scope: scope.clone(),
+                actor: owner_id.clone(),
+                key: CommandKey::from_bytes([0xE7; 16]),
+                hash: ContentDigest::from_bytes([0xE7; 32]),
+            },
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            guard_cancel.cancel();
+        }
+    );
+    assert!(
+        matches!(
+            guard_res,
+            Err(PortError::Cancelled(ref op)) if op.effect() == CommitEffect::NotCommitted
+        ),
+        "mid-wait guard cancellation must return Cancelled(NotCommitted), got {guard_res:?}"
+    );
+
+    // 3c. Contended mid-wait `ctx.budget.cancellation.cancel()`.
+    let budget_cancel = Cancellation::default();
+    let mut budget_ctx = cred_owner.clone();
+    budget_ctx.budget.cancellation = budget_cancel.clone();
+    budget_ctx.budget.remaining = Duration::from_secs(5);
+    let (budget_res, ()) = tokio::join!(
+        hub.reserve_rollback(
+            budget_ctx,
+            note.clone(),
+            CommandIdentity {
+                scope: scope.clone(),
+                actor: owner_id.clone(),
+                key: CommandKey::from_bytes([0xE8; 16]),
+                hash: ContentDigest::from_bytes([0xE8; 32]),
+            },
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            budget_cancel.cancel();
+        }
+    );
+    assert!(
+        matches!(
+            budget_res,
+            Err(PortError::Cancelled(ref op)) if op.effect() == CommitEffect::NotCommitted
+        ),
+        "mid-wait budget cancellation must return Cancelled(NotCommitted), got {budget_res:?}"
+    );
+
+    // 3d. Post-wait revocation: flip lease to revoked while waiting, then release the fence
+    //     so `room_fences().reserve_rollback` completes and the post-wait `check_canonical_effect`
+    //     rejects with `ResourceNotFound`.
+    let post_revoked = Arc::new(AtomicBool::new(false));
+    let mut post_ctx = cred_owner
+        .clone()
+        .with_canonical_effect(
+            &owner_account,
+            AuthorityGuard::new(
+                Cancellation::default(),
+                None,
+                Arc::new(ToggleLease(Arc::clone(&post_revoked))),
+            ),
+        )
+        .unwrap();
+    post_ctx.budget.cancellation = Cancellation::default();
+    post_ctx.budget.remaining = Duration::from_secs(5);
+    let (post_res, ()) = tokio::join!(
+        hub.reserve_rollback(
+            post_ctx,
+            note.clone(),
+            CommandIdentity {
+                scope: scope.clone(),
+                actor: owner_id.clone(),
+                key: CommandKey::from_bytes([0xE9; 16]),
+                hash: ContentDigest::from_bytes([0xE9; 32]),
+            },
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            post_revoked.store(true, Ordering::SeqCst);
+            drop(held_fence);
+        }
+    );
+    assert_eq!(
+        post_res.unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "revocation completing while blocked on room fence must fail post-wait check"
+    );
 
     drop(peer);
     hub.shutdown(&budget()).await.unwrap();

@@ -54,7 +54,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
     let detailed = args["responseFormat"].as_str() != Some("concise");
     let (ctx, located) = corpus::locate_note_preflight(call, &note).await?;
     let err_checkpoint = call.egress_checkpoint();
-    let mut body_witness: Option<notarium_core::ports::NoteEgressWitness> = None;
+    let mut body_recorded = false;
     let outcome: Result<NoteOutput, PortError> = async {
         let snapshot = call
             .registry
@@ -75,11 +75,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
         let carrier = corpus::note_document(call, &ctx, &snapshot.document)
             .await
             .map_err(note_error)?;
-        if call.is_in_app() {
-            let mut tmp = notarium_core::ports::BranchEgressScope::default();
-            tmp.record_note_document(&snapshot.document);
-            body_witness = tmp.notes.into_iter().next();
-        }
+        body_recorded = true;
         let header = frontmatter::analyze(&carrier, snapshot.document.class())?;
         let markdown = markdown::analyze(&carrier, header.carrier.body)?;
         let views = nota::analyze(&carrier, header.carrier.body, &note, &markdown, false)?.blocks;
@@ -203,11 +199,9 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
     }
     .await;
     if let Err(error) = outcome {
-        call.rollback_egress(err_checkpoint);
         if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            if let Some(witness) = body_witness {
-                call.record_note_witness(witness)?;
-            } else {
+            if !body_recorded {
+                call.rollback_egress(err_checkpoint);
                 call.witness_foreign_space_error(
                     &ctx.scope().space_id,
                     if located.facts.class == notarium_core::classes::DocClass::Skill {
@@ -217,6 +211,8 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
                     },
                 )?;
             }
+        } else {
+            call.rollback_egress(err_checkpoint);
         }
         return Err(error);
     }

@@ -177,6 +177,10 @@ impl View {
         self.cut.projected_seq = seq;
     }
 
+    pub fn set_canonical_seq(&mut self, seq: SpaceSeq) {
+        self.cut.canonical_seq = seq;
+    }
+
     pub fn index(&mut self, note: NoteId, parent: FolderId) {
         self.rows.push((note, parent));
     }

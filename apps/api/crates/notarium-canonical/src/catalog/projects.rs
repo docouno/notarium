@@ -651,6 +651,89 @@ fn continuation(
         .transpose()
 }
 
+const FOLDER_HAS_NESTED_PROJECT_SQLITE: &str = "
+WITH RECURSIVE subtree(folder_id, depth, is_project) AS (
+    SELECT folder_id, 0, is_project
+    FROM folder_heads WHERE space_id = ?1 AND folder_id = ?2
+    UNION ALL
+    SELECT child.folder_id, parent.depth + 1, child.is_project
+    FROM subtree AS parent
+    CROSS JOIN folder_heads AS child INDEXED BY idx_folder_heads_parent_lifecycle
+    WHERE child.space_id = ?1 AND child.parent_folder_id = parent.folder_id
+      AND child.lifecycle_state IN ('active', 'trashed')
+)
+SELECT EXISTS(SELECT 1 FROM subtree WHERE depth > 0 AND is_project = 1)";
+
+const FOLDER_HAS_NESTED_PROJECT_PG: &str = "
+WITH RECURSIVE subtree(folder_id, depth, is_project) AS (
+    SELECT folder_id, 0, is_project
+    FROM folder_heads WHERE space_id = $1 AND folder_id = $2
+    UNION ALL
+    SELECT child.folder_id, parent.depth + 1, child.is_project
+    FROM subtree AS parent
+    CROSS JOIN LATERAL (
+        SELECT folder_id, is_project FROM folder_heads
+        WHERE space_id = $1 AND parent_folder_id = parent.folder_id
+          AND lifecycle_state IN ('active', 'trashed')
+        OFFSET 0
+    ) AS child
+)
+SELECT EXISTS(SELECT 1 FROM subtree WHERE depth > 0 AND is_project = 1)";
+
+pub(super) async fn folder_has_nested_project(
+    store: &CanonicalStore,
+    ctx: SpaceContext,
+    folder: FolderRef,
+) -> Result<bool, PortError> {
+    if folder.space_id != ctx.scope().space_id {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let budget = ctx.budget.clone();
+    store
+        .with_read_tx_budget(Some(&budget), move |tx| {
+            Box::pin(async move {
+                let rec = load_space_record(tx, &ctx.scope().space_id).await?;
+                ctx.check_current(&rec.scope)?;
+                let grant = ctx
+                    .auth()
+                    .spaces()
+                    .get(&rec.space.id)
+                    .ok_or(DomainError::ResourceNotFound)?;
+                if rec.space.lifecycle != SpaceLifecycle::Active
+                    || grant.read_classes.is_empty()
+                    || !ctx.auth().can_access_space_wide(&rec.space.id)
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                let exists: bool = match tx {
+                    BackendConn::Sqlite(conn) => {
+                        sqlx::query_scalar(FOLDER_HAS_NESTED_PROJECT_SQLITE)
+                            .bind(rec.space.id.as_str())
+                            .bind(folder.folder_id.as_str())
+                            .fetch_one(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_folder_has_nested_project",
+                                    err.to_string(),
+                                )
+                            })?
+                    }
+                    BackendConn::Postgres(conn) => sqlx::query_scalar(FOLDER_HAS_NESTED_PROJECT_PG)
+                        .bind(rec.space.id.as_str())
+                        .bind(folder.folder_id.as_str())
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            crate::runtime::pg_read_error("pg_folder_has_nested_project", err)
+                        })?,
+                };
+                Ok(exists)
+            })
+        })
+        .await
+}
+
 pub(super) async fn list(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -1253,11 +1336,21 @@ fn shared_project_prefix_is_visited_once_per_catalog_batch() {
             LIST_PROJECTS_ALL_SQLITE,
             "idx_folder_heads_active_projects_id",
         ),
+        (
+            "nested-project-subtree",
+            FOLDER_HAS_NESTED_PROJECT_SQLITE,
+            "idx_folder_heads_parent_lifecycle",
+        ),
     ] {
         let explain = format!("EXPLAIN QUERY PLAN {sql}");
         let mut stmt = db.prepare(&explain).unwrap();
         let lines: Vec<String> = if label == "archived-filtered" {
             stmt.query_map(params!["s", "", 0, 16], |r| r.get(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        } else if label == "nested-project-subtree" {
+            stmt.query_map(params!["s", "f"], |r| r.get(3))
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap()

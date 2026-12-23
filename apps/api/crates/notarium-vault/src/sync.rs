@@ -5359,12 +5359,145 @@ mod tests {
         );
         assert!(
             env.store
-                .resolve_folder_path(ctx, None, "purged-orphan-dest".into())
+                .resolve_folder_path(ctx.clone(), None, "purged-orphan-dest".into())
                 .await
                 .unwrap()
                 .is_none(),
             "permanently purge-fenced valid carrier must not create an orphan folder"
         );
+
+        // (d) Markdown filenames whose stem fails `PortableFilename::note_slug`
+        //     (`draft .md`, `draft..md`, ` .md`) must record `ConflictReason::UnsafePath`
+        //     without creating orphan canonical folders on import or committing premature
+        //     folder spelling renames on move.
+        drop(worker);
+        for (dir, file) in [
+            ("unsafe-stem-space", "draft .md"),
+            ("unsafe-stem-dot", "draft..md"),
+            ("unsafe-stem-blank", " .md"),
+        ] {
+            let rel = PathBuf::from(dir).join(file);
+            fs::create_dir_all(env.root.join(dir)).unwrap();
+            fs::write(env.root.join(&rel), "# Bad stem\n").unwrap();
+        }
+        let mut worker = env.open_worker().await;
+        for (dir, file) in [
+            ("unsafe-stem-space", "draft .md"),
+            ("unsafe-stem-dot", "draft..md"),
+            ("unsafe-stem-blank", " .md"),
+        ] {
+            let rel = PathBuf::from(dir).join(file);
+            worker
+                .process_dirty(Dirty {
+                    paths: HashSet::from([rel.clone()]),
+                    ..Dirty::default()
+                })
+                .await
+                .unwrap();
+            let rel_str = rel.to_string_lossy().to_string();
+            assert_eq!(
+                worker
+                    .journal
+                    .conflicts()
+                    .get(&rel_str)
+                    .map(|issue| issue.reason),
+                Some(ConflictReason::UnsafePath),
+                "import of {rel_str} must record UnsafePath"
+            );
+            assert!(
+                env.store
+                    .resolve_folder_path(ctx.clone(), None, dir.into())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "invalid note stem import {rel_str} must not create orphan folder {dir}"
+            );
+        }
+
+        // Move with ancestor case change (`team -> Team`) to an invalid note stem must
+        // reject with `UnsafePath` without renaming `team` or creating an orphan folder.
+        drop(worker);
+        let team_folder_id = FolderId::from_bytes([0xAB; 16]);
+        env.store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: env.scope.clone(),
+                active_epoch: space_rec.active_epoch,
+                folder_id: team_folder_id.clone(),
+                parent: Some(space_rec.root_folder_id.clone()),
+                slug: "team".into(),
+                display_name: "team".into(),
+                is_project: false,
+                project_slug: None,
+                actor: test_principal(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let moved_note = NoteId::from_bytes([245; 16]);
+        env.store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 245),
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: moved_note.clone(),
+                        parent: Some(team_folder_id.clone()),
+                        class: DocClass::UserDoc,
+                        slug: "doc".into(),
+                        carrier: "# Team doc\n".into(),
+                        folder_page: false,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let mut worker = env.open_worker().await;
+        assert!(worker.reconcile_all(&mut Dirty::default()).await.unwrap());
+        assert!(env.root.join("team/doc.md").is_file());
+        drop(worker);
+        fs::rename(env.root.join("team"), env.root.join("Team")).unwrap();
+        fs::rename(
+            env.root.join("Team/doc.md"),
+            env.root.join("Team/draft .md"),
+        )
+        .unwrap();
+        let mut worker = env.open_worker().await;
+        worker
+            .process_dirty(Dirty {
+                paths: HashSet::from([
+                    PathBuf::from("team/doc.md"),
+                    PathBuf::from("Team/draft .md"),
+                ]),
+                ..Dirty::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .journal
+                .conflicts()
+                .get("Team/draft .md")
+                .map(|issue| issue.reason),
+            Some(ConflictReason::UnsafePath)
+        );
+        let team_after = env
+            .store
+            .resolve_folder_path(ctx.clone(), None, "team".into())
+            .await
+            .unwrap()
+            .expect("team folder must still exist");
+        assert_eq!(
+            team_after.path, "team",
+            "rejected invalid-stem move must not commit premature folder spelling rename"
+        );
+        let moved_head = env
+            .store
+            .vault_note_head(&ctx, &moved_note)
+            .await
+            .unwrap()
+            .expect("note must remain active");
+        assert_eq!(moved_head.slug, "doc");
 
         drop(worker);
         env.runtime.shutdown().await.unwrap();

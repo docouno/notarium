@@ -128,9 +128,7 @@ pub(super) async fn check_cover_destination_with_witness(
 ) -> Result<(), PortError> {
     if let Err(error) = check_cover_destination(anchor, tail, moving) {
         if matches!(error, PortError::Domain(DomainError::PathConflict { .. })) {
-            corpus::record_folder_origin(witness_call, witness_scope, &anchor.reference)
-                .await
-                .map_err(|err| witness_call.collapse_hidden(err))?;
+            corpus::record_folder_error_origin(witness_call, witness_scope, anchor).await?;
         }
         return Err(error);
     }
@@ -165,7 +163,7 @@ async fn placement(
             .await?;
             if let Some(pre) = &precheck {
                 if pre.folder_page {
-                    check_cover_destination_with_witness(call, &read_scope, &anchor, &tail, None)
+                    check_cover_destination_with_witness(call, &write_scope, &anchor, &tail, None)
                         .await?;
                 }
                 for link in pre.links {
@@ -785,6 +783,13 @@ async fn execute(
         if planned.raw_path_digest != raw_path_digest {
             return Err(DomainError::IdempotencyKeyReused.into());
         }
+        if replayed {
+            super::witness_nested_project_prefix_probe(
+                call,
+                &placement.project,
+                &prepared.raw_path,
+            )?;
+        }
         let suffix = super::strip_leading_segments(&prepared.raw_path, planned.stripped_segments)?;
         (suffix, replayed)
     } else {
@@ -870,13 +875,11 @@ async fn execute(
                 match &error {
                     PortError::Domain(DomainError::RevisionConflict { .. })
                     | PortError::Domain(DomainError::AbilityWriteForbidden) => {
-                        call.invalidate_provider_selection(&post_scope.scope().space_id);
                         corpus::record_note_origin_by_id(call, &post_scope, &prepared.note)
                             .await
                             .map_err(|err| call.collapse_hidden(err))?;
                     }
                     PortError::Domain(DomainError::SpaceReadOnly) => {
-                        call.invalidate_provider_selection(&post_scope.scope().space_id);
                         let mut witnessed_note = false;
                         if call.is_in_app() {
                             match super::metadata_snapshot(
@@ -918,24 +921,10 @@ async fn execute(
                             .await?;
                         }
                     }
-                    PortError::Domain(DomainError::PathConflict { .. }) => {
-                        call.invalidate_provider_selection(&post_scope.scope().space_id);
-                        corpus::record_nearest_live_folder_origin(
-                            call,
-                            &post_scope,
-                            Some(project_id),
-                            &suffix,
-                        )
-                        .await?;
-                    }
-                    PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                        if matches!(
-                            diagnostic.reason,
-                            ValidationReason::InvalidPathComponent
-                                | ValidationReason::InvalidAuthority
-                        ) =>
+                    error
+                        if matches!(error, PortError::Domain(DomainError::PathConflict { .. }))
+                            || crate::mcp::is_destination_validation_error(error) =>
                     {
-                        call.invalidate_provider_selection(&post_scope.scope().space_id);
                         corpus::record_nearest_live_folder_origin(
                             call,
                             &post_scope,
@@ -1001,7 +990,6 @@ pub(super) async fn create_one(
     let input: CreateInput = decode(raw)?;
     validate_draft_syntax(&input.draft, input.folder_page)?;
     let pre_commit = call.egress_checkpoint();
-    let mut created_note_id: Option<NoteId> = None;
     let prepared_commit: Result<
         (
             PreparedDraft,
@@ -1023,7 +1011,6 @@ pub(super) async fn create_one(
         .await?;
         let prepared =
             PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
-        created_note_id = Some(prepared.note.clone());
         prepare_links_journaled(call, &placement, &prepared).await?;
         let (committed, parent, post_scope) = execute(call, &placement, &prepared).await?;
         Ok((prepared, committed, parent, post_scope))
@@ -1036,10 +1023,7 @@ pub(super) async fn create_one(
                 call.rollback_egress_preserving_error_witnesses(
                     pre_commit,
                     &error,
-                    created_note_id.as_ref().map_or(
-                        crate::mcp::PreserveErrorNotes::None,
-                        crate::mcp::PreserveErrorNotes::Only,
-                    ),
+                    crate::mcp::PreserveErrorNotes::All,
                 )?;
             }
             return Err(error);
@@ -1061,17 +1045,12 @@ async fn create_draft(
     placement: &CreatePlacement,
     index: u16,
     raw: Value,
-) -> Result<CreatedDraft, (Option<NoteId>, PortError)> {
-    let bytes =
-        serde_json::to_vec(&raw).map_err(|_| (None, invalid(ValidationReason::InvalidQuery)))?;
+) -> Result<CreatedDraft, PortError> {
+    let bytes = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
     let hash = derive_digest("notarium.mcp.create-note-item-arguments.v1", &[&bytes]);
-    let draft = decode(raw).map_err(|err| (None, err))?;
-    let prepared = PreparedDraft::new(call, placement, draft, false, index, Some(hash))
-        .map_err(|err| (None, err))?;
-    let note_id = prepared.note.clone();
-    let links = prepare_links_journaled(call, placement, &prepared)
-        .await
-        .map_err(|err| (Some(note_id.clone()), err))?;
+    let draft = decode(raw)?;
+    let prepared = PreparedDraft::new(call, placement, draft, false, index, Some(hash))?;
+    let links = prepare_links_journaled(call, placement, &prepared).await?;
     let link_targets_key =
         ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
     let path_suffix_key = ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
@@ -1082,7 +1061,7 @@ async fn create_draft(
                 call.abort_tentative_key(link_targets_key).await;
                 call.abort_tentative_key(path_suffix_key).await;
             }
-            return Err((Some(note_id), error));
+            return Err(error);
         }
     };
     let post_commit_integrity = |reason: &str| {
@@ -1100,17 +1079,9 @@ async fn create_draft(
         .write_scope
         .scope()
         .check(committed.receipt.scope())
-        .map_err(|_| {
-            (
-                Some(note_id.clone()),
-                post_commit_integrity("receipt_scope_mismatch"),
-            )
-        })?;
+        .map_err(|_| post_commit_integrity("receipt_scope_mismatch"))?;
     if committed.value.note != prepared.note {
-        return Err((
-            Some(note_id),
-            post_commit_integrity("receipt_note_mismatch"),
-        ));
+        return Err(post_commit_integrity("receipt_note_mismatch"));
     }
     Ok(CreatedDraft {
         prepared,
@@ -1365,7 +1336,7 @@ pub(super) async fn create_many(
                     .insert(item.prepared.note.clone());
                 created.push(Ok(item));
             }
-            Err((note_id, error)) => {
+            Err(error) => {
                 if call.egress_overflowed() {
                     call.rollback_egress(item_checkpoint);
                     return Err(if call.has_committed() {
@@ -1385,10 +1356,7 @@ pub(super) async fn create_many(
                         if let Err(err) = call.rollback_egress_preserving_error_witnesses(
                             item_checkpoint,
                             &domain_err,
-                            note_id.as_ref().map_or(
-                                crate::mcp::PreserveErrorNotes::None,
-                                crate::mcp::PreserveErrorNotes::Only,
-                            ),
+                            crate::mcp::PreserveErrorNotes::All,
                         ) {
                             return Err(if call.has_committed() {
                                 post_commit_error(LABEL, err)

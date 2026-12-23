@@ -958,6 +958,39 @@ pub(super) async fn witness_folder_readonly_in_writable_space(
     Ok(())
 }
 
+/// Record an error-path folder egress witness for `snapshot` without sending the
+/// folder proof JSON. Confines the disclosure to `snapshot`'s owning project unless
+/// a Space-relative path or anchor depth exposes non-root parent folders above that
+/// project (matching `ClassifiedDocument::path_requires_space_wide`).
+pub(super) async fn record_folder_error_origin(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    snapshot: &FolderSnapshot,
+) -> Result<(), PortError> {
+    if !call.is_in_app() {
+        return Ok(());
+    }
+    let confined_scope = match snapshot.project.as_ref() {
+        Some(project)
+            if snapshot
+                .ancestor_folders
+                .iter()
+                .rev()
+                .take(2)
+                .any(|id| id == project) =>
+        {
+            scope.clone().restrict_to_project(&FolderRef {
+                space_id: snapshot.reference.space_id.clone(),
+                folder_id: project.clone(),
+            })?
+        }
+        _ => scope.clone(),
+    };
+    record_folder_origin(call, &confined_scope, &snapshot.reference)
+        .await
+        .map_err(|err| call.collapse_hidden(err))
+}
+
 pub(super) async fn record_nearest_live_folder_origin(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -970,9 +1003,7 @@ pub(super) async fn record_nearest_live_folder_origin(
     let (anchor, _) = resolve_nearest_live_folder(call, scope, base, suffix)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    record_folder_origin(call, scope, &anchor.reference)
-        .await
-        .map_err(|err| call.collapse_hidden(err))
+    record_folder_error_origin(call, scope, &anchor).await
 }
 
 pub(super) async fn witness_nearest_live_folder_readonly(
@@ -984,7 +1015,6 @@ pub(super) async fn witness_nearest_live_folder_readonly(
     if !call.is_in_app() {
         return Ok(());
     }
-    call.invalidate_provider_selection(&post_scope.scope().space_id);
     let space = call
         .registry
         .catalog

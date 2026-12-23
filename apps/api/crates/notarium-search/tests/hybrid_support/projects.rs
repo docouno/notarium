@@ -107,6 +107,7 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     });
     struct HookedProjection {
         inner: Arc<Projection>,
+        hydrate_calls: Arc<AtomicUsize>,
         on_hydrate: tokio::sync::Mutex<
             Option<(
                 tokio::sync::oneshot::Sender<()>,
@@ -137,6 +138,7 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
             notes: Vec<NoteId>,
         ) -> PortFuture<'_, Vec<Option<NoteCard>>> {
             Box::pin(async move {
+                self.hydrate_calls.fetch_add(1, Ordering::SeqCst);
                 let hook = self.on_hydrate.lock().await.take();
                 if let Some((entered, proceed)) = hook {
                     let _ = entered.send(());
@@ -146,8 +148,10 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
             })
         }
     }
+    let hydrate_calls = Arc::new(AtomicUsize::new(0));
     let hooked_projection = Arc::new(HookedProjection {
         inner: projection.clone(),
+        hydrate_calls: Arc::clone(&hydrate_calls),
         on_hydrate: tokio::sync::Mutex::new(None),
     });
     let changes = Arc::new(HeldPages::new(store.clone()));
@@ -480,7 +484,16 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     assert!(lag_commit.last_seq > lagging_cut);
 
     // (a) Pure lagging-cut branch (`projected_seq < canonical_seq`, EMPTY overlay):
+    //     Set `cut.canonical_seq = lag_commit.last_seq` while keeping `projected_seq == lagging_cut`
+    //     so `finish_hits` sees `head_advanced == false` and pass-1 `lagging_or_overlay` preflight
+    //     must execute with zero retry (`hydrate_calls == 1`).
+    projection
+        .snapshot
+        .write()
+        .unwrap()
+        .set_canonical_seq(lag_commit.last_seq);
     admit_calls.store(0, Ordering::SeqCst);
+    hydrate_calls.store(0, Ordering::SeqCst);
     let lagging_hits = engine
         .search_for(ctx.clone(), steady_req.clone(), Some(&recipient))
         .await
@@ -491,9 +504,23 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
         admit_calls.load(Ordering::SeqCst) > 0,
         "pure lagging cut with empty overlay must re-enable SearchRecipient preflight"
     );
+    assert_eq!(
+        hydrate_calls.load(Ordering::SeqCst),
+        1,
+        "pure lagging cut must enable pass-1 preflight without relying on a head_advanced retry"
+    );
 
     // (b) Non-empty overlay branch (`exact(lag_commit.last_seq)`):
+    //     Reset `cut.canonical_seq == lagging_cut` to isolate `!aligned.overlay.is_empty()`
+    //     from `projected_seq != canonical_seq`, and verify pass-1 preflight executes with
+    //     zero retry (`hydrate_calls == 1`).
+    projection
+        .snapshot
+        .write()
+        .unwrap()
+        .set_canonical_seq(lagging_cut);
     admit_calls.store(0, Ordering::SeqCst);
+    hydrate_calls.store(0, Ordering::SeqCst);
     let mut overlay_req = steady_req;
     overlay_req.causal = exact(lag_commit.last_seq);
     let overlay_hits = engine
@@ -505,6 +532,11 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     assert!(
         admit_calls.load(Ordering::SeqCst) > 0,
         "non-empty overlay must re-enable SearchRecipient preflight"
+    );
+    assert_eq!(
+        hydrate_calls.load(Ordering::SeqCst),
+        1,
+        "non-empty overlay must enable pass-1 preflight without relying on a head_advanced retry"
     );
 
     // Advance projection and release indexer back to steady state.
@@ -520,13 +552,15 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     // (c) Mid-query `head_advanced` retry with `folder = None` and Space-wide grant:
     //     starts at steady state (`preflight = false`), advances canonical head inside
     //     `Projection::hydrate` before `finish_hits`, and verifies retry runs with
-    //     `preflight = true` and excludes the candidate rejected by `recipient.admit`.
+    //     `preflight = true` (`hydrate_calls == 2`) and excludes the candidate rejected
+    //     by `recipient.admit`.
     let steady_before_retry = store.read_space(&scope.space_id).await.unwrap().last_seq;
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
     *hooked_projection.on_hydrate.lock().await = Some((entered_tx, proceed_rx));
 
     admit_calls.store(0, Ordering::SeqCst);
+    hydrate_calls.store(0, Ordering::SeqCst);
     let retry_recipient = PlacementOnlyRecipient {
         admit_calls: Arc::clone(&admit_calls),
         reject_note: Some(lag_note.clone()),
@@ -556,6 +590,11 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     assert!(
         admit_calls.load(Ordering::SeqCst) > 0,
         "mid-query head_advanced with folder=None must trigger preflight retry"
+    );
+    assert_eq!(
+        hydrate_calls.load(Ordering::SeqCst),
+        2,
+        "mid-query head_advanced must execute exactly pass 1 + one preflight retry"
     );
     let retry_ids: BTreeSet<_> = retry_hits
         .into_iter()

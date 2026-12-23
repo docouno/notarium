@@ -453,9 +453,7 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                 pending_taints,
                 super::ForeignSpaceWitnessKind::Metadata,
             )?;
-            if let Some((space_id, kind)) = failed_foreign {
-                call.witness_foreign_space_error(&space_id, kind)?;
-            }
+            record_failed_catalog_space_witness(call, failed_foreign)?;
         }
         return Err(error);
     }
@@ -695,9 +693,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                 pending_taints,
                 super::ForeignSpaceWitnessKind::Projects,
             )?;
-            if let Some((space_id, kind)) = failed_foreign {
-                call.witness_foreign_space_error(&space_id, kind)?;
-            }
+            record_failed_catalog_space_witness(call, failed_foreign)?;
         }
         return Err(error);
     }
@@ -742,6 +738,28 @@ fn commit_pending_taints_on_error(
     Ok(())
 }
 
+fn record_failed_catalog_space_witness(
+    call: &ToolCallContext<'_>,
+    failed: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
+) -> Result<(), PortError> {
+    let Some((space_id, kind)) = failed else {
+        return Ok(());
+    };
+    if call.auth.pinned_write_space() == Some(&space_id) {
+        match kind {
+            super::ForeignSpaceWitnessKind::Metadata => {
+                call.record_space_metadata_witness(&space_id)
+            }
+            super::ForeignSpaceWitnessKind::Projects => {
+                call.record_space_projects_witness(&space_id)
+            }
+            super::ForeignSpaceWitnessKind::Skill => call.record_skill_space_witness(&space_id),
+        }
+    } else {
+        call.witness_foreign_space_error(&space_id, kind)
+    }
+}
+
 async fn project_metadata(
     call: &mut ToolCallContext<'_>,
     scope: SpaceContext,
@@ -768,6 +786,14 @@ async fn project_metadata(
         Err(error) if corpus::hidden(&error) => return Ok(None),
         Err(error) => return Err(error),
     };
+    let witness_primary_space_wide = !foreign_space
+        && matches!(
+            source,
+            CatalogDisclosure::SpaceProjects(_) | CatalogDisclosure::Space(_)
+        )
+        && selection
+            .as_ref()
+            .is_none_or(|sel| sel.project_only.is_none());
     let proof = match call
         .registry
         .catalog
@@ -777,7 +803,9 @@ async fn project_metadata(
         Ok(proof) => proof,
         Err(error) if corpus::hidden(&error) => return Ok(None),
         Err(error) => {
-            if foreign_space && notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            if (foreign_space || witness_primary_space_wide)
+                && notarium_core::auth::PendingTaint::commits_on_error(&error)
+            {
                 *failed_foreign = Some((scope.scope().space_id.clone(), witness_kind));
             }
             return Err(error);

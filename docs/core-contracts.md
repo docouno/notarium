@@ -96,11 +96,11 @@ also excludes direct reads inside Space service folders.
 `children = None` signals a metadata budget limit. Use its
 `cut_seq` as the expected folder cut for `project_note_counts`. A later
 folder change or edit to this project's cover returns `CursorStale` so
-clients can omit counts or refresh the snapshot. Counts cover each visible
-ordinary note once and omit all
-folder pages and Space services. Search can still find folder pages. Set
-`SearchQuery.exclude_space_service` for a project subtree to remove service
-documents before ranking.
+clients can omit counts or refresh the snapshot. Counts report each active
+readable note once per document class (including encrypted note identities when
+readable) and omit active folder pages and Space services. Search can still find
+folder pages. Set `SearchQuery.exclude_space_service` for a project subtree to
+remove service documents before ranking.
 
 ### Read authorization and taint
 

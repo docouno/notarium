@@ -291,6 +291,13 @@ impl ControlCatalogPort for CanonicalStore {
     fn project_by_slug(&self, ctx: SpaceContext, slug: String) -> PortFuture<'_, ProjectInfo> {
         Box::pin(projects::lookup(self, ctx, projects::Address::Slug(slug)))
     }
+    fn folder_has_nested_project(
+        &self,
+        ctx: SpaceContext,
+        folder: FolderRef,
+    ) -> PortFuture<'_, bool> {
+        Box::pin(projects::folder_has_nested_project(self, ctx, folder))
+    }
     fn projects(
         &self,
         ctx: SpaceContext,

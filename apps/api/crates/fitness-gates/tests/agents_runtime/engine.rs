@@ -77,6 +77,7 @@ pub struct ProjectionFixtures {
     pub admitted_sql_effects: AtomicUsize,
     pub(super) get_note_calls: AtomicUsize,
     pub(super) fail_next_project_counts: Mutex<Option<DomainError>>,
+    pub(super) fail_next_query_graph: Mutex<Option<DomainError>>,
     pub(super) project_bootstraps: AtomicUsize,
     after_project_bootstrap: Mutex<Option<MutationPause>>,
     before_child_folders: Mutex<Option<MutationPause>>,
@@ -1158,6 +1159,9 @@ impl ViewGraphPort for TestEngine {
     }
 
     fn query_graph(&self, ctx: SpaceContext, request: GraphQuery) -> PortFuture<'_, GraphResult> {
+        if let Some(err) = self.1.fail_next_query_graph.lock().unwrap().take() {
+            return Box::pin(async move { Err(err.into()) });
+        }
         if let Some(real) = self.1.real.get() {
             let required = match request.causal.as_ref() {
                 Some(CausalBasis::Await(watermarks)) => watermarks.required(ctx.scope()).ok(),

@@ -341,12 +341,7 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
         }
-        PortError::Domain(DomainError::ValidationFailed { diagnostic })
-            if matches!(
-                diagnostic.reason,
-                ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority
-            ) =>
-        {
+        error if crate::mcp::is_destination_validation_error(error) => {
             corpus::record_note_origin_by_id(call, &post_scope, note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
@@ -675,14 +670,7 @@ async fn route_inner(
                                     .metadata
                                     .authorize_current_space_write(scope.auth())
                                     .is_ok(),
-                                PortError::Domain(DomainError::ValidationFailed { diagnostic }) => {
-                                    matches!(
-                                        diagnostic.reason,
-                                        ValidationReason::InvalidPathComponent
-                                            | ValidationReason::InvalidAuthority
-                                    )
-                                }
-                                _ => false,
+                                _ => crate::mcp::is_destination_validation_error(&error),
                             };
                             if witness_source {
                                 corpus::note_metadata(call, &scope, &current.metadata)
@@ -693,15 +681,7 @@ async fn route_inner(
                         }
                     };
                     if let Err(error) = note_destination_project(&scope, &anchor, &tail, class) {
-                        if matches!(
-                            error,
-                            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                                if matches!(
-                                    diagnostic.reason,
-                                    ValidationReason::InvalidPathComponent
-                                        | ValidationReason::InvalidAuthority
-                                )
-                        ) {
+                        if crate::mcp::is_destination_validation_error(&error) {
                             corpus::note_metadata(call, &scope, &current.metadata)
                                 .await
                                 .map_err(|err| call.collapse_hidden(err))?;
@@ -983,7 +963,7 @@ fn preconditions(route: &NoteRoute) -> Preconditions {
 async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Value, PortError> {
     let route = route_for_delete(call, &input.note).await?;
     let scope = call.confined_space(route.scope.clone()).await?;
-    let parent_id = if matches!(call.target, EgressTarget::InAppProvider { .. }) {
+    let (parent_id, live_project) = if matches!(call.target, EgressTarget::InAppProvider { .. }) {
         match metadata_snapshot(
             call,
             &scope,
@@ -993,12 +973,20 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
         )
         .await
         {
-            Ok(observed) => observed.parent,
-            Err(error) if corpus::hidden(&error) => None,
+            Ok(observed) => (
+                observed.parent,
+                Some(
+                    observed
+                        .metadata
+                        .current_project()
+                        .map(|project| project.folder_id),
+                ),
+            ),
+            Err(error) if corpus::hidden(&error) => (None, None),
             Err(error) => return Err(error),
         }
     } else {
-        None
+        (None, None)
     };
     let command = Mutation {
         identity: call.command_identity(&route.scope, "trash_note", 0),
@@ -1019,8 +1007,9 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
     };
     call.mark_committed();
     if call.is_in_app() {
+        let effective_project = live_project.unwrap_or_else(|| route.project.clone());
         let mut emit_parent = true;
-        if route.project.is_none() {
+        if effective_project.is_none() {
             match corpus::admit_space_root_boundary(call, &post_scope, None).await {
                 Ok(()) => {
                     if let Err(error) =
@@ -1037,10 +1026,13 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
                 }
             }
         }
-        if emit_parent && let Some(parent_id) = parent_id {
+        // Direct children of a marked Space root have `observed.parent == None`
+        // (`note_parent` omits the Space root), so witness the root project folder
+        // itself when `effective_project` is `Some(root)`.
+        if emit_parent && let Some(witness_folder_id) = parent_id.or(effective_project) {
             let parent_ref = FolderRef {
                 space_id: post_scope.scope().space_id.clone(),
-                folder_id: parent_id,
+                folder_id: witness_folder_id,
             };
             if let Err(error) = corpus::record_folder_origin(call, &post_scope, &parent_ref).await
                 && !corpus::hidden(&error)
@@ -1161,14 +1153,7 @@ async fn admit_destination_anchor(
     let project = match note_destination_project(scope, &anchor, &tail, class) {
         Ok(project) => project,
         Err(error) => {
-            if matches!(
-                error,
-                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                    if matches!(
-                        diagnostic.reason,
-                        ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority
-                    )
-            ) {
+            if crate::mcp::is_destination_validation_error(&error) {
                 corpus::record_folder_origin(call, scope, &anchor.reference)
                     .await
                     .map_err(|err| call.collapse_hidden(err))?;
@@ -1200,6 +1185,22 @@ fn project_prefix_digest(
     Ok((count, normalized_prefix_digest(&segments)))
 }
 
+/// Comparing a caller-supplied path against a multi-segment `project_prefix_digest`
+/// consults parent folder names above the nested project (Space-wide metadata), so
+/// in-app providers must record a `space_metadata` witness whenever that check runs.
+fn witness_nested_project_prefix_probe(
+    call: &ToolCallContext<'_>,
+    project: &ProjectRoute,
+    raw_path: &str,
+) -> Result<(), PortError> {
+    let count = usize::from(project.project_prefix_digest.0);
+    if call.is_in_app() && count > 1 && !raw_path.is_empty() && raw_path.split('/').count() >= count
+    {
+        call.record_space_metadata_witness(&project.scope.space_id)?;
+    }
+    Ok(())
+}
+
 /// Prefer a live relative folder over stripping an optional pasted prefix.
 /// Resolve ambiguity with the original reader's visibility. A narrower
 /// writer grant can hide a live nested project and redirect a write.
@@ -1217,6 +1218,7 @@ async fn resolve_create_path_suffix(
     let Some((prefix, suffix)) = parts.split_at_checked(count) else {
         return Ok(raw_path.to_owned());
     };
+    witness_nested_project_prefix_probe(call, project, raw_path)?;
     if normalized_prefix_digest(prefix) != expected {
         return Ok(raw_path.to_owned());
     }
@@ -1373,14 +1375,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         )
         .await
     {
-        if matches!(
-            error,
-            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                if matches!(
-                    diagnostic.reason,
-                    ValidationReason::InvalidPathComponent | ValidationReason::InvalidAuthority
-                )
-        ) {
+        if crate::mcp::is_destination_validation_error(&error) {
             corpus::note_metadata(call, &scope, &before.metadata)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;

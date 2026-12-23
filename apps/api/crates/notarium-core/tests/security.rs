@@ -195,13 +195,14 @@ fn a_project_pin_retains_the_credential_and_refuses_a_relocated_destination() {
         pinned.authorize_direct_write(&inside, &moved),
         Err(DomainError::ResourceNotFound)
     );
-    assert!(
+    assert_eq!(
         pinned
             .restrict_to_project(&FolderRef {
                 space_id: project.space_id.clone(),
                 folder_id: moved.ancestor_folders[0].clone(),
             })
-            .is_err()
+            .unwrap_err(),
+        DomainError::ResourceNotFound
     );
 }
 fn facts(space: u8, class: DocClass) -> ResourceFacts {

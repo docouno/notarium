@@ -431,8 +431,14 @@ async fn maybe_witness_nested_projects(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder: &FolderRef,
+    include_rename_project: bool,
 ) -> Result<(), PortError> {
-    if !call.is_in_app() || !matches!(call.tool, ToolName::MoveFolder | ToolName::RenameFolder) {
+    let tool_matches = matches!(call.tool, ToolName::MoveFolder | ToolName::RenameFolder)
+        || (include_rename_project && call.tool == ToolName::RenameProject);
+    if !call.is_in_app()
+        || !tool_matches
+        || !scope.auth().can_access_space_wide(&scope.scope().space_id)
+    {
         return Ok(());
     }
     let Some(selection) = call.provider_selection(scope).await? else {
@@ -441,45 +447,31 @@ async fn maybe_witness_nested_projects(
     if selection.project_only.is_some() {
         return Ok(());
     }
-    let mut cursor = None;
-    loop {
-        let page = call
-            .registry
-            .catalog
-            .projects(
-                scope.with_preflight_taint(),
-                notarium_core::ports::ProjectVisibility::IncludeArchived,
-                notarium_core::ports::ControlPageRequest::new(100, cursor.take())?,
-            )
-            .await?;
-        for project in page.items {
-            if project.folder == *folder {
-                continue;
-            }
-            if project.parent_folder_id.as_ref() == Some(&folder.folder_id) {
-                call.record_space_projects_witness(&scope.scope().space_id)?;
-                return Ok(());
-            }
-            match call
-                .registry
-                .catalog
-                .folder(corpus::metadata_account(call, scope), project.folder)
-                .await
-            {
-                Ok(desc) if desc.ancestor_folders.contains(&folder.folder_id) => {
-                    call.record_space_projects_witness(&scope.scope().space_id)?;
-                    return Ok(());
-                }
-                Ok(_) => {}
-                Err(err) if corpus::hidden(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        match page.continuation {
-            Some(next) => cursor = Some(next),
-            None => return Ok(()),
-        }
+    let refreshed = call.refresh_space(scope)?;
+    if call
+        .registry
+        .catalog
+        .folder_has_nested_project(refreshed.with_preflight_taint(), folder.clone())
+        .await?
+    {
+        call.record_space_projects_witness(&scope.scope().space_id)?;
     }
+    Ok(())
+}
+
+async fn witness_folder_pair(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderRef,
+    dest_folder: Option<&FolderRef>,
+) -> Result<(), PortError> {
+    corpus::record_folder_origin(call, scope, folder).await?;
+    if let Some(dest) = dest_folder
+        && dest != folder
+    {
+        corpus::record_folder_origin(call, scope, dest).await?;
+    }
+    Ok(())
 }
 
 async fn map_folder_error(
@@ -488,7 +480,6 @@ async fn map_folder_error(
     folder: &FolderRef,
     dest_folder: Option<&FolderRef>,
     error: PortError,
-    invalidate_cache: bool,
 ) -> PortError {
     if !call.is_in_app() {
         return error;
@@ -500,45 +491,23 @@ async fn map_folder_error(
     let scope = &scope;
     match error {
         PortError::Domain(DomainError::AbilityWriteForbidden) => {
-            if invalidate_cache {
-                call.invalidate_provider_selection(&scope.scope().space_id);
-            }
             let result = witness_ability_write_forbidden(call, scope, folder).await;
             if matches!(
                 result,
                 PortError::Domain(DomainError::AbilityWriteForbidden)
-            ) {
-                if let Err(err) = corpus::record_folder_origin(call, scope, folder).await {
-                    return call.collapse_hidden(err);
-                }
-                if let Some(dest) = dest_folder
-                    && dest != folder
-                    && let Err(err) = corpus::record_folder_origin(call, scope, dest).await
-                {
-                    return call.collapse_hidden(err);
-                }
+            ) && let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await
+            {
+                return call.collapse_hidden(err);
             }
             result
         }
         PortError::Domain(DomainError::RevisionConflict { .. }) => {
-            if invalidate_cache {
-                call.invalidate_provider_selection(&scope.scope().space_id);
-            }
-            if let Err(err) = corpus::record_folder_origin(call, scope, folder).await {
-                return call.collapse_hidden(err);
-            }
-            if let Some(dest) = dest_folder
-                && dest != folder
-                && let Err(err) = corpus::record_folder_origin(call, scope, dest).await
-            {
+            if let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await {
                 return call.collapse_hidden(err);
             }
             error
         }
         PortError::Domain(DomainError::SpaceReadOnly) => {
-            if invalidate_cache {
-                call.invalidate_provider_selection(&scope.scope().space_id);
-            }
             let space = match call
                 .registry
                 .catalog
@@ -549,25 +518,16 @@ async fn map_folder_error(
                 Err(err) => return call.collapse_hidden(err),
             };
             if scope.auth().authorize_space_write(&space.space).is_ok() {
-                if let Err(err) = corpus::record_folder_origin(call, scope, folder).await {
+                if let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await {
                     return call.collapse_hidden(err);
                 }
-                if let Some(dest) = dest_folder
-                    && dest != folder
-                    && let Err(err) = corpus::record_folder_origin(call, scope, dest).await
-                {
-                    return call.collapse_hidden(err);
-                }
-                if let Err(err) = maybe_witness_nested_projects(call, scope, folder).await {
+                if let Err(err) = maybe_witness_nested_projects(call, scope, folder, true).await {
                     return call.collapse_hidden(err);
                 }
             }
             DomainError::SpaceReadOnly.into()
         }
         PortError::Domain(DomainError::PathConflict { ref target }) => {
-            if invalidate_cache {
-                call.invalidate_provider_selection(&scope.scope().space_id);
-            }
             if call.tool == ToolName::RenameProject {
                 let selection = match call.provider_selection(scope).await {
                     Ok(selection) => selection,
@@ -630,20 +590,11 @@ async fn map_folder_error(
                     | ValidationReason::InvalidPathComponent
             ) =>
         {
-            if invalidate_cache {
-                call.invalidate_provider_selection(&scope.scope().space_id);
-            }
-            if let Err(err) = corpus::record_folder_origin(call, scope, folder).await {
-                return call.collapse_hidden(err);
-            }
-            if let Some(dest) = dest_folder
-                && dest != folder
-                && let Err(err) = corpus::record_folder_origin(call, scope, dest).await
-            {
+            if let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await {
                 return call.collapse_hidden(err);
             }
             if diagnostic.reason == ValidationReason::InvalidState
-                && let Err(err) = maybe_witness_nested_projects(call, scope, folder).await
+                && let Err(err) = maybe_witness_nested_projects(call, scope, folder, false).await
             {
                 return call.collapse_hidden(err);
             }
@@ -748,7 +699,6 @@ async fn plan(
                     &source.reference,
                     None,
                     invalid(ValidationReason::InvalidState),
-                    false,
                 )
                 .await);
             }
@@ -761,7 +711,6 @@ async fn plan(
                     &source.reference,
                     Some(&dest.reference),
                     error,
-                    false,
                 )
                 .await);
             }
@@ -787,7 +736,6 @@ async fn plan(
                         &source.reference,
                         Some(&dest.reference),
                         error,
-                        false,
                     )
                     .await);
                 }
@@ -821,7 +769,6 @@ async fn plan(
                     &source.reference,
                     None,
                     invalid(ValidationReason::InvalidState),
-                    false,
                 )
                 .await);
             }
@@ -846,7 +793,6 @@ async fn plan(
                         &source.reference,
                         None,
                         error,
-                        false,
                     )
                     .await);
                 }
@@ -875,7 +821,6 @@ async fn plan(
                         lineage: None,
                     }
                     .into(),
-                    false,
                 )
                 .await);
             }
@@ -897,15 +842,9 @@ async fn plan(
             {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    return Err(map_folder_error(
-                        call,
-                        &scope,
-                        &source.reference,
-                        None,
-                        error,
-                        false,
-                    )
-                    .await);
+                    return Err(
+                        map_folder_error(call, &scope, &source.reference, None, error).await,
+                    );
                 }
             };
             let operation = match outcome {
@@ -1072,7 +1011,6 @@ pub(super) async fn handle(
                         &folder_ref,
                         Some(&dest_ref),
                         error,
-                        true,
                     )
                     .await);
                 }
@@ -1100,15 +1038,9 @@ pub(super) async fn handle(
             {
                 Ok(committed) => committed,
                 Err(error) => {
-                    return Err(map_folder_error(
-                        call,
-                        &post_scope,
-                        &folder_ref,
-                        None,
-                        error,
-                        true,
-                    )
-                    .await);
+                    return Err(
+                        map_folder_error(call, &post_scope, &folder_ref, None, error).await,
+                    );
                 }
             };
             Some((committed, post_scope))
@@ -1135,15 +1067,9 @@ pub(super) async fn handle(
             {
                 Ok(committed) => committed,
                 Err(error) => {
-                    return Err(map_folder_error(
-                        call,
-                        &post_scope,
-                        &folder_ref,
-                        None,
-                        error,
-                        true,
-                    )
-                    .await);
+                    return Err(
+                        map_folder_error(call, &post_scope, &folder_ref, None, error).await,
+                    );
                 }
             };
             Some((committed, post_scope))
@@ -1293,26 +1219,14 @@ pub(super) async fn handle(
                 )
                 .await;
             }
-            return Err(map_folder_error(
-                call,
-                &post_scope,
-                &folder_ref,
-                dest_ref.as_ref(),
-                error,
-                true,
-            )
-            .await);
+            return Err(
+                map_folder_error(call, &post_scope, &folder_ref, dest_ref.as_ref(), error).await,
+            );
         }
         Err(error) => {
-            return Err(map_folder_error(
-                call,
-                &post_scope,
-                &folder_ref,
-                dest_ref.as_ref(),
-                error,
-                true,
-            )
-            .await);
+            return Err(
+                map_folder_error(call, &post_scope, &folder_ref, dest_ref.as_ref(), error).await,
+            );
         }
     };
     let (_, settled_replayed) = call
@@ -1389,47 +1303,28 @@ async fn replay_folder_unchanged(
         .await
     {
         drop(fenced);
-        return Err(map_folder_error(
-            call,
-            &post_scope,
-            &folder_ref,
-            parent_ref.as_ref(),
-            error,
-            true,
-        )
-        .await);
+        return Err(
+            map_folder_error(call, &post_scope, &folder_ref, parent_ref.as_ref(), error).await,
+        );
     }
     if let Some(parent) = move_parent
         && let Err(error) =
             authorize_move_parent_direct_write(call, &post_scope, parent, true).await
     {
         drop(fenced);
-        return Err(map_folder_error(
-            call,
-            &post_scope,
-            &folder_ref,
-            parent_ref.as_ref(),
-            error,
-            true,
-        )
-        .await);
+        return Err(
+            map_folder_error(call, &post_scope, &folder_ref, parent_ref.as_ref(), error).await,
+        );
     }
     if let Some(effect) = fenced.canonical_effect()
         && let Err(error) = effect.check()
     {
         drop(fenced);
-        return Err(map_folder_error(
-            call,
-            &post_scope,
-            &folder_ref,
-            parent_ref.as_ref(),
-            error,
-            true,
-        )
-        .await);
+        return Err(
+            map_folder_error(call, &post_scope, &folder_ref, parent_ref.as_ref(), error).await,
+        );
     }
     drop(fenced);
-    call.invalidate_provider_selection(&post_scope.scope().space_id);
     let current = match snapshot_by_id(call, &post_scope, folder).await {
         Ok(current) => Some(current),
         Err(error)

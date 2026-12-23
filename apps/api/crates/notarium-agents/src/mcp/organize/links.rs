@@ -1099,6 +1099,7 @@ struct Prepared {
     proof: Option<ContentDigest>,
     plan: LinkPlan,
     witnesses: Vec<notarium_core::ports::NoteEgressWitness>,
+    space_metadata: Vec<SpaceId>,
 }
 
 async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<Value, PortError> {
@@ -1111,6 +1112,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     }
     let plan_checkpoint = call.egress_checkpoint();
     let mut preserved_error_notes = Vec::new();
+    let mut preserved_error_space_metadata = Vec::new();
     for (index, input) in inputs.into_iter().enumerate() {
         let ordinal = u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
         let label = format!("link-route-{ordinal}");
@@ -1135,6 +1137,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         match planned {
             Ok((plan, proof)) => {
                 let witnesses = call.observed_note_witnesses_since(&item_checkpoint);
+                let space_metadata = call.observed_space_metadata_since(&item_checkpoint);
                 call.rollback_egress(item_checkpoint);
                 batches
                     .entry(plan.scope.space_id.clone())
@@ -1144,6 +1147,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         plan,
                         proof,
                         witnesses,
+                        space_metadata,
                     });
             }
             Err(PortError::Domain(error))
@@ -1156,12 +1160,19 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         error.clone(),
                     )) =>
             {
-                for witness in call.preserved_error_note_witnesses_since(
-                    &item_checkpoint,
-                    &PortError::Domain(error.clone()),
-                ) {
+                let domain_err = PortError::Domain(error.clone());
+                for witness in
+                    call.preserved_error_note_witnesses_since(&item_checkpoint, &domain_err)
+                {
                     if !preserved_error_notes.contains(&witness) {
                         preserved_error_notes.push(witness);
+                    }
+                }
+                for space_id in
+                    call.preserved_error_space_metadata_since(&item_checkpoint, &domain_err)
+                {
+                    if !preserved_error_space_metadata.contains(&space_id) {
+                        preserved_error_space_metadata.push(space_id);
                     }
                 }
                 call.rollback_egress(item_checkpoint);
@@ -1181,6 +1192,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     call.rollback_egress(plan_checkpoint);
     for witness in preserved_error_notes {
         call.record_note_witness(witness)?;
+    }
+    for space_id in preserved_error_space_metadata {
+        call.record_space_metadata_witness(&space_id)?;
     }
     for batch in batches.into_values() {
         let (scope, writer, post_scope) = match async {
@@ -1377,6 +1391,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         for (_, prepared, _) in &committed_items {
             for witness in &prepared.witnesses {
                 call.record_note_witness(witness.clone())
+                    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
+            }
+            for space_id in &prepared.space_metadata {
+                call.record_space_metadata_witness(space_id)
                     .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
             }
         }

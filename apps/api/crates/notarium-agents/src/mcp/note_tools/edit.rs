@@ -612,17 +612,22 @@ async fn with_journaled_view_schema<T>(
     Ok((outcome, fresh_revision))
 }
 
+pub(super) enum EditReplaySchema {
+    Ready(Option<Option<RevisionId>>),
+    MissingJournal,
+}
+
 pub(super) async fn lookup_edit_schema_revision(
     call: &ToolCallContext<'_>,
     schema_label: Option<&str>,
-) -> Result<Option<Option<Option<RevisionId>>>, PortError> {
+) -> Result<EditReplaySchema, PortError> {
     let Some(label) = schema_label else {
-        return Ok(Some(None));
+        return Ok(EditReplaySchema::Ready(None));
     };
     let Some(saved) = call.lookup_journal::<JournaledViewSchema>(label).await? else {
-        return Ok(None);
+        return Ok(EditReplaySchema::MissingJournal);
     };
-    Ok(Some(Some(saved.revision)))
+    Ok(EditReplaySchema::Ready(Some(saved.revision)))
 }
 
 pub(super) async fn replay_edit(
@@ -660,7 +665,7 @@ pub(super) async fn edit_note(
     input.validate()?;
     let (route, digest, trashed_replay, fresh_edit) = route_for_edit(call, &input).await?;
     if fresh_edit.is_none()
-        && let Some(schema_revision) =
+        && let EditReplaySchema::Ready(schema_revision) =
             lookup_edit_schema_revision(call, input.edits_view().then_some("edit-note-view-schema"))
                 .await?
     {
