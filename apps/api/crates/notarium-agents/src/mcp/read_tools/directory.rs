@@ -354,6 +354,13 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             }
             Err(error) => return Err(error),
         };
+        let needs_space_wide = space_probed
+            || notarium_core::classes::project_path_requires_space_wide(
+                &scope.scope().space_id,
+                folder.project.as_ref(),
+                &folder.ancestor_folders,
+                scope.auth(),
+            );
         if let Err(error) = corpus::admit_folder_boundary(
             call,
             &scope,
@@ -371,7 +378,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                         call,
                         Some(&folder),
                         Some(&folder.reference),
-                        space_probed,
+                        needs_space_wide,
                     )
                     .await?;
                     return Err(invalid(ValidationReason::CursorStale));
@@ -442,13 +449,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             )
             .as_bytes(),
         );
-        let needs_space_wide = space_probed
-            || notarium_core::classes::project_path_requires_space_wide(
-                &scope.scope().space_id,
-                folder.project.as_ref(),
-                &folder.ancestor_folders,
-                scope.auth(),
-            );
         // A scope mismatch is only distinguishable while the folder remains visible.
         let witness_cursor_error = async |call: &ToolCallContext<'_>| -> Result<bool, PortError> {
             if external {
@@ -516,7 +516,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                         call,
                         Some(&folder),
                         Some(&folder.reference),
-                        space_probed,
+                        needs_space_wide,
                     )
                     .await?;
                     return Err(invalid(ValidationReason::CursorStale));
@@ -735,7 +735,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 }
                 next_folders = page.next;
                 for child in &page.items {
-                    check_child(&scope, &folder, child)?;
+                    check_child(&scope, &folder, child).inspect_err(&mut observe_cut_error)?;
                 }
                 folders =
                     corpus::folder_metadata_batch(call, &scope, &page.items, &mut stale_child)
@@ -767,7 +767,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     let mut admitted_after = None;
                     let mut prev_cursor = peek_after;
                     for child in &peek.items {
-                        check_child(&scope, &folder, child)?;
+                        check_child(&scope, &folder, child).inspect_err(&mut observe_cut_error)?;
                         if child.reference.folder_id <= prev_cursor.after {
                             return Err(invalid(ValidationReason::InvalidState));
                         }
@@ -883,7 +883,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                         call,
                         Some(&folder),
                         Some(&folder.reference),
-                        space_probed,
+                        needs_space_wide,
                     )
                     .await?;
                     return Err(invalid(ValidationReason::CursorStale));

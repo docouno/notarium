@@ -566,12 +566,7 @@ async fn map_folder_error(
         match &error {
             PortError::Domain(DomainError::AbilityWriteForbidden) => {
                 let (scope, project) = confined.await?;
-                let mut result = witness_ability_write_forbidden(call, &scope, folder).await;
-                if matches!(result, PortError::Domain(DomainError::ResourceNotFound))
-                    && let Some(dest) = dest_folder.filter(|dest| *dest != folder)
-                {
-                    result = witness_ability_write_forbidden(call, &scope, dest).await;
-                }
+                let result = witness_ability_write_forbidden(call, &scope, folder).await;
                 if !matches!(
                     result,
                     PortError::Domain(DomainError::AbilityWriteForbidden)
@@ -1201,20 +1196,40 @@ async fn acquire_folder_writer(
     route: &FolderRoute,
     pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<SpaceContext, PortError> {
-    match call.corpus_writer(scope.clone()).await {
-        Ok(writer) => Ok(writer),
-        Err(err) => Err(call
-            .settle_pre_write_writer_error(
-                pre_commit.clone(),
-                &route.scope,
-                Some(route.mutation_class),
-                Some(super::super::RequiredProjectScope::from_option(
-                    route.addressed_project.as_ref(),
-                )),
-                err,
-            )
-            .await),
+    let required_project = if route.requires_space_wide_post_write(call.tool) {
+        super::super::RequiredProjectScope::SpaceWide
+    } else {
+        super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
+    };
+    let writer = call
+        .settled_corpus_writer(
+            scope.clone(),
+            pre_commit.clone(),
+            Some(route.mutation_class),
+            Some(required_project),
+        )
+        .await?;
+    if call.is_in_app() {
+        let space_id = &route.scope.space_id;
+        let class_allowed = writer
+            .auth()
+            .spaces()
+            .get(space_id)
+            .is_some_and(|grant| grant.read_classes.contains(&route.mutation_class));
+        let project_allowed = match required_project {
+            super::super::RequiredProjectScope::Project(project) => {
+                writer.auth().can_access_project(space_id, project)
+            }
+            super::super::RequiredProjectScope::SpaceWide => {
+                writer.auth().can_access_space_wide(space_id)
+            }
+        };
+        if !class_allowed || !project_allowed {
+            call.rollback_egress(pre_commit.clone());
+            return Err(DomainError::ResourceNotFound.into());
+        }
     }
+    Ok(writer)
 }
 
 pub(super) async fn handle(

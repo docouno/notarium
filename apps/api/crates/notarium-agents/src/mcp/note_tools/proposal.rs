@@ -211,6 +211,7 @@ pub(in crate::mcp) async fn preview_proposal(
     let scope = if matches!(viewer.target, EgressTarget::ExternalMcp) {
         review_note_scope(viewer, route).await?
     } else {
+        viewer.invalidate_provider_selection(&route.scope.space_id);
         viewer.confined_space(route.scope.clone()).await?
     };
     let before = snapshot(
@@ -221,7 +222,6 @@ pub(in crate::mcp) async fn preview_proposal(
         CausalBasis::Await(Default::default()),
     )
     .await?;
-    let original = corpus::note_document(viewer, &scope, &before.document).await?;
     if before
         .document
         .metadata()
@@ -231,6 +231,7 @@ pub(in crate::mcp) async fn preview_proposal(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
+    let original = corpus::note_document(viewer, &scope, &before.document).await?;
     if before.document.revision() != &route.revision
         || before.document.digest() != plan.base_content_hash
     {

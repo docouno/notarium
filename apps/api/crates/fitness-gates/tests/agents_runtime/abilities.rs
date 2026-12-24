@@ -3313,11 +3313,13 @@ async fn verify_secondary_space_confinement(
     )
     .await
     .err()
-    .expect("secondary Space without Skill consent must fail before resolve_role_skills");
+    .expect(
+        "secondary Space without Skill consent must fail before scanning secondary Space abilities",
+    );
     assert_eq!(err_doc_only, PortError::Domain(DomainError::AccessDenied));
 
     // 5b. Secondary Space narrowed to `project_only`: `select_provider(project: None)` fails
-    // before `resolve_role_skills` (never returning `InvalidState` from `shared/.abilities/`).
+    // before scanning `shared/.abilities/` (never returning `InvalidState` from `shared/.abilities/`).
     revoke_att(false, 164).await;
     set_att_classes(true, 166, [DocClass::UserDoc, DocClass::Skill].into()).await;
     let err_proj_only = runtime_abilities::interactive(
@@ -3328,7 +3330,7 @@ async fn verify_secondary_space_confinement(
     )
     .await
     .err()
-    .expect("secondary Space narrowed to project_only must fail before resolve_role_skills");
+    .expect("secondary Space narrowed to project_only must fail before scanning secondary Space abilities");
     assert_eq!(
         err_proj_only,
         PortError::Domain(DomainError::Provider {
@@ -3336,7 +3338,7 @@ async fn verify_secondary_space_confinement(
         })
     );
 
-    // 5c. Secondary Space with no attachment at all: `select_provider` fails before `resolve_role_skills`.
+    // 5c. Secondary Space with no attachment at all: `select_provider` fails before scanning `shared/.abilities/`.
     revoke_att(true, 170).await;
     let err_unconsented = runtime_abilities::interactive(
         &po_local.registry,
@@ -3346,7 +3348,7 @@ async fn verify_secondary_space_confinement(
     )
     .await
     .err()
-    .expect("unconsented secondary Space must fail before resolve_role_skills");
+    .expect("unconsented secondary Space must fail before scanning secondary Space abilities");
     assert_eq!(
         err_unconsented,
         PortError::Domain(DomainError::Provider {

@@ -144,6 +144,14 @@ pub(in crate::mcp) async fn plan_links(
         std::collections::BTreeMap::<SpaceId, super::super::super::ForeignSpaceWitnessKind>::new();
     let mut observed = BTreeMap::<Source, (RevisionId, Option<FolderId>)>::new();
     let mut planned = Vec::with_capacity(links.len());
+    struct RejectedLinkDelta {
+        index: usize,
+        delta: BranchEgressScope,
+        foreign: Option<(SpaceId, super::super::super::ForeignSpaceWitnessKind)>,
+        hidden: bool,
+    }
+    let batch_checkpoint = provider.egress_checkpoint();
+    let mut rejected_deltas = Vec::<RejectedLinkDelta>::new();
     for link in links {
         let item_checkpoint = provider.egress_checkpoint();
         let mut item_non_primary_space: Option<(
@@ -253,20 +261,45 @@ pub(in crate::mcp) async fn plan_links(
                         error.clone(),
                     )) =>
             {
-                provider.settle_rejected_egress(item_checkpoint)?;
-                if let Some((id, kind)) = item_non_primary_space {
+                let port_err = PortError::Domain(error.clone());
+                let hidden = corpus::provider_hidden(&port_err);
+                let rolled_back = provider
+                    .rollback_revoked_hidden_delta(item_checkpoint.clone(), None, &port_err)
+                    .await;
+                let delta = if rolled_back {
+                    BranchEgressScope::default()
+                } else {
+                    provider.settle_rejected_egress(item_checkpoint.clone())?;
+                    provider.take_egress_since(item_checkpoint)
+                };
+                let index = planned.len();
+                if provider.is_in_app() && (!delta.is_empty() || item_non_primary_space.is_some()) {
+                    rejected_deltas.push(RejectedLinkDelta {
+                        index,
+                        delta,
+                        foreign: item_non_primary_space,
+                        hidden,
+                    });
+                } else if let Some((id, kind)) = item_non_primary_space {
                     provider.witness_foreign_space_error(&id, kind)?;
                     record_foreign(&mut observed_non_primary_spaces, id, kind);
                 }
+                let code = provider.batch_domain_error_code(&error);
                 planned.push(ProposalLink::Rejected {
-                    error: error.code().to_owned(),
+                    error: code.to_owned(),
                 });
             }
             Err(error) => {
                 if notarium_core::auth::PendingTaint::commits_on_error(&error)
                     && let Some((id, kind)) = item_non_primary_space
                 {
-                    provider.witness_foreign_space_error(&id, kind)?;
+                    let _ = provider
+                        .witness_foreign_space_error_if_live(
+                            &id,
+                            kind,
+                            corpus::provider_hidden(&error),
+                        )
+                        .await?;
                 }
                 return Err(error);
             }
@@ -277,6 +310,52 @@ pub(in crate::mcp) async fn plan_links(
         .all(|item| matches!(item, ProposalLink::Rejected { .. }))
     {
         return Err(DomainError::ResourceNotFound.into());
+    }
+    if provider.is_in_app() && name == ToolName::LinkMany {
+        let ready_delta = provider.egress_delta_since(&batch_checkpoint);
+        if !ready_delta.is_empty()
+            && !provider
+                .egress_delta_live_allowed_fresh(&ready_delta, None)
+                .await?
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        for RejectedLinkDelta {
+            index,
+            delta,
+            foreign,
+            hidden,
+        } in rejected_deltas
+        {
+            let allowed = if delta.is_empty() {
+                true
+            } else {
+                provider
+                    .egress_delta_live_allowed_fresh(&delta, None)
+                    .await?
+            };
+            if allowed {
+                provider.merge_egress(delta)?;
+                if let Some((id, kind)) = foreign
+                    && provider
+                        .witness_foreign_space_error_if_live(&id, kind, hidden)
+                        .await?
+                {
+                    record_foreign(&mut observed_non_primary_spaces, id, kind);
+                }
+            } else {
+                if let Some((id, kind)) = foreign
+                    && provider
+                        .witness_foreign_space_error_if_live(&id, kind, true)
+                        .await?
+                {
+                    record_foreign(&mut observed_non_primary_spaces, id, kind);
+                }
+                planned[index] = ProposalLink::Rejected {
+                    error: DomainError::ResourceNotFound.code().to_owned(),
+                };
+            }
+        }
     }
     Ok((planned, observed_non_primary_spaces))
 }
@@ -372,7 +451,7 @@ pub(in crate::mcp) async fn apply_links(
     const LABEL: &str = "notarium.confirmed-link-receipt.v1";
     human(call)?;
     if !matches!(name, ToolName::Link | ToolName::LinkMany) {
-        return Err(DomainError::ResourceNotFound.into());
+        return Err(invalid(ValidationReason::InvalidQuery));
     }
     let single = name == ToolName::Link;
     if plans.is_empty() || plans.len() > 100 || (single && plans.len() != 1) {

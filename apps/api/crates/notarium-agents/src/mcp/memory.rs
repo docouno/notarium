@@ -441,20 +441,14 @@ pub(super) async fn handle(
         MemoryTarget::User { .. } => super::RequiredProjectScope::SpaceWide,
         MemoryTarget::Project { folder } => super::RequiredProjectScope::Project(&folder.folder_id),
     };
-    let writer = match call.corpus_writer(scope).await {
-        Ok(writer) => writer,
-        Err(err) => {
-            return Err(call
-                .settle_pre_write_writer_error(
-                    pre_commit.clone(),
-                    &route.scope,
-                    conditional.then_some(DocClass::AgentMemory),
-                    Some(required_project),
-                    err,
-                )
-                .await);
-        }
-    };
+    let writer = call
+        .settled_corpus_writer(
+            scope,
+            pre_commit.clone(),
+            conditional.then_some(DocClass::AgentMemory),
+            Some(required_project),
+        )
+        .await?;
     let post_scope = call
         .is_in_app()
         .then(|| call.post_write_scope(&writer))

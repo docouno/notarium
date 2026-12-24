@@ -1072,7 +1072,11 @@ async fn render(
     pre_commit: BranchEgressScope,
 ) -> Result<Value, PortError> {
     let receipt_error = |error| {
-        let mapped = finish_commit_receipt_error(LINK_RECEIPT, committed.replayed, error);
+        let mapped = finish_commit_receipt_error(
+            LINK_RECEIPT,
+            committed.replayed,
+            call.collapse_hidden(error),
+        );
         call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
         mapped
     };
@@ -1142,6 +1146,12 @@ async fn render(
                 )
                 .await?;
                 corpus::note_metadata(call, &confined, &current.metadata).await?;
+                if plan.source_project.is_some()
+                    && current.metadata.current_project().map(|p| p.folder_id)
+                        != plan.source_project
+                {
+                    corpus::witness_space_metadata(call, &confined)?;
+                }
                 Ok(())
             }
             .await
@@ -1150,7 +1160,7 @@ async fn render(
         };
         if let Err(error) = admit {
             if corpus::hidden(&error) {
-                super::super::note_tools::witness_hidden_note_receipt(
+                let live_project = super::super::note_tools::witness_hidden_note_receipt(
                     call,
                     &confined,
                     &plan.source,
@@ -1158,6 +1168,9 @@ async fn render(
                 )
                 .await
                 .map_err(receipt_error)?;
+                if plan.source_project.is_some() && live_project != plan.source_project {
+                    corpus::witness_space_metadata(call, &confined).map_err(receipt_error)?;
+                }
                 return Ok(json!({"ok": true}));
             }
             return Err(receipt_error(error));
@@ -1178,7 +1191,11 @@ async fn render_batch(
         return Ok(());
     }
     let receipt_error = |error| {
-        let mapped = finish_commit_receipt_error(LABEL, !call.has_real_commit(), error);
+        let mapped = finish_commit_receipt_error(
+            LABEL,
+            !call.has_real_commit(),
+            call.collapse_hidden(error),
+        );
         call.rollback_uncommitted_hidden(plan_checkpoint.clone(), &mapped);
         mapped
     };
@@ -1267,8 +1284,10 @@ async fn render_batch(
         };
         let mut hidden_sources = Vec::new();
         let mut fallback_requests = Vec::new();
+        let mut source_drifted = false;
         for ((index, prepared, committed), maybe_meta) in committed_items.into_iter().zip(metas) {
             let source = prepared.plan.source;
+            let source_project = prepared.plan.source_project;
             if let Some(current) = maybe_meta {
                 if current.reference().space_id != scope.scope().space_id
                     || current.reference().note_id != source
@@ -1286,6 +1305,11 @@ async fn render_batch(
                 if target_ok {
                     match corpus::note_metadata(call, &confined, &current).await {
                         Ok(()) => {
+                            if source_project.is_some()
+                                && current.current_project().map(|p| p.folder_id) != source_project
+                            {
+                                source_drifted = true;
+                            }
                             results[index] = Some(json!({
                                 "index": index,
                                 "ok": true,
@@ -1298,35 +1322,39 @@ async fn render_batch(
                         Err(error) => return Err(receipt_error(error)),
                     }
                 }
-                hidden_sources.push(current);
+                hidden_sources.push((source_project, current));
             } else {
-                fallback_requests.push(GetNote {
-                    note: source,
-                    revision: None,
-                    causal: CausalBasis::Exact(
-                        ReceiptSet::new([committed.receipt])
-                            .map_err(|error| post_commit_error(LABEL, error.into()))?,
-                    ),
-                });
+                fallback_requests.push((
+                    source_project,
+                    GetNote {
+                        note: source,
+                        revision: None,
+                        causal: CausalBasis::Exact(
+                            ReceiptSet::new([committed.receipt])
+                                .map_err(|error| post_commit_error(LABEL, error.into()))?,
+                        ),
+                    },
+                ));
             }
             results[index] = Some(json!({"index": index, "ok": true}));
         }
         // Exact revisions already carry current placement. Only missing rows need a head read.
         if !fallback_requests.is_empty() {
-            let sources: Vec<_> = fallback_requests
-                .iter()
-                .map(|req| req.note.clone())
-                .collect();
+            let (fallback_projects, fallback_reqs): (Vec<_>, Vec<_>) =
+                fallback_requests.into_iter().unzip();
+            let sources: Vec<_> = fallback_reqs.iter().map(|req| req.note.clone()).collect();
             let heads = call
                 .registry
                 .engine
-                .get_note_metadata_batch(confined.clone(), fallback_requests)
+                .get_note_metadata_batch(confined.clone(), fallback_reqs)
                 .await
                 .map_err(receipt_error)?;
             if heads.len() != sources.len() {
                 return Err(mismatch());
             }
-            for (source, head) in sources.into_iter().zip(heads) {
+            for ((source_project, source), head) in
+                fallback_projects.into_iter().zip(sources).zip(heads)
+            {
                 let current =
                     head.ok_or_else(|| receipt_error(DomainError::ResourceNotFound.into()))?;
                 if current.reference().space_id != scope.scope().space_id
@@ -1337,18 +1365,25 @@ async fn render_batch(
                 if is_note_metadata_hidden(&current, true) {
                     return Err(receipt_error(DomainError::ResourceNotFound.into()));
                 }
-                hidden_sources.push(current);
+                hidden_sources.push((source_project, current));
             }
         }
         if !hidden_sources.is_empty() {
-            preload_hidden_note_containers(call, &confined, &hidden_sources)
+            let metas: Vec<_> = hidden_sources.iter().map(|(_, m)| m.clone()).collect();
+            preload_hidden_note_containers(call, &confined, &metas)
                 .await
                 .map_err(receipt_error)?;
-            for current in hidden_sources {
-                witness_hidden_note_container(call, &confined, &current)
+            for (source_project, current) in hidden_sources {
+                let live_project = witness_hidden_note_container(call, &confined, &current)
                     .await
                     .map_err(receipt_error)?;
+                if source_project.is_some() && live_project != source_project {
+                    source_drifted = true;
+                }
             }
+        }
+        if source_drifted {
+            corpus::witness_space_metadata(call, &confined).map_err(receipt_error)?;
         }
         call.merge_egress(committed_egress).map_err(receipt_error)?;
     } else {
@@ -1385,22 +1420,17 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
         let (plan, proof) =
             hydrate_journaled(call, &scope, journaled, &input.edge, replayed, &pre_commit).await?;
         let identity = call.command_identity(&plan.scope, "link", 0);
-        let writer = match call.corpus_writer(scope).await {
-            Ok(writer) => writer,
-            Err(err) => {
-                return Err(call
-                    .settle_pre_write_writer_error(
-                        pre_commit.clone(),
-                        &plan.scope,
-                        Some(plan.source_class),
-                        Some(super::super::RequiredProjectScope::from_option(
-                            plan.source_project.as_ref(),
-                        )),
-                        err,
-                    )
-                    .await);
-            }
-        };
+        let writer = call
+            .settled_corpus_writer_checked(
+                scope,
+                pre_commit.clone(),
+                Some(plan.source_class),
+                Some(super::super::RequiredProjectScope::from_option(
+                    plan.source_project.as_ref(),
+                )),
+                |live| plan_allowed_post_write(live, &plan),
+            )
+            .await?;
         let post_scope = call.post_write_scope(&writer)?;
         Ok((plan, proof, identity, writer, post_scope))
     }
@@ -1443,33 +1473,88 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                     if !plan_allowed_post_write(&confined, &plan) {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    if let Target::Stable { note, project, .. } = &plan.target {
+                    let pre_delta = call.egress_delta_since(&pre_commit);
+                    if !crate::mcp::egress_allowed_under_scope(&confined, &pre_delta) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if let Target::Stable { note, project, .. } = &plan.target
+                        && pre_delta
+                            .notes
+                            .iter()
+                            .any(|witness| &witness.reference.note_id == note)
+                    {
                         let strip_set: BTreeSet<NoteId> = [note.clone()].into_iter().collect();
                         call.strip_egress_notes_since(&pre_commit, &strip_set);
-                        if let Ok(Some(live)) =
-                            fetch_note_metadata_batch(call, &confined, std::slice::from_ref(note))
-                                .await
-                                .map(|mut map| map.remove(note))
+                        let mut metas = match fetch_note_metadata_batch(
+                            call,
+                            &confined,
+                            std::slice::from_ref(note),
+                        )
+                        .await
                         {
-                            let reconfined = call
-                                .confine_post_write_scope(post_scope.clone())
-                                .await
-                                .map_err(|err| call.collapse_hidden(err))?;
-                            if !plan_allowed_post_write(&reconfined, &plan) {
+                            Ok(metas) => metas,
+                            Err(err) if corpus::hidden(&err) => {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
-                            if !is_note_metadata_hidden(&live, false) {
-                                match corpus::note_metadata(call, &reconfined, &live).await {
-                                    Ok(()) => {
-                                        if live.current_project().map(|p| p.folder_id) != *project {
-                                            corpus::witness_space_metadata(call, &reconfined)
-                                                .map_err(|err| call.collapse_hidden(err))?;
-                                        }
-                                    }
-                                    Err(err) if corpus::hidden(&err) => {}
-                                    Err(err) => return Err(err),
+                            Err(err) => return Err(err),
+                        };
+                        let reconfined = call
+                            .confine_post_write_scope(post_scope.clone())
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))?;
+                        if !plan_allowed_post_write(&reconfined, &plan) {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        let live = metas.remove(note).ok_or(DomainError::ResourceNotFound)?;
+                        if is_note_metadata_hidden(&live, true)
+                            || !reconfined
+                                .auth()
+                                .spaces()
+                                .get(&reconfined.scope().space_id)
+                                .is_some_and(|grant| {
+                                    grant.read_classes.contains(&live.current_class())
+                                })
+                        {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        match corpus::note_metadata(call, &reconfined, &live).await {
+                            Ok(()) => {
+                                if live.current_project().map(|p| p.folder_id) != *project {
+                                    corpus::witness_space_metadata(call, &reconfined)
+                                        .map_err(|err| call.collapse_hidden(err))?;
                                 }
                             }
+                            Err(err)
+                                if corpus::hidden(&err)
+                                    && (live.lifecycle() == Lifecycle::Trashed
+                                        || live.current_lifecycle() == Lifecycle::Trashed) =>
+                            {
+                                preload_hidden_note_containers(
+                                    call,
+                                    &reconfined,
+                                    std::slice::from_ref(&live),
+                                )
+                                .await
+                                .map_err(|err| call.collapse_hidden(err))?;
+                                let live_project =
+                                    witness_hidden_note_container(call, &reconfined, &live)
+                                        .await
+                                        .map_err(|err| call.collapse_hidden(err))?;
+                                if live_project != *project {
+                                    corpus::witness_space_metadata(call, &reconfined)
+                                        .map_err(|err| call.collapse_hidden(err))?;
+                                }
+                            }
+                            Err(err) if corpus::hidden(&err) => {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            Err(err) => return Err(err),
+                        }
+                        if !crate::mcp::egress_allowed_under_scope(
+                            &reconfined,
+                            &call.egress_delta_since(&pre_commit),
+                        ) {
+                            return Err(DomainError::ResourceNotFound.into());
                         }
                     }
                 }
@@ -1508,35 +1593,7 @@ async fn fetch_note_metadata_batch(
     confined: &SpaceContext,
     ids: &[NoteId],
 ) -> Result<BTreeMap<NoteId, notarium_core::classes::ClassifiedMetadata>, PortError> {
-    let mut found = BTreeMap::new();
-    if ids.is_empty() {
-        return Ok(found);
-    }
-    let requests = ids
-        .iter()
-        .map(|note| GetNote {
-            note: note.clone(),
-            revision: None,
-            causal: CausalBasis::Await(Default::default()),
-        })
-        .collect();
-    let metas = call
-        .registry
-        .engine
-        .get_note_metadata_batch(confined.with_preflight_taint(), requests)
-        .await?;
-    if metas.len() != ids.len() {
-        return Err(invalid(ValidationReason::SourceMismatch));
-    }
-    for (id, maybe_meta) in ids.iter().zip(metas) {
-        let Some(meta) = maybe_meta else { continue };
-        if meta.reference().space_id != confined.scope().space_id || meta.reference().note_id != *id
-        {
-            return Err(invalid(ValidationReason::SourceMismatch));
-        }
-        found.insert(id.clone(), meta);
-    }
-    Ok(found)
+    call.fetch_live_note_metadata_chunked(confined, ids).await
 }
 
 async fn witness_failed_origins(
@@ -1666,6 +1723,12 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     Ok(plan.to_journaled())
                 })
                 .await?;
+            if !replayed {
+                // Drop pre-hydration planning witnesses so `hydrate_journaled` is
+                // the single source of live pre-write witnesses and an
+                // `authorize_source` `SpaceReadOnly` cannot leak `plan_link`'s target.
+                call.rollback_egress(item_checkpoint.clone());
+            }
             let scope = call.confined_space(journaled.scope.clone()).await?;
             let (plan, proof) = hydrate_journaled(
                 call,
@@ -1695,51 +1758,43 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 let hidden = corpus::provider_hidden(&PortError::Domain(error.clone()));
                 if call.is_in_app() {
                     let delta = call.take_egress_since(item_checkpoint);
-                    if !hidden {
+                    if !hidden && !delta.is_empty() {
                         planning_failed.push((index, delta));
                     }
                 }
                 call.abort_tentative_key(call.command_key(&label, 0)).await;
-                let code = if call.is_in_app() && hidden {
-                    DomainError::ResourceNotFound.code()
-                } else {
-                    error.code()
-                };
+                let code = call.batch_domain_error_code(&error);
                 results[index] = Some(json!({"index": index, "ok": false, "error": code}));
             }
             Err(error) => {
-                if call.egress_overflowed() {
-                    call.rollback_egress(plan_checkpoint);
-                } else if PendingTaint::commits_on_error(&error) {
-                    for (_, delta) in planning_failed {
-                        call.merge_egress(delta)?;
-                    }
-                    for ready in batches.into_values().flatten() {
-                        call.merge_egress(ready.egress)?;
-                    }
-                }
+                // Nothing has committed during planning and zero per-item results
+                // are returned; roll back uncommitted buffered item deltas instead
+                // of blindly merging unverified witnesses on fatal errors.
+                call.rollback_egress(plan_checkpoint);
                 return Err(error);
             }
         }
     }
+    let batch_error = |call: &ToolCallContext<'_>, error| {
+        if call.has_committed() {
+            finish_commit_receipt_error(LABEL, !call.has_real_commit(), call.collapse_hidden(error))
+        } else {
+            super::super::note_tools::batch_operational_error(LABEL, error, false)
+        }
+    };
     let mut any_failed_confined_none = false;
     while let Some((_, batch)) = batches.pop_first() {
-        let batch_error = |error| {
-            if call.has_committed() {
-                finish_commit_receipt_error(LABEL, !call.has_real_commit(), error)
-            } else {
-                super::super::note_tools::batch_operational_error(LABEL, error, false)
-            }
-        };
         let abort = |error: PortError, current: &[Prepared]| {
-            if !call.egress_overflowed() && PendingTaint::commits_on_error(&error) {
+            if !call.has_real_commit() {
+                call.rollback_egress(plan_checkpoint.clone());
+            } else if !call.egress_overflowed() && PendingTaint::commits_on_error(&error) {
                 for ready in current.iter().chain(batches.values().flatten()) {
                     if let Err(overflow) = call.merge_egress(ready.egress.clone()) {
-                        return batch_error(overflow);
+                        return batch_error(call, overflow);
                     }
                 }
             }
-            batch_error(error)
+            batch_error(call, error)
         };
         let (scope, mut post_scope) = match call.confined_space(batch[0].plan.scope.clone()).await {
             Ok(scope) => {
@@ -1755,11 +1810,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     )
                     .await;
                     let index = usize::from(prepared.ordinal);
-                    let code = if hidden {
-                        DomainError::ResourceNotFound.code()
-                    } else {
-                        error.code()
-                    };
+                    let code = call.batch_domain_error_code(&error);
                     results[index] = Some(json!({
                         "index": index,
                         "ok": false,
@@ -1802,7 +1853,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     }
                     Err(error) => return Err(abort(error, &batch)),
                 };
-                post_scope = call.post_write_scope(&writer).map_err(batch_error)?;
+                post_scope = call
+                    .post_write_scope(&writer)
+                    .map_err(|err| batch_error(call, err))?;
                 let replayed = match call
                     .registry
                     .engine
@@ -1849,7 +1902,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             };
             if let Some(writer) = writer {
-                post_scope = call.post_write_scope(&writer).map_err(batch_error)?;
+                post_scope = call
+                    .post_write_scope(&writer)
+                    .map_err(|err| batch_error(call, err))?;
                 match call
                     .registry
                     .engine
@@ -1922,13 +1977,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         failure.get_or_insert(PortError::Domain(error));
                         continue;
                     }
-                    let code = if call.is_in_app()
-                        && corpus::provider_hidden(&PortError::Domain(error.clone()))
-                    {
-                        DomainError::ResourceNotFound.code()
-                    } else {
-                        error.code()
-                    };
+                    let code = call.batch_domain_error_code(&error);
                     results[index] = Some(json!({
                         "index": index,
                         "ok": false,
@@ -1941,14 +1990,15 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }
         }
         if let Some(error) = failure {
-            if PendingTaint::commits_on_error(&error) {
+            if call.has_real_commit() && PendingTaint::commits_on_error(&error) {
                 for (_, prepared, _) in &committed_items {
                     abort_egress.merge_from(&prepared.egress);
                 }
                 for (_, prepared, _) in &failed_witnesses {
                     abort_egress.merge_from(&prepared.egress);
                 }
-                call.merge_egress(abort_egress).map_err(batch_error)?;
+                call.merge_egress(abort_egress)
+                    .map_err(|err| batch_error(call, err))?;
             }
             return Err(abort(error, &[]));
         }
@@ -2028,13 +2078,13 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             "error": DomainError::ResourceNotFound.code(),
                         }));
                     }
-                    render_batch(
+                    Box::pin(render_batch(
                         call,
                         &post_scope,
                         committed_items,
                         &mut results,
                         &plan_checkpoint,
-                    )
+                    ))
                     .await?;
                     continue;
                 };
@@ -2059,6 +2109,71 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     Err(error) => return Err(abort(error, &[])),
                 };
                 let mut survived_egress = BranchEgressScope::default();
+                let mut failed_folder_ids = BTreeSet::<FolderId>::new();
+                for (_, prepared, _) in &active_failed {
+                    for w in &prepared.egress.folders {
+                        if w.reference.space_id == post_confined.scope().space_id {
+                            failed_folder_ids.insert(w.reference.folder_id.clone());
+                        }
+                    }
+                }
+                let live_failed_folders = if failed_folder_ids.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    let fids: Vec<_> = failed_folder_ids.into_iter().collect();
+                    match call.fetch_live_folder_projects(&post_confined, &fids).await {
+                        Ok(folders) => folders,
+                        Err(err) if corpus::hidden(&err) => BTreeMap::new(),
+                        Err(err) => return Err(abort(err, &[])),
+                    }
+                };
+                let trashed_failed_target_metas: Vec<_> = active_failed
+                    .iter()
+                    .filter_map(|(_, prepared, error)| {
+                        if corpus::provider_hidden(&PortError::Domain(error.clone())) {
+                            return None;
+                        }
+                        let Target::Stable { note, .. } = &prepared.plan.target else {
+                            return None;
+                        };
+                        if !prepared
+                            .egress
+                            .notes
+                            .iter()
+                            .any(|w| w.reference.note_id == *note)
+                        {
+                            return None;
+                        }
+                        failed_metas
+                            .get(note)
+                            .filter(|meta| {
+                                is_note_metadata_hidden(meta, false)
+                                    && !is_note_metadata_hidden(meta, true)
+                                    && post_confined
+                                        .auth()
+                                        .spaces()
+                                        .get(&post_confined.scope().space_id)
+                                        .is_some_and(|grant| {
+                                            grant.read_classes.contains(&meta.current_class())
+                                        })
+                            })
+                            .cloned()
+                    })
+                    .collect();
+                if !trashed_failed_target_metas.is_empty() {
+                    match preload_hidden_note_containers(
+                        call,
+                        &post_confined,
+                        &trashed_failed_target_metas,
+                    )
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(err) if corpus::hidden(&err) => {}
+                        Err(err) => return Err(abort(err, &[])),
+                    }
+                }
+                let mut source_drifted = false;
                 for (index, mut prepared, error) in active_failed {
                     let hidden_err = corpus::provider_hidden(&PortError::Domain(error.clone()));
                     let base_admitted = if origin_only(&error) {
@@ -2076,7 +2191,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             &prepared.plan.source,
                             prepared.plan.source_class,
                             prepared.plan.source_project.as_ref(),
-                            &PortError::Domain(error),
+                            &PortError::Domain(error.clone()),
                             None,
                         )
                         .await
@@ -2086,7 +2201,21 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             Err(err) => return Err(abort(err, &[])),
                         }
                     };
-                    let admitted = if !base_admitted {
+                    if base_admitted
+                        && (origin_only(&error) || matches!(error, DomainError::SpaceReadOnly))
+                        && prepared.plan.source_project.is_some()
+                        && failed_metas.get(&prepared.plan.source).is_some_and(|meta| {
+                            meta.current_project().map(|p| p.folder_id)
+                                != prepared.plan.source_project
+                        })
+                    {
+                        source_drifted = true;
+                    }
+                    let folders_fresh = prepared.egress.folders.iter().all(|w| {
+                        w.reference.space_id == post_confined.scope().space_id
+                            && live_failed_folders.get(&w.reference.folder_id) == Some(&w.project)
+                    });
+                    let admitted = if !base_admitted || !folders_fresh {
                         false
                     } else if let Target::Stable {
                         note,
@@ -2095,54 +2224,91 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         ..
                     } = &prepared.plan.target
                     {
+                        let had_target_witness = prepared
+                            .egress
+                            .notes
+                            .iter()
+                            .any(|witness| witness.reference.note_id == *note);
                         let only_target_notes = prepared
                             .egress
                             .notes
                             .iter()
                             .all(|witness| witness.reference.note_id == *note);
-                        // Always strip pre-write target witnesses and replace
-                        // with verified live target metadata so moved/trashed
-                        // targets never poison `verify_exact_witnesses_live_tx`.
+                        // Strip pre-write target witnesses and replace with
+                        // verified live target metadata (or container witness if
+                        // trashed) so moved/trashed targets never poison
+                        // `verify_exact_witnesses_live_tx` or drop `Skill` scope.
                         prepared
                             .egress
                             .notes
                             .retain(|witness| witness.reference.note_id != *note);
-                        let live_target = failed_metas.get(note).filter(|meta| {
-                            !is_note_metadata_hidden(meta, false)
-                                && meta.can_view(post_confined.auth()).is_ok()
-                        });
                         if !plan_allowed_post_write(&post_confined, &prepared.plan) {
                             false
-                        } else if let Some(meta) = live_target {
+                        } else if !had_target_witness {
+                            !hidden_err
+                        } else if let Some(meta) = failed_metas.get(note).filter(|meta| {
+                            !is_note_metadata_hidden(meta, true)
+                                && post_confined
+                                    .auth()
+                                    .spaces()
+                                    .get(&post_confined.scope().space_id)
+                                    .is_some_and(|grant| {
+                                        grant.read_classes.contains(&meta.current_class())
+                                    })
+                        }) {
                             let live_project = meta.current_project().map(|p| p.folder_id);
                             let live_class = meta.current_class();
-                            if hidden_err {
-                                if only_target_notes
-                                    && live_project == *project
-                                    && live_class == *class
-                                {
-                                    match corpus::note_metadata(call, &post_confined, meta).await {
-                                        Ok(()) => true,
-                                        Err(err) if corpus::hidden(&err) => false,
-                                        Err(err) => return Err(abort(err, &[])),
+                            if !is_note_metadata_hidden(meta, false) {
+                                if hidden_err {
+                                    if only_target_notes
+                                        && live_project == *project
+                                        && live_class == *class
+                                    {
+                                        match corpus::note_metadata(call, &post_confined, meta)
+                                            .await
+                                        {
+                                            Ok(()) => true,
+                                            Err(err) if corpus::hidden(&err) => false,
+                                            Err(err) => return Err(abort(err, &[])),
+                                        }
+                                    } else {
+                                        false
                                     }
                                 } else {
-                                    false
-                                }
-                            } else {
-                                match corpus::note_metadata(call, &post_confined, meta).await {
-                                    Ok(()) => {
-                                        if live_project != *project {
-                                            if let Err(err) =
-                                                corpus::witness_space_metadata(call, &post_confined)
-                                            {
-                                                if corpus::hidden(&err) {
-                                                    false
-                                                } else {
-                                                    return Err(abort(err, &[]));
+                                    match corpus::note_metadata(call, &post_confined, meta).await {
+                                        Ok(()) => {
+                                            if live_project != *project {
+                                                match corpus::witness_space_metadata(
+                                                    call,
+                                                    &post_confined,
+                                                ) {
+                                                    Ok(()) => true,
+                                                    Err(err) if corpus::hidden(&err) => false,
+                                                    Err(err) => return Err(abort(err, &[])),
                                                 }
                                             } else {
                                                 true
+                                            }
+                                        }
+                                        Err(err) if corpus::hidden(&err) => false,
+                                        Err(err) => return Err(abort(err, &[])),
+                                    }
+                                }
+                            } else if hidden_err {
+                                false
+                            } else {
+                                match witness_hidden_note_container(call, &post_confined, meta)
+                                    .await
+                                {
+                                    Ok(container_project) => {
+                                        if container_project != *project {
+                                            match corpus::witness_space_metadata(
+                                                call,
+                                                &post_confined,
+                                            ) {
+                                                Ok(()) => true,
+                                                Err(err) if corpus::hidden(&err) => false,
+                                                Err(err) => return Err(abort(err, &[])),
                                             }
                                         } else {
                                             true
@@ -2153,7 +2319,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                 }
                             }
                         } else {
-                            !hidden_err
+                            false
                         }
                     } else {
                         !hidden_err
@@ -2170,7 +2336,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         }));
                     }
                 }
-                call.merge_egress(survived_egress).map_err(batch_error)?;
+                if source_drifted
+                    && let Err(err) = corpus::witness_space_metadata(call, &post_confined)
+                    && !corpus::hidden(&err)
+                {
+                    return Err(abort(err, &[]));
+                }
+                call.merge_egress(survived_egress)
+                    .map_err(|err| batch_error(call, err))?;
             } else {
                 any_failed_confined_none = true;
                 for (index, _, _) in failed_witnesses {
@@ -2182,18 +2355,19 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         }
-        render_batch(
+        Box::pin(render_batch(
             call,
             &post_scope,
             committed_items,
             &mut results,
             &plan_checkpoint,
-        )
+        ))
         .await?;
     }
     if call.is_in_app() && !planning_failed.is_empty() {
         let mut space_scopes: BTreeMap<SpaceId, Option<SpaceContext>> = BTreeMap::new();
         let mut space_notes: BTreeMap<SpaceId, BTreeSet<NoteId>> = BTreeMap::new();
+        let mut space_folders: BTreeMap<SpaceId, BTreeSet<FolderId>> = BTreeMap::new();
         for (_, delta) in &planning_failed {
             for space_id in delta.spaces() {
                 space_scopes.entry(space_id).or_insert(None);
@@ -2204,9 +2378,16 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     .or_default()
                     .insert(witness.reference.note_id.clone());
             }
+            for witness in &delta.folders {
+                space_folders
+                    .entry(witness.reference.space_id.clone())
+                    .or_default()
+                    .insert(witness.reference.folder_id.clone());
+            }
         }
         let mut live_notes: BTreeMap<(SpaceId, NoteId), (Option<FolderId>, DocClass)> =
             BTreeMap::new();
+        let mut live_folders: BTreeMap<(SpaceId, FolderId), Option<FolderId>> = BTreeMap::new();
         for (space_id, slot) in &mut space_scopes {
             call.invalidate_provider_selection(space_id);
             let live = match super::super::session::space(call, space_id).await {
@@ -2215,18 +2396,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     any_failed_confined_none = true;
                     None
                 }
-                Err(err) => {
-                    return Err(if call.has_committed() {
-                        finish_commit_receipt_error(LABEL, !call.has_real_commit(), err)
-                    } else {
-                        super::super::note_tools::batch_operational_error(LABEL, err, false)
-                    });
-                }
+                Err(err) => return Err(batch_error(call, err)),
             };
             if let Some(scope) = live {
+                let mut queried = false;
                 if let Some(note_ids) = space_notes.get(space_id)
                     && !note_ids.is_empty()
                 {
+                    queried = true;
                     let ids: Vec<_> = note_ids.iter().cloned().collect();
                     match fetch_note_metadata_batch(call, &scope, &ids).await {
                         Ok(metas) => {
@@ -2243,28 +2420,32 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             }
                         }
                         Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => {
-                            return Err(if call.has_committed() {
-                                finish_commit_receipt_error(LABEL, !call.has_real_commit(), err)
-                            } else {
-                                super::super::note_tools::batch_operational_error(LABEL, err, false)
-                            });
-                        }
+                        Err(err) => return Err(batch_error(call, err)),
                     }
-                    call.invalidate_provider_selection(space_id);
-                    *slot = match super::super::session::space(call, space_id).await {
+                }
+                if let Some(folder_ids) = space_folders.get(space_id)
+                    && !folder_ids.is_empty()
+                {
+                    queried = true;
+                    let fids: Vec<_> = folder_ids.iter().cloned().collect();
+                    match call.fetch_live_folder_projects(&scope, &fids).await {
+                        Ok(folders) => {
+                            for (fid, project) in folders {
+                                live_folders.insert((space_id.clone(), fid), project);
+                            }
+                        }
+                        Err(err) if corpus::hidden(&err) => {}
+                        Err(err) => return Err(batch_error(call, err)),
+                    }
+                }
+                if queried {
+                    *slot = match call.confine_post_write_scope(scope).await {
                         Ok(reconfined) => Some(reconfined),
                         Err(err) if corpus::hidden(&err) => {
                             any_failed_confined_none = true;
                             None
                         }
-                        Err(err) => {
-                            return Err(if call.has_committed() {
-                                finish_commit_receipt_error(LABEL, !call.has_real_commit(), err)
-                            } else {
-                                super::super::note_tools::batch_operational_error(LABEL, err, false)
-                            });
-                        }
+                        Err(err) => return Err(batch_error(call, err)),
                     };
                 } else {
                     *slot = Some(scope);
@@ -2282,14 +2463,13 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 live_notes.get(&(w.reference.space_id.clone(), w.reference.note_id.clone()))
                     == Some(&(w.project.clone(), w.class))
             });
-            if spaces_ok && notes_fresh {
-                call.merge_egress(delta).map_err(|err| {
-                    if call.has_committed() {
-                        finish_commit_receipt_error(LABEL, !call.has_real_commit(), err)
-                    } else {
-                        super::super::note_tools::batch_operational_error(LABEL, err, false)
-                    }
-                })?;
+            let folders_fresh = delta.folders.iter().all(|w| {
+                live_folders.get(&(w.reference.space_id.clone(), w.reference.folder_id.clone()))
+                    == Some(&w.project)
+            });
+            if spaces_ok && notes_fresh && folders_fresh {
+                call.merge_egress(delta)
+                    .map_err(|err| batch_error(call, err))?;
             } else {
                 results[index] = Some(json!({
                     "index": index,

@@ -470,6 +470,7 @@ canonical_port!(NoteWritePort;
                 return Err(err.into());
             }
             let cancellation = ctx.budget.cancellation.clone();
+            MutationPause::enter(&self.1.before_note_write, cancellation.clone()).await;
             let result = NoteWritePort::link(&self.0, ctx, request).await;
             MutationPause::enter(&self.1.after_note_write, cancellation).await;
             result

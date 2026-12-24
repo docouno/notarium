@@ -220,11 +220,20 @@ pub(in crate::mcp::note_tools) async fn prepare(
         }
         _ => return Err(invalid(ValidationReason::InvalidQuery)),
     };
-    let provider_scope = provider
+    let mut provider_scope = provider
         .confined_space(project.scope.clone())
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
     let place = project_placement(owner, Some((provider, &provider_scope)), project, false).await?;
+    let required_scope = (
+        &place.project.scope,
+        Some(DocClass::UserDoc),
+        Some(crate::mcp::RequiredProjectScope::Project(
+            &place.project.reference.folder_id,
+        )),
+    );
+    let batch_checkpoint = provider.egress_checkpoint();
+    let mut invalid_deltas: Vec<(usize, notarium_core::ports::BranchEgressScope)> = Vec::new();
     let mut steps = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
         let item_checkpoint = provider.egress_checkpoint();
@@ -273,7 +282,6 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &place.read_scope,
                 Some(&place.project.reference.folder_id),
                 &draft,
-                Some(&item_checkpoint),
                 None,
             )
             .await?;
@@ -283,6 +291,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                     && let Some(previous) = link_targets.insert(note, project.clone())
                     && previous != project
                 {
+                    provider.rollback_egress(item_checkpoint.clone());
                     return Err(DomainError::ResourceNotFound.into());
                 }
             }
@@ -310,46 +319,77 @@ pub(in crate::mcp::note_tools) async fn prepare(
                     ) =>
             {
                 let port_err = PortError::Domain(error.clone());
-                provider
+                let rolled_back = provider
                     .rollback_revoked_hidden_delta(
                         item_checkpoint.clone(),
-                        Some((
-                            &place.project.scope,
-                            Some(DocClass::UserDoc),
-                            Some(crate::mcp::RequiredProjectScope::Project(
-                                &place.project.reference.folder_id,
-                            )),
-                        )),
+                        Some(required_scope),
                         &port_err,
                     )
                     .await;
-                provider.settle_rejected_egress(item_checkpoint)?;
-                let code = if provider.is_in_app() && corpus::provider_hidden(&port_err) {
-                    DomainError::ResourceNotFound.code()
-                } else {
-                    error.code()
-                };
+                if !rolled_back {
+                    provider.settle_rejected_egress(item_checkpoint.clone())?;
+                    let delta = provider.take_egress_since(item_checkpoint);
+                    if provider.is_in_app() && !delta.is_empty() {
+                        invalid_deltas.push((index, delta));
+                    }
+                }
+                let code = provider.batch_domain_error_code(&error);
                 CreateStep::Invalid {
                     code: code.to_owned(),
                 }
             }
             Err(error) => {
-                provider
-                    .rollback_revoked_hidden_delta(
-                        item_checkpoint,
-                        Some((
-                            &place.project.scope,
-                            Some(DocClass::UserDoc),
-                            Some(crate::mcp::RequiredProjectScope::Project(
-                                &place.project.reference.folder_id,
-                            )),
-                        )),
-                        &error,
-                    )
-                    .await;
+                if corpus::provider_hidden(&error) {
+                    provider
+                        .rollback_revoked_hidden_delta(
+                            item_checkpoint,
+                            Some(required_scope),
+                            &error,
+                        )
+                        .await;
+                } else if provider.is_in_app() && PendingTaint::commits_on_error(&error) {
+                    let delta = provider.egress_delta_since(&item_checkpoint);
+                    if !delta.is_empty()
+                        && !provider
+                            .egress_delta_live_allowed(&delta, Some(required_scope))
+                            .await
+                            .unwrap_or(false)
+                    {
+                        provider.rollback_egress(item_checkpoint);
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                }
                 return Err(error);
             }
         });
+    }
+    if provider.is_in_app() {
+        if batch {
+            let ready_delta = provider.egress_delta_since(&batch_checkpoint);
+            if !ready_delta.is_empty()
+                && !provider
+                    .egress_delta_live_allowed_fresh(&ready_delta, Some(required_scope))
+                    .await?
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            for (index, delta) in invalid_deltas {
+                if provider
+                    .egress_delta_live_allowed_fresh(&delta, Some(required_scope))
+                    .await?
+                {
+                    provider.merge_egress(delta)?;
+                } else {
+                    steps[index] = CreateStep::Invalid {
+                        code: DomainError::ResourceNotFound.code().to_owned(),
+                    };
+                }
+            }
+        }
+        provider_scope = provider
+            .confine_post_write_scope(provider_scope)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
     }
     corpus::record_folder_origin(provider, &provider_scope, &place.project.reference)
         .await

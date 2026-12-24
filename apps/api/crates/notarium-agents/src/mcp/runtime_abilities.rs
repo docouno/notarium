@@ -108,11 +108,6 @@ pub(super) async fn preflight_role(
     role: &AbilitySummary,
 ) -> Result<(), PortError> {
     validate_summary(role, AbilityKind::Role)?;
-    if let Some(limit) = &selection.project_only
-        && !role.reference.scope.in_project(limit)
-    {
-        return Err(DomainError::AccessDenied.into());
-    }
     let preflight_primary = primary.with_preflight_taint();
     let confined_primary = confine_interactive_primary(&preflight_primary, selection)?;
     let reader = Reader::new(registry, &preflight_primary, selection)?;
@@ -122,6 +117,11 @@ pub(super) async fn preflight_role(
         .await?;
     if mutes.is_muted(&role.reference) {
         return Err(DomainError::ResourceNotFound.into());
+    }
+    if let Some(limit) = &selection.project_only
+        && !role.reference.scope.in_project(limit)
+    {
+        return Err(DomainError::AccessDenied.into());
     }
     let mut secondary = BTreeMap::new();
     let skills =
@@ -416,11 +416,10 @@ impl<'a> Reader<'a> {
 
     async fn resolve_secondary_selection(
         &self,
-        secondary: &mut BTreeMap<SpaceId, ProviderSelection>,
+        secondary: &mut BTreeMap<SpaceId, (notarium_core::model::HistoryScope, ProviderSelection)>,
         space_id: &SpaceId,
         omit_hidden: bool,
     ) -> Result<Option<(SpaceContext, ProviderSelection)>, PortError> {
-        let source = self.source(space_id).await?;
         if matches!(
             self.selection.policy.audience,
             ProviderAudience::Shared { .. }
@@ -430,9 +429,12 @@ impl<'a> Reader<'a> {
             }
             return Err(DomainError::CrossSpaceTainted.into());
         }
-        if let Some(existing) = secondary.get(space_id) {
+        if let Some((history, existing)) = secondary.get(space_id) {
+            let source =
+                SpaceContext::new(self.primary.auth().clone(), history.clone(), self.budget())?;
             return Ok(Some((source, existing.clone())));
         }
+        let source = self.source(space_id).await?;
         let probe_source = if omit_hidden {
             source.with_preflight_taint()
         } else {
@@ -458,7 +460,7 @@ impl<'a> Reader<'a> {
             return Err(DomainError::ResourceNotFound.into());
         }
         check_selection(&source, self.selection, &chosen, None)?;
-        secondary.insert(space_id.clone(), chosen.clone());
+        secondary.insert(space_id.clone(), (source.scope().clone(), chosen.clone()));
         Ok(Some((source, chosen)))
     }
 
@@ -467,9 +469,14 @@ impl<'a> Reader<'a> {
         confined_primary: &SpaceContext,
         role: &AbilitySummary,
         mutes: &notarium_core::ports::AbilityMuteFilter,
-        secondary: &mut BTreeMap<SpaceId, ProviderSelection>,
+        secondary: &mut BTreeMap<SpaceId, (notarium_core::model::HistoryScope, ProviderSelection)>,
     ) -> Result<Vec<AbilitySummary>, PortError> {
         let mut confined_primary = confined_primary.clone();
+        let primary_allows_skill = self
+            .selection
+            .policy
+            .allowed_classes
+            .contains(&notarium_core::classes::DocClass::Skill);
         let role_space = match &role.reference.scope {
             AbilityScope::Space(space) => Some(space),
             AbilityScope::Project(project) => Some(&project.space_id),
@@ -501,12 +508,9 @@ impl<'a> Reader<'a> {
                 confined_primary.scope().clone(),
                 confined_primary.budget.clone(),
             )?;
+        } else if !primary_allows_skill {
+            return Err(DomainError::AccessDenied.into());
         }
-        let primary_allows_skill = self
-            .selection
-            .policy
-            .allowed_classes
-            .contains(&notarium_core::classes::DocClass::Skill);
         let instance_space = primary_allows_skill
             .then(|| confined_primary.auth().instance_space())
             .flatten();
@@ -548,7 +552,7 @@ impl<'a> Reader<'a> {
         role: AbilitySummary,
         skills: Vec<AbilitySummary>,
         omit_hidden_skills: bool,
-        secondary: &mut BTreeMap<SpaceId, ProviderSelection>,
+        secondary: &mut BTreeMap<SpaceId, (notarium_core::model::HistoryScope, ProviderSelection)>,
     ) -> Result<RuntimeAbilities, PortError> {
         let mut result = RuntimeAbilities::default();
         let mut remaining = MAX_COMPLETION_WIRE_BYTES;
@@ -575,7 +579,7 @@ impl<'a> Reader<'a> {
     async fn load_one(
         &self,
         summary: &AbilitySummary,
-        secondary: &mut BTreeMap<SpaceId, ProviderSelection>,
+        secondary: &mut BTreeMap<SpaceId, (notarium_core::model::HistoryScope, ProviderSelection)>,
         omit_hidden: bool,
     ) -> Result<Option<ProviderMessage>, PortError> {
         let note_ref = match &summary.reference.identity {

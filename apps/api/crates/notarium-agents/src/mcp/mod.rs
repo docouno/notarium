@@ -2043,6 +2043,34 @@ impl<'a> ToolCallContext<'a> {
             Option<RequiredProjectScope<'_>>,
         )>,
     ) -> Result<bool, PortError> {
+        self.egress_delta_live_allowed_with(delta, required_scope, false, |_| true)
+            .await
+    }
+
+    pub(super) async fn egress_delta_live_allowed_fresh(
+        &self,
+        delta: &BranchEgressScope,
+        required_scope: Option<(
+            &HistoryScope,
+            Option<notarium_core::classes::DocClass>,
+            Option<RequiredProjectScope<'_>>,
+        )>,
+    ) -> Result<bool, PortError> {
+        self.egress_delta_live_allowed_with(delta, required_scope, true, |_| true)
+            .await
+    }
+
+    async fn egress_delta_live_allowed_with<F: FnOnce(&SpaceContext) -> bool>(
+        &self,
+        delta: &BranchEgressScope,
+        required_scope: Option<(
+            &HistoryScope,
+            Option<notarium_core::classes::DocClass>,
+            Option<RequiredProjectScope<'_>>,
+        )>,
+        check_fresh: bool,
+        allow_required_scope: F,
+    ) -> Result<bool, PortError> {
         if !self.is_in_app() {
             return Ok(true);
         }
@@ -2053,80 +2081,333 @@ impl<'a> ToolCallContext<'a> {
         if let Some((history, _, _)) = required_scope {
             spaces.insert(history.space_id.clone());
         }
-        let mut any_skill_consent = false;
-        for space_id in spaces {
-            self.invalidate_provider_selection(&space_id);
-            let live = if let Some((history, _, _)) =
-                required_scope.filter(|(history, _, _)| history.space_id == space_id)
-            {
-                let base = SpaceContext::new(self.auth.clone(), history.clone(), self.budget())?;
-                match self.confine_scope(base).await {
-                    Ok(scope) => scope,
-                    Err(err) if corpus::hidden(&err) => return Ok(false),
-                    Err(err) => return Err(err),
-                }
-            } else {
-                match session::space(self, &space_id).await {
-                    Ok(scope) => scope,
-                    Err(err) if corpus::hidden(&err) => return Ok(false),
-                    Err(err) => return Err(err),
-                }
-            };
-            if !egress_allowed_for_space(&live, delta) {
+        let system_ability_primary = if delta.system_ability {
+            if !self.auth.can_view_any_system_ability() {
                 return Ok(false);
             }
-            if live.auth().spaces().get(&space_id).is_some_and(|grant| {
-                grant
-                    .read_classes
-                    .contains(&notarium_core::classes::DocClass::Skill)
-            }) {
-                any_skill_consent = true;
-            }
-            if let Some((_, required_class, required_project)) =
-                required_scope.filter(|(history, _, _)| history.space_id == space_id)
-            {
-                let Some(grant) = live.auth().spaces().get(&space_id) else {
-                    return Ok(false);
-                };
-                if let Some(class) = required_class
-                    && !grant.read_classes.contains(&class)
-                {
-                    return Ok(false);
+            let Some(pin) = self.auth.pinned_write_space().cloned() else {
+                return Ok(false);
+            };
+            spaces.insert(pin.clone());
+            Some(pin)
+        } else {
+            None
+        };
+        let mut allow_required_scope = Some(allow_required_scope);
+        let mut primary_skill_consent = false;
+        let check_live =
+            |live: &SpaceContext, space_id: &SpaceId, allow_fn: &mut Option<F>| -> bool {
+                if !egress_allowed_for_space(live, delta) {
+                    return false;
                 }
-                if let Some(project) = required_project {
-                    let allowed = match project {
-                        RequiredProjectScope::Project(project) => {
-                            live.auth().can_access_project(&space_id, project)
-                        }
-                        RequiredProjectScope::SpaceWide => {
-                            live.auth().can_access_space_wide(&space_id)
-                        }
+                if let Some((_, required_class, required_project)) =
+                    required_scope.filter(|(history, _, _)| &history.space_id == space_id)
+                {
+                    let Some(grant) = live.auth().spaces().get(space_id) else {
+                        return false;
                     };
-                    if !allowed {
-                        return Ok(false);
+                    if let Some(class) = required_class
+                        && !grant.read_classes.contains(&class)
+                    {
+                        return false;
+                    }
+                    if let Some(project) = required_project {
+                        let allowed = match project {
+                            RequiredProjectScope::Project(project) => {
+                                live.auth().can_access_project(space_id, project)
+                            }
+                            RequiredProjectScope::SpaceWide => {
+                                live.auth().can_access_space_wide(space_id)
+                            }
+                        };
+                        if !allowed {
+                            return false;
+                        }
+                    }
+                    if let Some(check) = allow_fn.take()
+                        && !check(live)
+                    {
+                        return false;
                     }
                 }
+                true
+            };
+        for space_id in spaces {
+            let resolve_live = || async {
+                self.invalidate_provider_selection(&space_id);
+                if let Some((history, _, _)) =
+                    required_scope.filter(|(history, _, _)| history.space_id == space_id)
+                {
+                    let base =
+                        SpaceContext::new(self.auth.clone(), history.clone(), self.budget())?;
+                    match self.confine_scope(base).await {
+                        Ok(scope) => Ok(Some(scope)),
+                        Err(err) if corpus::hidden(&err) => Ok(None),
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    match session::space(self, &space_id).await {
+                        Ok(scope) => Ok(Some(scope)),
+                        Err(err) if corpus::hidden(&err) => Ok(None),
+                        Err(err) => Err(err),
+                    }
+                }
+            };
+            let Some(mut live) = resolve_live().await? else {
+                return Ok(false);
+            };
+            if !check_live(&live, &space_id, &mut allow_required_scope) {
+                return Ok(false);
+            }
+            if check_fresh
+                && (delta.notes.iter().any(|w| w.reference.space_id == space_id)
+                    || delta
+                        .folders
+                        .iter()
+                        .any(|w| w.reference.space_id == space_id))
+            {
+                if !Box::pin(self.delta_witnesses_fresh_for_space(&live, delta)).await? {
+                    return Ok(false);
+                }
+                let Some(reconfined) = resolve_live().await? else {
+                    return Ok(false);
+                };
+                if !check_live(&reconfined, &space_id, &mut allow_required_scope) {
+                    return Ok(false);
+                }
+                live = reconfined;
+            }
+            if system_ability_primary.as_ref() == Some(&space_id)
+                && live.auth().can_view_any_system_ability()
+                && live.auth().spaces().get(&space_id).is_some_and(|grant| {
+                    grant
+                        .read_classes
+                        .contains(&notarium_core::classes::DocClass::Skill)
+                })
+            {
+                primary_skill_consent = true;
             }
         }
-        if delta.system_ability && !any_skill_consent {
+        if delta.system_ability && !primary_skill_consent {
             return Ok(false);
         }
         Ok(true)
     }
 
+    pub(super) async fn fetch_live_note_metadata_chunked(
+        &self,
+        scope: &SpaceContext,
+        ids: &[notarium_core::ids::NoteId],
+    ) -> Result<std::collections::BTreeMap<notarium_core::ids::NoteId, ClassifiedMetadata>, PortError>
+    {
+        const NOTE_METADATA_BATCH_CHUNK: usize = 512;
+        let mut found = std::collections::BTreeMap::new();
+        if ids.is_empty() {
+            return Ok(found);
+        }
+        let read_scope = scope.with_preflight_taint();
+        for chunk in ids.chunks(NOTE_METADATA_BATCH_CHUNK) {
+            let requests = chunk
+                .iter()
+                .map(|note| notarium_core::ports::GetNote {
+                    note: note.clone(),
+                    revision: None,
+                    causal: notarium_core::receipt::CausalBasis::Await(Default::default()),
+                })
+                .collect();
+            let metas = self
+                .registry
+                .engine
+                .get_note_metadata_batch(read_scope.clone(), requests)
+                .await?;
+            if metas.len() != chunk.len() {
+                return Err(invalid(ValidationReason::SourceMismatch));
+            }
+            for (id, maybe_meta) in chunk.iter().zip(metas) {
+                let Some(meta) = maybe_meta else { continue };
+                if meta.reference().space_id != scope.scope().space_id
+                    || meta.reference().note_id != *id
+                {
+                    return Err(invalid(ValidationReason::SourceMismatch));
+                }
+                found.insert(id.clone(), meta);
+            }
+        }
+        Ok(found)
+    }
+
+    pub(super) async fn fetch_live_folder_projects(
+        &self,
+        scope: &SpaceContext,
+        folder_ids: &[FolderId],
+    ) -> Result<std::collections::BTreeMap<FolderId, Option<FolderId>>, PortError> {
+        const FOLDER_DISCLOSURE_BATCH_CHUNK: usize = 128;
+        let mut found = std::collections::BTreeMap::new();
+        if folder_ids.is_empty() {
+            return Ok(found);
+        }
+        let account = AccountContext::new(scope.auth().with_preflight_taint(), self.budget());
+        for chunk in folder_ids.chunks(FOLDER_DISCLOSURE_BATCH_CHUNK) {
+            let mut expected: std::collections::BTreeSet<FolderId> =
+                chunk.iter().cloned().collect();
+            let refs: Vec<notarium_core::model::FolderRef> = expected
+                .iter()
+                .map(|folder_id| notarium_core::model::FolderRef {
+                    space_id: scope.scope().space_id.clone(),
+                    folder_id: folder_id.clone(),
+                })
+                .collect();
+            let proofs = self
+                .registry
+                .catalog
+                .folder_disclosures(account.clone(), refs)
+                .await?;
+            for proof in proofs {
+                let ProviderCurrentContent::Folder {
+                    reference,
+                    history,
+                    lifecycle,
+                    project,
+                    ..
+                } = proof.current()
+                else {
+                    return Err(invalid(ValidationReason::SourceMismatch));
+                };
+                if reference.space_id != scope.scope().space_id
+                    || history.space_id != scope.scope().space_id
+                    || !expected.remove(&reference.folder_id)
+                {
+                    return Err(invalid(ValidationReason::SourceMismatch));
+                }
+                scope.scope().check(history)?;
+                if *lifecycle != notarium_core::model::Lifecycle::Purged {
+                    found.insert(reference.folder_id.clone(), project.clone());
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    pub(super) async fn delta_witnesses_fresh_for_space(
+        &self,
+        scope: &SpaceContext,
+        delta: &BranchEgressScope,
+    ) -> Result<bool, PortError> {
+        let space_id = &scope.scope().space_id;
+        let note_ids: Vec<notarium_core::ids::NoteId> = delta
+            .notes
+            .iter()
+            .filter(|w| &w.reference.space_id == space_id)
+            .map(|w| w.reference.note_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !note_ids.is_empty() {
+            let live_notes = match self
+                .fetch_live_note_metadata_chunked(scope, &note_ids)
+                .await
+            {
+                Ok(metas) => metas,
+                Err(err) if corpus::hidden(&err) => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            for witness in delta
+                .notes
+                .iter()
+                .filter(|w| &w.reference.space_id == space_id)
+            {
+                let Some(meta) = live_notes.get(&witness.reference.note_id) else {
+                    return Ok(false);
+                };
+                if note_tools::is_note_metadata_hidden(meta, false)
+                    || meta.current_project().map(|p| p.folder_id) != witness.project
+                    || meta.current_class() != witness.class
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        let folder_ids: Vec<FolderId> = delta
+            .folders
+            .iter()
+            .filter(|w| &w.reference.space_id == space_id)
+            .map(|w| w.reference.folder_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !folder_ids.is_empty() {
+            let live_folders = match self.fetch_live_folder_projects(scope, &folder_ids).await {
+                Ok(folders) => folders,
+                Err(err) if corpus::hidden(&err) => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            for witness in delta
+                .folders
+                .iter()
+                .filter(|w| &w.reference.space_id == space_id)
+            {
+                if live_folders.get(&witness.reference.folder_id) != Some(&witness.project) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn settled_corpus_writer(
+        &self,
+        scope: SpaceContext,
+        checkpoint: BranchEgressScope,
+        required_class: Option<notarium_core::classes::DocClass>,
+        required_project: Option<RequiredProjectScope<'_>>,
+    ) -> Result<SpaceContext, PortError> {
+        self.settled_corpus_writer_checked(
+            scope,
+            checkpoint,
+            required_class,
+            required_project,
+            |_| true,
+        )
+        .await
+    }
+
+    pub(super) async fn settled_corpus_writer_checked(
+        &self,
+        scope: SpaceContext,
+        checkpoint: BranchEgressScope,
+        required_class: Option<notarium_core::classes::DocClass>,
+        required_project: Option<RequiredProjectScope<'_>>,
+        allow_live: impl FnOnce(&SpaceContext) -> bool,
+    ) -> Result<SpaceContext, PortError> {
+        let history = scope.scope().clone();
+        match self.corpus_writer(scope).await {
+            Ok(writer) => Ok(writer),
+            Err(error) => Err(Box::pin(self.settle_pre_write_writer_error_checked(
+                checkpoint,
+                &history,
+                required_class,
+                required_project,
+                error,
+                allow_live,
+            ))
+            .await),
+        }
+    }
+
     /// Settle a pre-write `corpus_writer` error before commit: roll back
     /// `provider_hidden` errors immediately, and on `SpaceReadOnly` verify that
     /// the target scope and any uncommitted witnesses accumulated since
-    /// `checkpoint` remain live-consented (collapsing Viewer demotion +
-    /// simultaneous narrowing to `ResourceNotFound` with rollback instead of
-    /// leaking revoked witnesses).
-    pub(super) async fn settle_pre_write_writer_error(
+    /// `checkpoint` remain live-consented and fresh (collapsing Viewer demotion
+    /// with simultaneous narrowing or note/folder drift to `ResourceNotFound`
+    /// and rolling back instead of leaking revoked or stale witnesses).
+    async fn settle_pre_write_writer_error_checked(
         &self,
         checkpoint: BranchEgressScope,
         scope: &HistoryScope,
         required_class: Option<notarium_core::classes::DocClass>,
         required_project: Option<RequiredProjectScope<'_>>,
         error: PortError,
+        allow_live: impl FnOnce(&SpaceContext) -> bool,
     ) -> PortError {
         if !self.is_in_app() || self.has_real_commit() {
             return error;
@@ -2140,9 +2421,11 @@ impl<'a> ToolCallContext<'a> {
             let delta = self.egress_delta_since(&checkpoint);
             if !delta.is_empty() || required_class.is_some() || required_project.is_some() {
                 match self
-                    .egress_delta_live_allowed(
+                    .egress_delta_live_allowed_with(
                         &delta,
                         Some((scope, required_class, required_project)),
+                        true,
+                        allow_live,
                     )
                     .await
                 {
@@ -2165,7 +2448,8 @@ impl<'a> ToolCallContext<'a> {
     /// Verify that all witnesses accumulated since `checkpoint` remain
     /// live-consented on a pre-commit `provider_hidden` error; roll back
     /// `checkpoint` if consent was revoked/narrowed while preserving
-    /// live-consented witnesses monotonically.
+    /// live-consented witnesses monotonically. Returns `true` if `checkpoint`
+    /// was rolled back.
     pub(super) async fn rollback_revoked_hidden_delta(
         &self,
         checkpoint: BranchEgressScope,
@@ -2175,21 +2459,69 @@ impl<'a> ToolCallContext<'a> {
             Option<RequiredProjectScope<'_>>,
         )>,
         error: &PortError,
-    ) {
+    ) -> bool {
         if !self.is_in_app() || self.has_real_commit() || !corpus::provider_hidden(error) {
-            return;
+            return false;
         }
         let delta = self.egress_delta_since(&checkpoint);
         if delta.is_empty() {
-            return;
+            return false;
         }
-        let allowed = self
-            .egress_delta_live_allowed(&delta, required_scope)
+        let allowed = Box::pin(self.egress_delta_live_allowed(&delta, required_scope))
             .await
             .unwrap_or(false);
         if !allowed {
             self.rollback_egress(checkpoint);
+            return true;
         }
+        false
+    }
+
+    pub(super) fn batch_domain_error_code(&self, error: &DomainError) -> &'static str {
+        if self.is_in_app() && corpus::provider_hidden(&PortError::Domain(error.clone())) {
+            DomainError::ResourceNotFound.code()
+        } else {
+            error.code()
+        }
+    }
+
+    /// Re-verify live foreign Space consent on `provider_hidden` errors before
+    /// recording a foreign-Space error witness. Returns `Ok(true)` when a
+    /// foreign-Space witness was emitted (or not suppressed), `Ok(false)` when
+    /// revoked/narrowed consent suppressed it.
+    pub(super) async fn witness_foreign_space_error_if_live(
+        &self,
+        space_id: &SpaceId,
+        kind: ForeignSpaceWitnessKind,
+        hidden_error: bool,
+    ) -> Result<bool, PortError> {
+        if hidden_error && self.is_in_app() {
+            self.invalidate_provider_selection(space_id);
+            let live = match session::space(self, space_id).await {
+                Ok(scope) => scope,
+                Err(err) if corpus::hidden(&err) => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            let allowed = match kind {
+                ForeignSpaceWitnessKind::Metadata | ForeignSpaceWitnessKind::Projects => {
+                    live.auth().can_access_space_wide(space_id)
+                }
+                ForeignSpaceWitnessKind::Skill => {
+                    !matches!(live.auth().kind(), PrincipalKind::Keeper(_))
+                        && live.auth().can_access_space_wide(space_id)
+                        && live.auth().spaces().get(space_id).is_some_and(|grant| {
+                            grant
+                                .read_classes
+                                .contains(&notarium_core::classes::DocClass::Skill)
+                        })
+                }
+            };
+            if !allowed {
+                return Ok(false);
+            }
+        }
+        self.witness_foreign_space_error(space_id, kind)?;
+        Ok(true)
     }
 
     fn hidden_folder_witnesses(
@@ -2454,7 +2786,14 @@ pub(super) fn egress_allowed_for_space(scope: &SpaceContext, delta: &BranchEgres
     let space_id = &scope.scope().space_id;
     let auth = scope.auth();
     let Some(grant) = auth.spaces().get(space_id) else {
-        return !delta.spaces().contains(space_id);
+        let mentions_space = notes.iter().any(|w| &w.reference.space_id == space_id)
+            || note_buckets.iter().any(|b| &b.space_id == space_id)
+            || folders.iter().any(|w| &w.reference.space_id == space_id)
+            || folder_buckets.iter().any(|b| &b.space_id == space_id)
+            || space_metadata.contains(space_id)
+            || space_projects.contains(space_id)
+            || skill_spaces.contains(space_id);
+        return !mentions_space;
     };
     let project_allowed = |project: Option<&FolderId>| match project {
         Some(project) => auth.can_access_project(space_id, project),
@@ -2486,25 +2825,20 @@ pub(super) fn egress_allowed_for_space(scope: &SpaceContext, delta: &BranchEgres
             return false;
         }
     }
-    for space in space_metadata {
-        if space == space_id && !auth.can_access_space_wide(space_id) {
-            return false;
-        }
+    if space_metadata.contains(space_id) && !auth.can_access_space_wide(space_id) {
+        return false;
     }
-    for space in space_projects {
-        if space == space_id && !auth.can_access_space_wide(space_id) {
-            return false;
-        }
+    if space_projects.contains(space_id) && !auth.can_access_space_wide(space_id) {
+        return false;
     }
-    for space in skill_spaces {
-        if space == space_id
-            && (!grant
+    if skill_spaces.contains(space_id)
+        && (matches!(auth.kind(), PrincipalKind::Keeper(_))
+            || !grant
                 .read_classes
                 .contains(&notarium_core::classes::DocClass::Skill)
-                || !auth.can_access_space_wide(space_id))
-        {
-            return false;
-        }
+            || !auth.can_access_space_wide(space_id))
+    {
+        return false;
     }
     true
 }
@@ -2513,16 +2847,38 @@ pub(super) fn egress_allowed_for_space(scope: &SpaceContext, delta: &BranchEgres
 /// `delta` must belong to `scope.scope().space_id` and be admitted by
 /// `scope.auth()`.
 pub(super) fn egress_allowed_under_scope(scope: &SpaceContext, delta: &BranchEgressScope) -> bool {
+    let BranchEgressScope {
+        notes,
+        note_buckets,
+        folders,
+        folder_buckets,
+        space_metadata,
+        space_projects,
+        skill_spaces,
+        system_ability,
+    } = delta;
     let space_id = &scope.scope().space_id;
-    if delta.spaces().iter().any(|space| space != space_id) {
+    let foreign_present = notes.iter().any(|w| &w.reference.space_id != space_id)
+        || note_buckets.iter().any(|b| &b.space_id != space_id)
+        || folders.iter().any(|w| &w.reference.space_id != space_id)
+        || folder_buckets.iter().any(|b| &b.space_id != space_id)
+        || space_metadata.iter().any(|s| s != space_id)
+        || space_projects.iter().any(|s| s != space_id)
+        || skill_spaces.iter().any(|s| s != space_id);
+    if foreign_present {
         return false;
     }
-    if delta.system_ability
-        && !scope.auth().spaces().get(space_id).is_some_and(|grant| {
-            grant
-                .read_classes
-                .contains(&notarium_core::classes::DocClass::Skill)
-        })
+    if *system_ability
+        && (!scope.auth().can_view_any_system_ability()
+            || scope
+                .auth()
+                .pinned_write_space()
+                .is_some_and(|pin| pin != space_id)
+            || !scope.auth().spaces().get(space_id).is_some_and(|grant| {
+                grant
+                    .read_classes
+                    .contains(&notarium_core::classes::DocClass::Skill)
+            }))
     {
         return false;
     }

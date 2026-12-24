@@ -738,22 +738,16 @@ pub(super) async fn edit_note(
             .confined_space(route.scope.clone())
             .await
             .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
-        let writer = match call.corpus_writer(scope.clone()).await {
-            Ok(writer) => writer,
-            Err(err) => {
-                return Err(call
-                    .settle_pre_write_writer_error(
-                        pre_commit.clone(),
-                        &route.scope,
-                        Some(route.class),
-                        Some(crate::mcp::RequiredProjectScope::from_option(
-                            route.project.as_ref(),
-                        )),
-                        err,
-                    )
-                    .await);
-            }
-        };
+        let writer = call
+            .settled_corpus_writer(
+                scope.clone(),
+                pre_commit.clone(),
+                Some(route.class),
+                Some(crate::mcp::RequiredProjectScope::from_option(
+                    route.project.as_ref(),
+                )),
+            )
+            .await?;
         let post_scope = call.post_write_scope(&writer)?;
         let replayed = match replay_edit(
             call,
@@ -858,23 +852,18 @@ pub(super) async fn edit_note(
     };
     let mut pre = preconditions(&route);
     pre.schema_revision = expected_schema_revision;
-    let writer = match call.corpus_writer(scope.clone()).await {
-        Ok(writer) => writer,
-        Err(err) => {
-            return Err(call
-                .settle_pre_write_writer_error(
-                    pre_commit.clone(),
-                    &route.scope,
-                    Some(route.class),
-                    Some(crate::mcp::RequiredProjectScope::from_option(
-                        route.project.as_ref(),
-                    )),
-                    err,
-                )
-                .await);
-        }
-    };
+    let writer = call
+        .settled_corpus_writer(
+            scope.clone(),
+            pre_commit.clone(),
+            Some(route.class),
+            Some(crate::mcp::RequiredProjectScope::from_option(
+                route.project.as_ref(),
+            )),
+        )
+        .await?;
     let post_scope = call.post_write_scope(&writer)?;
+    let had_body_read = call.is_in_app() && !call.egress_delta_since(&pre_commit).notes.is_empty();
     let committed = match call
         .registry
         .engine
@@ -908,6 +897,24 @@ pub(super) async fn edit_note(
                 call.rollback_uncommitted_hidden(pre_commit, &err);
                 return Err(err);
             }
+            if had_body_read
+                && notarium_core::auth::PendingTaint::commits_on_error(&error)
+                && !corpus::provider_hidden(&error)
+            {
+                let delta = call.egress_delta_since(&pre_commit);
+                if delta.notes.is_empty()
+                    && delta.folders.is_empty()
+                    && let Err(err) = Box::pin(preserve_edit_body_witness_on_error(
+                        call,
+                        &post_scope,
+                        &route,
+                    ))
+                    .await
+                {
+                    call.rollback_uncommitted_hidden(pre_commit, &err);
+                    return Err(err);
+                }
+            }
             return Err(error);
         }
     };
@@ -916,6 +923,57 @@ pub(super) async fn edit_note(
     receipt_result(call, post_scope, &route, committed, "edited")
         .await
         .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
+}
+
+/// Re-witnesses the edited note when `edit_note` already read and branched on
+/// plaintext body content before a `commits_on_error` write failure (such as
+/// Space-level `SpaceReadOnly` or `IdempotencyKeyReused`) whose generic error
+/// settlement did not emit a note or hidden-container witness.
+async fn preserve_edit_body_witness_on_error(
+    call: &ToolCallContext<'_>,
+    post_scope: &SpaceContext,
+    route: &NoteRoute,
+) -> Result<(), PortError> {
+    let confined = call
+        .confine_post_write_scope(post_scope.clone())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    if !super::route_allowed_in_scope(&confined, route) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let observed = super::metadata_snapshot(
+        call,
+        &confined,
+        &route.note,
+        None,
+        notarium_core::receipt::CausalBasis::Await(Default::default()),
+    )
+    .await
+    .map_err(|err| call.collapse_hidden(err))?;
+    if super::is_note_metadata_hidden(&observed.metadata, true) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let live_project = match corpus::note_metadata(call, &confined, &observed.metadata).await {
+        Ok(()) => observed
+            .metadata
+            .current_project()
+            .map(|project| project.folder_id),
+        Err(err)
+            if corpus::hidden(&err)
+                && (observed.metadata.lifecycle() == notarium_core::model::Lifecycle::Trashed
+                    || observed.metadata.current_lifecycle()
+                        == notarium_core::model::Lifecycle::Trashed) =>
+        {
+            super::witness_hidden_note_container(call, &confined, &observed.metadata)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?
+        }
+        Err(err) => return Err(call.collapse_hidden(err)),
+    };
+    if route.project.is_some() && live_project != route.project {
+        corpus::witness_space_metadata(call, &confined).map_err(|err| call.collapse_hidden(err))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -311,47 +311,29 @@ async fn admit_proposal_targets(
 
 async fn rollback_proposal_error_egress(
     call: &ToolCallContext<'_>,
-    checkpoint: notarium_core::ports::BranchEgressScope,
+    call_checkpoint: notarium_core::ports::BranchEgressScope,
+    settle_checkpoint: notarium_core::ports::BranchEgressScope,
     error: &PortError,
     touched_foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
 ) -> Result<(), PortError> {
     if !notarium_core::auth::PendingTaint::commits_on_error(error) {
-        call.rollback_egress(checkpoint);
+        call.rollback_egress(call_checkpoint);
         return Ok(());
     }
     let hidden_error = corpus::provider_hidden(error);
-    if hidden_error {
-        call.rollback_revoked_hidden_delta(checkpoint.clone(), None, error)
-            .await;
+    let rolled_back = if hidden_error {
+        call.rollback_revoked_hidden_delta(call_checkpoint, None, error)
+            .await
+    } else {
+        false
+    };
+    if !rolled_back {
+        call.settle_rejected_egress(settle_checkpoint)?;
     }
-    call.settle_rejected_egress(checkpoint)?;
     for (space_id, kind) in touched_foreign {
-        if hidden_error && call.is_in_app() {
-            call.invalidate_provider_selection(&space_id);
-            let live = match session::space(call, &space_id).await {
-                Ok(scope) => scope,
-                Err(err) if corpus::hidden(&err) => continue,
-                Err(err) => return Err(err),
-            };
-            let allowed = match kind {
-                super::ForeignSpaceWitnessKind::Metadata
-                | super::ForeignSpaceWitnessKind::Projects => {
-                    live.auth().can_access_space_wide(&space_id)
-                }
-                super::ForeignSpaceWitnessKind::Skill => {
-                    live.auth().can_access_space_wide(&space_id)
-                        && live
-                            .auth()
-                            .spaces()
-                            .get(&space_id)
-                            .is_some_and(|grant| grant.read_classes.contains(&DocClass::Skill))
-                }
-            };
-            if !allowed {
-                continue;
-            }
-        }
-        call.witness_foreign_space_error(&space_id, kind)?;
+        let _ = call
+            .witness_foreign_space_error_if_live(&space_id, kind, hidden_error)
+            .await?;
     }
     Ok(())
 }
@@ -398,7 +380,14 @@ pub(super) async fn prepare(
     {
         Ok(target) => target,
         Err(error) => {
-            rollback_proposal_error_egress(call, checkpoint, &error, touched_foreign).await?;
+            rollback_proposal_error_egress(
+                call,
+                checkpoint.clone(),
+                checkpoint,
+                &error,
+                touched_foreign,
+            )
+            .await?;
             return Err(error);
         }
     };
@@ -489,7 +478,19 @@ pub(super) async fn prepare(
         }
         let id = proposal_id(&binding.thread, call_id, &action)?;
         let preview = if let ProposedAction::Notes(notes) = &action {
-            Box::pin(note_tools::preview_proposal(call, notes)).await?
+            match Box::pin(note_tools::preview_proposal(call, notes)).await {
+                Ok(preview) => preview,
+                Err(error) => {
+                    // A hidden preview failure means the note moved, was trashed,
+                    // or lost consent after planning; clear pre-preview witnesses
+                    // so stale or revoked note witnesses cannot survive.
+                    if call.is_in_app() && corpus::provider_hidden(&error) {
+                        call.rollback_egress(checkpoint.clone());
+                        plan_checkpoint = checkpoint.clone();
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -538,7 +539,14 @@ pub(super) async fn prepare(
                     .and_modify(|cur| *cur = (*cur).max(kind))
                     .or_insert(kind);
             }
-            rollback_proposal_error_egress(call, plan_checkpoint, &error, touched_foreign).await?;
+            rollback_proposal_error_egress(
+                call,
+                checkpoint,
+                plan_checkpoint,
+                &error,
+                touched_foreign,
+            )
+            .await?;
             Err(error)
         }
     }
@@ -1240,15 +1248,14 @@ async fn plan_memory(
                         .await
                         .map_err(|err| provider.collapse_hidden(err))?
                 } else {
-                    if let Some(pin) = provider.auth.pinned_write_space() {
-                        provider.invalidate_provider_selection(pin);
-                    }
-                    super::memory::admit_user_boundary(
-                        provider,
-                        input.version_token.is_some(),
-                        UserMemoryAccess::Proposal,
-                    )
-                    .await?
+                    let pin = provider
+                        .auth
+                        .pinned_write_space()
+                        .ok_or(DomainError::ResourceNotFound)?
+                        .clone();
+                    session::space(provider, &pin)
+                        .await
+                        .map_err(|err| provider.collapse_hidden(err))?
                 };
                 let owner_scope = owner.confined_space(provider_scope.scope().clone()).await?;
                 super::memory::witness_memory_readonly(
@@ -1264,7 +1271,7 @@ async fn plan_memory(
         }
     };
     provider.invalidate_provider_selection(&current.scope.space_id);
-    let provider_scope = provider
+    let mut provider_scope = provider
         .confined_space(current.scope.clone())
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
@@ -1305,11 +1312,33 @@ async fn plan_memory(
         )
         .await?;
         provider.invalidate_provider_selection(&current.scope.space_id);
+        provider_scope = provider
+            .confine_scope(provider_scope)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
+        match &input.target {
+            MemoryTarget::Project { folder } => {
+                corpus::admit_folder_boundary(
+                    provider,
+                    &provider_scope,
+                    folder,
+                    Some(&folder.folder_id),
+                    Some(DocClass::AgentMemory),
+                )
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
+            }
+            MemoryTarget::User { .. } => {
+                corpus::admit_space_root_boundary(
+                    provider,
+                    &provider_scope,
+                    Some(DocClass::AgentMemory),
+                )
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
+            }
+        }
     }
-    let provider_scope = provider
-        .confine_scope(provider_scope)
-        .await
-        .map_err(|err| provider.collapse_hidden(err))?;
     match &input.target {
         MemoryTarget::Project { folder } => {
             corpus::record_folder_origin(provider, &provider_scope, folder)
@@ -1317,13 +1346,6 @@ async fn plan_memory(
                 .map_err(|err| provider.collapse_hidden(err))?;
         }
         MemoryTarget::User { .. } => {
-            let required_class = input
-                .version_token
-                .is_some()
-                .then_some(DocClass::AgentMemory);
-            corpus::admit_space_root_boundary(provider, &provider_scope, required_class)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
             provider.record_space_metadata_witness(&current.scope.space_id)?;
         }
     }
