@@ -1195,6 +1195,28 @@ fn include_folder_metadata(
     Ok(())
 }
 
+async fn acquire_folder_writer(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    route: &FolderRoute,
+    pre_commit: &notarium_core::ports::BranchEgressScope,
+) -> Result<SpaceContext, PortError> {
+    match call.corpus_writer(scope.clone()).await {
+        Ok(writer) => Ok(writer),
+        Err(err) => Err(call
+            .settle_pre_write_writer_error(
+                pre_commit.clone(),
+                &route.scope,
+                Some(route.mutation_class),
+                Some(super::super::RequiredProjectScope::from_option(
+                    route.addressed_project.as_ref(),
+                )),
+                err,
+            )
+            .await),
+    }
+}
+
 pub(super) async fn handle(
     call: &mut ToolCallContext<'_>,
     name: ToolName,
@@ -1202,11 +1224,19 @@ pub(super) async fn handle(
 ) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
     let parsed = parse_args(name, args)?;
-    let (mut route, replayed) = call
+    let (mut route, replayed) = match call
         .journal_plan("folder-route", || {
             Box::pin(plan(call, &parsed, &pre_commit))
         })
-        .await?;
+        .await
+    {
+        Ok(planned) => planned,
+        Err(err) => {
+            call.rollback_revoked_hidden_delta(pre_commit.clone(), None, &err)
+                .await;
+            return Err(err);
+        }
+    };
     let scope = call
         .confined_space(route.scope.clone())
         .await
@@ -1215,6 +1245,15 @@ pub(super) async fn handle(
     let pre_write: Result<Option<FolderId>, PortError> = async {
         call.authorize_space_write(&scope)?;
         scope.auth().folder_mutation_class(space_id)?;
+        if call.is_in_app()
+            && !scope
+                .auth()
+                .spaces()
+                .get(space_id)
+                .is_some_and(|grant| grant.read_classes.contains(&route.mutation_class))
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         if replayed {
             if let Some(addressed) = &route.addressed_project
                 && !scope.auth().can_access_project(space_id, addressed)
@@ -1310,10 +1349,7 @@ pub(super) async fn handle(
                 space_id: route.scope.space_id.clone(),
                 folder_id: parent.clone(),
             };
-            let fenced = call
-                .corpus_writer(scope.clone())
-                .await
-                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+            let fenced = acquire_folder_writer(call, &scope, &route, &pre_commit).await?;
             let post_scope = call.post_write_scope(&fenced)?;
             let committed = match call
                 .registry
@@ -1347,10 +1383,7 @@ pub(super) async fn handle(
             Some((committed, post_scope))
         }
         (FolderOperation::Rename, ParsedFolderArgs::Rename(args)) => {
-            let fenced = call
-                .corpus_writer(scope.clone())
-                .await
-                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+            let fenced = acquire_folder_writer(call, &scope, &route, &pre_commit).await?;
             let post_scope = call.post_write_scope(&fenced)?;
             let committed = match call
                 .registry
@@ -1384,10 +1417,7 @@ pub(super) async fn handle(
             Some((committed, post_scope))
         }
         (FolderOperation::RenameProject, ParsedFolderArgs::RenameProject(args)) => {
-            let fenced = call
-                .corpus_writer(scope.clone())
-                .await
-                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+            let fenced = acquire_folder_writer(call, &scope, &route, &pre_commit).await?;
             let post_scope = call.post_write_scope(&fenced)?;
             let committed = match call
                 .registry
@@ -1491,10 +1521,7 @@ pub(super) async fn handle(
         )
         .await;
     }
-    let fenced = call
-        .corpus_writer(scope.clone())
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let fenced = acquire_folder_writer(call, &scope, &route, &pre_commit).await?;
     let post_scope = call.post_write_scope(&fenced)?;
     let dest_ref = dest_parent.as_ref().map(|parent| FolderRef {
         space_id: route.scope.space_id.clone(),
@@ -1666,10 +1693,7 @@ async fn replay_folder_unchanged(
     pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.folder-unchanged-replay.v1";
-    let fenced = call
-        .corpus_writer(scope.clone())
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let fenced = acquire_folder_writer(call, scope, route, pre_commit).await?;
     let post_scope = call.post_write_scope(&fenced)?;
     let folder = route.folder.clone();
     let folder_ref = FolderRef {

@@ -463,17 +463,22 @@ impl SchemaJournalError {
 async fn plan_view_edit_for_direct_edit(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
-    journal_label: &str,
     input: &EditInput,
     original: &str,
-    class: DocClass,
+    metadata: &notarium_core::classes::ClassifiedMetadata,
     route: &NoteRoute,
     fresh_schema: Option<(Option<RevisionId>, CarrierPatchPlan)>,
     pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<(CarrierPatchPlan, Option<RevisionId>), PortError> {
-    match with_journaled_view_schema(call, scope, journal_label, None, fresh_schema, |fields| {
-        input.plan(original, class, route, fields)
-    })
+    let class = metadata.class();
+    match with_journaled_view_schema(
+        call,
+        scope,
+        "edit-note-view-schema",
+        None,
+        fresh_schema,
+        |fields| input.plan(original, class, route, fields),
+    )
     .await
     {
         Ok(planned) => Ok(planned),
@@ -482,29 +487,34 @@ async fn plan_view_edit_for_direct_edit(
             Err(error)
         }
         Err(SchemaJournalError::Apply(error)) => {
-            // Re-check live note read confinement after any async schema lookup
-            // so a content-match miss keeps its witness only while consent
-            // remains live, and collapses with rollback if consent was revoked.
+            // Re-check live note read confinement and recorded egress delta
+            // after any async schema lookup so a content-match miss keeps its
+            // witness only while consent remains live, and collapses with
+            // rollback if consent was revoked or narrowed.
             if call.is_in_app() {
-                let confined = call.confine_post_write_scope(scope.clone()).await;
-                let still_allowed = confined.as_ref().is_ok_and(|live| {
-                    let space_id = &live.scope().space_id;
-                    let class_ok = live
-                        .auth()
-                        .spaces()
-                        .get(space_id)
-                        .is_some_and(|grant| grant.read_classes.contains(&class));
-                    let project_ok = match &route.project {
-                        Some(project) => live.auth().can_access_project(space_id, project),
-                        None => live.auth().can_access_space_wide(space_id),
+                let live = match call.confine_post_write_scope(scope.clone()).await {
+                    Ok(live) => live,
+                    Err(err) => {
+                        let collapsed = call.collapse_hidden(err);
+                        call.rollback_uncommitted_hidden(pre_commit.clone(), &collapsed);
+                        return Err(collapsed);
+                    }
+                };
+                let space_id = &live.scope().space_id;
+                let project_ok = match &route.project {
+                    Some(project) => live.auth().can_access_project(space_id, project),
+                    None => live.auth().can_access_space_wide(space_id),
+                };
+                let delta = call.egress_delta_since(pre_commit);
+                let delta_ok = crate::mcp::egress_allowed_under_scope(&live, &delta);
+                let metadata_ok =
+                    match corpus::admit_note_metadata_write(call, &live, metadata).await {
+                        Ok(()) => true,
+                        Err(err) if corpus::hidden(&err) => false,
+                        Err(err) => return Err(err),
                     };
-                    class_ok && project_ok
-                });
-                if !still_allowed {
-                    let collapsed = match confined {
-                        Err(err) => call.collapse_hidden(err),
-                        Ok(_) => DomainError::ResourceNotFound.into(),
-                    };
+                if !project_ok || !delta_ok || !metadata_ok {
+                    let collapsed: PortError = DomainError::ResourceNotFound.into();
                     call.rollback_uncommitted_hidden(pre_commit.clone(), &collapsed);
                     return Err(collapsed);
                 }
@@ -728,10 +738,22 @@ pub(super) async fn edit_note(
             .confined_space(route.scope.clone())
             .await
             .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
-        let writer = call
-            .corpus_writer(scope.clone())
-            .await
-            .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+        let writer = match call.corpus_writer(scope.clone()).await {
+            Ok(writer) => writer,
+            Err(err) => {
+                return Err(call
+                    .settle_pre_write_writer_error(
+                        pre_commit.clone(),
+                        &route.scope,
+                        Some(route.class),
+                        Some(crate::mcp::RequiredProjectScope::from_option(
+                            route.project.as_ref(),
+                        )),
+                        err,
+                    )
+                    .await);
+            }
+        };
         let post_scope = call.post_write_scope(&writer)?;
         let replayed = match replay_edit(
             call,
@@ -745,6 +767,7 @@ pub(super) async fn edit_note(
         {
             Ok(replayed) => replayed,
             Err(error) => {
+                call.rollback_egress(pre_commit.clone());
                 if let Err(err) = super::witness_commit_note_error(
                     call,
                     &post_scope,
@@ -764,7 +787,8 @@ pub(super) async fn edit_note(
         };
         if let Some(committed) = replayed {
             call.mark_write_outcome(committed.replayed);
-            return receipt_result(call, post_scope, &route.note, committed, "edited")
+            call.rollback_egress(pre_commit.clone());
+            return receipt_result(call, post_scope, &route, committed, "edited")
                 .await
                 .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err));
         }
@@ -773,13 +797,13 @@ pub(super) async fn edit_note(
     {
         let scope = call.refresh_space(&fresh.scope)?;
         if input.edits_view() {
+            let metadata = fresh.observed.document.metadata();
             let (plan, schema_rev) = plan_view_edit_for_direct_edit(
                 call,
                 &scope,
-                "edit-note-view-schema",
                 &input,
                 &fresh.source,
-                fresh.observed.document.class(),
+                &metadata,
                 &route,
                 Some((fresh.schema_revision, fresh.plan)),
                 &pre_commit,
@@ -793,8 +817,15 @@ pub(super) async fn edit_note(
         let (scope, observed) = route_snapshot(call, &route)
             .await
             .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+        let scope = if call.is_in_app() {
+            call.confine_post_write_scope(scope)
+                .await
+                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?
+        } else {
+            scope
+        };
+        let metadata = observed.document.metadata();
         let source = if trashed_replay {
-            let metadata = observed.document.metadata();
             corpus::admit_note_metadata_write(call, &scope, &metadata)
                 .await
                 .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
@@ -808,10 +839,9 @@ pub(super) async fn edit_note(
             let (plan, schema_rev) = plan_view_edit_for_direct_edit(
                 call,
                 &scope,
-                "edit-note-view-schema",
                 &input,
                 &source,
-                observed.document.class(),
+                &metadata,
                 &route,
                 None,
                 &pre_commit,
@@ -828,10 +858,22 @@ pub(super) async fn edit_note(
     };
     let mut pre = preconditions(&route);
     pre.schema_revision = expected_schema_revision;
-    let writer = call
-        .corpus_writer(scope.clone())
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let writer = match call.corpus_writer(scope.clone()).await {
+        Ok(writer) => writer,
+        Err(err) => {
+            return Err(call
+                .settle_pre_write_writer_error(
+                    pre_commit.clone(),
+                    &route.scope,
+                    Some(route.class),
+                    Some(crate::mcp::RequiredProjectScope::from_option(
+                        route.project.as_ref(),
+                    )),
+                    err,
+                )
+                .await);
+        }
+    };
     let post_scope = call.post_write_scope(&writer)?;
     let committed = match call
         .registry
@@ -851,6 +893,7 @@ pub(super) async fn edit_note(
     {
         Ok(committed) => committed,
         Err(error) => {
+            call.rollback_egress(pre_commit.clone());
             if let Err(err) = super::witness_commit_note_error(
                 call,
                 &post_scope,
@@ -869,7 +912,8 @@ pub(super) async fn edit_note(
         }
     };
     call.mark_write_outcome(committed.replayed);
-    receipt_result(call, post_scope, &route.note, committed, "edited")
+    call.rollback_egress(pre_commit.clone());
+    receipt_result(call, post_scope, &route, committed, "edited")
         .await
         .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
 }

@@ -2723,6 +2723,31 @@ async fn verify_project_only_colliding_note_id_shadow(
         &po_ep,
     ))
     .await;
+    let (personal_space_id, personal_scope, personal_doc_only_sel) =
+        Box::pin(verify_personal_doc_only_skips_unconsented_instance(
+            fixture,
+            admin_refreshed,
+            shared_history,
+            &shared_space_ctx,
+            &shared_abilities_folder,
+            &shadow_proj_ref,
+            &po_local,
+            &po_selection,
+        ))
+        .await;
+    Box::pin(verify_secondary_space_confinement(
+        fixture,
+        admin_refreshed,
+        shared_history,
+        &shared_space_ctx,
+        &shared_abilities_folder,
+        &shadow_proj_ref,
+        &po_local,
+        &personal_space_id,
+        &personal_scope,
+        &personal_doc_only_sel,
+    ))
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2738,29 +2763,29 @@ async fn verify_interactive_ability_confinement(
     po_selection: &ProviderSelection,
     po_ep: &EpisodeId,
 ) {
-    // 1. Empty `allowed_classes` fails closed with `ResourceNotFound` (never fails open).
-    let mut empty_selection = po_selection.clone();
-    empty_selection.policy.allowed_classes.clear();
-    let empty_err = notarium_agents::mcp::bind_chat_role_for_test(
-        &po_local.registry,
-        admin_refreshed.clone(),
-        po_space_ctx.clone(),
-        &empty_selection,
-        po_ep,
-        "shadow-inst-role",
-        Some(shadow_proj_ref),
-        &AgentRunId::from_bytes([232; 16]),
-    )
-    .await
-    .expect_err("bind_chat_role with empty allowed_classes must fail closed");
-    assert_eq!(empty_err, PortError::Domain(DomainError::ResourceNotFound));
+    // 1. Empty and EncryptedNote-only `allowed_classes` fail closed with `ResourceNotFound`
+    // directly through `runtime_abilities::interactive` (never failing open).
+    for disallowed in [BTreeSet::new(), BTreeSet::from([DocClass::EncryptedNote])] {
+        let mut disallowed_selection = po_selection.clone();
+        disallowed_selection.policy.allowed_classes = disallowed;
+        let err = Box::pin(runtime_abilities::interactive(
+            &po_local.registry,
+            po_space_ctx,
+            &disallowed_selection,
+            po_ep,
+        ))
+        .await
+        .err()
+        .expect("interactive with empty/EncryptedNote-only allowed_classes must fail closed");
+        assert_eq!(err, PortError::Domain(DomainError::ResourceNotFound));
+    }
 
-    // 2. `{UserDoc}`-only consent (excluding `Skill`) rejects `Instance` and `System` roles in `bind_chat_role`.
+    // 2. `{UserDoc}`-only consent (excluding `Skill`) rejects real `Instance` and `System` roles in `bind_chat_role`.
     let mut doc_only_selection = po_selection.clone();
     doc_only_selection.policy.allowed_classes = [DocClass::UserDoc].into();
     doc_only_selection.project_only = None;
-    for selector in ["shadow-inst-role", "system:notarium-guide"] {
-        let err = notarium_agents::mcp::bind_chat_role_for_test(
+    for selector in ["shadow-inst-role", "system:research"] {
+        let err = Box::pin(notarium_agents::mcp::bind_chat_role_for_test(
             &po_local.registry,
             admin_refreshed.clone(),
             po_space_ctx.clone(),
@@ -2769,23 +2794,40 @@ async fn verify_interactive_ability_confinement(
             selector,
             Some(shadow_proj_ref),
             &AgentRunId::from_bytes([233; 16]),
-        )
+        ))
         .await
         .expect_err("bind_chat_role without Skill consent must reject Instance and System roles");
         assert_eq!(err, PortError::Domain(DomainError::ResourceNotFound));
     }
 
     // 3. `runtime_abilities::interactive` rejects a `Space(primary)` role outside `selection.project_only`
-    // with `AccessDenied` BEFORE `resolve_role_skills` (even if the role attaches an ambiguous skill slug).
+    // with `AccessDenied` BEFORE `resolve_role_skills`. Place colliding skills in `Instance/.abilities/`
+    // (which remains visible under `selection.project_only`) so skipping the pre-check fails with `InvalidState`.
+    let inst_space_id = admin_refreshed.auth().instance_space().unwrap().clone();
+    let inst_rec = fixture.canonical.read_space(&inst_space_id).await.unwrap();
+    let inst_ctx = SpaceContext::new(
+        admin_refreshed.auth().clone(),
+        inst_rec.scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let inst_ab_folder = fixture
+        .canonical
+        .resolve_folder_path(inst_ctx.clone(), None, ".abilities".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .reference
+        .folder_id;
     let ambig_slug = "ambig-skill-scope";
     for (tag, sub) in [(234u8, "a"), (235u8, "b")] {
         let id = NoteId::from_bytes([tag; 16]);
         fixture
             .canonical
             .create_note(
-                shared_space_ctx.clone(),
+                inst_ctx.clone(),
                 super::project_tree::mutation(
-                    shared_space_ctx,
+                    &inst_ctx,
                     CreateNote {
                         note: id,
                         slug: format!("{ambig_slug}-{sub}"),
@@ -2794,7 +2836,7 @@ async fn verify_interactive_ability_confinement(
                             "---\nkind: skill\nname: {ambig_slug}\n---\nAmbig {sub}\n"
                         ),
                         folder_page: false,
-                        parent: Some(shared_abilities_folder.clone()),
+                        parent: Some(inst_ab_folder.clone()),
                     },
                 ),
             )
@@ -2873,18 +2915,6 @@ async fn verify_interactive_ability_confinement(
     .err()
     .expect("Space(primary) role under project_only must fail with AccessDenied before resolve_role_skills");
     assert_eq!(po_order_err, PortError::Domain(DomainError::AccessDenied));
-
-    Box::pin(verify_personal_doc_only_skips_unconsented_instance(
-        fixture,
-        admin_refreshed,
-        shared_history,
-        shared_space_ctx,
-        shared_abilities_folder,
-        shadow_proj_ref,
-        po_local,
-        po_selection,
-    ))
-    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2897,6 +2927,10 @@ async fn verify_personal_doc_only_skips_unconsented_instance(
     shadow_proj_ref: &FolderRef,
     po_local: &super::runtime_ability_cases::LoopbackProvider,
     po_selection: &ProviderSelection,
+) -> (
+    SpaceId,
+    notarium_core::model::HistoryScope,
+    ProviderSelection,
 ) {
     // 4. Personal chat with `{UserDoc}`-only primary consent (no `Skill`) and a `Space(shared)`
     // active role must NOT scan unconsented `Instance` Space (so colliding `Instance` skill slugs
@@ -3078,6 +3112,246 @@ async fn verify_personal_doc_only_skips_unconsented_instance(
     assert!(
         rendered_s2.contains("SHARED_INST_AMBIG_ROLE") && !rendered_s2.contains("Inst Ambig"),
         "expected Space(shared) role without unconsented Instance skills, got: {rendered_s2}"
+    );
+    (personal_space_id, personal_rec.scope, personal_doc_only_sel)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_secondary_space_confinement(
+    fixture: &RuntimeFixture,
+    admin_refreshed: &AccountContext,
+    shared_history: &notarium_core::model::HistoryScope,
+    shared_space_ctx: &SpaceContext,
+    shared_abilities_folder: &FolderId,
+    shadow_proj_ref: &FolderRef,
+    po_local: &super::runtime_ability_cases::LoopbackProvider,
+    personal_space_id: &SpaceId,
+    personal_scope: &notarium_core::model::HistoryScope,
+    personal_doc_only_sel: &ProviderSelection,
+) {
+    // 5. Secondary non-Instance Space (`shared`) confinement BEFORE `resolve_role_skills`:
+    // colliding skills in `shared/.abilities/` must NEVER abort with `InvalidState` when `shared`
+    // lacks `Skill` consent, is narrowed to `project_only`, or has no provider attachment.
+    let s2_ambig_slug = "s2-ambig-skill";
+    for (tag, sub) in [(240u8, "a"), (241u8, "b")] {
+        fixture
+            .canonical
+            .create_note(
+                shared_space_ctx.clone(),
+                super::project_tree::mutation(
+                    shared_space_ctx,
+                    CreateNote {
+                        note: NoteId::from_bytes([tag; 16]),
+                        slug: format!("{s2_ambig_slug}-{sub}"),
+                        class: DocClass::Skill,
+                        carrier: format!(
+                            "---\nkind: skill\nname: {s2_ambig_slug}\n---\nS2 Ambig {sub}\n"
+                        ),
+                        folder_page: false,
+                        parent: Some(shared_abilities_folder.clone()),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let s2_ambig_role_id = NoteId::from_bytes([242; 16]);
+    let s2_ambig_role = fixture
+        .canonical
+        .create_note(
+            shared_space_ctx.clone(),
+            super::project_tree::mutation(
+                shared_space_ctx,
+                CreateNote {
+                    note: s2_ambig_role_id.clone(),
+                    slug: "s2-ambig-role".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: role\nname: s2-ambig-role\nskills:\n  - {s2_ambig_slug}\n---\nS2_AMBIG_ROLE\n"
+                    ),
+                    folder_page: false,
+                    parent: Some(shared_abilities_folder.clone()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let ep_s2_ambig = EpisodeId::from_bytes([242; 16]);
+    fixture
+        .control
+        .start_or_resume_episode(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(fixture, admin_refreshed, 242).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: ep_s2_ambig.clone(),
+                        name: None,
+                    },
+                    project_hint: None,
+                    active_role: Some(AbilityRef {
+                        identity: AbilityIdentity::Note {
+                            note: NoteRef {
+                                space_id: shared_history.space_id.clone(),
+                                note_id: s2_ambig_role_id.clone(),
+                            },
+                        },
+                        scope: AbilityScope::Space(shared_history.space_id.clone()),
+                        revision: s2_ambig_role.value.revision.clone(),
+                    }),
+                    expected_project_hint: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let personal_s2_run = admin_refreshed
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([242; 16]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            admin_refreshed.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(ep_s2_ambig.clone());
+    let personal_s2_ctx =
+        SpaceContext::new(personal_s2_run, personal_scope.clone(), budget()).unwrap();
+    let find_att = |want_project: bool| async move {
+        let items = po_local
+            .provider
+            .list_attachments(
+                admin_refreshed.clone(),
+                po_local.resource.id.clone(),
+                ControlPageRequest::new(20, None).unwrap(),
+            )
+            .await
+            .unwrap()
+            .items;
+        items
+            .into_iter()
+            .find(|a| {
+                if want_project {
+                    matches!(&a.target, ProviderAttachmentTarget::Project(p) if p == shadow_proj_ref)
+                } else {
+                    matches!(&a.target, ProviderAttachmentTarget::Space(s) if s == &shared_history.space_id)
+                }
+            })
+            .expect("attachment exists")
+    };
+    let set_att_classes = |want_project: bool, tag: u8, classes: BTreeSet<DocClass>| async move {
+        let att = find_att(want_project).await;
+        let updated = po_local
+            .provider
+            .request_attachment(
+                admin_refreshed.clone(),
+                AccountMutation {
+                    identity: identity(fixture, admin_refreshed, tag).await,
+                    input: RequestProviderAttachment {
+                        id: att.id,
+                        expected: Some(att.revision),
+                        resource: att.resource,
+                        resource_consent_epoch: att.resource_consent_epoch,
+                        credential_consent_epoch: att.credential_consent_epoch,
+                        target: att.target,
+                        consent: ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                            classes: classes.clone(),
+                        }),
+                        expires_at_ms: None,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+        if updated.state != ProviderAttachmentState::Approved {
+            po_local
+                .provider
+                .approve_attachment(
+                    admin_refreshed.clone(),
+                    AccountMutation {
+                        identity: identity(fixture, admin_refreshed, tag + 1).await,
+                        input: ApproveProviderAttachment {
+                            id: updated.id,
+                            expected: updated.revision,
+                            resource_consent_epoch: updated.resource_consent_epoch,
+                            credential_consent_epoch: updated.credential_consent_epoch,
+                            consent: ProviderDisclosureConsent::attest_checked(
+                                ProviderDisclosure { classes },
+                            ),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let revoke_att = |want_project: bool, tag: u8| async move {
+        let att = find_att(want_project).await;
+        po_local
+            .provider
+            .revoke_attachment(
+                admin_refreshed.clone(),
+                AccountMutation {
+                    identity: identity(fixture, admin_refreshed, tag).await,
+                    input: RevokeProviderAttachment {
+                        id: att.id,
+                        expected: att.revision,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    };
+    // 5a. Secondary Space with `{UserDoc}`-only consent (no `Skill`): must fail with `AccessDenied`.
+    set_att_classes(false, 160, [DocClass::UserDoc].into()).await;
+    let err_doc_only = runtime_abilities::interactive(
+        &po_local.registry,
+        &personal_s2_ctx,
+        personal_doc_only_sel,
+        &ep_s2_ambig,
+    )
+    .await
+    .err()
+    .expect("secondary Space without Skill consent must fail before resolve_role_skills");
+    assert_eq!(err_doc_only, PortError::Domain(DomainError::AccessDenied));
+
+    // 5b. Secondary Space narrowed to `project_only`: `select_provider(project: None)` fails
+    // before `resolve_role_skills` (never returning `InvalidState` from `shared/.abilities/`).
+    revoke_att(false, 164).await;
+    set_att_classes(true, 166, [DocClass::UserDoc, DocClass::Skill].into()).await;
+    let err_proj_only = runtime_abilities::interactive(
+        &po_local.registry,
+        &personal_s2_ctx,
+        personal_doc_only_sel,
+        &ep_s2_ambig,
+    )
+    .await
+    .err()
+    .expect("secondary Space narrowed to project_only must fail before resolve_role_skills");
+    assert_eq!(
+        err_proj_only,
+        PortError::Domain(DomainError::Provider {
+            error: notarium_core::ports::ProviderErrorCode::Unavailable,
+        })
+    );
+
+    // 5c. Secondary Space with no attachment at all: `select_provider` fails before `resolve_role_skills`.
+    revoke_att(true, 170).await;
+    let err_unconsented = runtime_abilities::interactive(
+        &po_local.registry,
+        &personal_s2_ctx,
+        personal_doc_only_sel,
+        &ep_s2_ambig,
+    )
+    .await
+    .err()
+    .expect("unconsented secondary Space must fail before resolve_role_skills");
+    assert_eq!(
+        err_unconsented,
+        PortError::Domain(DomainError::Provider {
+            error: notarium_core::ports::ProviderErrorCode::Unavailable,
+        })
     );
 }
 

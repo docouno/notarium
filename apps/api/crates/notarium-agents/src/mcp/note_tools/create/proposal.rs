@@ -273,6 +273,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &place.read_scope,
                 Some(&place.project.reference.folder_id),
                 &draft,
+                Some(&item_checkpoint),
                 None,
             )
             .await?;
@@ -308,12 +309,46 @@ pub(in crate::mcp::note_tools) async fn prepare(
                         DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                     ) =>
             {
+                let port_err = PortError::Domain(error.clone());
+                provider
+                    .rollback_revoked_hidden_delta(
+                        item_checkpoint.clone(),
+                        Some((
+                            &place.project.scope,
+                            Some(DocClass::UserDoc),
+                            Some(crate::mcp::RequiredProjectScope::Project(
+                                &place.project.reference.folder_id,
+                            )),
+                        )),
+                        &port_err,
+                    )
+                    .await;
                 provider.settle_rejected_egress(item_checkpoint)?;
+                let code = if provider.is_in_app() && corpus::provider_hidden(&port_err) {
+                    DomainError::ResourceNotFound.code()
+                } else {
+                    error.code()
+                };
                 CreateStep::Invalid {
-                    code: error.code().to_owned(),
+                    code: code.to_owned(),
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                provider
+                    .rollback_revoked_hidden_delta(
+                        item_checkpoint,
+                        Some((
+                            &place.project.scope,
+                            Some(DocClass::UserDoc),
+                            Some(crate::mcp::RequiredProjectScope::Project(
+                                &place.project.reference.folder_id,
+                            )),
+                        )),
+                        &error,
+                    )
+                    .await;
+                return Err(error);
+            }
         });
     }
     corpus::record_folder_origin(provider, &provider_scope, &place.project.reference)
@@ -442,7 +477,15 @@ async fn apply_one(
         receipt: committed.receipt,
         replayed: committed.replayed,
     };
-    let mut result = receipt_result(owner, check_scope, &draft.note, committed, "created").await?;
+    let created_route = super::super::NoteRoute {
+        scope: project.scope.clone(),
+        note: draft.note.clone(),
+        revision: committed.value.revision.clone(),
+        class: DocClass::UserDoc,
+        project: Some(project.reference.folder_id.clone()),
+    };
+    let mut result =
+        receipt_result(owner, check_scope, &created_route, committed, "created").await?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(draft.body_bytes);
         result["bodyHash"] = json!(draft.body_hash);

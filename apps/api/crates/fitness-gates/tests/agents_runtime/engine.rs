@@ -730,7 +730,9 @@ canonical_port!(NoteWritePort;
                 let _ = pause.release.await;
                 return Err(DomainError::SpaceReadOnly.into());
             }
+            let cancel = ctx.budget.cancellation.clone();
             let committed = NoteWritePort::edit_note(&self.0, ctx, request).await?;
+            MutationPause::enter(&self.1.after_note_write, cancel).await;
             if std::mem::take(&mut *self.1.lose_note_edit_ack.lock().unwrap()) {
                 return Err(PortError::Unavailable(
                     OperationalFailure::new(

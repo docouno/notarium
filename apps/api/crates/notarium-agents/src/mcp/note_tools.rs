@@ -395,9 +395,8 @@ pub(in crate::mcp) async fn witness_commit_note_error(
             }
             Ok::<_, PortError>(post_scope)
         };
-        let witness_move_drift = |scope: &SpaceContext, project: Option<FolderId>| {
-            if let Some(dest) = destination
-                && project != dest.route.project
+        let witness_project_drift = |scope: &SpaceContext, project: Option<FolderId>| {
+            if project.as_ref() != note_project && (destination.is_some() || note_project.is_some())
             {
                 return corpus::witness_space_metadata(call, scope)
                     .map_err(|err| call.collapse_hidden(err));
@@ -410,7 +409,7 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                 let project = corpus::record_note_origin_by_id(call, &post_scope, note)
                     .await
                     .map_err(|err| call.collapse_hidden(err))?;
-                witness_move_drift(&post_scope, project)?;
+                witness_project_drift(&post_scope, project)?;
             }
             error
                 if matches!(error, PortError::Domain(DomainError::PathConflict { .. }))
@@ -420,7 +419,7 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                 let project = corpus::record_note_origin_by_id(call, &post_scope, note)
                     .await
                     .map_err(|err| call.collapse_hidden(err))?;
-                witness_move_drift(&post_scope, project)?;
+                witness_project_drift(&post_scope, project)?;
                 if let Some(dest) = destination {
                     corpus::record_nearest_live_folder_origin(
                         call,
@@ -472,7 +471,7 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                     return Ok(());
                 }
                 witness_readonly_note(call, &post_scope, &observed).await?;
-                witness_move_drift(
+                witness_project_drift(
                     &post_scope,
                     observed.metadata.current_project().map(|p| p.folder_id),
                 )?;
@@ -936,6 +935,11 @@ async fn route_inner(
                     } else {
                         None
                     };
+                    let read_scope = if call.is_in_app() {
+                        call.confine_post_write_scope(read_scope).await?
+                    } else {
+                        call.refresh_space(&read_scope)?
+                    };
                     let source =
                         corpus::note_document(call, &read_scope, &observed.document).await?;
                     let empty_fields = std::collections::BTreeMap::new();
@@ -981,6 +985,21 @@ async fn route_inner(
         let mut trashed_replay = false;
         let scope = call.confined_space(route.scope.clone()).await?;
         call.authorize_space_write(&scope)?;
+        if replayed && call.is_in_app() {
+            let space_id = &route.scope.space_id;
+            let class_allowed = scope
+                .auth()
+                .spaces()
+                .get(space_id)
+                .is_some_and(|grant| grant.read_classes.contains(&route.class));
+            let project_allowed = match &route.project {
+                Some(project) => scope.auth().can_access_project(space_id, project),
+                None => scope.auth().can_access_space_wide(space_id),
+            };
+            if !class_allowed || !project_allowed {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        }
         if replayed
             && let DirectProof::Move { base, .. } = &saved.proof
             && let Some(addressed) = base.as_ref().or(route.project.as_ref())
@@ -1225,10 +1244,22 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
             disposition: DeleteDisposition::Trash,
         },
     };
-    let writer = call
-        .corpus_writer(scope.clone())
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let writer = match call.corpus_writer(scope.clone()).await {
+        Ok(writer) => writer,
+        Err(err) => {
+            return Err(call
+                .settle_pre_write_writer_error(
+                    pre_commit.clone(),
+                    &route.scope,
+                    Some(route.class),
+                    Some(super::RequiredProjectScope::from_option(
+                        route.project.as_ref(),
+                    )),
+                    err,
+                )
+                .await);
+        }
+    };
     let post_scope = call.post_write_scope(&writer)?;
     let committed = match call.registry.engine.delete_note(writer, command).await {
         Ok(committed) => committed,
@@ -1251,7 +1282,7 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
         }
     };
     call.mark_write_outcome(committed.replayed);
-    receipt_result(call, post_scope, &route.note, committed, "trashed")
+    receipt_result(call, post_scope, &route, committed, "trashed")
         .await
         .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
 }
@@ -1514,10 +1545,22 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
     };
     let destination = dest.destination();
     if changed_base || before.metadata.revision() != &route.revision {
-        let writer = call
-            .corpus_writer(scope.clone())
-            .await
-            .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+        let writer = match call.corpus_writer(scope.clone()).await {
+            Ok(writer) => writer,
+            Err(err) => {
+                return Err(call
+                    .settle_pre_write_writer_error(
+                        pre_commit.clone(),
+                        &route.scope,
+                        Some(route.class),
+                        Some(super::RequiredProjectScope::from_option(
+                            route.project.as_ref(),
+                        )),
+                        err,
+                    )
+                    .await);
+            }
+        };
         let post_scope = call.post_write_scope(&writer)?;
         let replayed = match call
             .registry
@@ -1575,10 +1618,22 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
             return Err(DomainError::ResourceNotFound.into());
         }
     }
-    let writer = call
-        .corpus_writer(scope.clone())
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let writer = match call.corpus_writer(scope.clone()).await {
+        Ok(writer) => writer,
+        Err(err) => {
+            return Err(call
+                .settle_pre_write_writer_error(
+                    pre_commit.clone(),
+                    &route.scope,
+                    Some(route.class),
+                    Some(super::RequiredProjectScope::from_option(
+                        route.project.as_ref(),
+                    )),
+                    err,
+                )
+                .await);
+        }
+    };
     let post_scope = call.post_write_scope(&writer)?;
     let slug = note_slug(before.provenance.as_ref())?;
     let committed = match call
@@ -1654,13 +1709,13 @@ async fn move_receipt(
         call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
         mapped
     };
-    let (result, project, post_scope) = read_note_receipt(
+    let (result, _project, post_scope) = read_note_receipt(
         call,
         &post_scope,
-        &route.note,
+        route,
         &committed,
         "moved",
-        space_metadata_probed.then_some(&post_scope),
+        space_metadata_probed,
     )
     .await
     .map_err(receipt_error)?;
@@ -1675,9 +1730,6 @@ async fn move_receipt(
         )
         .await
         .map_err(receipt_error)?;
-        if project != route.project {
-            corpus::witness_space_metadata(call, &post_scope).map_err(receipt_error)?;
-        }
     }
     Ok(result)
 }
@@ -1858,10 +1910,22 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
     } else {
         generated_slug(&title, &route.note)
     };
-    let writer = call
-        .corpus_writer(scope.clone())
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let writer = match call.corpus_writer(scope.clone()).await {
+        Ok(writer) => writer,
+        Err(err) => {
+            return Err(call
+                .settle_pre_write_writer_error(
+                    pre_commit.clone(),
+                    &route.scope,
+                    Some(route.class),
+                    Some(super::RequiredProjectScope::from_option(
+                        route.project.as_ref(),
+                    )),
+                    err,
+                )
+                .await);
+        }
+    };
     let post_scope = call.post_write_scope(&writer)?;
     let committed = match call
         .registry
@@ -1901,7 +1965,7 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
         }
     };
     call.mark_write_outcome(committed.replayed);
-    receipt_result(call, post_scope, &route.note, committed, "renamed")
+    receipt_result(call, post_scope, &route, committed, "renamed")
         .await
         .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
 }
@@ -2159,11 +2223,11 @@ pub(in crate::mcp) fn finish_commit_receipt_error(
 async fn receipt_result(
     call: &mut ToolCallContext<'_>,
     scope: SpaceContext,
-    note: &NoteId,
+    route: &NoteRoute,
     committed: Committed<NoteRevision>,
     outcome: &'static str,
 ) -> Result<Value, PortError> {
-    read_note_receipt(call, &scope, note, &committed, outcome, None)
+    read_note_receipt(call, &scope, route, &committed, outcome, false)
         .await
         .map(|(value, _, _)| value)
         .map_err(|error| {
@@ -2198,18 +2262,13 @@ pub(in crate::mcp) fn check_note_receipt(
 async fn confine_note_receipt(
     call: &ToolCallContext<'_>,
     scope: SpaceContext,
-    space_probe: Option<&SpaceContext>,
+    witness_space_metadata: bool,
 ) -> Result<SpaceContext, PortError> {
-    if call.is_in_app()
-        && let Some(reader) = space_probe
-    {
-        let live_read = call
-            .confine_post_write_scope(call.refresh_space(reader)?)
-            .await?;
-        corpus::witness_space_metadata(call, &live_read)?;
-        return call.confine_scope(call.refresh_space(&scope)?).await;
+    let confined = call.confine_post_write_scope(scope).await?;
+    if call.is_in_app() && witness_space_metadata {
+        corpus::witness_space_metadata(call, &confined)?;
     }
-    call.confine_post_write_scope(scope).await
+    Ok(confined)
 }
 
 pub(super) async fn read_confined_note_receipt(
@@ -2271,21 +2330,42 @@ pub(super) async fn read_confined_note_receipt(
 async fn read_note_receipt(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
-    note: &NoteId,
+    route: &NoteRoute,
     committed: &Committed<NoteRevision>,
     outcome: &'static str,
-    space_probe: Option<&SpaceContext>,
+    witness_space_metadata: bool,
 ) -> Result<(Value, Option<FolderId>, SpaceContext), PortError> {
     const LABEL: &str = "notarium.mcp.note-receipt.v1";
     check_note_receipt(
         LABEL,
         scope.scope(),
-        note,
+        &route.note,
         committed.receipt.scope(),
         &committed.value.note,
     )?;
-    let confined = confine_note_receipt(call, scope.clone(), space_probe).await?;
+    let confined = confine_note_receipt(call, scope.clone(), witness_space_metadata).await?;
+    if call.is_in_app() {
+        let space_id = &confined.scope().space_id;
+        let class_allowed = confined
+            .auth()
+            .spaces()
+            .get(space_id)
+            .is_some_and(|grant| grant.read_classes.contains(&route.class));
+        let project_allowed = match &route.project {
+            Some(project) => confined.auth().can_access_project(space_id, project),
+            None => confined.auth().can_access_space_wide(space_id),
+        };
+        if !class_allowed || !project_allowed {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+    }
     let (value, project) =
-        read_confined_note_receipt(call, &confined, note, committed, outcome).await?;
+        read_confined_note_receipt(call, &confined, &route.note, committed, outcome).await?;
+    if call.is_in_app()
+        && project != route.project
+        && (outcome == "moved" || route.project.is_some())
+    {
+        corpus::witness_space_metadata(call, &confined)?;
+    }
     Ok((value, project, confined))
 }

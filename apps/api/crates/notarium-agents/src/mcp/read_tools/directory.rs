@@ -218,6 +218,30 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             // Even an empty listing observes the selected foreign Space.
             call.auth.taint().mark_external_read();
         }
+        let admit_space_root_witness = async |call: &ToolCallContext<'_>,
+                                              target_scope: &SpaceContext,
+                                              rollback_on_hidden: bool|
+               -> Result<(), PortError> {
+            corpus::admit_space_root_boundary(call, target_scope, None)
+                .await
+                .map_err(|error| {
+                    if rollback_on_hidden && corpus::hidden(&error) {
+                        call.rollback_egress(err_checkpoint.clone());
+                    }
+                    call.collapse_hidden(error)
+                })?;
+            call.record_space_metadata_witness(&target_scope.scope().space_id)
+        };
+        let try_witness_space_root = async |call: &ToolCallContext<'_>| -> Result<bool, PortError> {
+            match corpus::admit_space_root_boundary(call, &scope, None).await {
+                Ok(()) => {
+                    call.record_space_metadata_witness(&scope.scope().space_id)?;
+                    Ok(true)
+                }
+                Err(error) if corpus::hidden(&error) => Ok(false),
+                Err(error) => Err(error),
+            }
+        };
         if !external
             && targeted_project
             && let Some(project) = &target.project
@@ -232,11 +256,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             }
             if foreign_space {
                 call.invalidate_provider_selection(&scope.scope().space_id);
-                match corpus::admit_space_root_boundary(call, &scope, None).await {
-                    Ok(()) => call.record_space_metadata_witness(&scope.scope().space_id)?,
-                    Err(error) if corpus::hidden(&error) => {}
-                    Err(error) => return Err(error),
-                }
+                let _ = try_witness_space_root(call).await?;
             }
             return Ok(empty(external));
         }
@@ -275,77 +295,40 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     }
                 }
                 if !project_witnessed && (folder.is_some() || !cleaned_path.is_empty()) {
-                    corpus::admit_space_root_boundary(call, &scope, None)
-                        .await
-                        .map_err(|error| {
-                            if corpus::hidden(&error) {
-                                // The path lookup may already have witnessed a missing prefix.
-                                call.rollback_egress(err_checkpoint.clone());
-                            }
-                            call.collapse_hidden(error)
-                        })?;
-                    call.record_space_metadata_witness(space_id)?;
+                    admit_space_root_witness(call, &scope, true).await?;
                     witnessed_space_root = true;
                 }
             }
             if probed && !witnessed_space_root {
-                corpus::admit_space_root_boundary(call, &scope, None)
-                    .await
-                    .map_err(|error| {
-                        if corpus::hidden(&error) {
-                            call.rollback_egress(err_checkpoint.clone());
-                        }
-                        call.collapse_hidden(error)
-                    })?;
-                call.record_space_metadata_witness(space_id)?;
+                admit_space_root_witness(call, &scope, true).await?;
             }
             Ok(())
         };
-        let finish_hidden_page = async |call: &ToolCallContext<'_>,
-                                        probed: bool|
-               -> Result<Value, PortError> {
-            call.rollback_egress(err_checkpoint.clone());
-            if !external {
-                let space_id = &scope.scope().space_id;
-                call.invalidate_provider_selection(space_id);
-                let mut witnessed_root = false;
-                if targeted_project && let Some(project) = &target.project {
-                    match corpus::record_folder_origin(call, &scope, project).await {
-                        Ok(()) => {}
-                        Err(err) if corpus::hidden(&err) => {
-                            if foreign_space {
-                                match corpus::admit_space_root_boundary(call, &scope, None).await {
-                                    Ok(()) => {
-                                        call.record_space_metadata_witness(space_id)?;
-                                        witnessed_root = true;
-                                    }
-                                    Err(err) if corpus::hidden(&err) => {}
-                                    Err(err) => return Err(err),
+        let finish_hidden_page =
+            async |call: &ToolCallContext<'_>, probed: bool| -> Result<Value, PortError> {
+                call.rollback_egress(err_checkpoint.clone());
+                if !external {
+                    call.invalidate_provider_selection(&scope.scope().space_id);
+                    let mut witnessed_root = false;
+                    if targeted_project && let Some(project) = &target.project {
+                        match corpus::record_folder_origin(call, &scope, project).await {
+                            Ok(()) => {}
+                            Err(err) if corpus::hidden(&err) => {
+                                if foreign_space {
+                                    witnessed_root = try_witness_space_root(call).await?;
                                 }
                             }
+                            Err(err) => return Err(err),
                         }
-                        Err(err) => return Err(err),
+                    } else if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
+                        witnessed_root = try_witness_space_root(call).await?;
                     }
-                } else if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
-                    match corpus::admit_space_root_boundary(call, &scope, None).await {
-                        Ok(()) => {
-                            call.record_space_metadata_witness(space_id)?;
-                            witnessed_root = true;
-                        }
-                        Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => return Err(err),
+                    if probed && !witnessed_root {
+                        let _ = try_witness_space_root(call).await?;
                     }
                 }
-                if probed && !witnessed_root {
-                    match corpus::admit_space_root_boundary(call, &scope, None).await {
-                        Ok(()) => call.record_space_metadata_witness(space_id)?,
-                        Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            Ok(empty(external))
-        };
+                Ok(empty(external))
+            };
         let (folder, space_probed) = match directory(call, &target, &scope, &cleaned_path).await {
             Ok((Some(folder), probed)) if target.project.is_none() || folder.project.is_some() => {
                 (folder, probed)
@@ -459,6 +442,13 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             )
             .as_bytes(),
         );
+        let needs_space_wide = space_probed
+            || notarium_core::classes::project_path_requires_space_wide(
+                &scope.scope().space_id,
+                folder.project.as_ref(),
+                &folder.ancestor_folders,
+                scope.auth(),
+            );
         // A scope mismatch is only distinguishable while the folder remains visible.
         let witness_cursor_error = async |call: &ToolCallContext<'_>| -> Result<bool, PortError> {
             if external {
@@ -474,7 +464,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                             call,
                             Some(&folder),
                             Some(&folder.reference),
-                            space_probed,
+                            needs_space_wide,
                         )
                         .await?;
                         return Ok(false);
@@ -489,13 +479,10 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                         .map_err(|err| call.collapse_hidden(err))?;
                 }
             } else if folder.project.is_none() || origin.project != folder.project {
-                witness_stale_directory(call, Some(&folder), None, space_probed).await?;
+                witness_stale_directory(call, Some(&folder), None, needs_space_wide).await?;
             }
-            if space_probed {
-                corpus::admit_space_root_boundary(call, &scope, None)
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
-                call.record_space_metadata_witness(&scope.scope().space_id)?;
+            if needs_space_wide {
+                admit_space_root_witness(call, &scope, false).await?;
             }
             Ok(true)
         };
@@ -870,8 +857,13 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 call.rollback_egress(err_checkpoint.clone());
                 witness_cursor_error(call).await?;
                 if !external && let Some(cover) = &stale_cover {
-                    corpus::note_metadata(call, &scope, cover).await?;
-                    corpus::record_note_path(call, &scope, cover)?;
+                    let live_scope = call.confine_scope(scope.clone()).await?;
+                    corpus::note_metadata(call, &live_scope, cover).await?;
+                    if cover.path_requires_space_wide(scope.auth())
+                        || cover.path_requires_space_wide(live_scope.auth())
+                    {
+                        admit_space_root_witness(call, &live_scope, false).await?;
+                    }
                 }
                 if let Some(child) = &stale_child {
                     corpus::witness_stale_child(call, &scope, folder.project.as_ref(), child)
@@ -881,8 +873,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 let space_id = &scope.scope().space_id;
                 if stale_child_cursor && scope.auth().can_access_space_wide(space_id) {
                     call.invalidate_provider_selection(space_id);
-                    corpus::admit_space_root_boundary(call, &scope, None).await?;
-                    call.record_space_metadata_witness(space_id)?;
+                    admit_space_root_witness(call, &scope, false).await?;
                 }
             } else if corpus::hidden(error) {
                 if has_previous {
@@ -905,7 +896,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     .await;
     if let Err(error) = outcome {
         // Either live check can lose access. Discard the whole page before foreign error settlement.
-        if (rollback_hidden_error || corpus::provider_hidden(&error)) && corpus::hidden(&error) {
+        if (rollback_hidden_error && corpus::hidden(&error)) || corpus::provider_hidden(&error) {
             call.rollback_egress(err_checkpoint);
             if foreign_space && !external {
                 call.invalidate_provider_selection(&scope.scope().space_id);

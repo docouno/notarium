@@ -67,7 +67,7 @@ pub(in crate::mcp) fn validate_link_proposal_input(
             }
             Ok(())
         }
-        _ => Err(DomainError::ResourceNotFound.into()),
+        _ => Err(invalid(ValidationReason::InvalidQuery)),
     }
 }
 
@@ -86,7 +86,7 @@ async fn authorize_confirmed_link(
             super::super::super::note_tools::authorize_note_write(scope, &source.facts)?;
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-            let class = authorize_trashed_replay_source(call, scope, &plan.source).await?;
+            let (class, _) = authorize_trashed_replay_source(call, scope, &plan.source).await?;
             super::super::super::note_tools::authorize_proposal_note_class(class)?;
         }
         Err(error) => return Err(error),
@@ -124,7 +124,7 @@ pub(in crate::mcp) async fn plan_links(
     let links = match name {
         ToolName::Link => vec![decode(args)?],
         ToolName::LinkMany => decode::<LinkManyInput>(args)?.links,
-        _ => return Err(DomainError::ResourceNotFound.into()),
+        _ => return Err(invalid(ValidationReason::InvalidQuery)),
     };
     if links.is_empty() || links.len() > 100 {
         return Err(invalid(ValidationReason::InvalidLimit));
@@ -300,11 +300,12 @@ pub(in crate::mcp) async fn describe_links(
         // A ready step remains executable in the persisted plan. A failed
         // recheck must stop preview, never display it as a rejected step.
         let scope = call.confined_space(plan.scope.clone()).await?;
-        let class = authorize_source(
+        let (class, _) = authorize_source(
             call,
             &scope,
             &plan.source,
             plan.source_project.as_ref(),
+            None,
             false,
             None,
         )

@@ -236,12 +236,12 @@ pub(super) async fn witness_memory_revision(
     Ok(())
 }
 
-async fn witness_memory_target_origin(
+async fn admit_memory_target_boundary(
     witness_call: &ToolCallContext<'_>,
     witness_scope: &SpaceContext,
     target: &MemoryTarget,
     required_read: Option<DocClass>,
-) -> Result<(), PortError> {
+) -> Result<SpaceContext, PortError> {
     let space_id = &witness_scope.scope().space_id;
     witness_call.invalidate_provider_selection(space_id);
     let fresh_scope = witness_call
@@ -250,34 +250,56 @@ async fn witness_memory_target_origin(
         .map_err(|err| witness_call.collapse_hidden(err))?;
     match target {
         MemoryTarget::Project { folder } => {
-            if let Some(class) = required_read {
-                corpus::admit_folder_boundary(
-                    witness_call,
-                    &fresh_scope,
-                    folder,
-                    Some(&folder.folder_id),
-                    Some(class),
-                )
+            corpus::admit_folder_boundary(
+                witness_call,
+                &fresh_scope,
+                folder,
+                Some(&folder.folder_id),
+                required_read,
+            )
+            .await
+            .map_err(|err| witness_call.collapse_hidden(err))?;
+        }
+        MemoryTarget::User { .. } => {
+            // `MemoryTarget::User` is a Space-wide service even when the Space root
+            // is a root project. Re-check live Space-wide provider consent so
+            // narrowing to `project_only = Some(root)` cannot bypass `admit_provider_egress`.
+            corpus::admit_space_root_boundary(witness_call, &fresh_scope, required_read)
                 .await
                 .map_err(|err| witness_call.collapse_hidden(err))?;
-            }
-            corpus::record_folder_origin(witness_call, &fresh_scope, folder)
+        }
+    }
+    Ok(fresh_scope)
+}
+
+async fn record_memory_target_origin(
+    witness_call: &ToolCallContext<'_>,
+    fresh_scope: &SpaceContext,
+    target: &MemoryTarget,
+) -> Result<(), PortError> {
+    match target {
+        MemoryTarget::Project { folder } => {
+            corpus::record_folder_origin(witness_call, fresh_scope, folder)
                 .await
                 .map_err(|err| witness_call.collapse_hidden(err))?;
         }
         MemoryTarget::User { .. } => {
-            // `MemoryTarget::User` is a Space-wide service even when the Space root
-            // is a root project. Re-check live Space-wide provider consent and emit
-            // a Space-wide metadata witness so narrowing to `project_only = Some(root)`
-            // cannot bypass `admit_provider_egress`.
-            corpus::admit_space_root_boundary(witness_call, &fresh_scope, required_read)
-                .await
-                .map_err(|err| witness_call.collapse_hidden(err))?;
-            corpus::record_nearest_live_folder_origin(witness_call, &fresh_scope, None, "").await?;
-            witness_call.record_space_metadata_witness(space_id)?;
+            corpus::record_nearest_live_folder_origin(witness_call, fresh_scope, None, "").await?;
+            witness_call.record_space_metadata_witness(&fresh_scope.scope().space_id)?;
         }
     }
     Ok(())
+}
+
+async fn witness_memory_target_origin(
+    witness_call: &ToolCallContext<'_>,
+    witness_scope: &SpaceContext,
+    target: &MemoryTarget,
+    required_read: Option<DocClass>,
+) -> Result<(), PortError> {
+    let fresh_scope =
+        admit_memory_target_boundary(witness_call, witness_scope, target, required_read).await?;
+    record_memory_target_origin(witness_call, &fresh_scope, target).await
 }
 
 pub(super) async fn witness_memory_readonly(
@@ -290,37 +312,13 @@ pub(super) async fn witness_memory_readonly(
     if !witness_call.is_in_app() {
         return Ok(());
     }
-    let space_id = &witness_scope.scope().space_id;
     let required_read = conditional.then_some(DocClass::AgentMemory);
-    if conditional {
-        witness_call.invalidate_provider_selection(space_id);
-        let fresh_scope = witness_call
-            .confine_scope(witness_scope.clone())
-            .await
-            .map_err(|err| witness_call.collapse_hidden(err))?;
-        match target {
-            MemoryTarget::Project { folder } => {
-                corpus::admit_folder_boundary(
-                    witness_call,
-                    &fresh_scope,
-                    folder,
-                    Some(&folder.folder_id),
-                    required_read,
-                )
-                .await
-                .map_err(|err| witness_call.collapse_hidden(err))?;
-            }
-            MemoryTarget::User { .. } => {
-                corpus::admit_space_root_boundary(witness_call, &fresh_scope, required_read)
-                    .await
-                    .map_err(|err| witness_call.collapse_hidden(err))?;
-            }
-        }
-    }
+    let fresh_scope =
+        admit_memory_target_boundary(witness_call, witness_scope, target, required_read).await?;
     let space = witness_call
         .registry
         .catalog
-        .space(witness_call.budget(), space_id.clone())
+        .space(witness_call.budget(), fresh_scope.scope().space_id.clone())
         .await
         .map_err(|err| witness_call.collapse_hidden(err))?;
     let can_write_memory_space = write_scope
@@ -335,7 +333,7 @@ pub(super) async fn witness_memory_readonly(
     if !can_write_memory_space {
         return Ok(());
     }
-    witness_memory_target_origin(witness_call, witness_scope, target, required_read).await
+    record_memory_target_origin(witness_call, &fresh_scope, target).await
 }
 
 pub(super) enum UserMemoryAccess {
@@ -439,10 +437,24 @@ pub(super) async fn handle(
         identity,
         MemoryWriteMode::CreateIfMissing,
     )?;
-    let writer = call
-        .corpus_writer(scope)
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let required_project = match &route.target {
+        MemoryTarget::User { .. } => super::RequiredProjectScope::SpaceWide,
+        MemoryTarget::Project { folder } => super::RequiredProjectScope::Project(&folder.folder_id),
+    };
+    let writer = match call.corpus_writer(scope).await {
+        Ok(writer) => writer,
+        Err(err) => {
+            return Err(call
+                .settle_pre_write_writer_error(
+                    pre_commit.clone(),
+                    &route.scope,
+                    conditional.then_some(DocClass::AgentMemory),
+                    Some(required_project),
+                    err,
+                )
+                .await);
+        }
+    };
     let post_scope = call
         .is_in_app()
         .then(|| call.post_write_scope(&writer))
