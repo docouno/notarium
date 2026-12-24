@@ -3172,16 +3172,16 @@ impl EngineAuthContext {
     /// to `ResourceNotFound`. Under `InAppProvider`, any class absent from live
     /// `read_classes` collapses to `ResourceNotFound`. Under a `project_root` pin,
     /// Space-service `DocClass::Profile` collapses to `ResourceNotFound`.
-    pub fn authorize_direct_class_write(
+    pub fn authorize_direct_class_write_static(
         &self,
-        space: &Space,
+        space_id: &SpaceId,
         class: DocClass,
         existing_resource: bool,
     ) -> DomainResult<()> {
-        self.authorize_space_write(space)?;
+        self.authorize_space_write_static(space_id)?;
         let grant = self
             .spaces
-            .get(&space.id)
+            .get(space_id)
             .ok_or(DomainError::ResourceNotFound)?;
         if (self.in_app_provider.is_some() && !grant.read_classes.contains(&class))
             || (grant.project_root.is_some() && class == DocClass::Profile)
@@ -3194,9 +3194,22 @@ impl EngineAuthContext {
         if class == DocClass::Skill {
             self.authorize_ability_mutation()?;
         }
-        if !grant.write_classes.contains(&class)
-            || (space.kind == SpaceKind::Instance && class != DocClass::Skill)
-        {
+        if !grant.write_classes.contains(&class) {
+            return Err(DomainError::SpaceReadOnly);
+        }
+        Ok(())
+    }
+
+    /// Check direct class admission against the live Space lifecycle and kind.
+    pub fn authorize_direct_class_write(
+        &self,
+        space: &Space,
+        class: DocClass,
+        existing_resource: bool,
+    ) -> DomainResult<()> {
+        self.authorize_space_write(space)?;
+        self.authorize_direct_class_write_static(&space.id, class, existing_resource)?;
+        if space.kind == SpaceKind::Instance && class != DocClass::Skill {
             return Err(DomainError::SpaceReadOnly);
         }
         Ok(())

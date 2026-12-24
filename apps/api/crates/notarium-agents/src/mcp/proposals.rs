@@ -1,7 +1,7 @@
 use super::{
     EgressTarget, ToolCallContext, ToolName, ToolRegistry, corpus, derive_digest, derive_key,
     invalid,
-    memory::{MemoryArgs, MemoryInput},
+    memory::{MemoryArgs, MemoryInput, UserMemoryAccess},
     note_tools, organize, session,
 };
 use notarium_core::{
@@ -258,6 +258,7 @@ async fn admit_proposal_targets(
             let user_scope = Box::pin(super::memory::admit_user_boundary(
                 call,
                 parsed.has_version_token(),
+                UserMemoryAccess::Proposal,
             ))
             .await?;
             let target = parsed.user_target(call)?;
@@ -1207,8 +1208,12 @@ async fn plan_memory(
                         .await
                         .map_err(|err| provider.collapse_hidden(err))?
                 } else {
-                    super::memory::admit_user_boundary(provider, input.version_token.is_some())
-                        .await?
+                    super::memory::admit_user_boundary(
+                        provider,
+                        input.version_token.is_some(),
+                        UserMemoryAccess::Proposal,
+                    )
+                    .await?
                 };
                 let owner_scope = owner.confined_space(provider_scope.scope().clone()).await?;
                 super::memory::witness_memory_readonly(

@@ -79,6 +79,7 @@ impl MemoryArgs {
                 MemoryTarget::Project { folder } => {
                     let scope = expected.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                     let confined = call.confined_space(scope.clone()).await?;
+                    call.authorize_space_write(&confined)?;
                     // The catalog checks that this exact folder is a live
                     // project as part of the authorized slot lookup.
                     corpus::admit_folder_boundary(
@@ -91,9 +92,10 @@ impl MemoryArgs {
                     .await?;
                     Some(confined)
                 }
-                MemoryTarget::User { .. } => {
-                    Some(admit_user_boundary(call, self.has_version_token()).await?)
-                }
+                MemoryTarget::User { .. } => Some(
+                    admit_user_boundary(call, self.has_version_token(), UserMemoryAccess::Direct)
+                        .await?,
+                ),
             }
         } else {
             None
@@ -268,9 +270,15 @@ pub(super) async fn witness_memory_readonly(
     witness_memory_target_origin(witness_call, witness_scope, target).await
 }
 
+pub(super) enum UserMemoryAccess {
+    Direct,
+    Proposal,
+}
+
 pub(super) async fn admit_user_boundary(
     call: &ToolCallContext<'_>,
     has_version_token: bool,
+    access: UserMemoryAccess,
 ) -> Result<SpaceContext, PortError> {
     let pin = call
         .auth
@@ -286,6 +294,10 @@ pub(super) async fn admit_user_boundary(
         return Err(DomainError::ResourceNotFound.into());
     }
     let scope = call.confined_space(space.history).await?;
+    // Proposals check write authority on the detached human account.
+    if matches!(access, UserMemoryAccess::Direct) {
+        call.authorize_space_write(&scope)?;
+    }
     corpus::admit_space_root_boundary(
         call,
         &scope,
@@ -309,8 +321,12 @@ pub(super) async fn handle(
             let (target, history) = match (name, args.project.as_deref()) {
                 (ToolName::RememberAboutUser, _) => (args.user_target(call)?, None),
                 (ToolName::RememberAboutProject, Some(handle)) => {
-                    let (scope, project) =
-                        session::resolve_project_for_direct_write(call, handle).await?;
+                    let (scope, project) = session::resolve_project_for_direct_write(
+                        call,
+                        handle,
+                        session::DirectWriteKind::SpaceOnly,
+                    )
+                    .await?;
                     (
                         MemoryTarget::Project {
                             folder: project.folder,

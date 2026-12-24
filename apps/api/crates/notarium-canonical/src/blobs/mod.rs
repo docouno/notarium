@@ -1906,14 +1906,22 @@ impl crate::runtime::CanonicalStore {
                         .is_some_and(|w| w.active_sqlite_ops_count() >= 32)
                     && crate::runtime::IMPORT_BLOCKING.try_with(|_| ()).is_err();
 
-                let deferred = if presync_in_phase1 {
+                let presynced_guard = presync_in_phase1
+                    .then(|| local.try_acquire_presynced_slot())
+                    .flatten();
+                let deferred = if presynced_guard.is_some() {
                     let local_cl = Arc::clone(local);
                     let space_cl = scope.space_id.clone();
                     let pub_cl = pub_id.clone();
                     let frame_cl = Arc::clone(&frame);
                     let (item_dirs, temp_file) = self
                         .run_local_cas_blocking("local_presync_join", move || {
-                            local_cl.stage_physical_file_deferred(&space_cl, &pub_cl, &frame_cl)
+                            local_cl.write_staging_file(
+                                &space_cl,
+                                &pub_cl,
+                                &frame_cl,
+                                presynced_guard,
+                            )
                         })
                         .await??;
                     DeferredLocalStaging::new_presynced(
@@ -5867,6 +5875,80 @@ async fn bulk_staging_closes_files_without_publishing_partial_windows() {
     // A rollback before publication must remove every staged file.
     drop(entries);
     assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    runtime.shutdown().await.unwrap();
+    drop((local, store));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn phase1_presync_bounds_open_files_under_sqlite_contention() {
+    use crate::{CanonicalConfig, CanonicalRuntime};
+    use local::MAX_PRESYNCED_OPEN_FILES;
+    use notarium_core::{
+        epoch::DataRoot,
+        ids::{HistoryIncarnation, InstallationId},
+    };
+
+    let path = std::env::temp_dir().join(new_prefixed_hex_id("cas-presync-").unwrap());
+    let staging = path.join("blobs/.staging");
+    let config =
+        CanonicalConfig::local_default(InstallationId::from_bytes([7; 16]), DataRoot::new(&path));
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let local = store.local_store_arc().unwrap();
+    let scope = HistoryScope {
+        space_id: SpaceId::from_bytes([8; 16]),
+        incarnation: HistoryIncarnation::from_bytes([9; 16]),
+    };
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let writer = store.inner.writer().unwrap();
+    let active = writer.enter_write_op(&scope.space_id, 32);
+    assert!(writer.active_sqlite_ops_count() >= 32);
+
+    // Keep enough deferred files for a full writer window and a partial one.
+    const COUNT: usize = 200;
+    let mut batch = Vec::with_capacity(COUNT);
+    for i in 0..COUNT {
+        let prepared = store.prepare_blob(&i.to_le_bytes()).unwrap();
+        let ticket = store
+            .stage_blob_for_batch_with_sql_budget(&scope, epoch, &prepared, None, None)
+            .await
+            .unwrap();
+        let item = ticket.take_deferred_local_staging().unwrap();
+        if i >= MAX_PRESYNCED_OPEN_FILES {
+            assert!(item.take_presynced().is_none());
+        }
+        batch.push(item);
+        assert_eq!(
+            local.presynced_open_count(),
+            (i + 1).min(MAX_PRESYNCED_OPEN_FILES)
+        );
+    }
+    assert_eq!(
+        std::fs::read_dir(&staging).unwrap().count(),
+        MAX_PRESYNCED_OPEN_FILES
+    );
+
+    let entries = store
+        .prepare_and_sync_local_stagings_async(batch)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), COUNT);
+    assert_eq!(std::fs::read_dir(&staging).unwrap().count(), COUNT);
+    assert_eq!(local.presynced_open_count(), 0);
+
+    // A cancelled ticket releases its slot even while synced entries await publication.
+    let prepared = store.prepare_blob(b"cancelled").unwrap();
+    let ticket = store
+        .stage_blob_for_batch_with_sql_budget(&scope, epoch, &prepared, None, None)
+        .await
+        .unwrap();
+    assert_eq!(local.presynced_open_count(), 1);
+    drop(ticket);
+    assert_eq!(local.presynced_open_count(), 0);
+    drop(entries);
+    assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0);
+    drop(active);
     runtime.shutdown().await.unwrap();
     drop((local, store));
     std::fs::remove_dir_all(path).unwrap();

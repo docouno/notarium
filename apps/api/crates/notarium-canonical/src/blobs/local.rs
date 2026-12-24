@@ -3,7 +3,7 @@ use std::{
     io::{self, Read, Write},
     sync::{
         Arc, Mutex, RwLock as StdRwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -158,6 +158,22 @@ impl PinnedDir {
     }
 }
 
+pub(super) const MAX_PRESYNCED_OPEN_FILES: usize = 64;
+
+pub(super) struct PresyncedFileGuard(Arc<AtomicUsize>);
+
+impl Drop for PresyncedFileGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct OpenTempFile {
+    // Field drop order closes the descriptor before returning its Phase-1 slot.
+    file: cap_std::fs::File,
+    _presynced_guard: Option<PresyncedFileGuard>,
+}
+
 pub struct DeferredLocalTempFile {
     staging_dir: Arc<PinnedDir>,
     shard_dir: Arc<PinnedDir>,
@@ -165,7 +181,7 @@ pub struct DeferredLocalTempFile {
     op_gate: Arc<tokio::sync::RwLock<bool>>,
     open_session_id: Option<String>,
     slot: Option<u32>,
-    tmp_file: Option<cap_std::fs::File>,
+    tmp_file: Option<OpenTempFile>,
     tmp_name: String,
     tmp_unlinked: bool,
     #[cfg(test)]
@@ -189,9 +205,8 @@ impl DeferredLocalTempFile {
     /// Wave A1: flushes blob data durability (`fdatasync` / `F_FULLFSYNC`) without mutating
     /// directory entries so concurrent `sync_data_only` calls coalesce into one journal commit.
     pub fn sync_data_only(&mut self) -> Result<(), PortError> {
-        if let Some(file) = self.tmp_file.take() {
-            sync_blob_file(&file)?;
-            drop(file);
+        if let Some(open) = self.tmp_file.take() {
+            sync_blob_file(&open.file)?;
         }
         Ok(())
     }
@@ -221,10 +236,7 @@ impl DeferredLocalTempFile {
     /// links the synced inode without clobbering an existing publication.
     /// Only a new link belongs to this batch if it later rolls back.
     pub fn publish_into_place(mut self) -> Result<(SpaceId, String), PortError> {
-        if let Some(file) = self.tmp_file.take() {
-            sync_blob_file(&file)?;
-            drop(file);
-        }
+        self.sync_data_only()?;
         let inflight_name = inflight_marker_name(self.space_id.as_str(), &self.publication_id);
         let mut opts = cap_std::fs::OpenOptions::new();
         opts.write(true).create_new(true).follow(FollowSymlinks::No);
@@ -395,6 +407,7 @@ fn is_fd_exhausted_io_err(err: &io::Error) -> bool {
 pub struct LocalBlobStore {
     root_dir: Arc<PinnedDir>,
     free_staging_slots: Arc<Mutex<Vec<u32>>>,
+    presynced_open: Arc<AtomicUsize>,
     dir_cache: StdRwLock<HashMap<String, Arc<PinnedDir>>>,
     open_session_id: StdRwLock<Option<String>>,
     op_gate: Arc<tokio::sync::RwLock<bool>>,
@@ -428,6 +441,7 @@ impl LocalBlobStore {
                     .map_err(|e| internal_not_committed("local_cas_root", e.to_string()))?,
             ),
             free_staging_slots: Arc::new(Mutex::new(Vec::with_capacity(64))),
+            presynced_open: Arc::new(AtomicUsize::new(0)),
             dir_cache: StdRwLock::new(HashMap::new()),
             open_session_id: StdRwLock::new(None),
             op_gate: Arc::new(tokio::sync::RwLock::new(false)),
@@ -602,6 +616,20 @@ impl LocalBlobStore {
             })?;
         }
         Ok(())
+    }
+
+    pub(super) fn try_acquire_presynced_slot(&self) -> Option<PresyncedFileGuard> {
+        self.presynced_open
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |open| {
+                (open < MAX_PRESYNCED_OPEN_FILES).then_some(open + 1)
+            })
+            .ok()?;
+        Some(PresyncedFileGuard(Arc::clone(&self.presynced_open)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn presynced_open_count(&self) -> usize {
+        self.presynced_open.load(Ordering::Acquire)
     }
 
     fn alloc_staging_slot(&self) -> u32 {
@@ -928,6 +956,16 @@ impl LocalBlobStore {
         publication_id: &str,
         compressed_frame: &[u8],
     ) -> Result<(PendingDirSyncs, Option<DeferredLocalTempFile>), PortError> {
+        self.write_staging_file(space_id, publication_id, compressed_frame, None)
+    }
+
+    pub(super) fn write_staging_file(
+        &self,
+        space_id: &SpaceId,
+        publication_id: &str,
+        compressed_frame: &[u8],
+        presynced_guard: Option<PresyncedFileGuard>,
+    ) -> Result<(PendingDirSyncs, Option<DeferredLocalTempFile>), PortError> {
         validate_safe_component(space_id.as_str())?;
         validate_safe_component(publication_id)?;
         let shard = local_blob_shard(publication_id);
@@ -1023,7 +1061,10 @@ impl LocalBlobStore {
                 op_gate: self.op_gate(),
                 open_session_id: self.current_open_session_id(),
                 slot: Some(slot),
-                tmp_file: Some(tmp_file),
+                tmp_file: Some(OpenTempFile {
+                    file: tmp_file,
+                    _presynced_guard: presynced_guard,
+                }),
                 tmp_name,
                 tmp_unlinked: false,
                 #[cfg(test)]

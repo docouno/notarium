@@ -7854,6 +7854,8 @@ pub(super) enum SettlementFault {
     SkillsBudget,
     OversizedProjects,
     NoteNotReady(Arc<std::sync::atomic::AtomicUsize>),
+    CountProjectAbilities(Arc<std::sync::atomic::AtomicUsize>),
+    HiddenFolderOrigin(notarium_core::model::FolderRef),
 }
 
 struct HookedCatalog {
@@ -7886,6 +7888,11 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         source: notarium_core::ports::CatalogDisclosure,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::classes::CanonicalMetadataContent>
     {
+        if let Some(SettlementFault::HiddenFolderOrigin(folder)) = &self.settlement
+            && matches!(&source, CatalogDisclosure::Folder(target) if target == folder)
+        {
+            return Box::pin(async { Err(DomainError::ResourceNotFound.into()) });
+        }
         if let Some(ref hide_space) = self.hide_folder_space
             && let notarium_core::ports::CatalogDisclosure::Folder(ref f) = source
             && f.space_id == *hide_space
@@ -7988,6 +7995,9 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         ctx: SpaceContext,
         projects: Vec<FolderId>,
     ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::AbilitySummary>> {
+        if let Some(SettlementFault::CountProjectAbilities(reads)) = &self.settlement {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.inner.list_project_abilities(ctx, projects)
     }
     fn ability_summary(

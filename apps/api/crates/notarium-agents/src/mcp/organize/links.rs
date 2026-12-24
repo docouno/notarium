@@ -593,22 +593,6 @@ async fn resolve_link_label(
     }
 }
 
-fn authorize_link_space_write(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-) -> Result<(), PortError> {
-    let space_id = &scope.scope().space_id;
-    if call
-        .auth
-        .pinned_write_space()
-        .is_some_and(|pin| pin != space_id)
-    {
-        return Err(DomainError::SpaceReadOnly.into());
-    }
-    scope.auth().authorize_space_write_static(space_id)?;
-    Ok(())
-}
-
 async fn authorize(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -616,7 +600,7 @@ async fn authorize(
     allow_trashed_replay: bool,
     hydrated_alias: Option<NoteMetadataSnapshot>,
 ) -> Result<DocClass, PortError> {
-    authorize_link_space_write(call, scope)?;
+    call.authorize_space_write(scope)?;
     let source_class = match corpus::note_in_space_preflight(call, scope, &plan.source).await {
         Ok(source) => {
             corpus::admit_note_write(call, scope, &source).await?;
@@ -762,7 +746,7 @@ async fn hydrate_journaled(
                 (Some(revision), Some(expected_digest)) => {
                     // Label hydration reads the target before source authorization.
                     if replayed {
-                        authorize_link_space_write(call, scope)?;
+                        call.authorize_space_write(scope)?;
                     }
                     hydrated_alias =
                         resolve_link_label(call, scope, &note, revision, expected_digest, replayed)

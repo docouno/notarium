@@ -75,6 +75,21 @@ impl Worker<'_> {
         );
     }
 
+    // A failed withdrawal leaves the installed stage at the target. Neither
+    // disk admission nor a later Trash event may treat it as an editor save.
+    fn note_stage<'a>(&'a self, note: &NoteId, path: &'a Path) -> Option<&'a FileStamp> {
+        self.journal.intents_at(path).find_map(|intent| {
+            if let Action::Publish(action) = &intent.action
+                && action.purpose == PublishPurpose::Note
+                && !action.abandoned
+                && &action.desired.note == note
+            {
+                return action.staged.as_ref();
+            }
+            None
+        })
+    }
+
     // A save, move or deletion can invalidate the source of a replacement
     // or rename. None denotes a confirmed absence of the old name.
     pub(super) fn release_changed_source(
@@ -104,6 +119,14 @@ impl Worker<'_> {
             })
             .cloned()
             .collect();
+        if !pending.is_empty()
+            && let Some(stamp) = stamp
+            && let Some(stage) = self.note_stage(id, source)
+            && same_file_content(stage, stamp)
+            && !self.publication_path_allowed(source)?
+        {
+            return Ok(false);
+        }
         for mut intent in pending {
             match self.abandon_preparation(&mut intent)? {
                 Abandon::Done => {}
@@ -191,6 +214,15 @@ impl Worker<'_> {
         let Some(current) = self.store.read_vault_note(&self.config.context, id).await? else {
             self.journal.clear_conversion_name(id)?;
             self.clear_move_claims(id)?;
+            if let Some(old) = &previous {
+                let path = Path::new(&old.path.relative);
+                if let Some(stage) = self.note_stage(id, path)
+                    && matches!(self.vault.matches_stamp(path, Some(stage)), Ok(true))
+                    && !self.publication_path_allowed(path)?
+                {
+                    return Ok(());
+                }
+            }
             self.release_former_targets(id, None, None).await?;
             if let Some(previous) = previous {
                 self.retire_observation(previous).await?;
@@ -798,7 +830,10 @@ impl Worker<'_> {
             .store
             .vault_observation_for(ctx, &self.binding, &note)
             .await?;
-        let withdrawal = self.plan_withdrawal_as(&intent.target, &stamp, withdrawal_owner)?;
+        let Some(withdrawal) = self.plan_withdrawal_as(&intent.target, &stamp, withdrawal_owner)?
+        else {
+            return Ok(false);
+        };
         if let Some(old) = old
             && intent.target == Path::new(&old.path.relative)
             && !same_file(&old.file, &stamp)
@@ -808,7 +843,7 @@ impl Worker<'_> {
         self.finish_publication_inner(intent, captured, owner_override, clear_quarantine)?;
         // During recovery, defer withdrawal execution to the post-loop pass so
         // a sibling conversion intent reuses the same planned withdrawal.
-        if !defer_withdrawal && let Some(withdrawal) = withdrawal {
+        if !defer_withdrawal {
             self.recover_withdrawal(&withdrawal).await?;
         }
         Ok(false)
@@ -1237,6 +1272,9 @@ impl Worker<'_> {
         if let Some(captured) = captured {
             let cleaned = self.clean_captured(intent.id, &intent.target, captured, owner)?;
             clear_quarantine &= cleaned;
+        }
+        if action.retire.is_some() && retirement.is_none() {
+            return Ok(());
         }
         clear_quarantine &= !self
             .journal
@@ -2771,9 +2809,11 @@ impl Worker<'_> {
                                 target_handoff.filter(|handoff| handoff.new_note.is_none())
                             && let Some(expected) = action.expected.as_ref()
                             && !same_file(&handoff.observation.file, expected)
+                            && self
+                                .plan_withdrawal(&intent.target, expected, &handoff.old_note)?
+                                .is_none()
                         {
-                            let _ =
-                                self.plan_withdrawal(&intent.target, expected, &handoff.old_note)?;
+                            continue;
                         }
                         if let Abandon::Active(preserved) = self.abandon_intent(&mut intent).await?
                         {

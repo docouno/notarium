@@ -300,7 +300,7 @@ pub(super) fn witness_space_metadata(
     call.record_space_metadata_witness(id)
 }
 
-pub(super) fn probes_prefix(count: usize, path: &str) -> bool {
+fn probes_prefix(count: usize, path: &str) -> bool {
     count > 1 && path.split('/').count() >= count
 }
 
@@ -1241,8 +1241,14 @@ pub(super) async fn witness_folder_readonly_in_writable_space(
     write_scope: &SpaceContext,
     space: &notarium_core::auth::Space,
     target: &FolderRef,
+    class: DocClass,
 ) -> Result<(), PortError> {
-    if witness_call.is_in_app() && write_scope.auth().authorize_space_write(space).is_ok() {
+    if witness_call.is_in_app()
+        && write_scope
+            .auth()
+            .authorize_direct_class_write(space, class, false)
+            .is_ok()
+    {
         record_folder_origin(witness_call, witness_scope, target)
             .await
             .map_err(|err| witness_call.collapse_hidden(err))?;
@@ -1265,11 +1271,61 @@ pub(super) async fn record_nearest_live_folder_origin(
     record_folder_origin(call, scope, &anchor.reference).await
 }
 
+pub(super) async fn witness_destination_readonly_on_writable_space(
+    call: &ToolCallContext<'_>,
+    post_scope: &SpaceContext,
+    base: Option<FolderId>,
+    suffix: &str,
+) -> Result<(), PortError> {
+    if !call.is_in_app() {
+        return Ok(());
+    }
+    let (anchor, _) = resolve_nearest_live_folder(call, post_scope, base.clone(), suffix)
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    let anchor = load_active_folder(call, post_scope, &anchor.reference)
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    if anchor.write_locked {
+        return record_folder_origin(call, post_scope, &anchor.reference).await;
+    }
+
+    // The original locked destination may have been renamed or moved away from
+    // its saved path. Follow historical folder aliases before falling back to
+    // the unlocked ancestor and Space-level witnesses.
+    let space_id = &post_scope.scope().space_id;
+    let can_wide = post_scope.auth().can_access_space_wide(space_id);
+    if !suffix.is_empty()
+        && let Some(aliased) = lookup_folder_path(call, post_scope, base, suffix)
+            .await
+            .map_err(|err| call.collapse_hidden(err))?
+        && aliased.reference != anchor.reference
+    {
+        let aliased = load_active_folder(call, post_scope, &aliased.reference)
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
+        if aliased.write_locked {
+            record_folder_origin(call, post_scope, &aliased.reference).await?;
+            if can_wide && aliased.project != anchor.project {
+                call.record_space_metadata_witness(space_id)?;
+                call.record_space_projects_witness(space_id)?;
+            }
+            return Ok(());
+        }
+    }
+    if can_wide {
+        call.record_space_metadata_witness(space_id)?;
+        call.record_space_projects_witness(space_id)?;
+    }
+    record_folder_origin(call, post_scope, &anchor.reference).await
+}
+
 pub(super) async fn witness_nearest_live_folder_readonly(
     call: &ToolCallContext<'_>,
     post_scope: &SpaceContext,
     base: Option<FolderId>,
     suffix: &str,
+    class: DocClass,
 ) -> Result<(), PortError> {
     if !call.is_in_app() {
         return Ok(());
@@ -1282,20 +1338,19 @@ pub(super) async fn witness_nearest_live_folder_readonly(
         .map_err(|err| call.collapse_hidden(err))?;
     if post_scope
         .auth()
-        .authorize_space_write(&space.space)
+        .authorize_direct_class_write(&space.space, class, false)
         .is_ok()
     {
-        record_nearest_live_folder_origin(call, post_scope, base, suffix).await?;
+        witness_destination_readonly_on_writable_space(call, post_scope, base, suffix).await?;
     }
     Ok(())
 }
 
-async fn load_active_folder_direct_write_facts(
+async fn load_active_folder(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     target: &FolderRef,
-    class: DocClass,
-) -> Result<(CatalogFolder, notarium_core::auth::ResourceFacts), PortError> {
+) -> Result<CatalogFolder, PortError> {
     let folder = call
         .registry
         .catalog
@@ -1307,6 +1362,16 @@ async fn load_active_folder_direct_write_facts(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
+    Ok(folder)
+}
+
+async fn load_active_folder_direct_write_facts(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    target: &FolderRef,
+    class: DocClass,
+) -> Result<(CatalogFolder, notarium_core::auth::ResourceFacts), PortError> {
+    let folder = load_active_folder(call, scope, target).await?;
     let facts = notarium_core::auth::ResourceFacts {
         space: folder.space.clone(),
         class,
@@ -1348,6 +1413,7 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
                 write_scope,
                 &folder.space,
                 target,
+                class,
             )
             .await?;
         }

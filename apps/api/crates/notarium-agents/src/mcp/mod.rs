@@ -605,6 +605,7 @@ impl ToolRegistry {
             egress_overflowed: std::sync::atomic::AtomicBool::new(false),
             preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            witnessed_project_skill_containers: Default::default(),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             pending_retrieval: std::sync::Mutex::new(None),
             committed: std::sync::atomic::AtomicBool::new(false),
@@ -1089,6 +1090,8 @@ struct ToolCallContext<'a> {
     egress_overflowed: std::sync::atomic::AtomicBool,
     preserve_error_egress: std::sync::atomic::AtomicBool,
     selection_cache: SelectionCache,
+    witnessed_project_skill_containers:
+        std::sync::Mutex<std::collections::HashSet<(SpaceId, FolderId)>>,
     tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
     pending_retrieval: std::sync::Mutex<Option<notarium_core::ports::AgentRetrieval>>,
     committed: std::sync::atomic::AtomicBool,
@@ -1101,6 +1104,19 @@ struct ToolCallContext<'a> {
 impl<'a> ToolCallContext<'a> {
     pub(super) fn is_in_app(&self) -> bool {
         matches!(self.target, EgressTarget::InAppProvider { .. })
+    }
+
+    pub(super) fn authorize_space_write(&self, scope: &SpaceContext) -> Result<(), PortError> {
+        let space_id = &scope.scope().space_id;
+        if self
+            .auth
+            .pinned_write_space()
+            .is_some_and(|pin| pin != space_id)
+        {
+            return Err(DomainError::SpaceReadOnly.into());
+        }
+        scope.auth().authorize_space_write_static(space_id)?;
+        Ok(())
     }
 
     pub(super) fn collapse_hidden(&self, error: PortError) -> PortError {
@@ -1314,6 +1330,7 @@ impl<'a> ToolCallContext<'a> {
             egress_overflowed: std::sync::atomic::AtomicBool::new(false),
             preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            witnessed_project_skill_containers: Default::default(),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             pending_retrieval: std::sync::Mutex::new(None),
             committed: std::sync::atomic::AtomicBool::new(false),
@@ -1351,6 +1368,7 @@ impl<'a> ToolCallContext<'a> {
             egress_overflowed: std::sync::atomic::AtomicBool::new(false),
             preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            witnessed_project_skill_containers: Default::default(),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             pending_retrieval: std::sync::Mutex::new(None),
             committed: std::sync::atomic::AtomicBool::new(false),

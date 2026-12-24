@@ -1233,6 +1233,10 @@ fn retry_reconciliation(error: &PortError) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::{
+        filesystem::{FileStamp, tests::target_near_path_max},
+        publication,
+    };
     use std::fs;
 
     use notarium_canonical::{
@@ -5253,10 +5257,283 @@ mod tests {
         env.runtime.shutdown().await.unwrap();
     }
 
+    fn unsafe_withdrawal_path(worker: &Worker<'_>) -> PathBuf {
+        let root = worker.vault.path_for_watcher();
+        let path = target_near_path_max(root, "archive");
+        fs::create_dir_all(root.join(path.parent().unwrap())).unwrap();
+        let error = worker.vault.validate_publication_path(&path).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+        path
+    }
+
+    fn assert_retained_publication(worker: &Worker<'_>, intent: &Intent, path: &Path) {
+        assert!(worker.journal.blocks_input(path));
+        let journal = Journal::open(worker.roots.private_dir(), &worker.binding).unwrap();
+        assert_eq!(
+            journal.conflicts()[path.to_str().unwrap()].reason,
+            ConflictReason::UnsafePath
+        );
+        assert_eq!(journal.intents().count(), 1);
+        assert_eq!(journal.intent(intent.id).unwrap().action, intent.action);
+    }
+
+    // Reconstruct a publication installed before the vault path grew too long.
+    fn record_installation(
+        worker: &mut Worker<'_>,
+        observation: &VaultObservation,
+        purpose: PublishPurpose,
+        expected: Option<FileStamp>,
+        retire: Option<(PathBuf, FileStamp)>,
+    ) -> Intent {
+        let target = PathBuf::from(&observation.path.relative);
+        let installed = worker.read_disk(&target).unwrap().unwrap().stamp;
+        let desired = crate::journal::DesiredFile {
+            note: observation.note.clone(),
+            revision: observation.revision.clone(),
+            carrier_digest: observation.carrier_digest,
+            disk_digest: installed.digest,
+            conversion_path: (purpose == PublishPurpose::Conversion).then(|| target.clone()),
+        };
+        worker
+            .journal
+            .plan_intent(
+                target,
+                Action::Publish(Box::new(crate::journal::PublishAction {
+                    desired,
+                    purpose,
+                    expected,
+                    staged: Some(installed),
+                    retire,
+                    abandoned: false,
+                })),
+            )
+            .unwrap()
+    }
+
+    fn conversion_request(scope: &HistoryScope, old: &VaultObservation) -> Mutation<MintAndPurge> {
+        const ARMOR: &str = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+        Mutation {
+            identity: test_identity(scope, 62),
+            preconditions: Preconditions::default(),
+            input: MintAndPurge {
+                old_note: old.note.clone(),
+                expected_revision: old.revision.clone(),
+                new_note: NoteId::from_bytes([62; 16]),
+                new_slug: None,
+                encrypted_carrier: format!("---\nclass: encrypted-note\n---\n```age\n{ARMOR}```\n"),
+            },
+        }
+    }
+
+    async fn delete_for_recovery(env: &TestEnv, note: NoteId, disposition: DeleteDisposition) {
+        env.store
+            .delete_note(
+                test_context(&env.scope),
+                Mutation {
+                    identity: test_identity(&env.scope, 63),
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote { note, disposition },
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirmed_move_keeps_its_retirement_witness_when_the_old_slot_is_too_long() {
+        let env = TestEnv::open().await;
+        let note = env.create("short", 61, "# Original\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old = unsafe_withdrawal_path(&worker);
+        let target = Path::new("short.md");
+        fs::copy(env.root.join(target), env.root.join(&old)).unwrap();
+        let stamp = worker.read_disk(&old).unwrap().unwrap().stamp;
+        let observation = worker.known["short.md"].clone();
+
+        let intent = record_installation(
+            &mut worker,
+            &observation,
+            PublishPurpose::Note,
+            None,
+            Some((old.clone(), stamp.clone())),
+        );
+
+        assert!(worker.recover_confirmed(&intent).await.unwrap());
+        assert_retained_publication(&worker, &intent, &old);
+        assert_eq!(
+            worker.displaced_owners(&stamp).await.unwrap(),
+            Some(BTreeSet::from([note]))
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conversion_replay_stays_pending_when_the_retirement_slot_is_too_long() {
+        let env = TestEnv::open().await;
+        let note = env.create("short", 61, "# Original\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old = unsafe_withdrawal_path(&worker);
+        let target = Path::new("short.md");
+        fs::copy(env.root.join(target), env.root.join(&old)).unwrap();
+        let stamp = worker.read_disk(&old).unwrap().unwrap().stamp;
+        let request = conversion_request(&env.scope, &worker.known["short.md"]);
+        worker.convert(request.clone()).await.unwrap();
+
+        let observation = worker.known["short.md"].clone();
+        assert_eq!(observation.note, request.input.new_note);
+        // Model a conversion journal entry with both a capture and a retirement.
+        fs::write(env.root.join("displaced"), "# Displaced\n").unwrap();
+        let displaced = worker.read_disk(Path::new("displaced")).unwrap().unwrap();
+        let intent = record_installation(
+            &mut worker,
+            &observation,
+            PublishPurpose::Conversion,
+            Some(displaced.stamp),
+            Some((old.clone(), stamp)),
+        );
+        let slot = env.root.join(publication::slot(&intent).unwrap());
+        fs::rename(env.root.join("displaced"), &slot).unwrap();
+
+        assert!(worker.recover_confirmed(&intent).await.unwrap());
+        assert!(!slot.exists());
+        assert_retained_publication(&worker, &intent, &old);
+        assert!(worker.has_pending_cleanup(&note, &request.input.new_note));
+        assert_eq!(
+            worker.convert(request).await.unwrap().publication,
+            ConversionPublication::Pending
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    async fn replace_bound_file_near_path_max(
+        env: &TestEnv,
+        worker: &mut Worker<'_>,
+    ) -> (VaultObservation, FileStamp) {
+        let note = env.create("short", 61, "# Original\n").await;
+        worker.materialize(&note).await.unwrap();
+        let target = unsafe_withdrawal_path(worker);
+        let source = env.root.join("short.md");
+        fs::rename(&source, env.root.join(&target)).unwrap();
+        let previous = worker.known["short.md"].clone();
+        let old = VaultObservation {
+            path: vault_path(&target).unwrap(),
+            ..previous.clone()
+        };
+        worker
+            .confirm_observation(Some(previous), old.clone())
+            .await
+            .unwrap();
+        let original = worker.read_disk(&target).unwrap().unwrap().stamp;
+        fs::copy(env.root.join(&target), &source).unwrap();
+        fs::rename(source, env.root.join(&target)).unwrap();
+        (old, original)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trashed_installation_keeps_the_sql_observation_when_withdrawal_is_unsafe() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let (old, original) = replace_bound_file_near_path_max(&env, &mut worker).await;
+        let target = Path::new(&old.path.relative);
+        let intent = record_installation(
+            &mut worker,
+            &old,
+            PublishPurpose::Note,
+            Some(original),
+            None,
+        );
+        delete_for_recovery(&env, old.note.clone(), DeleteDisposition::Trash).await;
+        let ctx = test_context(&env.scope);
+
+        let Some(publication::Placement::Applied { stamp, .. }) =
+            publication::recover_published(worker.vault, &intent).unwrap()
+        else {
+            panic!("expected an installed replacement");
+        };
+        assert!(!crate::paths::same_file(&old.file, &stamp));
+        worker.recover_publications(&[]).await.unwrap();
+        assert_retained_publication(&worker, &intent, target);
+        // A spelling collision can replace the diagnostic before disk admission.
+        worker
+            .conflict(target, ConflictReason::NameCollision, None)
+            .unwrap();
+        assert!(
+            !worker
+                .release_changed_source(&old.note, target, Some(&stamp))
+                .unwrap()
+        );
+        worker.materialize(&old.note).await.unwrap();
+        assert_retained_publication(&worker, &intent, target);
+        assert_eq!(
+            env.store
+                .vault_observation_for(&ctx, &worker.binding, &old.note)
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purged_conversion_keeps_the_replacement_witness_when_withdrawal_is_unsafe() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let (old, _) = replace_bound_file_near_path_max(&env, &mut worker).await;
+        let target = Path::new(&old.path.relative);
+        let replacement = worker.read_disk(target).unwrap().unwrap().stamp;
+        let ctx = test_context(&env.scope);
+        let request = conversion_request(&env.scope, &old);
+        let minted = env
+            .store
+            .mint_and_purge(ctx.clone(), request.clone())
+            .await
+            .unwrap();
+        let successor = minted.value.new_note;
+        let cipher = &request.input.encrypted_carrier;
+        let bytes =
+            crate::carrier::materialize(cipher, DocClass::EncryptedNote, &successor.note).unwrap();
+        let intent = publication::plan(
+            &mut worker.journal,
+            target.to_owned(),
+            Some(replacement.clone()),
+            crate::journal::DesiredFile {
+                note: successor.note.clone(),
+                revision: successor.revision,
+                carrier_digest: notarium_syntax::content_digest(cipher),
+                disk_digest: crate::paths::digest(bytes.as_bytes()),
+                conversion_path: Some(PathBuf::from("short.md")),
+            },
+            PublishPurpose::Conversion,
+            None,
+        )
+        .unwrap();
+        delete_for_recovery(&env, successor.note, DeleteDisposition::Purge).await;
+        let handoffs = HandoffTracker::load(&env.store, &ctx, &worker.binding)
+            .await
+            .unwrap();
+        let handoff = &handoffs[0];
+        assert!(handoff.new_note.is_none());
+        assert_eq!(handoff.observation, old);
+        assert!(!crate::paths::same_file(
+            &handoff.observation.file,
+            &replacement
+        ));
+
+        worker.recover_publications(&handoffs).await.unwrap();
+        assert_retained_publication(&worker, &intent, target);
+        assert!(worker.has_unresolved_purge_work(handoff));
+        assert_eq!(worker.displaced_owners(&replacement).await.unwrap(), None);
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unpublishable_import_and_move_leave_canonical_folders_unchanged() {
-        use crate::filesystem::tests::target_near_path_max;
-
         let env = TestEnv::open().await;
         let ctx = test_context(&env.scope);
         let source = PathBuf::from("team/doc.md");

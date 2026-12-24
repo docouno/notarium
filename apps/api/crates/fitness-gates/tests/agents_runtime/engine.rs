@@ -90,6 +90,8 @@ pub struct ProjectionFixtures {
     before_note_metadata: Mutex<Option<MutationPause>>,
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
+    before_folder_lookup: Mutex<Option<MutationPause>>,
+    before_folder_write: Mutex<Option<MutationPause>>,
     rejected_note_edit: Mutex<Option<MutationPause>>,
     before_memory_append: Mutex<Option<MutationPause>>,
     after_memory_append: Mutex<Option<MutationPause>>,
@@ -232,6 +234,14 @@ impl ProjectionFixtures {
         MutationPause::install(&self.before_note_move)
     }
 
+    pub fn pause_folder_lookup(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.before_folder_lookup)
+    }
+
+    pub fn pause_folder_write(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.before_folder_write)
+    }
+
     pub fn pause_memory_append(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_memory_append)
     }
@@ -368,13 +378,33 @@ canonical_port!(NoteWritePort;
     replay_note_write(Mutation<NoteWriteProof>) -> Option<Committed<NoteRevision>>,
     mint_and_purge(Mutation<MintAndPurge>) -> Committed<MintAndPurgeResult>,
     rename_note(Mutation<RenameNote>) -> Committed<NoteRevision>,
-    move_folder(Mutation<MoveFolder>) -> Committed<FolderRevision>,
-    rename_folder(Mutation<RenameFolder>) -> Committed<FolderRevision>,
     rename_project(Mutation<RenameProject>) -> Committed<FolderRevision>,
     mark_project(Mutation<MarkProject>) -> Committed<FolderRevision>,
     set_project_archived(Mutation<SetProjectArchived>) -> Committed<FolderRevision>,
     accept_batch(AcceptBatch) -> BatchResult<NoteRevision>,
     accept_external_observation(Mutation<ExternalObservation>) -> ExternalObservationResult;
+
+    fn move_folder(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<MoveFolder>,
+    ) -> PortFuture<'_, Committed<FolderRevision>> {
+        Box::pin(async move {
+            MutationPause::enter(&self.1.before_folder_write, ctx.budget.cancellation.clone()).await;
+            NoteWritePort::move_folder(&self.0, ctx, request).await
+        })
+    }
+
+    fn rename_folder(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<RenameFolder>,
+    ) -> PortFuture<'_, Committed<FolderRevision>> {
+        Box::pin(async move {
+            MutationPause::enter(&self.1.before_folder_write, ctx.budget.cancellation.clone()).await;
+            NoteWritePort::rename_folder(&self.0, ctx, request).await
+        })
+    }
 
     fn link(
         &self,
@@ -918,7 +948,14 @@ impl NoteReadPort for TestEngine {
         base: Option<FolderId>,
         path: String,
     ) -> PortFuture<'_, Option<FolderSnapshot>> {
-        Box::pin(self.0.resolve_folder_path(ctx, base, path))
+        Box::pin(async move {
+            MutationPause::enter(
+                &self.1.before_folder_lookup,
+                ctx.budget.cancellation.clone(),
+            )
+            .await;
+            self.0.resolve_folder_path(ctx, base, path).await
+        })
     }
 
     fn list_child_folders(

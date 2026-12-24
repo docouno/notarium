@@ -4,9 +4,10 @@ mod address;
 use super::{EgressTarget, ToolCallContext, ToolName, ability_tools, corpus, decode, invalid};
 use address::visible_projects;
 pub(super) use address::{
-    admit_in_app_address, project_for_folder, project_handle, readable_space, readable_spaces,
-    resolve_project, resolve_project_for_direct_write, resolve_project_in, resolve_space,
-    resolve_space_for_project, resolve_space_raw, space, space_by_slug, space_history_by_slug,
+    DirectWriteKind, admit_in_app_address, project_for_folder, project_handle, readable_space,
+    readable_spaces, resolve_project, resolve_project_for_direct_write, resolve_project_in,
+    resolve_space, resolve_space_for_project, resolve_space_raw, space, space_by_slug,
+    space_history_by_slug,
 };
 
 use notarium_core::{
@@ -319,7 +320,9 @@ pub(super) async fn selected_project_for_direct_write(
     }
     let target = match project {
         Some(handle) => {
-            let (_, project) = resolve_project_for_direct_write(call, handle).await?;
+            let (_, project) =
+                resolve_project_for_direct_write(call, handle, DirectWriteKind::FolderMutation)
+                    .await?;
             Some(project.folder)
         }
         None => match loaded
@@ -333,7 +336,7 @@ pub(super) async fn selected_project_for_direct_write(
                 space(call, &folder.space_id)
                     .await?
                     .auth()
-                    .authorize_space_write_static(&folder.space_id)?;
+                    .folder_mutation_class(&folder.space_id)?;
                 Some(project_for_folder(call, folder).await?.folder)
             }
             None => None,

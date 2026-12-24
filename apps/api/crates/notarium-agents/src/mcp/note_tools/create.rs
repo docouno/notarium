@@ -88,7 +88,12 @@ async fn observe_project(
     call: &ToolCallContext<'_>,
     handle: &str,
 ) -> Result<ProjectRoute, PortError> {
-    let (scope, project) = session::resolve_project_for_direct_write(call, handle).await?;
+    let (scope, project) = session::resolve_project_for_direct_write(
+        call,
+        handle,
+        session::DirectWriteKind::Class(DocClass::UserDoc),
+    )
+    .await?;
     ProjectRoute::new(&scope, project)
 }
 
@@ -144,9 +149,11 @@ async fn placement(
         .journal_plan("create_project", || async {
             let mut project = observe_project(call, handle).await?;
             let read_scope = call.confined_space(project.scope.clone()).await?;
-            read_scope
-                .auth()
-                .authorize_space_write_static(&project.scope.space_id)?;
+            read_scope.auth().authorize_direct_class_write_static(
+                &project.scope.space_id,
+                DocClass::UserDoc,
+                false,
+            )?;
             let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
             let suffix = if let Some(raw) = precheck.as_ref().and_then(|p| p.draft_path) {
                 let cleaned = clean_path(raw)?;
@@ -187,24 +194,15 @@ async fn placement(
             Ok(project)
         })
         .await?;
-    let read_scope = call.confined_space(project.scope.clone()).await?;
-    if call
-        .auth
-        .pinned_write_space()
-        .is_some_and(|pin| pin != &project.scope.space_id)
-    {
-        return Err(DomainError::SpaceReadOnly.into());
-    }
-    read_scope
-        .auth()
-        .authorize_space_write_static(&project.scope.space_id)?;
-    if replayed {
-        let path = precheck.and_then(|p| p.draft_path);
-        if project.space_metadata_probed || path.is_some() {
-            let cleaned = path.map(clean_path).transpose()?.unwrap_or_default();
-            witness_journaled_prefix(call, &project, &cleaned, project.space_metadata_probed)
-                .await?;
-        }
+    if replayed && project.space_metadata_probed {
+        let read_scope = call.confined_space(project.scope.clone()).await?;
+        call.authorize_space_write(&read_scope)?;
+        read_scope.auth().authorize_direct_class_write_static(
+            &project.scope.space_id,
+            DocClass::UserDoc,
+            false,
+        )?;
+        corpus::witness_space_metadata(call, &read_scope)?;
     }
     project_placement(call, None, project, replayed).await
 }
@@ -219,17 +217,18 @@ async fn project_placement(
         return Err(invalid(ValidationReason::ScopeMismatch));
     }
     let read_scope = call.confined_space(project.scope.clone()).await?;
-    if provider_ctx.is_none()
-        && call
-            .auth
-            .pinned_write_space()
-            .is_some_and(|pin| pin != &project.scope.space_id)
-    {
-        return Err(DomainError::SpaceReadOnly.into());
+    if provider_ctx.is_none() {
+        call.authorize_space_write(&read_scope)?;
+    } else {
+        read_scope
+            .auth()
+            .authorize_space_write_static(&project.scope.space_id)?;
     }
-    read_scope
-        .auth()
-        .authorize_space_write_static(&project.scope.space_id)?;
+    read_scope.auth().authorize_direct_class_write_static(
+        &project.scope.space_id,
+        DocClass::UserDoc,
+        false,
+    )?;
     let write_scope = read_scope.clone().restrict_to_project(&project.reference)?;
     let live_opt = match call
         .registry
@@ -325,6 +324,7 @@ async fn project_placement(
                 &write_scope,
                 &facts.space,
                 &project.reference,
+                DocClass::UserDoc,
             )
             .await?;
         }
@@ -693,11 +693,7 @@ async fn prepare_links_journaled(
                     .collect();
                 Ok(JournaledCreateLinkTargets {
                     targets,
-                    space_metadata_probed: probed
-                        || corpus::probes_prefix(
-                            usize::from(placement.project.project_prefix_digest.0),
-                            &draft.raw_path,
-                        ),
+                    space_metadata_probed: probed,
                 })
             },
         )
@@ -853,11 +849,7 @@ async fn execute(
                         .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                     Ok(JournaledCreatePath {
                         stripped_segments,
-                        space_metadata_probed: probed
-                            || corpus::probes_prefix(
-                                usize::from(placement.project.project_prefix_digest.0),
-                                &prepared.raw_path,
-                            ),
+                        space_metadata_probed: probed,
                         raw_path_digest,
                     })
                 },
@@ -967,39 +959,34 @@ async fn execute(
                             .await
                             .map_err(|err| call.collapse_hidden(err))?;
                     }
-                    PortError::Domain(DomainError::SpaceReadOnly) => {
-                        let mut witnessed_note = false;
-                        if call.is_in_app() {
-                            match super::metadata_snapshot(
-                                call,
-                                &post_scope,
-                                &prepared.note,
-                                None,
-                                CausalBasis::Await(Default::default()),
-                            )
-                            .await
-                            {
-                                Ok(observed) => {
-                                    if observed
-                                        .metadata
-                                        .authorize_current_space_write(post_scope.auth())
-                                        .is_ok()
-                                    {
-                                        corpus::note_metadata(
-                                            call,
-                                            &post_scope,
-                                            &observed.metadata,
-                                        )
+                    PortError::Domain(DomainError::SpaceReadOnly) if call.is_in_app() => {
+                        let note_caused_readonly = match super::metadata_snapshot(
+                            call,
+                            &post_scope,
+                            &prepared.note,
+                            None,
+                            CausalBasis::Await(Default::default()),
+                        )
+                        .await
+                        {
+                            Ok(observed) => {
+                                if super::can_write_note_class(&post_scope, &observed.metadata) {
+                                    corpus::note_metadata(call, &post_scope, &observed.metadata)
                                         .await
                                         .map_err(|err| call.collapse_hidden(err))?;
-                                        witnessed_note = true;
-                                    }
                                 }
-                                Err(err) if corpus::hidden(&err) => {}
-                                Err(err) => return Err(err),
+                                matches!(
+                                    super::authorize_metadata_note_write(
+                                        &post_scope,
+                                        &observed.metadata
+                                    ),
+                                    Err(PortError::Domain(DomainError::SpaceReadOnly))
+                                )
                             }
-                        }
-                        if !witnessed_note {
+                            Err(err) if corpus::hidden(&err) => false,
+                            Err(err) => return Err(err),
+                        };
+                        if !note_caused_readonly {
                             let origin_scope = call
                                 .confine_scope(call.refresh_space(&placement.read_scope)?)
                                 .await?;
@@ -1008,6 +995,7 @@ async fn execute(
                                 &origin_scope,
                                 Some(project_id),
                                 &suffix,
+                                DocClass::UserDoc,
                             )
                             .await?;
                         }

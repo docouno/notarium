@@ -429,8 +429,8 @@ that exposes these attributes and permits renames between the two directories.
 The journal preserves a request with an unknown commit outcome for replay.
 The replay carrier is stored alongside its record in the private data root.
 Portable paths are limited to 32,760 UTF-8 bytes and the local filesystem
-limit also applies. Journal records are bounded to 96 KiB, and reserved
-material records are bounded to 128 KiB to cover nested project paths.
+limit also applies. Journal records and reserved material records are
+both bounded to 128 KiB to cover nested project paths.
 A definitive rejection ends the request, even if a conflicting name later
 becomes available.
 

@@ -100,6 +100,22 @@ fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError
 }
 
 impl FolderRoute {
+    async fn witness_project_drift(
+        &self,
+        call: &ToolCallContext<'_>,
+        scope: &SpaceContext,
+        live_project: Option<&FolderId>,
+    ) -> Result<(), PortError> {
+        if !self.space_metadata_probed
+            && self.addressed_project.is_some()
+            && live_project != self.addressed_project.as_ref()
+        {
+            authorize_space_wide_project_folder_op(call, scope).await?;
+            call.record_space_metadata_witness(&scope.scope().space_id)?;
+        }
+        Ok(())
+    }
+
     fn new(
         source: FolderSnapshot,
         operation: FolderOperation,
@@ -177,6 +193,10 @@ impl FolderAddress {
         project: Option<&str>,
         episode: Option<&EpisodeId>,
     ) -> Result<Self, PortError> {
+        if let Some(pin) = call.auth.pinned_write_space() {
+            let pin_scope = session::space(call, pin).await?;
+            pin_scope.auth().folder_mutation_class(pin)?;
+        }
         let selected = session::selected_project_for_direct_write(call, project, episode).await?;
         let (space, _) = match &selected {
             Some(project) => (project.space_id.clone(), None),
@@ -192,7 +212,7 @@ impl FolderAddress {
             return Err(DomainError::SpaceReadOnly.into());
         }
         let scope = session::space(call, &space).await?;
-        scope.auth().authorize_space_write_static(&space)?;
+        scope.auth().folder_mutation_class(&space)?;
         let grant = scope
             .auth()
             .spaces()
@@ -442,6 +462,11 @@ async fn map_folder_error(
             result
         }
         PortError::Domain(DomainError::RevisionConflict { .. }) => {
+            if call.tool == ToolName::RenameProject
+                && let Err(err) = witness_space_wide_folder_projects(call, scope).await
+            {
+                return call.collapse_hidden(err);
+            }
             if let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await {
                 return call.collapse_hidden(err);
             }
@@ -457,7 +482,9 @@ async fn map_folder_error(
                 Ok(space) => space,
                 Err(err) => return call.collapse_hidden(err),
             };
-            if scope.auth().authorize_space_write(&space.space).is_ok() {
+            if scope.auth().authorize_space_write(&space.space).is_ok()
+                && scope.auth().folder_mutation_class(&space.space.id).is_ok()
+            {
                 if let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await {
                     return call.collapse_hidden(err);
                 }
@@ -738,8 +765,12 @@ async fn plan(
             )
         }
         ParsedFolderArgs::RenameProject(args) => {
-            let (scope, project) =
-                session::resolve_project_for_direct_write(call, &args.project).await?;
+            let (scope, project) = session::resolve_project_for_direct_write(
+                call,
+                &args.project,
+                session::DirectWriteKind::FolderMutation,
+            )
+            .await?;
             authorize_space_wide_project_folder_op(call, &scope).await?;
             let source = snapshot_by_id(call, &scope, &project.folder.folder_id).await?;
             if source.revision != project.revision {
@@ -821,7 +852,7 @@ async fn witness_hidden_folder_receipt(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder_id: &FolderId,
-) -> Result<(), PortError> {
+) -> Result<Option<FolderId>, PortError> {
     let scope = call.confined_space(scope.scope().clone()).await?;
     let space_id = &scope.scope().space_id;
     let reference = FolderRef {
@@ -829,18 +860,23 @@ async fn witness_hidden_folder_receipt(
         folder_id: folder_id.clone(),
     };
     match corpus::record_folder_origin(call, &scope, &reference).await {
-        Ok(()) => return Ok(()),
+        Ok(()) => {
+            return Ok(snapshot_by_id(call, &scope, folder_id)
+                .await
+                .ok()
+                .and_then(|live| live.project));
+        }
         Err(error) if corpus::hidden(&error) => {}
         Err(error) => return Err(error),
     }
     let live = admit_trashed_replay_folder(call, &scope, folder_id).await?;
-    if let Some(project_id) = live.project {
+    if let Some(project_id) = live.project.clone() {
         let project = FolderRef {
             space_id: space_id.clone(),
             folder_id: project_id,
         };
         match corpus::record_folder_origin(call, &scope, &project).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(live.project),
             Err(error) if corpus::hidden(&error) => {}
             Err(error) => return Err(error),
         }
@@ -848,7 +884,7 @@ async fn witness_hidden_folder_receipt(
     if scope.auth().can_access_space_wide(space_id) {
         corpus::admit_space_root_boundary(call, &scope, None).await?;
         call.record_space_metadata_witness(space_id)?;
-        return Ok(());
+        return Ok(live.project);
     }
     Err(DomainError::ResourceNotFound.into())
 }
@@ -880,14 +916,8 @@ pub(super) async fn handle(
         .await?;
     let scope = call.confined_space(route.scope.clone()).await?;
     let space_id = &scope.scope().space_id;
-    if call
-        .auth
-        .pinned_write_space()
-        .is_some_and(|pin| pin != space_id)
-    {
-        return Err(DomainError::SpaceReadOnly.into());
-    }
-    scope.auth().authorize_space_write_static(space_id)?;
+    call.authorize_space_write(&scope)?;
+    scope.auth().folder_mutation_class(space_id)?;
     if replayed {
         if let Some(addressed) = &route.addressed_project
             && !scope.auth().can_access_project(space_id, addressed)
@@ -936,15 +966,12 @@ pub(super) async fn handle(
             }
             Err(error) => return Err(error),
         };
-        if replayed
-            && !route.space_metadata_probed
-            && route.addressed_project.is_some()
-            && live_project != route.addressed_project
+        route
+            .witness_project_drift(call, &scope, live_project.as_ref())
+            .await?;
+        if (in_app || replayed)
+            && let Some(parent) = dest_parent
         {
-            authorize_space_wide_project_folder_op(call, &scope).await?;
-            call.record_space_metadata_witness(space_id)?;
-        }
-        if let Some(parent) = dest_parent {
             let live_dest_project = match snapshot_by_id(call, &scope, parent).await {
                 Ok(live_dest) => {
                     if in_app {
@@ -959,19 +986,9 @@ pub(super) async fn handle(
                 }
                 Err(error) => return Err(error),
             };
-            let dest_drifted = if route.addressed_project.is_some() {
-                live_dest_project != route.addressed_project
-            } else {
-                live_dest_project != live_project
-            };
-            if replayed
-                && dest_drifted
-                && !route.space_metadata_probed
-                && route.addressed_project.is_some()
-            {
-                authorize_space_wide_project_folder_op(call, &scope).await?;
-                call.record_space_metadata_witness(space_id)?;
-            }
+            route
+                .witness_project_drift(call, &scope, live_dest_project.as_ref())
+                .await?;
         }
     }
     let identity = call.command_identity(&route.scope, name.name(), 0);
@@ -979,7 +996,7 @@ pub(super) async fn handle(
         revision: Some(route.revision.clone()),
         ..Preconditions::default()
     };
-    let folder = route.folder;
+    let folder = route.folder.clone();
     let folder_ref = FolderRef {
         space_id: route.scope.space_id.clone(),
         folder_id: folder.clone(),
@@ -1108,46 +1125,17 @@ pub(super) async fn handle(
                 .await
                 .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
         }
-        let exact_rev = committed.value.revision;
-        let snapshot = match snapshot_by_id(call, &post_scope, &folder).await {
-            Ok(current) => Some(current),
-            Err(error) if in_app && corpus::hidden(&error) => {
-                witness_hidden_folder_receipt(call, &post_scope, &folder)
-                    .await
-                    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
-                return Ok(json!({"outcome": "applied"}));
-            }
-            Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
-            Err(error) => return Err(super::super::note_tools::post_commit_error(LABEL, error)),
-        };
-        let mut result = json!({
-            "outcome": "applied",
-            "folderId": folder,
-            "versionToken": exact_rev,
-        });
-        if let Some(current) = snapshot {
-            let proof = match corpus::folder_metadata_proof(call, &post_scope, &current).await {
-                Ok(proof) => Some(proof),
-                Err(error) if in_app && corpus::hidden(&error) => {
-                    witness_hidden_folder_receipt(call, &post_scope, &folder)
-                        .await
-                        .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
-                    return Ok(json!({"outcome": "applied"}));
-                }
-                Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
-                Err(error) => {
-                    return Err(super::super::note_tools::post_commit_error(LABEL, error));
-                }
-            };
-            if let Some(proof) = proof
-                && proof.revision == exact_rev
-                && proof_ancestors_unchanged(&proof, &folder, &route.ancestor_revisions)
-            {
-                include_folder_metadata(&mut result, name, &proof.card)
-                    .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
-            }
-        }
-        return Ok(result);
+        let current = snapshot_by_id(call, &post_scope, &folder).await;
+        return folder_receipt(
+            call,
+            &post_scope,
+            &route,
+            current,
+            &committed.value.revision,
+            "applied",
+        )
+        .await
+        .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err));
     }
     let unchanged_settled = call
         .lookup_journal::<bool>("folder-unchanged-settled")
@@ -1155,17 +1143,7 @@ pub(super) async fn handle(
         .unwrap_or(false);
     if unchanged_settled {
         call.mark_replayed();
-        return replay_folder_unchanged(
-            call,
-            name,
-            &scope,
-            &route.revision,
-            &route.ancestor_revisions,
-            &folder,
-            dest_parent,
-            in_app,
-        )
-        .await;
+        return replay_folder_unchanged(call, &scope, &route, dest_parent, in_app).await;
     }
     let fenced = call.corpus_writer(scope.clone()).await?;
     let post_scope = call.post_write_scope(&fenced)?;
@@ -1224,17 +1202,8 @@ pub(super) async fn handle(
                 .unwrap_or(false)
             {
                 call.mark_replayed();
-                return replay_folder_unchanged(
-                    call,
-                    name,
-                    &post_scope,
-                    &route.revision,
-                    &route.ancestor_revisions,
-                    &folder,
-                    dest_parent,
-                    in_app,
-                )
-                .await;
+                return replay_folder_unchanged(call, &post_scope, &route, dest_parent, in_app)
+                    .await;
             }
             return Err(
                 map_folder_error(call, &post_scope, &folder_ref, dest_ref.as_ref(), error).await,
@@ -1251,70 +1220,92 @@ pub(super) async fn handle(
         .await?;
     if settled_replayed {
         call.mark_replayed();
-        if in_app && let Some(parent) = dest_parent {
-            witness_hidden_folder_receipt(call, &post_scope, parent)
-                .await
-                .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
-        }
     } else {
         call.mark_committed();
     }
-    let proof = match corpus::folder_metadata_proof(call, &post_scope, &current).await {
-        Ok(proof) => Some(proof),
-        Err(error) if in_app && corpus::hidden(&error) => {
-            tracing::debug!(code = error.code(), "folder unchanged metadata unavailable");
-            witness_hidden_folder_receipt(call, &post_scope, &folder)
-                .await
-                .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
-            return Ok(json!({"outcome": "unchanged"}));
+    if in_app
+        && (replayed || settled_replayed)
+        && let Some(parent) = dest_parent
+    {
+        witness_hidden_folder_receipt(call, &post_scope, parent)
+            .await
+            .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
+    }
+    folder_receipt(
+        call,
+        &post_scope,
+        &route,
+        Ok(current),
+        &route.revision,
+        "unchanged",
+    )
+    .await
+    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))
+}
+
+async fn folder_receipt(
+    call: &mut ToolCallContext<'_>,
+    scope: &SpaceContext,
+    route: &FolderRoute,
+    current: Result<FolderSnapshot, PortError>,
+    revision: &RevisionId,
+    outcome: &str,
+) -> Result<Value, PortError> {
+    let checked_current = current.is_ok();
+    let proof = match current {
+        Ok(current) => {
+            if call.is_in_app() {
+                route
+                    .witness_project_drift(call, scope, current.project.as_ref())
+                    .await?;
+            }
+            corpus::folder_metadata_proof(call, scope, &current).await
         }
-        Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
-        Err(error) => {
-            return Err(super::super::note_tools::post_commit_error(LABEL, error));
-        }
+        Err(error) => Err(error),
     };
     let mut result = json!({
-        "outcome": "unchanged",
-        "folderId": current.reference.folder_id,
-        "versionToken": current.revision,
+        "outcome": outcome,
+        "folderId": route.folder,
+        "versionToken": revision,
     });
-    if let Some(proof) = proof
-        && proof.revision == current.revision
-        && proof_ancestors_unchanged(
-            &proof,
-            &current.reference.folder_id,
-            &route.ancestor_revisions,
-        )
-    {
-        include_folder_metadata(&mut result, name, &proof.card)
-            .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
+    match proof {
+        Ok(proof) => {
+            if &proof.revision == revision
+                && proof_ancestors_unchanged(&proof, &route.folder, &route.ancestor_revisions)
+            {
+                include_folder_metadata(&mut result, call.tool, &proof.card)?;
+            }
+        }
+        Err(error) if call.is_in_app() && corpus::hidden(&error) => {
+            let live_project = witness_hidden_folder_receipt(call, scope, &route.folder).await?;
+            if !checked_current {
+                route
+                    .witness_project_drift(call, scope, live_project.as_ref())
+                    .await?;
+            }
+            return Ok(json!({"outcome": outcome}));
+        }
+        Err(PortError::Domain(DomainError::ResourceNotFound)) if !call.is_in_app() => {}
+        Err(error) => return Err(error),
     }
     Ok(result)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn replay_folder_unchanged(
     call: &mut ToolCallContext<'_>,
-    name: ToolName,
     scope: &SpaceContext,
-    route_revision: &RevisionId,
-    ancestor_revisions: &[(FolderId, RevisionId)],
-    folder: &FolderId,
+    route: &FolderRoute,
     move_parent: Option<&FolderId>,
     in_app: bool,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.folder-unchanged-replay.v1";
     let fenced = call.corpus_writer(scope.clone()).await?;
     let post_scope = call.post_write_scope(&fenced)?;
+    let folder = &route.folder;
     let folder_ref = FolderRef {
         space_id: post_scope.scope().space_id.clone(),
         folder_id: folder.clone(),
     };
-    let mut result = json!({
-        "outcome": "unchanged",
-        "folderId": folder,
-        "versionToken": route_revision,
-    });
     let parent_ref = move_parent.map(|parent| FolderRef {
         space_id: post_scope.scope().space_id.clone(),
         folder_id: parent.clone(),
@@ -1355,48 +1346,17 @@ async fn replay_folder_unchanged(
             .await
             .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
     }
-    let current = match snapshot_by_id(call, &post_scope, folder).await {
-        Ok(current) => Some(current),
-        Err(error)
-            if matches!(error, PortError::Domain(DomainError::ResourceNotFound))
-                || (in_app && corpus::hidden(&error)) =>
-        {
-            None
-        }
-        Err(error) => return Err(super::super::note_tools::post_commit_error(LABEL, error)),
-    };
-    let Some(current) = current else {
-        return if in_app {
-            witness_hidden_folder_receipt(call, &post_scope, folder)
-                .await
-                .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
-            Ok(json!({"outcome":"unchanged"}))
-        } else {
-            Ok(result)
-        };
-    };
-    let proof = match corpus::folder_metadata_proof(call, &post_scope, &current).await {
-        Ok(proof) => Some(proof),
-        Err(error) if in_app && corpus::hidden(&error) => {
-            tracing::debug!(code = error.code(), "folder unchanged replay unavailable");
-            witness_hidden_folder_receipt(call, &post_scope, folder)
-                .await
-                .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
-            return Ok(json!({"outcome": "unchanged"}));
-        }
-        Err(PortError::Domain(DomainError::ResourceNotFound)) if !in_app => None,
-        Err(error) => {
-            return Err(super::super::note_tools::post_commit_error(LABEL, error));
-        }
-    };
-    if let Some(proof) = proof
-        && &proof.revision == route_revision
-        && proof_ancestors_unchanged(&proof, folder, ancestor_revisions)
-    {
-        include_folder_metadata(&mut result, name, &proof.card)
-            .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
-    }
-    Ok(result)
+    let current = snapshot_by_id(call, &post_scope, folder).await;
+    folder_receipt(
+        call,
+        &post_scope,
+        route,
+        current,
+        &route.revision,
+        "unchanged",
+    )
+    .await
+    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))
 }
 
 #[cfg(test)]

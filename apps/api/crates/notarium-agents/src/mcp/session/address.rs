@@ -2,6 +2,7 @@ use super::super::{ToolCallContext, invalid};
 use notarium_core::{
     DomainError,
     auth::SpaceLifecycle,
+    classes::DocClass,
     error::{PortError, ValidationReason},
     ids::SpaceId,
     model::{FolderRef, HistoryScope},
@@ -217,9 +218,16 @@ pub(in super::super) async fn space_by_slug(
     call.confined_space(history).await
 }
 
+pub(in super::super) enum DirectWriteKind {
+    SpaceOnly,
+    FolderMutation,
+    Class(DocClass),
+}
+
 pub(in super::super) async fn resolve_project_for_direct_write(
     call: &ToolCallContext<'_>,
     handle: &str,
+    kind: DirectWriteKind,
 ) -> Result<(SpaceContext, ProjectInfo), PortError> {
     let (space, slug) = project_handle(handle)?;
     let scope = if let Some(pin) = call.auth.pinned_write_space() {
@@ -231,9 +239,18 @@ pub(in super::super) async fn resolve_project_for_direct_write(
     } else {
         space_by_slug(call, space).await?
     };
-    scope
-        .auth()
-        .authorize_space_write_static(&scope.scope().space_id)?;
+    let space_id = &scope.scope().space_id;
+    match kind {
+        DirectWriteKind::SpaceOnly => call.authorize_space_write(&scope)?,
+        DirectWriteKind::FolderMutation => {
+            scope.auth().folder_mutation_class(space_id)?;
+        }
+        DirectWriteKind::Class(class) => {
+            scope
+                .auth()
+                .authorize_direct_class_write_static(space_id, class, false)?;
+        }
+    }
     let project = resolve_project_in(call, &scope, slug).await?;
     let mut scope = call.confine_scope(scope).await?;
     // The writer must keep the history that resolved this address.
