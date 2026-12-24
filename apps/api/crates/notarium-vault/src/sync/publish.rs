@@ -26,6 +26,7 @@ use crate::{
 #[derive(Clone, PartialEq, Eq)]
 enum Abandon {
     Done,
+    Recovered,
     ConflictRecorded,
     Active(Option<PathBuf>),
 }
@@ -161,7 +162,7 @@ impl Worker<'_> {
 
     async fn release_note_intent(&mut self, intent: &mut Intent) -> Result<bool, VaultError> {
         match self.abandon_intent(intent).await? {
-            Abandon::Done => Ok(true),
+            Abandon::Done | Abandon::Recovered => Ok(true),
             Abandon::ConflictRecorded => Ok(false),
             Abandon::Active(preserved) => {
                 self.conflict(
@@ -744,7 +745,7 @@ impl Worker<'_> {
         None
     }
 
-    async fn place_note(
+    pub(super) async fn place_note(
         &mut self,
         target: PathBuf,
         current: &VaultNote,
@@ -771,8 +772,39 @@ impl Worker<'_> {
                 }
                 Err(error) => return Err(error.into()),
             };
-            if (superseded || empty) && !self.release_note_intent(&mut intent).await? {
-                return Ok(false);
+            let empty_staged_move = !empty
+                && prior.desired.note == desired.note
+                && prior.expected.is_none()
+                && prior.staged.is_some()
+                && prior.retire.is_some()
+                && !prior.abandoned
+                && !intent.disposing
+                && match (|| -> std::io::Result<bool> {
+                    let slot = publication::slot(&intent)?;
+                    Ok(self.vault.entry_kind(&intent.target)?.is_none()
+                        && self.vault.entry_kind(&slot)?.is_none()
+                        && self.vault.recovered_capture(&slot)?.is_none())
+                })() {
+                    Ok(empty) => empty,
+                    Err(error) if path_error(&error) => {
+                        self.conflict(&target, ConflictReason::UnsafePath, None)?;
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+            if superseded || empty || empty_staged_move {
+                match self.abandon_intent(&mut intent).await? {
+                    Abandon::Done => {}
+                    Abandon::Recovered | Abandon::ConflictRecorded => return Ok(false),
+                    Abandon::Active(preserved) => {
+                        self.conflict(
+                            &intent.target,
+                            ConflictReason::UnresolvedPublication,
+                            preserved,
+                        )?;
+                        return Ok(false);
+                    }
+                }
             }
         }
         let rename_guard = if retire.is_some() {
@@ -982,7 +1014,7 @@ impl Worker<'_> {
         {
             match publication::is_empty_preparation(self.vault, &self.journal, intent) {
                 Ok(true) => match self.abandon_preparation(intent)? {
-                    Abandon::Done => previous = None,
+                    Abandon::Done | Abandon::Recovered => previous = None,
                     Abandon::ConflictRecorded => return Ok(None),
                     Abandon::Active(_) => {}
                 },
@@ -1011,7 +1043,7 @@ impl Worker<'_> {
                 return Ok(None);
             }
             match self.abandon_preparation(intent)? {
-                Abandon::Done => previous = None,
+                Abandon::Done | Abandon::Recovered => previous = None,
                 Abandon::ConflictRecorded => return Ok(None),
                 Abandon::Active(preserved) => {
                     self.conflict(&target, ConflictReason::UnresolvedPublication, preserved)?;
@@ -1191,7 +1223,7 @@ impl Worker<'_> {
                 return Ok(if self.journal.intent(intent.id).is_some() {
                     Abandon::ConflictRecorded
                 } else {
-                    Abandon::Done
+                    Abandon::Recovered
                 });
             }
         }
@@ -2483,7 +2515,7 @@ impl Worker<'_> {
                 }
                 Ok(None) => {
                     match self.abandon_preparation_as(&mut intent, Some(transfer_owner.clone()))? {
-                        Abandon::Done => {}
+                        Abandon::Done | Abandon::Recovered => {}
                         Abandon::ConflictRecorded => return Ok(ConversionPublication::Pending),
                         Abandon::Active(preserved) => {
                             self.conflict(
@@ -2617,7 +2649,7 @@ impl Worker<'_> {
         }
         for mut prior in prior_conversions.into_iter().chain(abandoned_notes) {
             match self.abandon_preparation_as(&mut prior, Some(transfer_owner.clone()))? {
-                Abandon::Done => {}
+                Abandon::Done | Abandon::Recovered => {}
                 Abandon::ConflictRecorded => return Ok(ConversionPublication::Pending),
                 Abandon::Active(preserved) => {
                     self.conflict(target, ConflictReason::UnresolvedPublication, preserved)?;

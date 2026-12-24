@@ -6594,4 +6594,177 @@ mod tests {
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unconfirmed_move_recovers_after_destination_deleted_while_source_intact() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("alpha", 171, "# Alpha\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old = worker.known["alpha.md"].clone();
+        let old_stamp = worker
+            .read_disk(Path::new("alpha.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        env.store
+            .rename_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 172),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: "beta".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let head = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .expect("renamed note head");
+        let bytes = crate::carrier::materialize(&head.carrier, head.class, &note).unwrap();
+        fs::write(env.root.join("beta.md"), &bytes).unwrap();
+        let installed = worker
+            .read_disk(Path::new("beta.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+        let unconfirmed = VaultObservation {
+            note: note.clone(),
+            revision: head.note.revision.clone(),
+            path: vault_path(Path::new("beta.md")).unwrap(),
+            file: crate::paths::file_stamp(&installed),
+            carrier_digest: notarium_syntax::content_digest(&head.carrier),
+        };
+        record_installation(
+            &mut worker,
+            &unconfirmed,
+            PublishPurpose::Note,
+            None,
+            Some((PathBuf::from("alpha.md"), old_stamp)),
+        );
+        // Simulate user removing the unconfirmed duplicate while keeping alpha.md intact.
+        fs::remove_file(env.root.join("beta.md")).unwrap();
+
+        worker.recover_publications(&[]).await.unwrap();
+        worker.materialize(&note).await.unwrap();
+        assert!(
+            worker.journal.conflicts().is_empty(),
+            "unexpected conflicts: {:?}",
+            worker.journal.conflicts()
+        );
+        assert!(env.root.join("beta.md").is_file());
+        assert!(!env.root.join("alpha.md").exists());
+        let observed = env
+            .store
+            .vault_observation_for(&ctx, &worker.binding, &note)
+            .await
+            .unwrap()
+            .expect("confirmed moved observation");
+        assert_eq!(observed.path.relative, "beta.md");
+        assert_eq!(observed.note, old.note);
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirmed_move_retires_source_without_republishing_deleted_destination() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("alpha", 173, "# Alpha\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old = worker.known["alpha.md"].clone();
+        let old_stamp = worker
+            .read_disk(Path::new("alpha.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        env.store
+            .rename_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 174),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: "beta".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let head = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .expect("renamed note head");
+        let bytes = crate::carrier::materialize(&head.carrier, head.class, &note).unwrap();
+        fs::write(env.root.join("beta.md"), &bytes).unwrap();
+        let installed = worker
+            .read_disk(Path::new("beta.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+        let confirmed = VaultObservation {
+            note: note.clone(),
+            revision: head.note.revision.clone(),
+            path: vault_path(Path::new("beta.md")).unwrap(),
+            file: crate::paths::file_stamp(&installed),
+            carrier_digest: notarium_syntax::content_digest(&head.carrier),
+        };
+        record_installation(
+            &mut worker,
+            &confirmed,
+            PublishPurpose::Note,
+            None,
+            Some((PathBuf::from("alpha.md"), old_stamp.clone())),
+        );
+        // Confirm SQL at beta.md before the user deletes beta.md while alpha.md still sits on disk.
+        worker
+            .confirm_observation(Some(old.clone()), confirmed)
+            .await
+            .unwrap();
+        fs::remove_file(env.root.join("beta.md")).unwrap();
+
+        let placed = worker
+            .place_note(
+                PathBuf::from("beta.md"),
+                &head,
+                bytes,
+                Some(old),
+                None,
+                Some((PathBuf::from("alpha.md"), old_stamp)),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !placed,
+            "recovering a confirmed move must not republish a user-deleted destination"
+        );
+        assert!(!env.root.join("beta.md").exists());
+        assert!(!env.root.join("alpha.md").exists());
+        assert!(
+            worker
+                .journal
+                .intents_at(Path::new("beta.md"))
+                .next()
+                .is_none()
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
 }

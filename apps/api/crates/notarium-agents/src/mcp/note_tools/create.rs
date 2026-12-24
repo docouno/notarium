@@ -9,8 +9,8 @@ use notarium_core::{
     model::{FolderRef, Lifecycle, PathTarget},
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     ports::{
-        Committed, EditNote, FolderSnapshot, LinkTarget, Mutation, NotePlacement, NoteRevision,
-        Preconditions, SpaceContext,
+        Committed, EditNote, FolderSnapshot, LinkTarget, Mutation, NoteRevision, Preconditions,
+        SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
     span::ByteSpan,
@@ -645,10 +645,11 @@ async fn witness_journaled_prefix(
     project: &ProjectRoute,
     path: &str,
     previously_probed: bool,
-) -> Result<(), PortError> {
+) -> Result<bool, PortError> {
     if previously_probed {
         let scope = call.confined_space(project.scope.clone()).await?;
-        return corpus::witness_space_metadata(call, &scope);
+        corpus::witness_space_metadata(call, &scope)?;
+        return Ok(true);
     }
     corpus::witness_create_prefix_probe(call, project, path).await
 }
@@ -657,19 +658,20 @@ async fn prepare_links_journaled(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
     draft: &PreparedDraft,
-) -> Result<Vec<PreparedLink>, PortError> {
+) -> Result<(Vec<PreparedLink>, bool), PortError> {
     let source_project = Some(&placement.project.reference.folder_id);
     if !draft.draft.links.iter().any(|link| link.to.is_some()) {
         let scope = call.refresh_space(&placement.read_scope)?;
         let targets = resolve_draft_targets(call, None, &scope, source_project, draft).await?;
-        return Ok(targets
+        let links = targets
             .into_iter()
             .zip(&draft.draft.links)
             .map(|((target, _), link)| PreparedLink {
                 relation: link.relation.clone(),
                 target,
             })
-            .collect());
+            .collect();
+        return Ok((links, false));
     }
     let (planned, replayed) = call
         .journal_plan_with_key(
@@ -710,15 +712,17 @@ async fn prepare_links_journaled(
             },
         )
         .await?;
-    if replayed {
+    let space_metadata_probed = if replayed {
         witness_journaled_prefix(
             call,
             &placement.project,
             &draft.raw_path,
             planned.space_metadata_probed,
         )
-        .await?;
-    }
+        .await?
+    } else {
+        planned.space_metadata_probed
+    };
     let mut stable = planned.targets.into_iter();
     let mut links = Vec::with_capacity(draft.draft.links.len());
     for link in &draft.draft.links {
@@ -791,8 +795,12 @@ async fn prepare_links_journaled(
                             corpus::admit_note_metadata_write(call, &scope, &observed.metadata)
                                 .await?;
                             if call.is_in_app() {
-                                super::witness_hidden_note_container(call, &scope, &observed)
-                                    .await?;
+                                super::witness_hidden_note_container(
+                                    call,
+                                    &scope,
+                                    &observed.metadata,
+                                )
+                                .await?;
                             }
                             LinkTarget::Note(note)
                         }
@@ -825,7 +833,7 @@ async fn prepare_links_journaled(
     if stable.next().is_some() {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    Ok(links)
+    Ok((links, space_metadata_probed))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -836,33 +844,17 @@ struct JournaledCreatePath {
     raw_path_digest: ContentDigest,
 }
 
-fn check_create_receipt(
-    label: &str,
-    scope: &SpaceContext,
-    note: &NoteId,
-    committed: &Committed<NotePlacement>,
-) -> Result<(), PortError> {
-    scope
-        .scope()
-        .check(committed.receipt.scope())
-        .map_err(|error| post_commit_error(label, error.into()))?;
-    if &committed.value.note != note {
-        return Err(post_commit_error(
-            label,
-            invalid(ValidationReason::SourceMismatch),
-        ));
-    }
-    Ok(())
-}
-
 async fn execute(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
-    prepared: &PreparedDraft,
-) -> Result<(Committed<NoteRevision>, FolderId, SpaceContext), PortError> {
+    prepared: PreparedDraft,
+    links: Vec<PreparedLink>,
+    links_probed: bool,
+    pre_write: &notarium_core::ports::BranchEgressScope,
+) -> Result<CreatedDraft, PortError> {
     let scope = call.refresh_space(&placement.write_scope)?;
     let project_id = placement.project.reference.folder_id.clone();
-    let (suffix, suffix_replayed) = if !prepared.raw_path.is_empty()
+    let (suffix, suffix_replayed, path_probed) = if !prepared.raw_path.is_empty()
         || (matches!(call.target, EgressTarget::ExternalMcp)
             && prepared.draft.idempotency_key.is_some())
     {
@@ -898,26 +890,32 @@ async fn execute(
         if planned.raw_path_digest != raw_path_digest {
             return Err(DomainError::IdempotencyKeyReused.into());
         }
-        if replayed {
+        let probed = if replayed {
             witness_journaled_prefix(
                 call,
                 &placement.project,
                 &prepared.raw_path,
                 planned.space_metadata_probed,
             )
-            .await?;
-        }
+            .await?
+        } else {
+            planned.space_metadata_probed
+        };
         let suffix = super::strip_leading_segments(&prepared.raw_path, planned.stripped_segments)?;
-        (suffix, replayed)
+        (suffix, replayed, probed)
     } else {
-        let (suffix, _) = corpus::resolve_create_project_path_suffix(
+        let (suffix, probed) = corpus::resolve_create_project_path_suffix(
             call,
             &placement.project,
             &prepared.raw_path,
         )
         .await?;
-        (suffix, false)
+        (suffix, false, probed)
     };
+    let space_metadata_probed =
+        placement.project.space_metadata_probed || links_probed || path_probed;
+    // The writer is always pinned, even when the path used Space-wide visibility.
+    let space_probe = space_metadata_probed.then_some(&placement.read_scope);
     super::admit_destination_anchor_for_replay(
         call,
         &scope,
@@ -992,89 +990,121 @@ async fn execute(
         match call.registry.engine.create_note_at(writer, write).await {
             Ok(committed) => committed,
             Err(error) => {
-                match &error {
-                    PortError::Domain(DomainError::RevisionConflict { .. })
-                    | PortError::Domain(DomainError::AbilityWriteForbidden) => {
-                        corpus::record_note_origin_by_id(call, &post_scope, &prepared.note)
+                if !call.is_in_app() {
+                    return Err(error);
+                }
+                let witness_result: Result<(), PortError> = Box::pin(async {
+                    let confined = async || {
+                        super::confine_note_receipt(call, post_scope.clone(), space_probe)
                             .await
-                            .map_err(|err| call.collapse_hidden(err))?;
-                    }
-                    PortError::Domain(DomainError::SpaceReadOnly) if call.is_in_app() => {
-                        let note_caused_readonly = match super::metadata_snapshot(
-                            call,
-                            &post_scope,
-                            &prepared.note,
-                            None,
-                            CausalBasis::Await(Default::default()),
-                        )
-                        .await
-                        {
-                            Ok(observed) => {
-                                if super::can_write_note_class(&post_scope, &observed.metadata) {
-                                    super::witness_readonly_note(call, &post_scope, &observed)
-                                        .await?;
-                                }
-                                matches!(
-                                    super::authorize_metadata_note_write(
-                                        &post_scope,
-                                        &observed.metadata
-                                    ),
-                                    Err(PortError::Domain(DomainError::SpaceReadOnly))
-                                )
-                            }
-                            Err(err) if corpus::hidden(&err) => false,
-                            Err(err) => return Err(err),
-                        };
-                        if !note_caused_readonly {
-                            let origin_scope = call
-                                .confine_scope(call.refresh_space(&placement.read_scope)?)
-                                .await?;
-                            corpus::witness_nearest_live_folder_readonly(
+                            .map_err(|err| call.collapse_hidden(err))
+                    };
+                    match &error {
+                        PortError::Domain(DomainError::RevisionConflict { .. })
+                        | PortError::Domain(DomainError::AbilityWriteForbidden) => {
+                            let post_scope = confined().await?;
+                            corpus::record_note_origin_by_id(call, &post_scope, &prepared.note)
+                                .await
+                                .map_err(|err| call.collapse_hidden(err))?;
+                        }
+                        PortError::Domain(DomainError::SpaceReadOnly) => {
+                            let post_scope = confined().await?;
+                            let observed = match super::metadata_snapshot(
                                 call,
                                 &post_scope,
-                                &origin_scope,
-                                &project_id,
-                                &suffix,
-                                proof(),
+                                &prepared.note,
+                                None,
+                                CausalBasis::Await(Default::default()),
                             )
-                            .await?;
+                            .await
+                            {
+                                Ok(observed) => Some(observed),
+                                Err(err) if corpus::hidden(&err) => None,
+                                Err(err) => return Err(err),
+                            };
+                            let post_scope = confined().await?;
+                            let note_caused_readonly = match observed {
+                                Some(observed) => {
+                                    if super::can_write_note_class(&post_scope, &observed.metadata)
+                                    {
+                                        super::witness_readonly_note(call, &post_scope, &observed)
+                                            .await?;
+                                    } else {
+                                        corpus::admit_note_metadata_write(
+                                            call,
+                                            &post_scope,
+                                            &observed.metadata,
+                                        )
+                                        .await
+                                        .map_err(|err| call.collapse_hidden(err))?;
+                                    }
+                                    matches!(
+                                        super::authorize_metadata_note_write(
+                                            &post_scope,
+                                            &observed.metadata
+                                        ),
+                                        Err(PortError::Domain(DomainError::SpaceReadOnly))
+                                    )
+                                }
+                                None => false,
+                            };
+                            if !note_caused_readonly {
+                                corpus::witness_nearest_live_folder_readonly(
+                                    call,
+                                    &post_scope,
+                                    &placement.read_scope,
+                                    &project_id,
+                                    &suffix,
+                                    proof(),
+                                )
+                                .await?;
+                            }
                         }
-                    }
-                    error
-                        if call.is_in_app()
-                            && (matches!(
+                        error
+                            if matches!(
                                 error,
                                 PortError::Domain(DomainError::PathConflict { .. })
-                            ) || crate::mcp::is_destination_validation_error(error)) =>
-                    {
-                        // Physical depth includes the ancestors above the write pin.
-                        let origin_scope = call
-                            .confine_scope(call.refresh_space(&placement.read_scope)?)
-                            .await?;
-                        let (anchor, _) = corpus::resolve_nearest_live_folder(
-                            call,
-                            &origin_scope,
-                            Some(project_id.clone()),
-                            &suffix,
-                        )
-                        .await
-                        .map_err(|err| call.collapse_hidden(err))?;
-                        let origin = corpus::record_folder_origin_info(
-                            call,
-                            &origin_scope,
-                            &anchor.reference,
-                        )
-                        .await?
-                        .ok_or(DomainError::ResourceNotFound)?;
-                        if origin_scope
-                            .auth()
-                            .can_access_space_wide(&origin_scope.scope().space_id)
-                            && origin.project.as_ref() != Some(&project_id)
+                            ) || crate::mcp::is_destination_validation_error(error) =>
                         {
-                            corpus::witness_folder_project_change(call, &origin_scope)?;
+                            confined().await?;
+                            // Physical depth includes the ancestors above the write pin.
+                            let origin_scope = call
+                                .confine_scope(call.refresh_space(&placement.read_scope)?)
+                                .await
+                                .map_err(|err| call.collapse_hidden(err))?;
+                            let (anchor, _) = corpus::resolve_nearest_live_folder(
+                                call,
+                                &origin_scope,
+                                Some(project_id.clone()),
+                                &suffix,
+                            )
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))?;
+                            let origin = corpus::record_folder_origin_info(
+                                call,
+                                &origin_scope,
+                                &anchor.reference,
+                            )
+                            .await?
+                            .ok_or(DomainError::ResourceNotFound)?;
+                            if origin_scope
+                                .auth()
+                                .can_access_space_wide(&origin_scope.scope().space_id)
+                                && origin.project.as_ref() != Some(&project_id)
+                            {
+                                corpus::witness_folder_project_change(call, &origin_scope)?;
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                    Ok(())
+                })
+                .await;
+                if let Err(err) = witness_result {
+                    if !call.has_real_commit() && corpus::hidden(&err) {
+                        call.rollback_egress(pre_write.clone());
+                    }
+                    return Err(err);
                 }
                 return Err(error);
             }
@@ -1082,8 +1112,19 @@ async fn execute(
     };
     const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
     call.mark_write_outcome(committed.replayed);
-    check_create_receipt(LABEL, &placement.write_scope, &prepared.note, &committed)?;
+    super::check_note_receipt(
+        LABEL,
+        placement.write_scope.scope(),
+        &prepared.note,
+        committed.receipt.scope(),
+        &committed.value.note,
+    )?;
     if committed.replayed && !checked_before {
+        let receipt_error =
+            |error| super::finish_commit_receipt_error(LABEL, !call.has_real_commit(), error);
+        replay_scope = super::confine_note_receipt(call, replay_scope, space_probe)
+            .await
+            .map_err(receipt_error)?;
         super::verify_note_replay_write(
             call,
             &replay_scope,
@@ -1092,9 +1133,7 @@ async fn execute(
             CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
         )
         .await
-        .map_err(|error| {
-            super::finish_commit_receipt_error(LABEL, !call.has_real_commit(), error)
-        })?;
+        .map_err(receipt_error)?;
     }
     let parent = committed.value.parent.clone();
     let committed = Committed {
@@ -1102,25 +1141,53 @@ async fn execute(
         receipt: committed.receipt,
         replayed: committed.replayed,
     };
-    Ok((committed, parent, replay_scope))
+    Ok(CreatedDraft {
+        prepared,
+        links,
+        committed,
+        parent,
+        post_scope: replay_scope,
+        space_metadata_probed,
+    })
 }
 
 async fn result(
-    call: &mut ToolCallContext<'_>,
-    mut post_scope: SpaceContext,
-    prepared: &PreparedDraft,
-    committed: Committed<NoteRevision>,
-    parent: FolderId,
+    call: &ToolCallContext<'_>,
+    placement: &CreatePlacement,
+    draft: &CreatedDraft,
 ) -> Result<Value, PortError> {
+    let receipt_error = |error| {
+        super::finish_commit_receipt_error(
+            "notarium.mcp.note-receipt.v1",
+            !call.has_real_commit(),
+            error,
+        )
+    };
+    let prepared = &draft.prepared;
     let note = &prepared.note;
-    post_scope.budget = call.budget();
-    let mut result = receipt_result(call, post_scope, note, committed, "created").await?;
+    let (mut result, project, _) = super::read_note_receipt(
+        call,
+        &draft.post_scope,
+        note,
+        &draft.committed,
+        "created",
+        draft.space_metadata_probed.then_some(&placement.read_scope),
+    )
+    .await
+    .map_err(receipt_error)?;
+    if call.is_in_app() && project.as_ref() != Some(&placement.project.reference.folder_id) {
+        let live_read = call
+            .confined_space(placement.project.scope.clone())
+            .await
+            .map_err(receipt_error)?;
+        corpus::witness_folder_project_change(call, &live_read).map_err(receipt_error)?;
+    }
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(prepared.draft.body.len());
         result["bodyHash"] = json!(notarium_syntax::content_digest(&prepared.draft.body));
         if prepared.folder_page && matches!(call.target, EgressTarget::ExternalMcp) {
             result["folderPage"] =
-                json!({ "status": "present", "folderId": parent, "noteId": note });
+                json!({ "status": "present", "folderId": draft.parent, "noteId": note });
         }
     }
     Ok(result)
@@ -1133,15 +1200,7 @@ pub(super) async fn create_one(
     let input: CreateInput = decode(raw)?;
     validate_draft_syntax(&input.draft, input.folder_page)?;
     let pre_commit = call.egress_checkpoint();
-    let prepared_commit: Result<
-        (
-            PreparedDraft,
-            Committed<NoteRevision>,
-            FolderId,
-            SpaceContext,
-        ),
-        PortError,
-    > = async {
+    let prepared_commit: Result<_, PortError> = async {
         let placement = placement(
             call,
             &input.project,
@@ -1154,12 +1213,12 @@ pub(super) async fn create_one(
         .await?;
         let prepared =
             PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
-        prepare_links_journaled(call, &placement, &prepared).await?;
-        let (committed, parent, post_scope) = execute(call, &placement, &prepared).await?;
-        Ok((prepared, committed, parent, post_scope))
+        let (links, probed) = prepare_links_journaled(call, &placement, &prepared).await?;
+        let draft = execute(call, &placement, prepared, links, probed, &pre_commit).await?;
+        Ok((placement, draft))
     }
     .await;
-    let (prepared, committed, parent, post_scope) = match prepared_commit {
+    let (placement, draft) = match prepared_commit {
         Ok(ok) => ok,
         Err(error) => {
             if !call.has_real_commit()
@@ -1171,7 +1230,7 @@ pub(super) async fn create_one(
             return Err(error);
         }
     };
-    result(call, post_scope, &prepared, committed, parent).await
+    result(call, &placement, &draft).await
 }
 
 struct CreatedDraft {
@@ -1180,39 +1239,39 @@ struct CreatedDraft {
     committed: Committed<NoteRevision>,
     parent: FolderId,
     post_scope: SpaceContext,
+    space_metadata_probed: bool,
 }
 
 async fn create_draft(
     call: &ToolCallContext<'_>,
-    placement: &CreatePlacement,
+    placement: &mut CreatePlacement,
     index: u16,
     raw: Value,
+    pre_write: &notarium_core::ports::BranchEgressScope,
 ) -> Result<CreatedDraft, PortError> {
     let bytes = serde_json::to_vec(&raw).map_err(|_| invalid(ValidationReason::InvalidQuery))?;
     let hash = derive_digest("notarium.mcp.create-note-item-arguments.v1", &[&bytes]);
     let draft = decode(raw)?;
     let prepared = PreparedDraft::new(call, placement, draft, false, index, Some(hash))?;
-    let links = prepare_links_journaled(call, placement, &prepared).await?;
+    if index > 0 && call.is_in_app() {
+        // Each draft releases its own writer lease before the next draft is planned.
+        placement.read_scope = call
+            .confine_post_write_scope(placement.read_scope.clone())
+            .await?;
+        placement.write_scope = call.confine_scope(placement.write_scope.clone()).await?;
+    }
+    let (links, probed) = prepare_links_journaled(call, placement, &prepared).await?;
     let link_targets_key =
         ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
     let path_suffix_key = ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
-    let (committed, parent, post_scope) = match execute(call, placement, &prepared).await {
-        Ok(values) => values,
-        Err(error) => {
-            if crate::mcp::should_abort_tentative_plans(&error) {
-                call.abort_tentative_key(link_targets_key).await;
-                call.abort_tentative_key(path_suffix_key).await;
-            }
-            return Err(error);
-        }
-    };
-    Ok(CreatedDraft {
-        prepared,
-        links,
-        committed,
-        parent,
-        post_scope,
-    })
+    let result = execute(call, placement, prepared, links, probed, pre_write).await;
+    if let Err(error) = &result
+        && crate::mcp::should_abort_tentative_plans(error)
+    {
+        call.abort_tentative_key(link_targets_key).await;
+        call.abort_tentative_key(path_suffix_key).await;
+    }
+    result
 }
 
 async fn resolve_batch_links(
@@ -1434,13 +1493,13 @@ pub(super) async fn create_many(
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
     let input: BatchInput = decode(raw)?;
-    let placement = placement(call, &input.project, None).await?;
+    let mut placement = placement(call, &input.project, None).await?;
     let mut titles: BTreeMap<String, BTreeSet<NoteId>> = BTreeMap::new();
     let mut created = Vec::with_capacity(input.notes.len());
     // Commit independently before treating any generated ID as a valid target.
     for (index, raw) in input.notes.into_iter().enumerate() {
         let item_checkpoint = call.egress_checkpoint();
-        match create_draft(call, &placement, index as u16, raw).await {
+        match create_draft(call, &mut placement, index as u16, raw, &item_checkpoint).await {
             Ok(item) => {
                 titles
                     .entry(lookup_key(&item.prepared.title))
@@ -1468,9 +1527,14 @@ pub(super) async fn create_many(
             }
         }
     }
+    if call.is_in_app() && created.iter().all(Result::is_err) {
+        corpus::record_folder_origin(call, &placement.read_scope, &placement.project.reference)
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
+    }
     let mut results = Vec::with_capacity(created.len());
     for (index, row) in created.into_iter().enumerate() {
-        let draft = match row {
+        let mut draft = match row {
             Ok(draft) => draft,
             Err(error) => {
                 results.push(json!({ "index": index, "ok": false, "error": error.code() }));
@@ -1478,52 +1542,49 @@ pub(super) async fn create_many(
             }
         };
         let link_checkpoint = call.egress_checkpoint();
-        let (committed, post_scope, link_error) =
-            match resolve_batch_links(call, &placement, &draft, &titles).await {
-                Ok(Some((committed, post_scope))) => (committed, post_scope, None),
-                Ok(None) => (draft.committed, draft.post_scope, None),
-                Err(error) => {
-                    if call.egress_overflowed()
-                        || !notarium_core::auth::PendingTaint::commits_on_error(&error)
-                    {
-                        call.rollback_egress(link_checkpoint);
-                        return Err(if call.has_committed() {
-                            super::finish_commit_receipt_error(
-                                LABEL,
-                                !call.has_real_commit(),
-                                error,
-                            )
-                        } else {
-                            error
-                        });
-                    }
-                    call.invalidate_provider_selection(&placement.project.scope.space_id);
-                    match error {
-                        PortError::Domain(domain)
-                            if domain != DomainError::AuthenticationFailed =>
-                        {
-                            let post_scope = call
-                                .confined_space(placement.project.scope.clone())
-                                .await
-                                .and_then(|scope| {
-                                    scope
-                                        .restrict_to_project(&placement.project.reference)
-                                        .map_err(PortError::from)
-                                })
-                                .map_err(|err| {
-                                    super::finish_commit_receipt_error(
-                                        LABEL,
-                                        !call.has_real_commit(),
-                                        call.collapse_hidden(err),
-                                    )
-                                })?;
-                            (draft.committed, post_scope, Some(domain.code()))
-                        }
-                        other => return Err(other),
-                    }
+        let link_error = match resolve_batch_links(call, &placement, &draft, &titles).await {
+            Ok(Some((committed, post_scope))) => {
+                draft.committed = committed;
+                draft.post_scope = post_scope;
+                None
+            }
+            Ok(None) => None,
+            Err(error) => {
+                if call.egress_overflowed()
+                    || !notarium_core::auth::PendingTaint::commits_on_error(&error)
+                {
+                    call.rollback_egress(link_checkpoint);
+                    return Err(if call.has_committed() {
+                        super::finish_commit_receipt_error(LABEL, !call.has_real_commit(), error)
+                    } else {
+                        error
+                    });
                 }
-            };
-        let mut value = result(call, post_scope, &draft.prepared, committed, draft.parent).await?;
+                call.invalidate_provider_selection(&placement.project.scope.space_id);
+                match error {
+                    PortError::Domain(domain) if domain != DomainError::AuthenticationFailed => {
+                        draft.post_scope = call
+                            .confined_space(placement.project.scope.clone())
+                            .await
+                            .and_then(|scope| {
+                                scope
+                                    .restrict_to_project(&placement.project.reference)
+                                    .map_err(PortError::from)
+                            })
+                            .map_err(|err| {
+                                super::finish_commit_receipt_error(
+                                    LABEL,
+                                    !call.has_real_commit(),
+                                    call.collapse_hidden(err),
+                                )
+                            })?;
+                        Some(domain.code())
+                    }
+                    other => return Err(other),
+                }
+            }
+        };
+        let mut value = result(call, &placement, &draft).await?;
         if let Some(error) = link_error
             && value.get("noteId").is_some()
         {

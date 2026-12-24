@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 use notarium_core::{
+    DomainError,
+    auth::PendingTaint,
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, FolderId, NoteId},
@@ -279,7 +281,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                     && let Some(previous) = link_targets.insert(note, project.clone())
                     && previous != project
                 {
-                    return Err(notarium_core::DomainError::ResourceNotFound.into());
+                    return Err(DomainError::ResourceNotFound.into());
                 }
             }
             Ok::<_, PortError>(ProposedDraft {
@@ -299,13 +301,10 @@ pub(in crate::mcp::note_tools) async fn prepare(
             Err(PortError::Domain(error))
                 if batch
                     && !provider.egress_overflowed()
-                    && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
-                        error.clone(),
-                    ))
+                    && PendingTaint::commits_on_error(&PortError::Domain(error.clone()))
                     && !matches!(
                         error,
-                        notarium_core::DomainError::AuthenticationFailed
-                            | notarium_core::DomainError::RateLimited { .. }
+                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                     ) =>
             {
                 provider.settle_rejected_egress(item_checkpoint)?;
@@ -316,15 +315,15 @@ pub(in crate::mcp::note_tools) async fn prepare(
             Err(error) => return Err(error),
         });
     }
+    corpus::record_folder_origin(provider, &provider_scope, &place.project.reference)
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
     if !steps
         .iter()
         .any(|step| matches!(step, CreateStep::Ready(_)))
     {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
-    corpus::record_folder_origin(provider, &provider_scope, &place.project.reference)
-        .await
-        .map_err(|err| provider.collapse_hidden(err))?;
     let mut witnessed_anchors = std::collections::BTreeSet::new();
     for step in &steps {
         if let CreateStep::Ready(draft) = step
@@ -394,7 +393,13 @@ async fn apply_one(
         )
         .await?;
     owner.mark_write_outcome(committed.replayed);
-    super::check_create_receipt(LABEL, &check_scope, &draft.note, &committed)?;
+    super::super::check_note_receipt(
+        LABEL,
+        check_scope.scope(),
+        &draft.note,
+        committed.receipt.scope(),
+        &committed.value.note,
+    )?;
     if committed.replayed && !checked_before {
         super::super::verify_proposal_note_replay_write(
             owner,
@@ -459,14 +464,19 @@ pub(in crate::mcp::note_tools) async fn apply(
                 value["ok"] = json!(true);
                 results.push(value);
             }
+            Err(error) if !PendingTaint::commits_on_error(&error) => {
+                return Err(if owner.has_committed() {
+                    super::super::finish_commit_receipt_error(
+                        LABEL,
+                        !owner.has_real_commit(),
+                        error,
+                    )
+                } else {
+                    error
+                });
+            }
             Err(error) => match owner.map_write_error(LABEL, error) {
-                PortError::Domain(domain)
-                    if !matches!(
-                        domain,
-                        notarium_core::DomainError::AuthenticationFailed
-                            | notarium_core::DomainError::RateLimited { .. }
-                    ) =>
-                {
+                PortError::Domain(domain) if domain != DomainError::AuthenticationFailed => {
                     results.push(json!({"index": index, "ok": false, "error": domain.code()}));
                 }
                 operational => return Err(operational),

@@ -1,7 +1,7 @@
 //! Error settlement and receipt provenance on both canonical backends.
 use super::{
     boundary_invariants::SettlementFault,
-    project_tree::{change, mutation},
+    project_tree::{ProjectTree, change, mutation, owner, shared_history},
     runtime_ability_cases::{LoopbackProvider, approve_disclosure, identity, loopback_provider},
     *,
 };
@@ -39,9 +39,20 @@ impl Case<'_> {
         local: &LoopbackProvider,
         fault: SettlementFault,
     ) -> ToolRegistry {
+        self.registry_with_catalog(
+            local,
+            super::boundary_invariants::settlement_catalog(self.fixture, fault),
+        )
+    }
+
+    fn registry_with_catalog(
+        &self,
+        local: &LoopbackProvider,
+        catalog: Arc<dyn ControlCatalogPort>,
+    ) -> ToolRegistry {
         ToolRegistry::new(
             Arc::new(ControlPlane::new(local.provider.clone())),
-            super::boundary_invariants::settlement_catalog(self.fixture, fault),
+            catalog,
             Arc::new(TestEngine(
                 self.fixture.canonical.clone(),
                 self.fixture.projections.clone(),
@@ -153,6 +164,18 @@ impl Case<'_> {
         } else {
             format!("# {slug}\n\nBody.\n")
         };
+        self.note_with_carrier(folder, id, slug, class, carrier)
+            .await;
+    }
+
+    async fn note_with_carrier(
+        &self,
+        folder: &FolderRef,
+        id: NoteId,
+        slug: &str,
+        class: DocClass,
+        carrier: String,
+    ) {
         self.fixture
             .canonical
             .create_note(
@@ -166,6 +189,24 @@ impl Case<'_> {
                         carrier,
                         folder_page: false,
                         parent: Some(folder.folder_id.clone()),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn move_to(&self, note: &NoteId, parent: &FolderRef, slug: &str) {
+        self.fixture
+            .canonical
+            .move_note(
+                self.scope.clone(),
+                mutation(
+                    &self.scope,
+                    MoveNote {
+                        note: note.clone(),
+                        parent: Some(parent.folder_id.clone()),
+                        slug: slug.into(),
                     },
                 ),
             )
@@ -300,9 +341,24 @@ fn invocation(
     }
 }
 
+fn consent_request(
+    local: &LoopbackProvider,
+    auth: EngineAuthContext,
+    tag: u8,
+    pin: Option<&FolderRef>,
+) -> McpInvocationContext {
+    let mut request = invocation(local, auth, tag, pin);
+    request.request_key =
+        CommandKey::from_bytes([0xb6, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    request
+}
+
 async fn exercise(pg: bool) {
     let _guard = support::AUTH_TEST_LOCK.lock().await;
-    let fixture = RuntimeFixture::open_named(pg, "egress_settlement").await;
+    let mut fixture = RuntimeFixture::open_named(pg, "egress_settlement").await;
+    let shared = owner(&fixture.control, shared_history(&fixture).await).await;
+    // The Personal proposal owner needs the new Shared Space grant.
+    fixture.human = AccountContext::new(shared.auth().clone(), budget());
     let scope = fixture.personal_scope().await;
     let space = fixture
         .canonical
@@ -358,15 +414,20 @@ async fn exercise(pg: bool) {
     Box::pin(nested_writes(&case, &nested)).await;
     let peer = case.folder("peer").await;
     case.mark(&peer, "peer").await;
-    Box::pin(primary_project_reads(&case, &project, &peer)).await;
+    Box::pin(primary_project_reads(&case, &project, &peer, &binding)).await;
     Box::pin(stale_child_disclosure(&case, &project)).await;
+    Box::pin(stale_project_cursors(&case, &project, &peer)).await;
     Box::pin(link_replay_authority(&case, &project, &peer)).await;
+    Box::pin(link_after_source_move(&case, &project, &peer)).await;
     Box::pin(conflict_after_project_mark(&case)).await;
+    Box::pin(create_after_project_mark(&case)).await;
     Box::pin(readonly_note_replays(&case, &project, &peer)).await;
     Box::pin(readonly_folder_replays(&case, &project)).await;
     Box::pin(move_project_drift(&case, &project, &peer)).await;
     Box::pin(revoked_readonly_witnesses(&case, &listener)).await;
+    Box::pin(revoked_batch_class(&case, &listener, &project)).await;
     Box::pin(trashed_project_links(&case, &project)).await;
+    Box::pin(rejected_title_links(&case, &project)).await;
     Box::pin(trashed_nested_destination(&case, &project)).await;
     Box::pin(rename_during_project_move(&case, &peer)).await;
     Box::pin(trashed_link_targets(&case, &project, &peer)).await;
@@ -384,8 +445,9 @@ async fn exercise(pg: bool) {
     Box::pin(link_settlement(&case, &project, &root)).await;
     Box::pin(catalog_failures(&case, &binding)).await;
     Box::pin(full_memory(&case, &project, &nested)).await;
+    Box::pin(revoked_memory_class(&case, &listener)).await;
     Box::pin(blind_memory(&case, &root, &project, &nested)).await;
-    Box::pin(shared_root_delete(&case)).await;
+    Box::pin(shared_root_delete(&case, &shared)).await;
     Box::pin(cover_cursors(&case)).await;
     // Keep this project independent of the ability used in the collision cases.
     let skills = case.folder("skill-links").await;
@@ -402,6 +464,15 @@ fn has_folder(egress: &BranchEgressScope, folder: &FolderRef, project: &FolderRe
         .folders
         .iter()
         .any(|w| w.reference == *folder && w.matches_project(project))
+}
+
+fn assert_unknown_commit(error: PortError) {
+    assert!(
+        matches!(error, PortError::Unavailable(ref failure)
+        if failure.effect() == CommitEffect::Unknown
+            && failure.retry() == RetryAdvice::RetrySameCommand),
+        "{error:?}"
+    );
 }
 
 async fn unmarked_root_cursor(case: &Case<'_>, root: &FolderRef) -> String {
@@ -554,6 +625,98 @@ async fn stale_child_disclosure(case: &Case<'_>, work: &FolderRef) {
     assert!(has_folder(&egress, &child, &child));
     assert!(egress.space_metadata.contains(&work.space_id));
     verify_narrowing(case, 57, work, egress, false).await;
+}
+
+async fn stale_project_cursors(case: &Case<'_>, work: &FolderRef, peer: &FolderRef) {
+    let store = &case.fixture.canonical;
+    let parent = case.folder("work/parent").await;
+    let space = store.read_space(&work.space_id).await.unwrap();
+    // The first page and its lookahead both stop before the nested project.
+    for (tag, name) in [(1, "a"), (2, "b"), (3, "z")] {
+        store
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: space.scope.clone(),
+                active_epoch: space.active_epoch,
+                folder_id: FolderId::from_bytes([tag; 16]),
+                parent: Some(parent.folder_id.clone()),
+                slug: name.into(),
+                display_name: name.into(),
+                is_project: name == "z",
+                project_slug: (name == "z").then(|| name.into()),
+                actor: case.scope.auth().principal().clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let handle = format!("{}/work", case.slug);
+    let list = |tag, key, cursor: Option<&Value>| {
+        let mut args = json!({"project":handle,"path":"parent","limit":1});
+        if let Some(cursor) = cursor {
+            args["cursor"] = json!(cursor.as_str().unwrap());
+        }
+        case.local.registry.call_tool_with_egress_for_test(
+            invocation(&case.local, case.run(tag), key, None),
+            "list_notes",
+            args,
+        )
+    };
+    let nested = case.folder("work/parent/z").await;
+    let first = list(137, 137, None).await.unwrap();
+    assert!(!has_folder(&first.egress, &nested, &nested));
+    let rename = RenameProject {
+        folder: nested.folder_id.clone(),
+        project_slug: Some("renamed-z".into()),
+        display_name: None,
+    };
+    store
+        .rename_project(
+            case.scope.clone(),
+            change(store, &case.scope, &nested, rename).await,
+        )
+        .await
+        .unwrap();
+    let (error, egress) = *list(137, 138, Some(&first.structured_content["nextCursor"]))
+        .await
+        .err()
+        .expect("a nested project changed between pages");
+    let stale = PortError::Domain(DomainError::validation(ValidationReason::CursorStale));
+    assert_eq!(error, stale);
+    assert!(egress.space_metadata.contains(&work.space_id));
+    verify_narrowing(case, 138, work, egress, false).await;
+
+    let cover = call(
+        case.fixture,
+        &case.fixture.human,
+        139,
+        "create_note",
+        json!({"project":handle,"path":"parent","body":"# Cover\n","folderPage":true}),
+    )
+    .await
+    .unwrap();
+    let id = NoteId::parse(cover.structured_content["noteId"].as_str().unwrap()).unwrap();
+    let first = list(189, 189, None).await.unwrap();
+    assert_eq!(first.structured_content["folderPage"]["noteId"], json!(id));
+    // Move the cover after the continuation has passed its child cursor check.
+    let (entered, resume) = case.fixture.projections.pause_note_metadata();
+    let pending = list(189, 223, Some(&first.structured_content["nextCursor"]));
+    let (result, ()) = tokio::join!(pending, async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        case.move_to(&id, peer, "index").await;
+        resume.send(()).unwrap();
+    });
+    let (error, egress) = *result.err().expect("the cover left the directory");
+    assert_eq!(error, stale);
+    assert!(
+        egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == id && w.matches_project(peer))
+    );
+    verify_narrowing(case, 223, work, egress, false).await;
 }
 
 async fn delete_receipts(case: &Case<'_>, root: &FolderRef) {
@@ -1302,9 +1465,31 @@ async fn conflict_after_project_mark(case: &Case<'_>) {
     }
 }
 
+async fn create_after_project_mark(case: &Case<'_>) {
+    let group = case.folder("group").await;
+    let (entered, resume) = case.fixture.projections.pause_after_note_write();
+    let pending = case.local.registry.call_tool_with_egress_for_test(
+        case.ctx(15, None),
+        "create_note",
+        json!({"project":case.slug,"path":"group/dest","title":"Drifted","body":"Text"}),
+    );
+    let (result, ()) = tokio::join!(pending, async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        case.mark(&group, "group").await;
+        resume.send(()).unwrap();
+    });
+    let result = result.unwrap();
+    assert_eq!(result.structured_content["outcome"], "created");
+    assert!(result.egress.space_metadata.contains(&group.space_id));
+    assert!(result.egress.space_projects.contains(&group.space_id));
+    verify_narrowing(case, 15, &group, result.egress, false).await;
+}
+
 async fn move_project_drift(case: &Case<'_>, work: &FolderRef, peer: &FolderRef) {
     let registry = &case.local.registry;
-    let store = &case.fixture.canonical;
     let dest = "work/drift-dest";
     case.folder(dest).await;
     for (tag, replay, locked) in [(94, true, false), (96, false, false), (97, false, true)] {
@@ -1312,24 +1497,11 @@ async fn move_project_drift(case: &Case<'_>, work: &FolderRef, peer: &FolderRef)
         let slug = format!("drift-{tag}");
         case.note(work, id.clone(), &slug, DocClass::UserDoc).await;
         let args = json!({"ref":id,"toFolder":dest});
-        let move_to_peer = || {
-            store.move_note(
-                case.scope.clone(),
-                mutation(
-                    &case.scope,
-                    MoveNote {
-                        note: id.clone(),
-                        parent: Some(peer.folder_id.clone()),
-                        slug: slug.clone(),
-                    },
-                ),
-            )
-        };
         let pending =
             registry.call_tool_with_egress_for_test(case.ctx(tag, None), "move_note", args.clone());
         if replay {
             assert!(pending.await.unwrap().egress.space_metadata.is_empty());
-            move_to_peer().await.unwrap();
+            case.move_to(&id, peer, &slug).await;
             for trashed in [false, true] {
                 if trashed {
                     call(
@@ -1368,7 +1540,7 @@ async fn move_project_drift(case: &Case<'_>, work: &FolderRef, peer: &FolderRef)
                 .await
                 .unwrap()
                 .unwrap();
-            move_to_peer().await.unwrap();
+            case.move_to(&id, peer, &slug).await;
             if locked {
                 case.set_lock(peer, true).await;
             }
@@ -1976,9 +2148,19 @@ async fn link_replay_after_restore(case: &Case<'_>, work: &FolderRef) {
         run().await.unwrap().structured_content["results"][0]["ok"],
         true
     );
+    restore_space(case, &work.space_id, 35).await;
+    assert_eq!(
+        run().await.err().expect("the route predates the restore"),
+        PortError::Domain(DomainError::validation(
+            ValidationReason::HistoryIncarnationMismatch
+        ))
+    );
+}
+
+async fn restore_space(case: &Case<'_>, id: &SpaceId, tag: u8) {
     let store = &case.fixture.canonical;
-    let mut space = store.read_space(&work.space_id).await.unwrap();
-    space.scope.incarnation = HistoryIncarnation::from_bytes([35; 16]);
+    let mut space = store.read_space(id).await.unwrap();
+    space.scope.incarnation = HistoryIncarnation::from_bytes([tag; 16]);
     store
         .restore_cursors(
             MaintenanceContext {
@@ -1992,12 +2174,6 @@ async fn link_replay_after_restore(case: &Case<'_>, work: &FolderRef) {
         )
         .await
         .unwrap();
-    assert_eq!(
-        run().await.err().expect("the route predates the restore"),
-        PortError::Domain(DomainError::validation(
-            ValidationReason::HistoryIncarnationMismatch
-        ))
-    );
 }
 
 async fn link_replay_authority(case: &Case<'_>, work: &FolderRef, peer: &FolderRef) {
@@ -2073,19 +2249,49 @@ async fn link_replay_authority(case: &Case<'_>, work: &FolderRef, peer: &FolderR
     assert!(!egress.notes.iter().any(|w| w.matches_project(peer)));
 }
 
+async fn link_after_source_move(case: &Case<'_>, work: &FolderRef, peer: &FolderRef) {
+    let source = NoteId::from_bytes([69; 16]);
+    case.note(work, source.clone(), "moving-link", DocClass::UserDoc)
+        .await;
+    let (entered, resume) = case.fixture.projections.pause_note_metadata();
+    let pending = case.local.registry.call_tool_with_egress_for_test(
+        case.ctx(69, None),
+        "link",
+        json!({"from":source,"relation":"references","toTitle":"Later"}),
+    );
+    let (result, ()) = tokio::join!(pending, async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        case.move_to(&source, peer, "moving-link").await;
+        resume.send(()).unwrap();
+    });
+    let (error, egress) = *result.err().expect("the link source changed projects");
+    assert_eq!(
+        error,
+        PortError::Domain(DomainError::validation(ValidationReason::ScopeMismatch))
+    );
+    assert!(egress.space_metadata.contains(&work.space_id));
+    verify_narrowing(case, 69, work, egress, false).await;
+}
+
 async fn trashed_project_links(case: &Case<'_>, work: &FolderRef) {
     let project = case.folder("hidden-links").await;
     case.mark(&project, "hidden-links").await;
     let mut links = Vec::new();
     let mut batch = Vec::new();
+    let mut parents = Vec::new();
     for tag in 241..=243 {
         let target = NoteId::from_bytes([tag; 16]);
         let source = NoteId::from_bytes([tag + 3; 16]);
         let slug = format!("hidden-link-{tag}");
         case.note(&project, target.clone(), &slug, DocClass::UserDoc)
             .await;
-        case.note(work, source.clone(), &slug, DocClass::UserDoc)
+        let parent = case.folder(&format!("work/sub{}", tag - 240)).await;
+        case.note(&parent, source.clone(), &slug, DocClass::UserDoc)
             .await;
+        parents.push(parent);
         links.push(json!({"relation":"references","to":target}));
         batch.push(json!({"from":source,"relation":"references","to":target}));
     }
@@ -2108,14 +2314,15 @@ async fn trashed_project_links(case: &Case<'_>, work: &FolderRef) {
             .unwrap();
     }
     // Hide the targets between replay authorization and receipt rendering.
+    let catalog = Arc::new(super::review_regressions::PausingSpaceCatalog::tracking(
+        case.fixture,
+        parents.clone(),
+    ));
+    let registry = case.registry_with_catalog(&case.local, catalog.clone());
     let reads = &case.fixture.projections;
     let (entered, resume) = reads.pause_after_note_write();
     let (tag, tool, args) = &requests[1];
-    let pending = case.local.registry.call_tool_with_egress_for_test(
-        case.ctx(*tag, None),
-        tool,
-        args.clone(),
-    );
+    let pending = registry.call_tool_with_egress_for_test(case.ctx(*tag, None), tool, args.clone());
     let (replay, ()) = tokio::join!(pending, async {
         tokio::time::timeout(budget().remaining, entered)
             .await
@@ -2125,6 +2332,8 @@ async fn trashed_project_links(case: &Case<'_>, work: &FolderRef) {
         // Count only rendering. Authorization reads each target's origin before the write.
         reads.note_metadata_calls.store(0, Ordering::SeqCst);
         reads.note_metadata_batch_calls.store(0, Ordering::SeqCst);
+        catalog.single_reads.store(0, Ordering::SeqCst);
+        catalog.batch_reads.store(0, Ordering::SeqCst);
         resume.send(()).unwrap();
     });
     let replay = replay.unwrap();
@@ -2137,6 +2346,11 @@ async fn trashed_project_links(case: &Case<'_>, work: &FolderRef) {
     );
     assert_eq!(reads.note_metadata_batch_calls.load(Ordering::SeqCst), 2);
     assert_eq!(reads.note_metadata_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(catalog.single_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(catalog.batch_reads.load(Ordering::SeqCst), 1);
+    for parent in &parents {
+        assert!(has_folder(&replay.egress, parent, work));
+    }
     let folders = Arc::new(AtomicUsize::new(0));
     let registry = case.registry_with_fault(
         &case.local,
@@ -2160,6 +2374,48 @@ async fn trashed_project_links(case: &Case<'_>, work: &FolderRef) {
         assert!(replay.egress.space_metadata.contains(&work.space_id));
         verify_narrowing(case, tag, work, replay.egress, false).await;
     }
+}
+
+async fn rejected_title_links(case: &Case<'_>, work: &FolderRef) {
+    let mut links = Vec::new();
+    for tag in 170..=172 {
+        let source = NoteId::from_bytes([tag; 16]);
+        case.note_with_carrier(
+            work,
+            source.clone(),
+            &format!("unclosed-{tag}"),
+            DocClass::UserDoc,
+            "```rust\nunclosed".into(),
+        )
+        .await;
+        links.push(json!({"from":source,"relation":"references","toTitle":"Other"}));
+    }
+    let reads = &case.fixture.projections;
+    let (entered, resume) = reads.pause_after_note_write();
+    let pending = case.local.registry.call_tool_with_egress_for_test(
+        case.ctx(92, None),
+        "link_many",
+        json!({"links":links}),
+    );
+    let (result, ()) = tokio::join!(pending, async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        // Exclude the source revisions read while planning authored links.
+        reads.note_metadata_calls.store(0, Ordering::SeqCst);
+        reads.note_metadata_batch_calls.store(0, Ordering::SeqCst);
+        resume.send(()).unwrap();
+    });
+    let result = result.unwrap();
+    let items = result.structured_content["results"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    for item in items {
+        assert_eq!(item["ok"], false);
+        assert_eq!(item["error"], "validation_failed");
+    }
+    assert_eq!(reads.note_metadata_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(reads.note_metadata_batch_calls.load(Ordering::SeqCst), 1);
 }
 
 async fn trashed_link_targets(case: &Case<'_>, work: &FolderRef, peer: &FolderRef) {
@@ -2726,7 +2982,12 @@ async fn link_settlement(case: &Case<'_>, project: &FolderRef, root: &FolderRef)
     }
 }
 
-async fn primary_project_reads(case: &Case<'_>, work: &FolderRef, peer: &FolderRef) {
+async fn primary_project_reads(
+    case: &Case<'_>,
+    work: &FolderRef,
+    peer: &FolderRef,
+    binding: &PersonalToolInvocation,
+) {
     let registry = &case.local.registry;
     let handle = format!("{}/work", case.slug);
     for tag in [46, 47] {
@@ -2788,6 +3049,52 @@ async fn primary_project_reads(case: &Case<'_>, work: &FolderRef, peer: &FolderR
         assert!(has_folder(&result.egress, peer, peer), "{tool}");
         verify_narrowing(case, tag, work, result.egress, false).await;
     }
+
+    let empty = registry
+        .call_tool_with_egress_for_test(
+            case.ctx(17, None),
+            "list_notes",
+            json!({"project":handle,"path":"missing-subfolder"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.structured_content, json!({"items":[],"folders":[]}));
+    assert!(has_folder(&empty.egress, peer, peer));
+    verify_narrowing(case, 17, work, empty.egress, false).await;
+
+    let failed = registry
+        .call_tool_with_egress_for_test(
+            case.ctx(18, None),
+            "create_notes",
+            json!({"project":handle,"notes":[{"body":""}]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.structured_content["results"][0]["ok"], false);
+    assert!(has_folder(&failed.egress, peer, peer));
+    verify_narrowing(case, 18, work, failed.egress, false).await;
+
+    let missing = NoteId::from_bytes([19; 16]);
+    let (error, egress) = *case
+        .blind
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            case.proposal(19, None),
+            binding.clone(),
+            "create_notes",
+            json!({"project":handle,"notes":[{
+                "title":"A","body":"Text","links":[{"relation":"references","to":missing}]
+            }]}),
+        )
+        .await
+        .err()
+        .expect("no valid drafts remain in the proposal");
+    assert_eq!(
+        error,
+        PortError::Domain(DomainError::validation(ValidationReason::InvalidQuery))
+    );
+    assert!(has_folder(&egress, peer, peer));
+    verify_narrowing(case, 19, work, egress, false).await;
 }
 
 async fn catalog_failures(case: &Case<'_>, binding: &PersonalToolInvocation) {
@@ -2982,6 +3289,44 @@ async fn full_memory(case: &Case<'_>, project: &FolderRef, other: &FolderRef) {
     );
     assert!(egress.notes.is_empty() && has_folder(&egress, project, project));
     verify_narrowing(case, 80, other, egress, false).await;
+}
+
+async fn revoked_memory_class(case: &Case<'_>, listener: &TcpListener) {
+    let reads = &case.fixture.projections;
+    for (tag, key, tool) in [
+        (226, 235, "remember_about_user"),
+        (231, 255, "remember_about_project"),
+    ] {
+        let local = document_memory_provider(case, listener, tag).await;
+        let mut args = json!({"category":"revoked","observation":"One"});
+        if tool == "remember_about_project" {
+            args["project"] = json!(format!("{}/work", case.slug));
+        }
+        let (entered, resume) = reads.pause_after_memory_append();
+        let pending = local.registry.call_tool_with_egress_for_test(
+            consent_request(&local, case.run(key), key, None),
+            tool,
+            args,
+        );
+        let (result, ()) = tokio::join!(pending, async {
+            tokio::time::timeout(budget().remaining, entered)
+                .await
+                .unwrap()
+                .unwrap();
+            revoke_class(case, &local, tag + 3, DocClass::AgentMemory).await;
+            reads.note_metadata_calls.store(0, Ordering::SeqCst);
+            resume.send(()).unwrap();
+        });
+        assert_eq!(
+            reads.note_metadata_calls.load(Ordering::SeqCst),
+            0,
+            "{tool}"
+        );
+        let result = result.unwrap();
+        assert_eq!(result.structured_content["outcome"], "recorded");
+        assert!(result.structured_content.get("noteId").is_none());
+        assert!(result.egress.notes.is_empty());
+    }
 }
 
 async fn blind_memory(case: &Case<'_>, root: &FolderRef, project: &FolderRef, other: &FolderRef) {
@@ -3375,22 +3720,107 @@ async fn revoke_class(case: &Case<'_>, provider: &LoopbackProvider, tag: u8, cla
         .unwrap();
 }
 
+async fn document_memory_provider(
+    case: &Case<'_>,
+    listener: &TcpListener,
+    tag: u8,
+) -> LoopbackProvider {
+    let fixture = case.fixture;
+    let local = loopback_provider(fixture, &fixture.human, listener, tag, true).await;
+    approve_disclosure(
+        fixture,
+        &fixture.human,
+        &local,
+        tag + 2,
+        ProviderAttachmentTarget::Personal {
+            owner: case.scope.auth().principal().clone(),
+            space: case.scope.scope().space_id.clone(),
+        },
+        [DocClass::UserDoc, DocClass::AgentMemory].into(),
+    )
+    .await;
+    local
+}
+
+async fn revoked_batch_class(case: &Case<'_>, listener: &TcpListener, work: &FolderRef) {
+    let local = document_memory_provider(case, listener, 116).await;
+    let source = NoteId::from_bytes([173; 16]);
+    case.note(work, source.clone(), "revoked-link", DocClass::UserDoc)
+        .await;
+    let link = || {
+        local.registry.call_tool_with_egress_for_test(
+            consent_request(&local, case.run(173), 173, None),
+            "link_many",
+            json!({"links":[{"from":source,"relation":"references","toTitle":"Later"}]}),
+        )
+    };
+    let reads = &case.fixture.projections;
+    let (entered, resume) = reads.pause_after_note_write();
+    let (result, ()) = tokio::join!(link(), async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        revoke_class(case, &local, 110, DocClass::UserDoc).await;
+        reads.note_metadata_calls.store(0, Ordering::SeqCst);
+        reads.note_metadata_batch_calls.store(0, Ordering::SeqCst);
+        resume.send(()).unwrap();
+    });
+    let (error, egress) = *result
+        .err()
+        .expect("the committed source is no longer visible");
+    assert_unknown_commit(error);
+    assert!(egress.is_empty());
+    let replayed = link()
+        .await
+        .expect("batch hides revoked item as per-item not found");
+    assert_eq!(
+        replayed.structured_content["results"],
+        json!([{"index": 0, "ok": false, "error": "resource_not_found"}])
+    );
+    assert!(replayed.egress.is_empty());
+
+    // Pure replay that loses UserDoc consent after the write lease drops must also fail closed.
+    let replay_local = document_memory_provider(case, listener, 130).await;
+    let replay_source = NoteId::from_bytes([149; 16]);
+    case.note(
+        work,
+        replay_source.clone(),
+        "revoked-link-replay",
+        DocClass::UserDoc,
+    )
+    .await;
+    let replay_link = || {
+        replay_local.registry.call_tool_with_egress_for_test(
+            consent_request(&replay_local, case.run(149), 149, None),
+            "link_many",
+            json!({"links":[{"from":replay_source,"relation":"references","toTitle":"Later"}]}),
+        )
+    };
+    assert_eq!(
+        replay_link().await.unwrap().structured_content["results"][0]["ok"],
+        true
+    );
+    let (entered, resume) = reads.pause_after_note_write();
+    let (result, ()) = tokio::join!(replay_link(), async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        revoke_class(case, &replay_local, 136, DocClass::UserDoc).await;
+        resume.send(()).unwrap();
+    });
+    let (error, egress) = *result
+        .err()
+        .expect("replayed batch loses document consent before rendering");
+    assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(egress.is_empty());
+}
+
 async fn revoked_readonly_witnesses(case: &Case<'_>, listener: &TcpListener) {
     let fixture = case.fixture;
     for (tag, trash) in [(59, false), (247, true)] {
-        let local = loopback_provider(fixture, &fixture.human, listener, tag, true).await;
-        approve_disclosure(
-            fixture,
-            &fixture.human,
-            &local,
-            tag + 2,
-            ProviderAttachmentTarget::Personal {
-                owner: case.scope.auth().principal().clone(),
-                space: case.scope.scope().space_id.clone(),
-            },
-            [DocClass::UserDoc, DocClass::AgentMemory].into(),
-        )
-        .await;
+        let local = document_memory_provider(case, listener, tag).await;
         let folder = case.folder(&format!("work/revoke-{tag}")).await;
         let note = NoteId::from_bytes([tag; 16]);
         case.note(&folder, note.clone(), "revoke", DocClass::UserDoc)
@@ -3596,13 +4026,14 @@ async fn verify_narrowing_with_move(
     }
 }
 
-async fn narrow_after_move(
-    case: &Case<'_>,
-    ctx: &SpaceContext,
-    tree: &super::project_tree::ProjectTree,
-) {
+async fn narrow_after_move(case: &Case<'_>, ctx: &SpaceContext, tree: &ProjectTree, slug: &str) {
+    enum Race {
+        RevisionConflict,
+        SpaceReadOnly,
+    }
+
     let fixture = case.fixture;
-    let human = AccountContext::new(ctx.auth().clone(), budget());
+    let human = &fixture.human;
     // Both destinations are in the source project. The nested path still probes the Space.
     for (tag, local, project, note, dest, committed) in [
         (
@@ -3616,25 +4047,6 @@ async fn narrow_after_move(
         (115, &case.blind, &tree.team, &tree.notes[5], "Team", false),
     ] {
         let space = project.space_id.clone();
-        let approve = |key, target| {
-            approve_disclosure(
-                fixture,
-                &human,
-                local,
-                key,
-                target,
-                [DocClass::UserDoc].into(),
-            )
-        };
-        approve(
-            tag,
-            ProviderAttachmentTarget::Personal {
-                owner: human.auth().principal().clone(),
-                space: space.clone(),
-            },
-        )
-        .await;
-        approve(tag + 4, ProviderAttachmentTarget::Space(space.clone())).await;
         let auth = ctx
             .auth()
             .for_agent_run(
@@ -3657,64 +4069,189 @@ async fn narrow_after_move(
             .into_iter()
             .find(|a| matches!(&a.target, ProviderAttachmentTarget::Space(id) if id == &space))
             .unwrap();
-        let request = invocation(local, auth, tag, None);
-        let reads = &fixture.projections.note_metadata_calls;
-        let (entered, resume) = fixture.projections.pause_after_note_write();
-        let pending = local.registry.call_tool_with_egress_for_test(
-            request,
+        let rename = |pin: Option<&FolderRef>| {
+            local.registry.call_tool_with_egress_for_test(
+                consent_request(local, auth.clone(), 1, pin),
+                "rename_project",
+                json!({"project":format!("{slug}/team-docs"),"slug":"docs"}),
+            )
+        };
+        let mut writes = Vec::new();
+        if project == &tree.docs {
+            let renamed = rename(None).await.unwrap();
+            assert_eq!(renamed.structured_content["outcome"], "applied");
+            for (key, race) in [(2, Race::RevisionConflict), (3, Race::SpaceReadOnly)] {
+                writes.push((
+                    key,
+                    "move_note",
+                    json!({"ref":note,"toFolder":"Team/Docs/Rejected"}),
+                    Some(race),
+                    false,
+                ));
+            }
+            writes.push((
+                4,
+                "create_note",
+                json!({
+                    "project":format!("{slug}/docs"),"path":"Team/Docs/Sub",
+                    "title":"Draft","body":"Text"
+                }),
+                None,
+                true,
+            ));
+        }
+        writes.push((
+            tag,
             "move_note",
             json!({"ref":note,"toFolder":dest}),
-        );
-        let (result, ()) = tokio::join!(pending, async {
-            tokio::time::timeout(budget().remaining, entered)
-                .await
-                .unwrap()
-                .unwrap();
-            // The canonical writer has released its lease. Switch to project-only consent.
-            reads.store(0, Ordering::SeqCst);
-            local
-                .provider
-                .revoke_attachment(
-                    human.clone(),
-                    AccountMutation {
-                        identity: identity(fixture, &human, tag + 8).await,
-                        input: RevokeProviderAttachment {
-                            id: wide.id,
-                            expected: wide.revision,
-                        },
-                    },
+            None,
+            committed,
+        ));
+
+        // Each writer releases its lease before the same consent transition.
+        let mut paused = Vec::new();
+        for (key, tool, args, race, committed) in writes {
+            let request = consent_request(local, auth.clone(), key, None);
+            let mut pending = Box::pin(
+                local
+                    .registry
+                    .call_tool_with_egress_for_test(request, tool, args),
+            );
+            let (entered, resume) = fixture.projections.pause_after_note_write();
+            let before = race.as_ref().map(|_| fixture.projections.pause_note_move());
+            let lock = |locked| {
+                fixture.canonical.set_folder_write_lock(
+                    ctx.clone(),
+                    project.folder_id.clone(),
+                    locked,
                 )
-                .await
-                .unwrap();
-            approve(tag + 9, ProviderAttachmentTarget::Project(project.clone())).await;
+            };
+            let pause = async {
+                if let Some((moving, proceed)) = before {
+                    moving.await.unwrap();
+                    match race {
+                        Some(Race::RevisionConflict) => {
+                            let change = MoveNote {
+                                note: note.clone(),
+                                parent: Some(project.folder_id.clone()),
+                                slug: "edited".into(),
+                            };
+                            fixture
+                                .canonical
+                                .move_note(ctx.clone(), mutation(ctx, change))
+                                .await
+                                .unwrap();
+                        }
+                        Some(Race::SpaceReadOnly) => {
+                            lock(true).await.unwrap();
+                        }
+                        None => unreachable!(),
+                    }
+                    proceed.send(()).unwrap();
+                }
+                entered.await.unwrap();
+            };
+            tokio::select! {
+                result = &mut pending => panic!("{tool} returned before the writer paused: {:?}", result.err()),
+                ready = tokio::time::timeout(budget().remaining, pause) => ready.unwrap(),
+            }
+            if matches!(race, Some(Race::SpaceReadOnly)) {
+                lock(false).await.unwrap();
+            }
+            paused.push((tool, committed, resume, pending));
+        }
+        local
+            .provider
+            .revoke_attachment(
+                human.clone(),
+                AccountMutation {
+                    identity: identity(fixture, human, tag + 8).await,
+                    input: RevokeProviderAttachment {
+                        id: wide.id,
+                        expected: wide.revision,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        approve_disclosure(
+            fixture,
+            human,
+            local,
+            tag + 9,
+            ProviderAttachmentTarget::Project(project.clone()),
+            [DocClass::UserDoc].into(),
+        )
+        .await;
+        let reads = &fixture.projections.note_metadata_calls;
+        for (tool, committed, resume, pending) in paused {
+            reads.store(0, Ordering::SeqCst);
             resume.send(()).unwrap();
-        });
-        let (error, egress) = *result
-            .err()
-            .expect("the Space path is no longer authorized");
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            0,
-            "no reads under the released Space grant"
-        );
-        assert!(egress.is_empty());
-        if committed {
-            assert!(matches!(error, PortError::Unavailable(failure)
-                if failure.effect() == CommitEffect::Unknown && failure.retry() == RetryAdvice::RetrySameCommand));
-        } else {
+            let (error, egress) = *pending
+                .await
+                .err()
+                .expect("the Space path is no longer authorized");
+            assert_eq!(reads.load(Ordering::SeqCst), 0, "{tool}");
+            assert!(egress.is_empty());
+            if committed {
+                assert_unknown_commit(error);
+            } else {
+                assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
+            }
+        }
+        if project == &tree.docs {
+            let (error, egress) = *rename(Some(project))
+                .await
+                .err()
+                .expect("project-only replay");
             assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
+            assert!(egress.is_empty());
         }
     }
 }
 
-async fn shared_root_delete(case: &Case<'_>) {
-    use super::project_tree::{ProjectTree, owner, shared_history};
+async fn shared_root_delete(case: &Case<'_>, ctx: &SpaceContext) {
     let fixture = case.fixture;
-    let ctx = owner(&fixture.control, shared_history(fixture).await).await;
     let human = AccountContext::new(ctx.auth().clone(), budget());
-    let tree = ProjectTree::create(&fixture.canonical, &ctx).await;
-    Box::pin(narrow_after_move(case, &ctx, &tree)).await;
+    let tree = ProjectTree::create(&fixture.canonical, ctx).await;
     let root = &tree.root;
+    let space = fixture.canonical.read_space(&root.space_id).await.unwrap();
+    for (tag, local) in [(100, &case.local), (115, &case.blind)] {
+        for (key, target) in [
+            (
+                tag,
+                ProviderAttachmentTarget::Personal {
+                    owner: human.auth().principal().clone(),
+                    space: root.space_id.clone(),
+                },
+            ),
+            (
+                tag + 4,
+                ProviderAttachmentTarget::Space(root.space_id.clone()),
+            ),
+        ] {
+            approve_disclosure(
+                fixture,
+                &human,
+                local,
+                key,
+                target,
+                [DocClass::UserDoc].into(),
+            )
+            .await;
+        }
+    }
+    let (proposal, _) = Box::pin(super::proposal_note_cases::pending_note_action(
+        fixture,
+        &case.scope,
+        &case.local.resource.id,
+        &case.local.model,
+        193,
+        "create_notes",
+        json!({"project":format!("{}/other",space.slug),"notes":[{"title":"Draft","body":"Text"}]}),
+    ))
+    .await;
+    Box::pin(narrow_after_move(case, ctx, &tree, &space.slug)).await;
     approve_disclosure(
         fixture,
         &human,
@@ -3763,4 +4300,18 @@ async fn shared_root_delete(case: &Case<'_>) {
         assert!(has_folder(&response.egress, root, root));
         assert!(response.egress.space_metadata.is_empty());
     }
+
+    // Keep the Personal chat readable so only the batch target has a stale history.
+    restore_space(case, &root.space_id, 196).await;
+    let error = fixture
+        .registry
+        .apply_proposed_diff(human, proposal)
+        .await
+        .expect_err("a history mismatch must abort the entire batch");
+    assert_eq!(
+        error,
+        PortError::Domain(DomainError::validation(
+            ValidationReason::HistoryIncarnationMismatch
+        ))
+    );
 }

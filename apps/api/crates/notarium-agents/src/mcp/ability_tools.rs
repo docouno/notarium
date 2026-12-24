@@ -693,16 +693,8 @@ async fn resolve_ability_target_scope(
         None
     };
     let loaded_episode = preloaded_episode.or(fetched_episode.as_ref());
-    let implicit_chat_episode_primary = !external
-        && loaded_episode.is_some_and(|ep| {
-            call.auth.chat_episode() == Some(&ep.id)
-                && !ep
-                    .diagnostics
-                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
-                && matches!(&call.target, EgressTarget::InAppProvider {
-                    primary_project: Some(pp), ..
-                } if ep.project_hint.as_ref() == Some(pp))
-        });
+    let implicit_chat_episode_primary =
+        loaded_episode.is_some_and(|ep| call.is_implicit_chat_project(ep));
     if !explicit_project_constraint && let Some(sp) = explicit_space {
         let resolved = session::resolve_space_raw(call, sp).await?;
         let space_id = resolved.scope().space_id.clone();
@@ -1815,7 +1807,6 @@ async fn resolve_ability(
         // A foreign note key is statically incompatible with a primary project.
         // Reject it before resolving or witnessing the project slug.
         if call.is_in_app()
-            && explicit_space.is_none()
             && let AbilityIdentity::Note { note } = identity
             && is_foreign_non_instance(call, &note.space_id)
             && let Some(handle) = explicit_project
@@ -1823,7 +1814,17 @@ async fn resolve_ability(
             let (space, _) = session::project_handle(handle)?;
             let history = session::space_history_by_slug(call, space).await?;
             if call.auth.pinned_write_space() == Some(&history.space_id) {
-                return Err(DomainError::ResourceNotFound.into());
+                // Conflicting selectors still go through normal scope validation.
+                let same_space = match explicit_space {
+                    Some(sp) => {
+                        session::resolve_space_raw(call, sp).await?.scope().space_id
+                            == history.space_id
+                    }
+                    None => true,
+                };
+                if same_space {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
             }
         }
     }

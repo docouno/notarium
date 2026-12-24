@@ -13,9 +13,9 @@ use notarium_core::{
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     ports::{
         AbilityIdentity, AbilityRef, AbilityScope, AbilitySummary, AbilityVersion, AccountMutation,
-        CanonicalEffect, Committed, CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, GetNote,
-        MAX_ATTACHED_SKILLS, Mutation, NoteDestination, NoteRevision, Preconditions, RenameNote,
-        SetAbilityMute, SpaceContext,
+        CanonicalEffect, CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, GetNote,
+        MAX_ATTACHED_SKILLS, Mutation, NoteDestination, Preconditions, RenameNote, SetAbilityMute,
+        SpaceContext,
     },
     receipt::{CausalBasis, ReceiptSet},
     value::YamlValue,
@@ -38,7 +38,7 @@ use super::{
     validate_summary,
 };
 use crate::abilities::is_reserved_ability_name;
-use crate::mcp::note_tools::{finish_commit_receipt_error, post_commit_error};
+use crate::mcp::note_tools::{check_note_receipt, finish_commit_receipt_error, post_commit_error};
 
 const CREATE_ABILITY_LABEL: &str = "notarium.mcp.create-ability.v1";
 const EDIT_ABILITY_LABEL: &str = "notarium.mcp.edit-ability.v1";
@@ -360,24 +360,6 @@ fn stable_note_id(call: &ToolCallContext<'_>, label: &str) -> NoteId {
     NoteId::from_bytes(bytes)
 }
 
-fn check_ability_receipt(
-    label: &'static str,
-    expected_scope: &HistoryScope,
-    expected_note: &NoteId,
-    committed: &Committed<NoteRevision>,
-) -> Result<(), PortError> {
-    expected_scope
-        .check(committed.receipt.scope())
-        .map_err(|err| post_commit_error(label, err.into()))?;
-    if committed.value.note != *expected_note {
-        return Err(post_commit_error(
-            label,
-            invalid(ValidationReason::SourceMismatch),
-        ));
-    }
-    Ok(())
-}
-
 async fn verify_ability_replay_write(
     call: &ToolCallContext<'_>,
     space_ctx: &SpaceContext,
@@ -537,16 +519,12 @@ pub(super) async fn create(
         )
         .await?;
     call.mark_write_outcome(committed.replayed);
-    let committed = Committed {
-        value: committed.value.note_revision(),
-        receipt: committed.receipt,
-        replayed: committed.replayed,
-    };
-    check_ability_receipt(
+    check_note_receipt(
         CREATE_ABILITY_LABEL,
         post_scope.scope(),
         &plan.note_id,
-        &committed,
+        committed.receipt.scope(),
+        &committed.value.note,
     )?;
     if committed.replayed && !replay_observed_live {
         // A concurrent replay can also follow a purge or reclassification.
@@ -1220,11 +1198,12 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
             .await?;
         if let Some(result) = &committed {
             call.mark_write_outcome(result.replayed);
-            check_ability_receipt(
+            check_note_receipt(
                 EDIT_ABILITY_LABEL,
                 post_scope.scope(),
                 &note.note_id,
-                result,
+                result.receipt.scope(),
+                &result.value.note,
             )?;
         }
         (committed, post_scope)
@@ -1304,11 +1283,12 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 .await?
         };
         call.mark_write_outcome(result.replayed);
-        check_ability_receipt(
+        check_note_receipt(
             EDIT_ABILITY_LABEL,
             space_ctx.scope(),
             &note.note_id,
-            &result,
+            result.receipt.scope(),
+            &result.value.note,
         )?;
         result.value.revision
     };
@@ -1415,11 +1395,12 @@ pub(super) async fn delete(
         )
         .await?;
     call.mark_write_outcome(committed.replayed);
-    check_ability_receipt(
+    check_note_receipt(
         DELETE_ABILITY_LABEL,
         space_ctx.scope(),
         &plan.note_id,
-        &committed,
+        committed.receipt.scope(),
+        &committed.value.note,
     )?;
 
     Ok(json!({

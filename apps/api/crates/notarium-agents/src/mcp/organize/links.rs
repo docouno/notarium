@@ -5,7 +5,7 @@ pub(in super::super) use proposal::{
     validate_link_proposal_input,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use notarium_core::{
     DomainError,
@@ -26,7 +26,9 @@ use serde_json::{Value, json};
 use super::super::{
     ToolCallContext, ToolName, corpus, decode, derive_digest, invalid,
     note_tools::{
-        finish_commit_receipt_error, post_commit_error, witness_hidden_note_container_parts,
+        check_note_receipt, finish_commit_receipt_error, is_note_metadata_hidden,
+        post_commit_error, preload_hidden_note_containers, requires_note_origin_only,
+        witness_hidden_note_container,
     },
 };
 
@@ -443,9 +445,22 @@ async fn plan_link_located(
             false,
         )
         .await?;
-        if snap.metadata.current_project().map(|p| p.folder_id) != note.facts.project
-            || snap.metadata.current_class() != note.facts.class
-        {
+        let project_changed =
+            snap.metadata.current_project().map(|p| p.folder_id) != note.facts.project;
+        if project_changed || snap.metadata.current_class() != note.facts.class {
+            if check.is_in_app() {
+                corpus::note_metadata(check, check_scope, &snap.metadata)
+                    .await
+                    .map_err(|err| check.collapse_hidden(err))?;
+                if project_changed {
+                    let confined = check
+                        .confine_scope(check_scope.clone())
+                        .await
+                        .map_err(|err| check.collapse_hidden(err))?;
+                    corpus::witness_space_metadata(check, &confined)
+                        .map_err(|err| check.collapse_hidden(err))?;
+                }
+            }
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
         if let Some((provider, provider_scope)) = provider_ctx {
@@ -626,6 +641,17 @@ async fn authorize_source(
             )
             .await?;
             if !allow_trashed_replay && source.facts.project.as_ref() != source_project {
+                if call.is_in_app() {
+                    corpus::record_note_origin_by_id(call, scope, source_id)
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
+                    let confined = call
+                        .confine_scope(scope.clone())
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
+                    corpus::witness_space_metadata(call, &confined)
+                        .map_err(|err| call.collapse_hidden(err))?;
+                }
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
             Ok(source.facts.class)
@@ -681,8 +707,7 @@ async fn authorize_target(
                 live.metadata.listing(scope.auth())?;
                 corpus::admit_note_metadata_write(call, scope, &live.metadata).await?;
                 if call.is_in_app() {
-                    super::super::note_tools::witness_hidden_note_container(call, scope, &live)
-                        .await?;
+                    witness_hidden_note_container(call, scope, &live.metadata).await?;
                 }
                 target_trashed = true;
             }
@@ -823,32 +848,30 @@ async fn render(
 ) -> Result<Value, PortError> {
     let receipt_error =
         |error| finish_commit_receipt_error(LINK_RECEIPT, committed.replayed, error);
-    scope
-        .scope()
-        .check(committed.receipt.scope())
-        .map_err(|error| post_commit_error(LINK_RECEIPT, error.into()))?;
-    if committed.value.note != plan.source {
-        return Err(post_commit_error(
-            LINK_RECEIPT,
-            invalid(ValidationReason::SourceMismatch),
-        ));
-    }
+    check_note_receipt(
+        LINK_RECEIPT,
+        scope.scope(),
+        &plan.source,
+        committed.receipt.scope(),
+        &committed.value.note,
+    )?;
     let exact_rev = committed.value.revision.clone();
-    if matches!(
-        call.target,
-        super::super::EgressTarget::InAppProvider { .. }
-    ) {
+    if call.is_in_app() {
+        let confined = call
+            .confine_post_write_scope(scope.clone())
+            .await
+            .map_err(receipt_error)?;
         let admit: Result<(), PortError> = async {
             let current = metadata_snapshot(
                 call,
-                scope,
+                &confined,
                 &plan.source,
                 Some(exact_rev.clone()),
                 ReceiptSet::new([committed.receipt.clone()])?,
                 true,
             )
             .await?;
-            corpus::note_metadata(call, scope, &current.metadata).await?;
+            corpus::note_metadata(call, &confined, &current.metadata).await?;
             Ok(())
         }
         .await;
@@ -856,7 +879,7 @@ async fn render(
             if corpus::hidden(&error) {
                 super::super::note_tools::witness_hidden_note_receipt(
                     call,
-                    scope,
+                    &confined,
                     &plan.source,
                     &committed,
                 )
@@ -883,18 +906,19 @@ async fn render_batch(
     let receipt_error = |error| finish_commit_receipt_error(LABEL, !call.has_real_commit(), error);
     let mismatch = || post_commit_error(LABEL, invalid(ValidationReason::SourceMismatch));
     for (_, prepared, committed) in &committed_items {
-        scope
-            .scope()
-            .check(committed.receipt.scope())
-            .map_err(|error| post_commit_error(LABEL, error.into()))?;
-        if committed.value.note != prepared.plan.source {
-            return Err(mismatch());
-        }
+        check_note_receipt(
+            LABEL,
+            scope.scope(),
+            &prepared.plan.source,
+            committed.receipt.scope(),
+            &committed.value.note,
+        )?;
     }
-    if matches!(
-        call.target,
-        super::super::EgressTarget::InAppProvider { .. }
-    ) {
+    if call.is_in_app() {
+        let confined = call
+            .confine_post_write_scope(scope.clone())
+            .await
+            .map_err(receipt_error)?;
         let mut requests = Vec::with_capacity(committed_items.len());
         let mut target_receipts: BTreeMap<NoteId, ReceiptSet> = BTreeMap::new();
         for (_, prepared, committed) in &committed_items {
@@ -909,9 +933,7 @@ async fn render_batch(
                 target_receipts.entry(note.clone()).or_insert(receipts);
             }
         }
-        let batch_scope = call.refresh_space(scope).map_err(receipt_error)?;
-        let mut witnessed_targets: std::collections::BTreeSet<NoteId> =
-            std::collections::BTreeSet::new();
+        let mut witnessed_targets = BTreeSet::new();
         if !target_receipts.is_empty() {
             let target_ids: Vec<NoteId> = target_receipts.keys().cloned().collect();
             let target_requests: Vec<GetNote> = target_receipts
@@ -925,7 +947,7 @@ async fn render_batch(
             match call
                 .registry
                 .engine
-                .get_note_metadata_batch(batch_scope.clone(), target_requests)
+                .get_note_metadata_batch(confined.clone(), target_requests)
                 .await
             {
                 Ok(target_metas) => {
@@ -941,10 +963,10 @@ async fn render_batch(
                         {
                             return Err(mismatch());
                         }
-                        if super::super::note_tools::is_note_metadata_hidden(&current, true) {
+                        if is_note_metadata_hidden(&current, true) {
                             continue;
                         }
-                        match corpus::note_metadata(call, scope, &current).await {
+                        match corpus::note_metadata(call, &confined, &current).await {
                             Ok(()) => {
                                 witnessed_targets.insert(target_id);
                             }
@@ -974,7 +996,7 @@ async fn render_batch(
         let metas = match call
             .registry
             .engine
-            .get_note_metadata_batch(batch_scope, requests)
+            .get_note_metadata_batch(confined.clone(), requests)
             .await
         {
             Ok(metas) if metas.len() == committed_items.len() => metas,
@@ -993,12 +1015,15 @@ async fn render_batch(
                 {
                     return Err(mismatch());
                 }
+                if is_note_metadata_hidden(&current, true) {
+                    return Err(receipt_error(DomainError::ResourceNotFound.into()));
+                }
                 let target_ok = match &prepared.plan.target {
                     Target::Stable { note, .. } => witnessed_targets.contains(note),
                     Target::Authored { .. } => true,
                 };
-                if target_ok && !super::super::note_tools::is_note_metadata_hidden(&current, true) {
-                    match corpus::note_metadata(call, scope, &current).await {
+                if target_ok {
+                    match corpus::note_metadata(call, &confined, &current).await {
                         Ok(()) => {
                             results[index] = Some(json!({
                                 "index": index,
@@ -1025,49 +1050,43 @@ async fn render_batch(
             }
             results[index] = Some(json!({"index": index, "ok": true}));
         }
-        if !hidden_sources.is_empty() || !fallback_requests.is_empty() {
-            let confined = call
-                .confined_space(scope.scope().clone())
+        // Exact revisions already carry current placement. Only missing rows need a head read.
+        if !fallback_requests.is_empty() {
+            let sources: Vec<_> = fallback_requests
+                .iter()
+                .map(|req| req.note.clone())
+                .collect();
+            let heads = call
+                .registry
+                .engine
+                .get_note_metadata_batch(confined.clone(), fallback_requests)
                 .await
                 .map_err(receipt_error)?;
-            // Exact revisions already carry current placement. Only missing rows need a head read.
-            if !fallback_requests.is_empty() {
-                let sources: Vec<_> = fallback_requests
-                    .iter()
-                    .map(|req| req.note.clone())
-                    .collect();
-                let heads = call
-                    .registry
-                    .engine
-                    .get_note_metadata_batch(confined.clone(), fallback_requests)
-                    .await
-                    .map_err(receipt_error)?;
-                if heads.len() != sources.len() {
+            if heads.len() != sources.len() {
+                return Err(mismatch());
+            }
+            for (source, head) in sources.into_iter().zip(heads) {
+                let current =
+                    head.ok_or_else(|| receipt_error(DomainError::ResourceNotFound.into()))?;
+                if current.reference().space_id != scope.scope().space_id
+                    || current.reference().note_id != source
+                {
                     return Err(mismatch());
                 }
-                for (source, head) in sources.into_iter().zip(heads) {
-                    let current =
-                        head.ok_or_else(|| receipt_error(DomainError::ResourceNotFound.into()))?;
-                    if current.reference().space_id != scope.scope().space_id
-                        || current.reference().note_id != source
-                    {
-                        return Err(mismatch());
-                    }
-                    if super::super::note_tools::is_note_metadata_hidden(&current, true) {
-                        return Err(receipt_error(DomainError::ResourceNotFound.into()));
-                    }
-                    hidden_sources.push(current);
+                if is_note_metadata_hidden(&current, true) {
+                    return Err(receipt_error(DomainError::ResourceNotFound.into()));
                 }
+                hidden_sources.push(current);
             }
-            for current in hidden_sources {
-                witness_hidden_note_container_parts(
-                    call,
-                    &confined,
-                    &current,
-                    current.current_visible_parent(confined.auth()).as_ref(),
-                )
+        }
+        if !hidden_sources.is_empty() {
+            preload_hidden_note_containers(call, &confined, &hidden_sources)
                 .await
                 .map_err(receipt_error)?;
+            for current in hidden_sources {
+                witness_hidden_note_container(call, &confined, &current)
+                    .await
+                    .map_err(receipt_error)?;
             }
         }
     } else {
@@ -1135,6 +1154,50 @@ struct Prepared {
     proof: Option<ContentDigest>,
     plan: LinkPlan,
     egress: BranchEgressScope,
+}
+
+async fn witness_failed_origins(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    sources: BTreeSet<NoteId>,
+) -> Result<BTreeSet<NoteId>, PortError> {
+    let mut admitted = BTreeSet::new();
+    if sources.is_empty() {
+        return Ok(admitted);
+    }
+    let confined = call.confine_post_write_scope(scope.clone()).await?;
+    let requests = sources
+        .iter()
+        .map(|source| GetNote {
+            note: source.clone(),
+            revision: None,
+            causal: CausalBasis::Await(Default::default()),
+        })
+        .collect();
+    let metadata = call
+        .registry
+        .engine
+        .get_note_metadata_batch(confined.with_preflight_taint(), requests)
+        .await?;
+    if metadata.len() != sources.len() {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    for (source, current) in sources.into_iter().zip(metadata) {
+        let Some(current) = current else { continue };
+        if current.reference().space_id != confined.scope().space_id
+            || current.reference().note_id != source
+        {
+            return Err(invalid(ValidationReason::SourceMismatch));
+        }
+        match corpus::note_metadata(call, &confined, &current).await {
+            Ok(()) => {
+                admitted.insert(source);
+            }
+            Err(error) if corpus::hidden(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(admitted)
 }
 
 async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<Value, PortError> {
@@ -1388,28 +1451,42 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         if let Some(error) = failure {
             return Err(abort(error, &[]));
         }
+        let origins = failed_witnesses
+            .iter()
+            .filter(|(_, _, authored, error)| requires_note_origin_only(error, *authored))
+            .map(|(_, source, _, _)| source.clone())
+            .collect();
+        let admitted = match witness_failed_origins(call, &post_scope, origins).await {
+            Ok(admitted) => admitted,
+            Err(error) if corpus::hidden(&error) => BTreeSet::new(),
+            Err(error) => return Err(abort(error, &[])),
+        };
         for (index, source, authored, error) in failed_witnesses {
-            let err = PortError::Domain(error);
-            match super::super::note_tools::witness_commit_note_error(
-                call,
-                &post_scope,
-                &source,
-                &err,
-                authored,
-                None,
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(witness_err) if corpus::hidden(&witness_err) => {
-                    results[index] = Some(json!({
-                        "index": index,
-                        "ok": false,
-                        "error": DomainError::ResourceNotFound.code(),
-                    }));
+            if requires_note_origin_only(&error, authored) {
+                if admitted.contains(&source) {
+                    continue;
                 }
-                Err(witness_err) => return Err(abort(witness_err, &[])),
+            } else {
+                match super::super::note_tools::witness_commit_note_error(
+                    call,
+                    &post_scope,
+                    &source,
+                    &PortError::Domain(error),
+                    authored,
+                    None,
+                )
+                .await
+                {
+                    Ok(()) => continue,
+                    Err(err) if corpus::hidden(&err) => {}
+                    Err(err) => return Err(abort(err, &[])),
+                }
             }
+            results[index] = Some(json!({
+                "index": index,
+                "ok": false,
+                "error": DomainError::ResourceNotFound.code(),
+            }));
         }
         render_batch(call, &post_scope, committed_items, &mut results).await?;
     }

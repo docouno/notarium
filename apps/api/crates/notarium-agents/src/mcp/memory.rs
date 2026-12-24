@@ -2,7 +2,7 @@ use notarium_core::{
     DomainError,
     classes::{ClassEgressFence, DocClass},
     error::{PortError, ValidationReason},
-    ids::RevisionId,
+    ids::{NoteId, RevisionId},
     model::{HistoryScope, NoteRef},
     ports::{
         AccountContext, AppendMemory, Committed, ControlPort, GetNote, MemoryAppendResult,
@@ -14,7 +14,7 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{EgressTarget, ToolCallContext, ToolName, corpus, decode, invalid, session};
+use super::{ToolCallContext, ToolName, corpus, decode, invalid, note_tools, session};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -209,6 +209,26 @@ impl MemoryInput {
     }
 }
 
+pub(super) async fn witness_memory_revision(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    target: &MemoryTarget,
+    note: &NoteId,
+) -> Result<(), PortError> {
+    let read = Some(DocClass::AgentMemory);
+    match target {
+        MemoryTarget::Project { folder } => {
+            corpus::admit_folder_boundary(call, scope, folder, Some(&folder.folder_id), read).await
+        }
+        MemoryTarget::User { .. } => corpus::admit_space_root_boundary(call, scope, read).await,
+    }
+    .map_err(|err| call.collapse_hidden(err))?;
+    corpus::record_note_origin_by_id(call, scope, note)
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    Ok(())
+}
+
 async fn witness_memory_target_origin(
     witness_call: &ToolCallContext<'_>,
     witness_scope: &SpaceContext,
@@ -367,34 +387,33 @@ pub(super) async fn handle(
         MemoryWriteMode::CreateIfMissing,
     )?;
     let writer = call.corpus_writer(scope).await?;
-    let mut post_scope = call
+    let post_scope = call
         .is_in_app()
         .then(|| call.post_write_scope(&writer))
         .transpose()?;
     let committed = match call.registry.engine.append_memory(writer, mutation).await {
         Ok(committed) => committed,
         Err(error) => {
-            if let Some(provider_scope) = post_scope.as_mut() {
-                provider_scope.budget = call.budget();
+            if let Some(provider_scope) = post_scope {
+                let confined = async {
+                    call.confine_post_write_scope(provider_scope)
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))
+                };
                 match &error {
                     PortError::Domain(DomainError::RevisionConflict { .. }) => {
-                        corpus::record_note_origin_by_id(call, provider_scope, &note.note_id)
-                            .await
-                            .map_err(|err| call.collapse_hidden(err))?;
+                        let scope = confined.await?;
+                        witness_memory_revision(call, &scope, &route.target, &note.note_id).await?;
                     }
                     PortError::Domain(DomainError::SpaceReadOnly) => {
-                        witness_memory_readonly(
-                            call,
-                            provider_scope,
-                            provider_scope,
-                            &route.target,
-                        )
-                        .await?;
+                        let scope = confined.await?;
+                        witness_memory_readonly(call, &scope, &scope, &route.target).await?;
                     }
                     PortError::Domain(
                         DomainError::PathConflict { .. } | DomainError::ValidationFailed { .. },
                     ) if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
-                        witness_memory_target_origin(call, provider_scope, &route.target).await?;
+                        let scope = confined.await?;
+                        witness_memory_target_origin(call, &scope, &route.target).await?;
                     }
                     _ => {}
                 }
@@ -404,27 +423,25 @@ pub(super) async fn handle(
     };
     call.mark_write_outcome(committed.replayed);
     const LABEL: &str = "notarium.mcp.memory-receipt.v1";
-    let receipt_error =
-        |error| super::note_tools::finish_commit_receipt_error(LABEL, committed.replayed, error);
-    route
-        .scope
-        .check(committed.receipt.scope())
-        .map_err(|error| super::note_tools::post_commit_error(LABEL, error.into()))?;
-    if committed.value.revision.note != note.note_id {
-        return Err(super::note_tools::post_commit_error(
-            LABEL,
-            invalid(ValidationReason::SourceMismatch),
-        ));
-    }
-    if let (EgressTarget::InAppProvider { .. }, Some(mut provider_scope)) =
-        (&call.target, post_scope)
-    {
-        provider_scope.budget = call.budget();
+    note_tools::check_note_receipt(
+        LABEL,
+        &route.scope,
+        &note.note_id,
+        committed.receipt.scope(),
+        &committed.value.revision.note,
+    )?;
+    if let Some(provider_scope) = post_scope {
+        let receipt_error =
+            |error| note_tools::finish_commit_receipt_error(LABEL, committed.replayed, error);
+        let confined = call
+            .confine_post_write_scope(provider_scope)
+            .await
+            .map_err(receipt_error)?;
         let receipt_check =
-            admit_receipt_metadata(call, &provider_scope, &route.target, &note, &committed).await;
+            admit_receipt_metadata(call, &confined, &route.target, &note, &committed).await;
         if let Err(error) = receipt_check {
             if corpus::hidden(&error) {
-                witness_memory_target_origin(call, &provider_scope, &route.target)
+                witness_memory_target_origin(call, &confined, &route.target)
                     .await
                     .map_err(receipt_error)?;
                 return Ok(json!({
@@ -446,25 +463,37 @@ pub(super) async fn handle(
 }
 
 async fn admit_receipt_metadata(
-    call: &mut ToolCallContext<'_>,
-    scope: &SpaceContext,
+    call: &ToolCallContext<'_>,
+    confined: &SpaceContext,
     target: &MemoryTarget,
     note: &NoteRef,
     committed: &Committed<MemoryAppendResult>,
 ) -> Result<(), PortError> {
-    if !matches!(call.target, EgressTarget::InAppProvider { .. }) {
-        return Err(DomainError::AccessDenied.into());
-    }
     let selection = call
-        .provider_selection(scope)
+        .provider_selection(confined)
         .await?
         .ok_or(DomainError::AccessDenied)?;
+    let target_allowed = match target {
+        MemoryTarget::User { .. } => selection.project_only.is_none(),
+        MemoryTarget::Project { folder } => selection
+            .project_only
+            .as_ref()
+            .is_none_or(|project| project == folder),
+    };
+    if !target_allowed
+        || !selection
+            .policy
+            .allowed_classes
+            .contains(&DocClass::AgentMemory)
+    {
+        return Err(DomainError::AccessDenied.into());
+    }
     let revision = &committed.value.revision.revision;
     let metadata = call
         .registry
         .engine
         .get_note_metadata(
-            scope.clone(),
+            confined.clone(),
             GetNote {
                 note: note.note_id.clone(),
                 revision: Some(revision.clone()),
@@ -483,14 +512,10 @@ async fn admit_receipt_metadata(
         MemoryTarget::User { .. } => metadata.current_project().is_none(),
         MemoryTarget::Project { folder } => metadata.in_project(folder),
     };
-    if !matches_target
-        || selection
-            .project_only
-            .as_ref()
-            .is_some_and(|project| !metadata.in_project(project))
-    {
+    if !matches_target {
         return Err(DomainError::AccessDenied.into());
     }
-    let _ = ClassEgressFence::provider_note_metadata(&metadata, scope.auth(), &selection.policy)?;
+    let _ =
+        ClassEgressFence::provider_note_metadata(&metadata, confined.auth(), &selection.policy)?;
     call.record_note_metadata(&metadata)
 }

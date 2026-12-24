@@ -1,4 +1,4 @@
-use super::{ToolCallContext, invalid, session};
+use super::{CachedFolderWitness, HiddenFolderKey, ToolCallContext, invalid, session};
 use notarium_core::{
     DomainError,
     classes::{
@@ -323,11 +323,10 @@ pub(super) async fn witness_create_prefix_probe(
     call: &ToolCallContext<'_>,
     project: &super::note_tools::ProjectRoute,
     path: &str,
-) -> Result<(), PortError> {
+) -> Result<bool, PortError> {
     let scope = call.confined_space(project.scope.clone()).await?;
     let count = usize::from(project.project_prefix_digest.0);
-    witness_prefix_probe(call, &scope, count, path)?;
-    Ok(())
+    witness_prefix_probe(call, &scope, count, path)
 }
 
 pub(super) async fn lookup_folder_path(
@@ -708,6 +707,10 @@ pub(super) async fn record_note_origin_by_id(
     if !call.is_in_app() {
         return Ok(None);
     }
+    let scope = call
+        .confine_scope(scope.clone())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     let observed = call
         .registry
         .engine
@@ -721,7 +724,7 @@ pub(super) async fn record_note_origin_by_id(
         )
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    note_metadata(call, scope, &observed.metadata).await?;
+    note_metadata(call, &scope, &observed.metadata).await?;
     Ok(observed.metadata.current_project().map(|p| p.folder_id))
 }
 
@@ -764,6 +767,17 @@ pub(super) async fn record_folder_origin_info(
         )
         .await
         .map_err(|err| call.collapse_hidden(err))?;
+    admit_folder_origin_proof(call, &scope, folder, proof)
+        .await
+        .map(Some)
+}
+
+async fn admit_folder_origin_proof(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderRef,
+    proof: notarium_core::classes::CanonicalMetadataContent,
+) -> Result<FolderOrigin, PortError> {
     let ProviderCurrentContent::Folder {
         reference,
         history,
@@ -774,11 +788,14 @@ pub(super) async fn record_folder_origin_info(
     else {
         return Err(invalid(ValidationReason::SourceMismatch));
     };
-    if reference != folder || history.space_id != scope.scope().space_id {
+    if reference != folder
+        || reference.space_id != scope.scope().space_id
+        || history.space_id != scope.scope().space_id
+    {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
     scope.scope().check(history)?;
-    if let Some(selection) = source_policy(call, &scope, |project| proof.in_project(project))
+    if let Some(selection) = source_policy(call, scope, |project| proof.in_project(project))
         .await
         .map_err(|err| call.collapse_hidden(err))?
     {
@@ -804,10 +821,71 @@ pub(super) async fn record_folder_origin_info(
     } else {
         return Err(DomainError::ResourceNotFound.into());
     }
-    Ok(Some(FolderOrigin {
+    Ok(FolderOrigin {
         project: project.clone(),
         ancestor_folders: ancestor_folders.clone(),
-    }))
+    })
+}
+
+pub(super) fn folder_witness_key(
+    project_pin: &Option<FolderId>,
+    folder: &FolderRef,
+) -> HiddenFolderKey {
+    (
+        folder.space_id.clone(),
+        project_pin.clone(),
+        folder.folder_id.clone(),
+    )
+}
+
+pub(super) async fn preload_folder_origins(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    project_pin: &Option<FolderId>,
+    folders: &[FolderRef],
+) -> Result<(), PortError> {
+    let mut missing: std::collections::BTreeSet<_> = {
+        let cache = call.hidden_folder_witnesses();
+        folders
+            .iter()
+            .filter(|folder| !cache.contains_key(&folder_witness_key(project_pin, folder)))
+            .cloned()
+            .collect()
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let proofs = call
+        .registry
+        .catalog
+        .folder_disclosures(
+            metadata_account(call, scope),
+            missing.iter().cloned().collect(),
+        )
+        .await?;
+    for proof in proofs {
+        let ProviderCurrentContent::Folder { reference, .. } = proof.current() else {
+            return Err(invalid(ValidationReason::SourceMismatch));
+        };
+        let folder = missing
+            .take(reference)
+            .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+        let witness = match admit_folder_origin_proof(call, scope, &folder, proof).await {
+            Ok(origin) => CachedFolderWitness::Visible(origin.project),
+            Err(error) if hidden(&error) => CachedFolderWitness::Hidden,
+            Err(error) => return Err(error),
+        };
+        call.hidden_folder_witnesses()
+            .insert(folder_witness_key(project_pin, &folder), witness);
+    }
+    let mut cache = call.hidden_folder_witnesses();
+    for folder in missing {
+        cache.insert(
+            folder_witness_key(project_pin, &folder),
+            CachedFolderWitness::Hidden,
+        );
+    }
+    Ok(())
 }
 
 pub(super) async fn note_document(

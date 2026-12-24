@@ -2175,16 +2175,13 @@ pub(in crate::mcp) async fn apply_proposal(
                 {
                     owner.mark_write_outcome(committed.replayed);
                     const LABEL: &str = "notarium.mcp.confirmed-edit-note.v1";
-                    post_scope
-                        .scope()
-                        .check(committed.receipt.scope())
-                        .map_err(|err| super::post_commit_error(LABEL, err.into()))?;
-                    if committed.value.note != route.note {
-                        return Err(super::post_commit_error(
-                            LABEL,
-                            invalid(ValidationReason::SourceMismatch),
-                        ));
-                    }
+                    super::check_note_receipt(
+                        LABEL,
+                        post_scope.scope(),
+                        &route.note,
+                        committed.receipt.scope(),
+                        &committed.value.note,
+                    )?;
                     super::verify_proposal_note_replay_write(
                         owner,
                         &post_scope,

@@ -103,6 +103,27 @@ fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError
 }
 
 impl FolderRoute {
+    fn requires_space_wide_post_write(&self, name: ToolName) -> bool {
+        self.addressed_project.is_none()
+            || self.space_metadata_probed
+            || name == ToolName::RenameProject
+            || (matches!(name, ToolName::RenameFolder | ToolName::MoveFolder) && self.is_project)
+    }
+
+    async fn confine_post_write(
+        &self,
+        call: &ToolCallContext<'_>,
+        post_scope: SpaceContext,
+        name: ToolName,
+    ) -> Result<SpaceContext, PortError> {
+        let confined = call.confine_post_write_scope(post_scope).await?;
+        if call.is_in_app() && self.requires_space_wide_post_write(name) {
+            authorize_space_wide_project_folder_op(call, &confined).await?;
+            call.record_space_metadata_witness(&confined.scope().space_id)?;
+        }
+        Ok(confined)
+    }
+
     async fn witness_project_drift(
         &self,
         call: &ToolCallContext<'_>,
@@ -438,123 +459,128 @@ async fn witness_folder_pair(
     Ok(())
 }
 
+enum FolderErrorContext<'a> {
+    Preflight(Option<&'a FolderId>),
+    PostWrite(&'a FolderRoute, &'a notarium_core::ports::BranchEgressScope),
+}
+
 async fn map_folder_error(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder: &FolderRef,
     dest_folder: Option<&FolderRef>,
-    planned_project: Option<&FolderId>,
+    context: FolderErrorContext<'_>,
     error: PortError,
 ) -> PortError {
     if !call.is_in_app() {
         return error;
     }
-    let scope = match call.post_write_scope(scope) {
-        Ok(scope) => scope,
-        Err(err) => return call.collapse_hidden(err),
+    let rollback_checkpoint = match context {
+        FolderErrorContext::Preflight(_) => None,
+        FolderErrorContext::PostWrite(_, checkpoint) => Some(checkpoint),
     };
-    let scope = &scope;
-    let witness_pair = || witness_folder_pair(call, scope, folder, dest_folder, planned_project);
-    match error {
-        PortError::Domain(DomainError::AbilityWriteForbidden) => {
-            let result = witness_ability_write_forbidden(call, scope, folder).await;
-            if matches!(
-                result,
-                PortError::Domain(DomainError::AbilityWriteForbidden)
-            ) && let Err(err) = witness_pair().await
-            {
-                return call.collapse_hidden(err);
+    let confined = async {
+        let pair = match context {
+            FolderErrorContext::Preflight(project) => {
+                (call.confine_post_write_scope(scope.clone()).await?, project)
             }
-            result
-        }
-        PortError::Domain(DomainError::RevisionConflict { .. }) => {
-            if call.tool == ToolName::RenameProject
-                && let Err(err) = witness_space_wide_folder_projects(call, scope).await
-            {
-                return call.collapse_hidden(err);
+            FolderErrorContext::PostWrite(route, _) => (
+                route
+                    .confine_post_write(call, scope.clone(), call.tool)
+                    .await?,
+                route.planned_project.as_ref(),
+            ),
+        };
+        Ok::<_, PortError>(pair)
+    };
+    // Keep the witness future out of each folder planning and write branch.
+    let witness = Box::pin(async {
+        match &error {
+            PortError::Domain(DomainError::AbilityWriteForbidden) => {
+                let (scope, project) = confined.await?;
+                let result = witness_ability_write_forbidden(call, &scope, folder).await;
+                if !matches!(
+                    result,
+                    PortError::Domain(DomainError::AbilityWriteForbidden)
+                ) {
+                    return Err(result);
+                }
+                witness_folder_pair(call, &scope, folder, dest_folder, project).await?;
             }
-            if let Err(err) = witness_pair().await {
-                return call.collapse_hidden(err);
+            PortError::Domain(DomainError::RevisionConflict { .. }) => {
+                let (scope, project) = confined.await?;
+                if call.tool == ToolName::RenameProject {
+                    witness_space_wide_folder_projects(call, &scope).await?;
+                }
+                witness_folder_pair(call, &scope, folder, dest_folder, project).await?;
             }
-            error
-        }
-        PortError::Domain(DomainError::SpaceReadOnly) => {
-            let space = match call
-                .registry
-                .catalog
-                .space(call.budget(), scope.scope().space_id.clone())
-                .await
-            {
-                Ok(space) => space,
-                Err(err) => return call.collapse_hidden(err),
-            };
-            if scope.auth().authorize_space_write(&space.space).is_ok()
-                && scope.auth().folder_mutation_class(&space.space.id).is_ok()
-            {
-                for target in
-                    std::iter::once(folder).chain(dest_folder.filter(|dest| *dest != folder))
+            PortError::Domain(DomainError::SpaceReadOnly) => {
+                let (scope, project) = confined.await?;
+                let space = call
+                    .registry
+                    .catalog
+                    .space(call.budget(), scope.scope().space_id.clone())
+                    .await?;
+                if scope.auth().authorize_space_write(&space.space).is_ok()
+                    && scope.auth().folder_mutation_class(&space.space.id).is_ok()
                 {
-                    if let Err(err) = corpus::witness_readonly_folder_or_trashed_ancestry(
-                        call,
-                        scope,
-                        target,
-                        planned_project,
-                    )
-                    .await
+                    for target in
+                        std::iter::once(folder).chain(dest_folder.filter(|dest| *dest != folder))
                     {
-                        return call.collapse_hidden(err);
+                        corpus::witness_readonly_folder_or_trashed_ancestry(
+                            call, &scope, target, project,
+                        )
+                        .await?;
                     }
-                }
-                if let Err(err) = witness_space_wide_folder_projects(call, scope).await {
-                    return call.collapse_hidden(err);
+                    witness_space_wide_folder_projects(call, &scope).await?;
                 }
             }
-            DomainError::SpaceReadOnly.into()
-        }
-        PortError::Domain(DomainError::PathConflict { ref target }) => {
-            // A conflicting sibling may itself be a nested project.
-            if let Err(err) = witness_space_wide_folder_projects(call, scope).await {
-                return call.collapse_hidden(err);
+            PortError::Domain(DomainError::PathConflict { target }) => {
+                let (scope, project) = confined.await?;
+                // A conflicting sibling may itself be a nested project.
+                witness_space_wide_folder_projects(call, &scope).await?;
+                let parent = target.parent.as_ref().map(|id| FolderRef {
+                    space_id: target.space_id.clone(),
+                    folder_id: id.clone(),
+                });
+                let destination = dest_folder.or(parent.as_ref());
+                witness_folder_pair(call, &scope, folder, destination, project).await?;
+                if destination.is_none() && call.tool != ToolName::RenameProject {
+                    corpus::record_nearest_live_folder_origin(call, &scope, None, "").await?;
+                }
             }
-            let parent = target.parent.as_ref().map(|id| FolderRef {
-                space_id: target.space_id.clone(),
-                folder_id: id.clone(),
-            });
-            let destination = dest_folder.or(parent.as_ref());
-            if let Err(err) =
-                witness_folder_pair(call, scope, folder, destination, planned_project).await
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if matches!(
+                    diagnostic.reason,
+                    ValidationReason::InvalidState
+                        | ValidationReason::BudgetExceeded
+                        | ValidationReason::InvalidRange
+                        | ValidationReason::InvalidPathComponent
+                ) =>
             {
-                return call.collapse_hidden(err);
+                let (scope, project) = confined.await?;
+                witness_folder_pair(call, &scope, folder, dest_folder, project).await?;
+                if diagnostic.reason == ValidationReason::InvalidState {
+                    witness_space_wide_folder_projects(call, &scope).await?;
+                }
             }
-            if destination.is_none()
-                && call.tool != ToolName::RenameProject
-                && let Err(err) =
-                    corpus::record_nearest_live_folder_origin(call, scope, None, "").await
-            {
-                return call.collapse_hidden(err);
-            }
-            error
+            _ => {}
         }
-        PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-            if matches!(
-                diagnostic.reason,
-                ValidationReason::InvalidState
-                    | ValidationReason::BudgetExceeded
-                    | ValidationReason::InvalidRange
-                    | ValidationReason::InvalidPathComponent
-            ) =>
-        {
-            if let Err(err) = witness_pair().await {
-                return call.collapse_hidden(err);
-            }
-            if diagnostic.reason == ValidationReason::InvalidState
-                && let Err(err) = witness_space_wide_folder_projects(call, scope).await
+        Ok(())
+    })
+    .await;
+    match witness {
+        Ok(()) => error,
+        Err(err) => {
+            let collapsed = call.collapse_hidden(err);
+            if let Some(checkpoint) = rollback_checkpoint
+                && !call.has_real_commit()
+                && corpus::hidden(&collapsed)
             {
-                return call.collapse_hidden(err);
+                call.rollback_egress(checkpoint.clone());
             }
-            error
+            collapsed
         }
-        other => other,
     }
 }
 
@@ -639,9 +665,15 @@ async fn authorize_source_write(
     planned_project: Option<&FolderId>,
 ) -> Result<(), PortError> {
     if let Err(error) = authorize_folder_direct_write(call, scope, source).await {
-        return Err(
-            map_folder_error(call, scope, &source.reference, None, planned_project, error).await,
-        );
+        return Err(map_folder_error(
+            call,
+            scope,
+            &source.reference,
+            None,
+            FolderErrorContext::Preflight(planned_project),
+            error,
+        )
+        .await);
     }
     Ok(())
 }
@@ -671,7 +703,7 @@ async fn plan(
                     &address.scope,
                     &source.reference,
                     None,
-                    planned_project,
+                    FolderErrorContext::Preflight(planned_project),
                     invalid(ValidationReason::InvalidState),
                 )
                 .await);
@@ -684,7 +716,7 @@ async fn plan(
                     &address.scope,
                     &source.reference,
                     Some(&dest.reference),
-                    planned_project,
+                    FolderErrorContext::Preflight(planned_project),
                     error,
                 )
                 .await);
@@ -710,7 +742,7 @@ async fn plan(
                         &address.scope,
                         &source.reference,
                         Some(&dest.reference),
-                        planned_project,
+                        FolderErrorContext::Preflight(planned_project),
                         error,
                     )
                     .await);
@@ -755,7 +787,7 @@ async fn plan(
                     &address.scope,
                     &source.reference,
                     None,
-                    planned_project,
+                    FolderErrorContext::Preflight(planned_project),
                     invalid(ValidationReason::InvalidState),
                 )
                 .await);
@@ -780,7 +812,7 @@ async fn plan(
                         &address.scope,
                         &source.reference,
                         None,
-                        planned_project,
+                        FolderErrorContext::Preflight(planned_project),
                         error,
                     )
                     .await);
@@ -816,7 +848,7 @@ async fn plan(
                     &scope,
                     &source.reference,
                     None,
-                    planned_project,
+                    FolderErrorContext::Preflight(planned_project),
                     DomainError::RevisionConflict {
                         current: source.revision,
                         lineage: None,
@@ -848,7 +880,7 @@ async fn plan(
                         &scope,
                         &source.reference,
                         None,
-                        planned_project,
+                        FolderErrorContext::Preflight(planned_project),
                         error,
                     )
                     .await);
@@ -972,9 +1004,10 @@ pub(super) async fn handle(
     name: ToolName,
     args: Value,
 ) -> Result<Value, PortError> {
+    let pre_commit = call.egress_checkpoint();
     let parsed = parse_args(name, args)?;
     let (route, replayed) = call
-        .journal_plan("folder-route", || async { plan(call, &parsed).await })
+        .journal_plan("folder-route", || Box::pin(plan(call, &parsed)))
         .await?;
     let scope = call.confined_space(route.scope.clone()).await?;
     let space_id = &scope.scope().space_id;
@@ -1094,7 +1127,7 @@ pub(super) async fn handle(
                         &post_scope,
                         &folder_ref,
                         Some(&dest_ref),
-                        route.planned_project.as_ref(),
+                        FolderErrorContext::PostWrite(&route, &pre_commit),
                         error,
                     )
                     .await);
@@ -1128,7 +1161,7 @@ pub(super) async fn handle(
                         &post_scope,
                         &folder_ref,
                         None,
-                        route.planned_project.as_ref(),
+                        FolderErrorContext::PostWrite(&route, &pre_commit),
                         error,
                     )
                     .await);
@@ -1163,7 +1196,7 @@ pub(super) async fn handle(
                         &post_scope,
                         &folder_ref,
                         None,
-                        route.planned_project.as_ref(),
+                        FolderErrorContext::PostWrite(&route, &pre_commit),
                         error,
                     )
                     .await);
@@ -1193,6 +1226,10 @@ pub(super) async fn handle(
                 invalid(ValidationReason::SourceMismatch),
             ));
         }
+        let post_scope = route
+            .confine_post_write(call, post_scope, name)
+            .await
+            .map_err(receipt_error)?;
         if in_app && let Some(parent) = dest_parent {
             witness_destination_project(
                 call,
@@ -1222,7 +1259,8 @@ pub(super) async fn handle(
         .unwrap_or(false);
     if unchanged_settled {
         call.mark_replayed();
-        return replay_folder_unchanged(call, &scope, &route, dest_parent, in_app).await;
+        return replay_folder_unchanged(call, &scope, &route, dest_parent, in_app, &pre_commit)
+            .await;
     }
     let fenced = call.corpus_writer(scope.clone()).await?;
     let post_scope = call.post_write_scope(&fenced)?;
@@ -1250,16 +1288,22 @@ pub(super) async fn handle(
     .await;
     drop(fenced);
     let live_attempt = match live_attempt {
-        Ok(()) => match snapshot_by_id(call, &post_scope, &folder).await {
-            Ok(current) if current.revision != route.revision => {
-                Err(DomainError::RevisionConflict {
-                    current: current.revision,
-                    lineage: None,
+        Ok(()) => {
+            let confined = route
+                .confine_post_write(call, post_scope.clone(), name)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+            match snapshot_by_id(call, &confined, &folder).await {
+                Ok(current) if current.revision != route.revision => {
+                    Err(DomainError::RevisionConflict {
+                        current: current.revision,
+                        lineage: None,
+                    }
+                    .into())
                 }
-                .into())
+                other => other,
             }
-            other => other,
-        },
+        }
         Err(error) => Err(error),
     };
     let current = match live_attempt {
@@ -1279,15 +1323,22 @@ pub(super) async fn handle(
                 .unwrap_or(false)
             {
                 call.mark_replayed();
-                return replay_folder_unchanged(call, &post_scope, &route, dest_parent, in_app)
-                    .await;
+                return replay_folder_unchanged(
+                    call,
+                    &post_scope,
+                    &route,
+                    dest_parent,
+                    in_app,
+                    &pre_commit,
+                )
+                .await;
             }
             return Err(map_folder_error(
                 call,
                 &post_scope,
                 &folder_ref,
                 dest_ref.as_ref(),
-                route.planned_project.as_ref(),
+                FolderErrorContext::PostWrite(&route, &pre_commit),
                 error,
             )
             .await);
@@ -1298,6 +1349,10 @@ pub(super) async fn handle(
         .await?;
     call.mark_write_outcome(settled_replayed);
     let receipt_error = |error| finish_commit_receipt_error(LABEL, settled_replayed, error);
+    let post_scope = route
+        .confine_post_write(call, post_scope, name)
+        .await
+        .map_err(receipt_error)?;
     if in_app && let Some(parent) = dest_parent {
         witness_destination_project(
             call,
@@ -1370,6 +1425,7 @@ async fn replay_folder_unchanged(
     route: &FolderRoute,
     move_parent: Option<&FolderId>,
     in_app: bool,
+    pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.folder-unchanged-replay.v1";
     let fenced = call.corpus_writer(scope.clone()).await?;
@@ -1389,7 +1445,7 @@ async fn replay_folder_unchanged(
             &post_scope,
             &folder_ref,
             parent_ref.as_ref(),
-            route.planned_project.as_ref(),
+            FolderErrorContext::PostWrite(route, pre_commit),
             error,
         )
     };
@@ -1419,6 +1475,10 @@ async fn replay_folder_unchanged(
     }
     drop(fenced);
     let receipt_error = |error| finish_commit_receipt_error(LABEL, true, error);
+    let post_scope = route
+        .confine_post_write(call, post_scope, call.tool)
+        .await
+        .map_err(receipt_error)?;
     if in_app && let Some(parent) = move_parent {
         witness_destination_project(call, &post_scope, route, parent, true)
             .await

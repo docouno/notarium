@@ -2588,11 +2588,12 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
     fixture.close().await;
 }
 
-/// Pausing wrapper around `ControlCatalogPort` used to deterministically revoke
-/// a caller's session right between `revalidate_auth` and `stop_and_drain_run`
-/// inside `AgentRunSupervisor::rollback_run`.
-struct PausingSpaceCatalog {
+/// Observe folder disclosure calls or pause a Space lookup before it returns.
+pub(super) struct PausingSpaceCatalog {
     inner: Arc<dyn notarium_core::ports::ControlCatalogPort>,
+    tracked: Vec<notarium_core::model::FolderRef>,
+    pub(super) single_reads: std::sync::atomic::AtomicUsize,
+    pub(super) batch_reads: std::sync::atomic::AtomicUsize,
     pause: std::sync::Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
@@ -2605,7 +2606,21 @@ impl PausingSpaceCatalog {
     fn new(inner: Arc<dyn notarium_core::ports::ControlCatalogPort>) -> Self {
         Self {
             inner,
+            tracked: Vec::new(),
+            single_reads: Default::default(),
+            batch_reads: Default::default(),
             pause: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub(super) fn tracking(
+        fixture: &RuntimeFixture,
+        tracked: Vec<notarium_core::model::FolderRef>,
+    ) -> Self {
+        let inner = SystemAbilityCatalog::new(Arc::new(fixture.canonical.clone()));
+        Self {
+            tracked,
+            ..Self::new(Arc::new(inner))
         }
     }
 
@@ -2629,7 +2644,24 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
         source: notarium_core::ports::CatalogDisclosure,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::classes::CanonicalMetadataContent>
     {
+        if let CatalogDisclosure::Folder(folder) = &source
+            && self.tracked.contains(folder)
+        {
+            self.single_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.inner.disclosure(ctx, source)
+    }
+    fn folder_disclosures(
+        &self,
+        ctx: AccountContext,
+        folders: Vec<notarium_core::model::FolderRef>,
+    ) -> PortFuture<'_, Vec<notarium_core::classes::CanonicalMetadataContent>> {
+        if !self.tracked.is_empty() && self.tracked.iter().all(|folder| folders.contains(folder)) {
+            self.batch_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.folder_disclosures(ctx, folders)
     }
     fn space(
         &self,
@@ -11912,6 +11944,86 @@ async fn postgres_replay_purge_primary_project_and_explicit_space_seams() {
     box_step(|| exercise_replay_purge_primary_project_and_explicit_space_seams(true)).await;
 }
 
+#[inline(never)]
+async fn verify_nested_chat_zero_hit_search(
+    fixture: &RuntimeFixture,
+    human: &AccountContext,
+    local: &super::runtime_ability_cases::LoopbackProvider,
+    personal_scope: &SpaceContext,
+    personal_proj_id: &FolderId,
+) {
+    let space_id = &personal_scope.scope().space_id;
+    let personal_rec = fixture.canonical.read_space(space_id).await.unwrap();
+    let (nested, _, _) = fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: personal_scope.scope().clone(),
+            active_epoch: personal_rec.active_epoch,
+            folder_id: FolderId::from_bytes([0xE0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            parent: Some(personal_proj_id.clone()),
+            slug: "nested".into(),
+            display_name: "Nested".into(),
+            is_project: true,
+            project_slug: Some("nested".into()),
+            actor: human.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let started = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xE9, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "start_session",
+            json!({ "project": format!("{}/nested", personal_rec.slug) }),
+        )
+        .await
+        .unwrap();
+    let episode = EpisodeId::parse(
+        started.structured_content["session"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let chat = human
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([0xE9, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            space_id.clone(),
+            ChatAudience::Personal,
+            human.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(episode.clone());
+    let search = local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(chat, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(nested),
+                },
+                request_key: CommandKey::from_bytes([
+                    0xE9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "search",
+            json!({ "query": "unmatched-term", "session": episode }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.structured_content["results"], json!([]));
+    assert!(!search.egress.space_metadata.contains(space_id));
+}
+
 async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool) {
     use notarium_agents::mcp::{ConfirmProposedDiff, PersonalToolInvocation};
     use notarium_core::{
@@ -12919,6 +13031,13 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 5u8,
                 json!({ "ref": shared_skill_ref, "project": personal_proj_handle }),
             ),
+            (
+                7u8,
+                json!({
+                    "ref": shared_skill_ref, "space": personal_rec.slug,
+                    "project": personal_proj_handle
+                }),
+            ),
         ] {
             let (err, egress) = *local
                 .registry
@@ -12984,6 +13103,15 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             iap_ep_cross_space.structured_content["name"],
             json!("shared-space-skill")
         );
+
+        Box::pin(verify_nested_chat_zero_hit_search(
+            &fixture,
+            &human,
+            &local,
+            &personal_scope,
+            &personal_proj_id,
+        ))
+        .await;
 
         // Explicit mismatched `project` + `space` MUST still return ScopeMismatch.
         let explicit_mismatch = local

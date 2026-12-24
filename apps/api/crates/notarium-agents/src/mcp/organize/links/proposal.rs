@@ -366,6 +366,7 @@ pub(in crate::mcp) async fn apply_links(
     witness: &ChatProposalWitness,
     mut step_identity: impl FnMut(u16, &HistoryScope) -> Result<CommandIdentity, PortError> + Send,
 ) -> Result<Value, PortError> {
+    const LABEL: &str = "notarium.confirmed-link-receipt.v1";
     human(call)?;
     if !matches!(name, ToolName::Link | ToolName::LinkMany) {
         return Err(DomainError::ResourceNotFound.into());
@@ -429,7 +430,7 @@ pub(in crate::mcp) async fn apply_links(
             call.mark_write_outcome(persisted.replayed);
             if persisted.value.note != plan.source || persisted.receipt.scope() != &plan.scope {
                 return Err(post_commit_error(
-                    "notarium.confirmed-link-receipt.v1",
+                    LABEL,
                     invalid(ValidationReason::SourceMismatch),
                 ));
             }
@@ -449,11 +450,7 @@ pub(in crate::mcp) async fn apply_links(
                         | DomainError::SpaceReadOnly
                         | DomainError::AbilityWriteForbidden,
                     ) => error,
-                    other => finish_commit_receipt_error(
-                        "notarium.confirmed-link-receipt.v1",
-                        !call.has_real_commit(),
-                        other,
-                    ),
+                    other => finish_commit_receipt_error(LABEL, !call.has_real_commit(), other),
                 };
                 let fresh = call
                     .registry
@@ -480,14 +477,15 @@ pub(in crate::mcp) async fn apply_links(
                 output.push(result);
                 applied.insert(source, revision);
             }
-            Err(error) => match call.map_write_error("notarium.confirmed-link-receipt.v1", error) {
-                PortError::Domain(domain)
-                    if !single
-                        && !matches!(
-                            domain,
-                            DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                        ) =>
-                {
+            Err(error) if single || !PendingTaint::commits_on_error(&error) => {
+                return Err(if call.has_committed() {
+                    finish_commit_receipt_error(LABEL, !call.has_real_commit(), error)
+                } else {
+                    call.map_write_error(LABEL, error)
+                });
+            }
+            Err(error) => match call.map_write_error(LABEL, error) {
+                PortError::Domain(domain) if domain != DomainError::AuthenticationFailed => {
                     output.push(json!({"index": index, "ok": false, "error": domain.code()}));
                 }
                 other => return Err(other),

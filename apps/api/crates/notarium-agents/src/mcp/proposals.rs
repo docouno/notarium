@@ -1,7 +1,7 @@
 use super::{
     EgressTarget, ToolCallContext, ToolName, ToolRegistry, corpus, derive_digest, derive_key,
     invalid,
-    memory::{MemoryArgs, MemoryInput, UserMemoryAccess},
+    memory::{MemoryArgs, MemoryInput, UserMemoryAccess, witness_memory_revision},
     note_tools, organize, session,
 };
 use notarium_core::{
@@ -1249,13 +1249,17 @@ async fn plan_memory(
     {
         if current.revision.is_some() {
             provider.invalidate_provider_selection(&provider_scope.scope().space_id);
-            corpus::record_note_origin_by_id(
+            let confined = provider
+                .confine_scope(provider_scope.clone())
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
+            witness_memory_revision(
                 provider,
-                &provider_scope,
+                &confined,
+                &input.target,
                 &current.resolved.note.note_id,
             )
-            .await
-            .map_err(|err| provider.collapse_hidden(err))?;
+            .await?;
         }
         return Err(memory_conflict(current.revision));
     }
@@ -1270,9 +1274,13 @@ async fn plan_memory(
         }
     }
     if input.version_token.is_some() && current.revision.is_some() {
-        corpus::record_note_origin_by_id(provider, &provider_scope, &current.resolved.note.note_id)
-            .await
-            .map_err(|err| provider.collapse_hidden(err))?;
+        witness_memory_revision(
+            provider,
+            &provider_scope,
+            &input.target,
+            &current.resolved.note.note_id,
+        )
+        .await?;
     }
     Ok(PreparedMemory {
         scope: current.scope,
@@ -1330,15 +1338,13 @@ async fn commit_memory(
     let committed = owner.registry.engine.append_memory(scope, mutation).await?;
     owner.mark_write_outcome(committed.replayed);
     const LABEL: &str = "notarium.mcp.confirmed-memory-receipt.v1";
-    plan.scope
-        .check(committed.receipt.scope())
-        .map_err(|error| note_tools::post_commit_error(LABEL, error.into()))?;
-    if committed.value.revision.note != plan.note {
-        return Err(note_tools::post_commit_error(
-            LABEL,
-            invalid(ValidationReason::SourceMismatch),
-        ));
-    }
+    note_tools::check_note_receipt(
+        LABEL,
+        &plan.scope,
+        &plan.note,
+        committed.receipt.scope(),
+        &committed.value.revision.note,
+    )?;
     Ok(json!({
         "outcome": "applied",
         "noteId": committed.value.revision.note,

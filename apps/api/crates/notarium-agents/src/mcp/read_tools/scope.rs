@@ -1,9 +1,9 @@
-use super::super::{ToolCallContext, session};
+use super::super::{EgressTarget, ToolCallContext, session};
 use notarium_core::{
     error::PortError,
     ids::{EpisodeId, FolderId, SpaceId, SpaceSeq},
     model::{FolderRef, HistoryScope},
-    ports::ProjectInfo,
+    ports::{AgentEpisode, EpisodeDiagnostic, ProjectInfo},
     receipt::{AwaitWatermarks, CausalBasis},
 };
 
@@ -25,6 +25,18 @@ pub(super) struct ReadTargets {
     pub targeted_project: bool,
 }
 
+impl ToolCallContext<'_> {
+    pub(in crate::mcp) fn is_implicit_chat_project(&self, episode: &AgentEpisode) -> bool {
+        self.auth.chat_episode() == Some(&episode.id)
+            && !episode
+                .diagnostics
+                .contains(&EpisodeDiagnostic::ProjectUnavailable)
+            && matches!(&self.target, EgressTarget::InAppProvider {
+                primary_project: Some(primary), ..
+            } if episode.project_hint.as_ref() == Some(primary))
+    }
+}
+
 #[inline(never)]
 pub(super) fn targets<'a>(
     call: &'a ToolCallContext<'_>,
@@ -39,7 +51,7 @@ pub(super) fn targets_with_episode<'a>(
     call: &'a ToolCallContext<'_>,
     project: Option<&'a str>,
     episode: Option<&'a EpisodeId>,
-    preloaded_episode: Option<&'a notarium_core::ports::AgentEpisode>,
+    preloaded_episode: Option<&'a AgentEpisode>,
 ) -> notarium_core::ports::PortFuture<'a, ReadTargets> {
     Box::pin(async move {
         let loaded = match (preloaded_episode, episode) {
@@ -52,9 +64,11 @@ pub(super) fn targets_with_episode<'a>(
             _ => None,
         };
         let episode = preloaded_episode.or(loaded.as_ref());
-        // The resolver can also supply the chat's implicit primary project.
-        let targeted_project =
-            project.is_some() || episode.is_some_and(|ep| ep.project_hint.is_some());
+        let implicit_chat_episode_primary =
+            episode.is_some_and(|ep| call.is_implicit_chat_project(ep));
+        let targeted_project = project.is_some()
+            || (!implicit_chat_episode_primary
+                && episode.is_some_and(|ep| ep.project_hint.is_some()));
         let target = session::selected_project_for_episode(call, project, episode).await?;
         if let Some(project) = target {
             let info = session::project_for_folder(call, &project).await?;

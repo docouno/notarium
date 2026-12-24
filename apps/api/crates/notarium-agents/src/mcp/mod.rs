@@ -1430,6 +1430,21 @@ impl<'a> ToolCallContext<'a> {
             .map_err(Into::into)
     }
 
+    pub(super) async fn confine_post_write_scope(
+        &self,
+        scope: SpaceContext,
+    ) -> Result<SpaceContext, PortError> {
+        let space_id = scope.scope().space_id.clone();
+        self.invalidate_provider_selection(&space_id);
+        self.clear_witness_caches();
+        let scope = SpaceContext::new(scope.auth().clone(), scope.scope().clone(), self.budget())?;
+        if self.is_in_app() {
+            self.confine_scope(scope).await
+        } else {
+            Ok(scope)
+        }
+    }
+
     async fn corpus_writer(&self, mut scope: SpaceContext) -> Result<SpaceContext, PortError> {
         scope.budget = self.budget();
         if self.is_in_app() {
@@ -1983,15 +1998,21 @@ impl<'a> ToolCallContext<'a> {
         self.clear_witness_caches();
     }
 
+    fn hidden_folder_witnesses(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<HiddenFolderKey, CachedFolderWitness>>
+    {
+        self.witnessed_hidden_folders
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
     fn clear_witness_caches(&self) {
         self.witnessed_project_skill_containers
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clear();
-        self.witnessed_hidden_folders
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clear();
+        self.hidden_folder_witnesses().clear();
     }
 
     fn take_egress_since(&self, checkpoint: BranchEgressScope) -> BranchEgressScope {

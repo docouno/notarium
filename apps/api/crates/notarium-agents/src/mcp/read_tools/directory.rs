@@ -208,30 +208,37 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     // restriction narrows authority to a single project.
     let err_checkpoint = call.egress_checkpoint();
     let has_previous = previous.is_some();
+    let mut stale_child_cursor = false;
+    let mut rollback_page_error = false;
     let outcome: Result<Value, PortError> = async {
         if let Some(previous) = &previous {
             scope.scope().check(&previous.scope)?;
         }
         if foreign_space && targeted_project {
-            // Targeting a consented foreign project (explicitly or via episode
-            // project_hint) observes that Space even when the resulting listing is empty.
+            // Even an empty listing observes the selected foreign Space.
             call.auth.taint().mark_external_read();
-            if !external && let Some(project) = &target.project {
-                match corpus::record_folder_origin(call, &scope, project).await {
-                    Ok(()) => {}
-                    Err(error) if corpus::hidden(&error) => {
-                        if has_previous {
-                            return Err(invalid(ValidationReason::CursorStale));
-                        }
-                        call.record_space_metadata_witness(&scope.scope().space_id)?;
-                        return Ok(empty(external));
-                    }
+        }
+        if !external
+            && targeted_project
+            && let Some(project) = &target.project
+            && let Err(error) = corpus::record_folder_origin(call, &scope, project).await
+        {
+            if !corpus::hidden(&error) {
+                return Err(error);
+            }
+            if has_previous {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if foreign_space {
+                match corpus::admit_space_root_boundary(call, &scope, None).await {
+                    Ok(()) => call.record_space_metadata_witness(&scope.scope().space_id)?,
+                    Err(error) if corpus::hidden(&error) => {}
                     Err(error) => return Err(error),
                 }
             }
+            return Ok(empty(external));
         }
         // A missing and an inaccessible child disclose the same visible project.
-        // Foreign project selectors were already witnessed above.
         let witness_stale_directory = async |call: &ToolCallContext<'_>,
                                              folder: Option<&FolderSnapshot>,
                                              hidden: Option<&FolderRef>|
@@ -242,9 +249,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             let space_id = &scope.scope().space_id;
             call.invalidate_provider_selection(space_id);
             if let Some(project) = &target.project {
-                if foreign_space {
-                    return Ok(());
-                }
                 if Some(project) == hidden {
                     return Err(DomainError::ResourceNotFound.into());
                 }
@@ -363,9 +367,10 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             )
             .as_bytes(),
         );
-        let witness_cursor_error = async |call: &ToolCallContext<'_>| -> Result<(), PortError> {
+        // A scope mismatch is only distinguishable while the folder remains visible.
+        let witness_cursor_error = async |call: &ToolCallContext<'_>| -> Result<bool, PortError> {
             if external {
-                return Ok(());
+                return Ok(true);
             }
             call.invalidate_provider_selection(&scope.scope().space_id);
             let origin = match corpus::record_folder_origin_info(call, &scope, &folder.reference)
@@ -375,7 +380,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 Err(err) if !corpus::hidden(&err) => return Err(err),
                 _ => {
                     witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
-                    return Err(invalid(ValidationReason::CursorStale));
+                    return Ok(false);
                 }
             };
             if let Some(project) = &target.project {
@@ -387,20 +392,21 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             } else if folder.project.is_none() || origin.project != folder.project {
                 witness_stale_directory(call, Some(&folder), None).await?;
             }
-            Ok(())
+            Ok(true)
         };
         if let Some(previous) = &previous {
             let mismatch =
                 previous.folder != folder.reference || previous.fingerprint != fingerprint;
             if mismatch || previous.placement != placement {
-                witness_cursor_error(call).await?;
-                return Err(invalid(if mismatch {
+                let folder_visible = witness_cursor_error(call).await?;
+                return Err(invalid(if mismatch && folder_visible {
                     ValidationReason::CursorScopeMismatch
                 } else {
                     ValidationReason::CursorStale
                 }));
             }
         }
+        let page_checkpoint = call.egress_checkpoint();
         let folder_info = match corpus::folder_metadata(call, &scope, &folder).await {
             Ok(info) => info,
             Err(error) if corpus::is_cursor_stale(&error) => {
@@ -420,318 +426,354 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             Err(error) => return Err(error),
         };
 
-        let request = if let Some(previous) = &previous {
-            previous
-                .notes
-                .clone()
-                .map(|cursor| ReadRequest::Continue { cursor })
-        } else {
-            let filter = if args.fields.is_empty() || (!external && !allow_user_doc) {
-                args.fields.compile(&BTreeMap::new())?
+        let page: Result<Value, PortError> = Box::pin(async {
+            let request = if let Some(previous) = &previous {
+                previous
+                    .notes
+                    .clone()
+                    .map(|cursor| ReadRequest::Continue { cursor })
             } else {
-                let schema = call
+                let filter = if args.fields.is_empty() || (!external && !allow_user_doc) {
+                    args.fields.compile(&BTreeMap::new())?
+                } else {
+                    let schema = call
+                        .registry
+                        .engine
+                        .space_schema(call.refresh_space(&scope)?)
+                        .await?;
+                    args.fields.compile(&schema)?
+                };
+                Some(ReadRequest::Open {
+                    query: NoteQuery {
+                        folder: Some(folder.reference.folder_id.clone()),
+                        recursive: target.project.as_ref() == Some(&folder.reference),
+                        classes: [DocClass::UserDoc].into(),
+                        lifecycle: LifecycleMask::Active,
+                        filter,
+                        tag: tag.clone(),
+                        sort: SortSpec::default(),
+                        limit,
+                    },
+                    causal: target.causal(),
+                })
+            };
+            let mut items = Vec::new();
+            let mut next_notes = None;
+            let mut incomplete = false;
+            let mut total = if external {
+                previous.as_ref().and_then(|cursor| cursor.total)
+            } else {
+                None
+            };
+            let mut cover = None;
+            let mut note_cut = None;
+            if allow_user_doc && let Some(request) = request {
+                let refreshed_scope = call.refresh_space(&scope)?;
+                let page = call
                     .registry
                     .engine
-                    .space_schema(call.refresh_space(&scope)?)
+                    .list_notes(refreshed_scope, request)
                     .await?;
-                args.fields.compile(&schema)?
-            };
-            Some(ReadRequest::Open {
-                query: NoteQuery {
-                    folder: Some(folder.reference.folder_id.clone()),
-                    recursive: target.project.as_ref() == Some(&folder.reference),
-                    classes: [DocClass::UserDoc].into(),
-                    lifecycle: LifecycleMask::Active,
-                    filter,
-                    tag: tag.clone(),
-                    sort: SortSpec::default(),
-                    limit,
-                },
-                causal: target.causal(),
-            })
-        };
-        let mut items = Vec::new();
-        let mut next_notes = None;
-        let mut incomplete = false;
-        let mut total = if external {
-            previous.as_ref().and_then(|cursor| cursor.total)
-        } else {
-            None
-        };
-        let mut cover = None;
-        let mut note_cut = None;
-        if allow_user_doc && let Some(request) = request {
-            let refreshed_scope = call.refresh_space(&scope)?;
-            let page = call
-                .registry
-                .engine
-                .list_notes(refreshed_scope, request)
-                .await?;
-            scope.scope().check(&page.children.scope)?;
-            if page.folder != folder.reference
-                || page.children.items.len() > usize::from(limit.get())
-            {
-                return Err(invalid(ValidationReason::InvalidState));
+                scope.scope().check(&page.children.scope)?;
+                if page.folder != folder.reference
+                    || page.children.items.len() > usize::from(limit.get())
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                // The projection can catch up after the folder was resolved.
+                // Compare the actual placement even when the sequences agree.
+                {
+                    let prefix = if folder.path.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/", folder.path)
+                    };
+                    if page
+                        .children
+                        .items
+                        .iter()
+                        .any(|card| !card.path.starts_with(&prefix))
+                        || page.page.as_ref().is_some_and(|note| {
+                            Some(&note.document.reference().note_id) != folder.cover_note.as_ref()
+                        })
+                    {
+                        return Err(invalid(ValidationReason::CursorStale));
+                    }
+                }
+                note_cut = Some(page.children.projected_seq);
+                cover = page.page;
+                if external {
+                    total = Some(page.total);
+                }
+                incomplete = page.children.incomplete;
+                next_notes = page.children.next;
+                for card in page.children.items {
+                    let metadata = card.document.provenance();
+                    if metadata.class() != DocClass::UserDoc
+                        || folder.cover_note.as_ref() == Some(&metadata.reference().note_id)
+                    {
+                        continue;
+                    }
+                    match corpus::note_metadata(call, &scope, metadata).await {
+                        Ok(()) => {
+                            corpus::record_note_path(call, &scope, metadata)?;
+                            items.push(json!({
+                                "noteId": metadata.reference().note_id,
+                                "versionToken": metadata.revision(),
+                                "title": card.title,
+                                "path": card.path,
+                                "tags": card.tags,
+                                "viewType": card.view_type,
+                            }));
+                        }
+                        Err(error) if corpus::hidden(&error) => (),
+                        Err(error) => return Err(error),
+                    }
+                }
+                if !external && let Some(mut peek_cursor) = next_notes.clone() {
+                    const MAX_OVERFLOW_PEEK_PAGES: usize = 16;
+                    let mut admitted_next = None;
+                    let mut reached_end = false;
+                    for _ in 0..MAX_OVERFLOW_PEEK_PAGES {
+                        let refreshed_scope = call.refresh_space(&scope)?;
+                        let peek = call
+                            .registry
+                            .engine
+                            .list_notes(
+                                refreshed_scope,
+                                ReadRequest::Continue {
+                                    cursor: peek_cursor.clone(),
+                                },
+                            )
+                            .await?;
+                        scope.scope().check(&peek.children.scope)?;
+                        if peek.folder != folder.reference
+                            || peek.children.items.len() > usize::from(limit.get())
+                        {
+                            return Err(invalid(ValidationReason::InvalidState));
+                        }
+                        let mut found_visible = false;
+                        for card in peek.children.items {
+                            let metadata = card.document.provenance();
+                            if metadata.class() != DocClass::UserDoc
+                                || folder.cover_note.as_ref() == Some(&metadata.reference().note_id)
+                            {
+                                continue;
+                            }
+                            match corpus::note_metadata(call, &scope, metadata).await {
+                                Ok(()) => {
+                                    found_visible = true;
+                                    break;
+                                }
+                                Err(error) if corpus::hidden(&error) => (),
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        if found_visible {
+                            admitted_next = Some(peek_cursor);
+                            break;
+                        }
+                        let Some(next) = peek.children.next else {
+                            reached_end = true;
+                            break;
+                        };
+                        peek_cursor = next;
+                    }
+                    if admitted_next.is_none() && !reached_end {
+                        return Err(invalid(ValidationReason::BudgetExceeded));
+                    }
+                    next_notes = admitted_next;
+                }
             }
-            // The projection can catch up after the folder was resolved.
-            // Compare the actual placement even when the sequences agree.
+
+            let mut folders = Vec::new();
+            let mut next_folders = None;
+            if previous
+                .as_ref()
+                .is_none_or(|cursor| cursor.folders.is_some())
             {
-                let prefix = if folder.path.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}/", folder.path)
+                let mut observe_child_error = |error: &PortError| {
+                    stale_child_cursor = !external && corpus::is_cursor_stale(error);
                 };
-                if page
-                    .children
-                    .items
-                    .iter()
-                    .any(|card| !card.path.starts_with(&prefix))
-                    || page.page.as_ref().is_some_and(|note| {
-                        Some(&note.document.reference().note_id) != folder.cover_note.as_ref()
+                let after = previous.as_ref().and_then(|cursor| cursor.folders.clone());
+                let request = match &after {
+                    Some(cursor) => ChildFoldersRequest::Continue {
+                        cursor: cursor.clone(),
+                        limit,
+                    },
+                    None => ChildFoldersRequest::Open {
+                        at_seq: note_cut,
+                        folder: Some(folder.reference.folder_id.clone()),
+                        content: if target.project.is_some() {
+                            ChildFolderContent::Project
+                        } else {
+                            ChildFolderContent::All
+                        },
+                        limit,
+                    },
+                };
+                let refreshed_scope = call.refresh_space(&scope)?;
+                let page = call
+                    .registry
+                    .engine
+                    .list_child_folders(refreshed_scope, request)
+                    .await
+                    .inspect_err(&mut observe_child_error)?;
+                if page.items.len() > usize::from(limit.get())
+                    || page.next.as_ref().is_some_and(|next| {
+                        after
+                            .as_ref()
+                            .is_some_and(|after| next.after <= after.after)
                     })
                 {
-                    return Err(invalid(ValidationReason::CursorStale));
+                    return Err(invalid(ValidationReason::InvalidState));
                 }
-            }
-            note_cut = Some(page.children.projected_seq);
-            cover = page.page;
-            if external {
-                total = Some(page.total);
-            }
-            incomplete = page.children.incomplete;
-            next_notes = page.children.next;
-            for card in page.children.items {
-                let metadata = card.document.provenance();
-                if metadata.class() != DocClass::UserDoc
-                    || folder.cover_note.as_ref() == Some(&metadata.reference().note_id)
-                {
-                    continue;
+                next_folders = page.next;
+                for child in &page.items {
+                    check_child(&folder, child)?;
                 }
-                match corpus::note_metadata(call, &scope, metadata).await {
-                    Ok(()) => {
-                        corpus::record_note_path(call, &scope, metadata)?;
-                        items.push(json!({
-                            "noteId": metadata.reference().note_id,
-                            "versionToken": metadata.revision(),
-                            "title": card.title,
-                            "path": card.path,
-                            "tags": card.tags,
-                            "viewType": card.view_type,
-                        }));
-                    }
-                    Err(error) if corpus::hidden(&error) => (),
-                    Err(error) => return Err(error),
-                }
-            }
-            if !external && let Some(mut peek_cursor) = next_notes.clone() {
-                const MAX_OVERFLOW_PEEK_PAGES: usize = 16;
-                let mut admitted_next = None;
-                let mut reached_end = false;
-                for _ in 0..MAX_OVERFLOW_PEEK_PAGES {
+                folders = corpus::folder_metadata_batch(
+                    call,
+                    &scope,
+                    folder.project.as_ref(),
+                    &page.items,
+                )
+                .await?;
+                if !external && let Some(peek_after) = next_folders.clone() {
+                    const MAX_OVERFLOW_PEEK_FOLDERS: usize = 64;
+                    let peek_limit = PageLimit::new(MAX_OVERFLOW_PEEK_FOLDERS as u16)?;
                     let refreshed_scope = call.refresh_space(&scope)?;
                     let peek = call
                         .registry
                         .engine
-                        .list_notes(
+                        .list_child_folders(
                             refreshed_scope,
-                            ReadRequest::Continue {
-                                cursor: peek_cursor.clone(),
+                            ChildFoldersRequest::Continue {
+                                cursor: peek_after.clone(),
+                                limit: peek_limit,
                             },
                         )
-                        .await?;
-                    scope.scope().check(&peek.children.scope)?;
-                    if peek.folder != folder.reference
-                        || peek.children.items.len() > usize::from(limit.get())
+                        .await
+                        .inspect_err(observe_child_error)?;
+                    if peek.items.len() > MAX_OVERFLOW_PEEK_FOLDERS
+                        || peek
+                            .next
+                            .as_ref()
+                            .is_some_and(|next| next.after <= peek_after.after)
                     {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
-                    let mut found_visible = false;
-                    for card in peek.children.items {
-                        let metadata = card.document.provenance();
-                        if metadata.class() != DocClass::UserDoc
-                            || folder.cover_note.as_ref() == Some(&metadata.reference().note_id)
+                    let mut admitted_after = None;
+                    let mut prev_cursor = peek_after;
+                    for child in &peek.items {
+                        check_child(&folder, child)?;
+                        if child.reference.folder_id <= prev_cursor.after {
+                            return Err(invalid(ValidationReason::InvalidState));
+                        }
+                        // Use the same live proof as the page itself. Losing an
+                        // admitted child invalidates the cursor, even on lookahead.
+                        if !corpus::folder_metadata_batch(
+                            call,
+                            &scope,
+                            folder.project.as_ref(),
+                            std::slice::from_ref(child),
+                        )
+                        .await?
+                        .is_empty()
                         {
-                            continue;
+                            admitted_after = Some(prev_cursor);
+                            break;
                         }
-                        match corpus::note_metadata(call, &scope, metadata).await {
-                            Ok(()) => {
-                                found_visible = true;
-                                break;
-                            }
-                            Err(error) if corpus::hidden(&error) => (),
-                            Err(error) => return Err(error),
-                        }
+                        prev_cursor.after = child.reference.folder_id.clone();
                     }
-                    if found_visible {
-                        admitted_next = Some(peek_cursor);
-                        break;
+                    if admitted_after.is_none() && peek.next.is_some() {
+                        return Err(invalid(ValidationReason::BudgetExceeded));
                     }
-                    let Some(next) = peek.children.next else {
-                        reached_end = true;
-                        break;
-                    };
-                    peek_cursor = next;
+                    next_folders = admitted_after;
                 }
-                if admitted_next.is_none() && !reached_end {
-                    return Err(invalid(ValidationReason::BudgetExceeded));
-                }
-                next_notes = admitted_next;
             }
-        }
-
-        let mut folders = Vec::new();
-        let mut next_folders = None;
-        if previous
-            .as_ref()
-            .is_none_or(|cursor| cursor.folders.is_some())
-        {
-            let after = previous.as_ref().and_then(|cursor| cursor.folders.clone());
-            let request = match &after {
-                Some(cursor) => ChildFoldersRequest::Continue {
-                    cursor: cursor.clone(),
-                    limit,
-                },
-                None => ChildFoldersRequest::Open {
-                    at_seq: note_cut,
-                    folder: Some(folder.reference.folder_id.clone()),
-                    content: if target.project.is_some() {
-                        ChildFolderContent::Project
-                    } else {
-                        ChildFolderContent::All
-                    },
-                    limit,
-                },
-            };
-            let refreshed_scope = call.refresh_space(&scope)?;
-            let page = call
-                .registry
-                .engine
-                .list_child_folders(refreshed_scope, request)
-                .await?;
-            if page.items.len() > usize::from(limit.get())
-                || page.next.as_ref().is_some_and(|next| {
-                    after
-                        .as_ref()
-                        .is_some_and(|after| next.after <= after.after)
-                })
-            {
-                return Err(invalid(ValidationReason::InvalidState));
+            let mut output = json!({ "items": items, "folders": folders });
+            if incomplete {
+                output["incomplete"] = json!(true);
             }
-            next_folders = page.next;
-            for child in &page.items {
-                check_child(&folder, child)?;
+            if let Some(total) = total {
+                output["total"] = json!(total);
             }
-            folders =
-                corpus::folder_metadata_batch(call, &scope, folder.project.as_ref(), &page.items)
-                    .await?;
-            if !external && let Some(peek_after) = next_folders.clone() {
-                const MAX_OVERFLOW_PEEK_FOLDERS: usize = 64;
-                let peek_limit = PageLimit::new(MAX_OVERFLOW_PEEK_FOLDERS as u16)?;
-                let refreshed_scope = call.refresh_space(&scope)?;
-                let peek = call
-                    .registry
-                    .engine
-                    .list_child_folders(
-                        refreshed_scope,
-                        ChildFoldersRequest::Continue {
-                            cursor: peek_after.clone(),
-                            limit: peek_limit,
-                        },
-                    )
-                    .await?;
-                if peek.items.len() > MAX_OVERFLOW_PEEK_FOLDERS
-                    || peek
-                        .next
-                        .as_ref()
-                        .is_some_and(|next| next.after <= peek_after.after)
-                {
-                    return Err(invalid(ValidationReason::InvalidState));
-                }
-                let mut admitted_after = None;
-                let mut prev_cursor = peek_after;
-                for child in &peek.items {
-                    check_child(&folder, child)?;
-                    if child.reference.folder_id <= prev_cursor.after {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    // Use the same live proof as the page itself. Losing an
-                    // admitted child invalidates the cursor, even on lookahead.
-                    if !corpus::folder_metadata_batch(
-                        call,
-                        &scope,
-                        folder.project.as_ref(),
-                        std::slice::from_ref(child),
-                    )
-                    .await?
-                    .is_empty()
-                    {
-                        admitted_after = Some(prev_cursor);
-                        break;
-                    }
-                    prev_cursor.after = child.reference.folder_id.clone();
-                }
-                if admitted_after.is_none() && peek.next.is_some() {
-                    return Err(invalid(ValidationReason::BudgetExceeded));
-                }
-                next_folders = admitted_after;
-            }
-        }
-        let mut output = json!({ "items": items, "folders": folders });
-        if incomplete {
-            output["incomplete"] = json!(true);
-        }
-        if let Some(total) = total {
-            output["total"] = json!(total);
-        }
-        let page = folder_page(
-            call,
-            &scope,
-            allow_user_doc,
-            &folder,
-            &folder_info,
-            cover,
-            target.project.is_some() && (external || args.project.is_some()),
-        )
-        .await?;
-        let mut resolved_cover = None;
-        if let Some((page, version)) = page {
-            output["folderPage"] = page;
-            resolved_cover = version;
-        }
-        if allow_user_doc
-            && let Some(previous) = &previous
-            && previous.cover != resolved_cover
-        {
-            return Err(invalid(ValidationReason::CursorStale));
-        }
-        if next_notes.is_some() || next_folders.is_some() {
-            let static_fingerprint = note_static_fingerprint(
+            let page = folder_page(
                 call,
-                &folder.reference.space_id,
-                &filter_key,
-                tag.as_deref(),
-                limit,
-            )?;
-            let token = call.registry.note_cursors.insert(
-                call.auth.principal().clone(),
-                NoteContinuation {
-                    folder: folder.reference.clone(),
-                    scope: folder.history.clone(),
-                    static_fingerprint,
-                    fingerprint,
-                    placement,
-                    notes: next_notes,
-                    folders: next_folders,
-                    cover: resolved_cover,
-                    total,
-                },
-            )?;
-            output["nextCursor"] = json!(token);
+                &scope,
+                allow_user_doc,
+                &folder,
+                &folder_info,
+                cover,
+                target.project.is_some() && (external || args.project.is_some()),
+            )
+            .await?;
+            let mut resolved_cover = None;
+            if let Some((page, version)) = page {
+                output["folderPage"] = page;
+                resolved_cover = version;
+            }
+            if allow_user_doc
+                && let Some(previous) = &previous
+                && previous.cover != resolved_cover
+            {
+                return Err(invalid(ValidationReason::CursorStale));
+            }
+            if next_notes.is_some() || next_folders.is_some() {
+                let static_fingerprint = note_static_fingerprint(
+                    call,
+                    &folder.reference.space_id,
+                    &filter_key,
+                    tag.as_deref(),
+                    limit,
+                )?;
+                let token = call.registry.note_cursors.insert(
+                    call.auth.principal().clone(),
+                    NoteContinuation {
+                        folder: folder.reference.clone(),
+                        scope: folder.history.clone(),
+                        static_fingerprint,
+                        fingerprint,
+                        placement,
+                        notes: next_notes,
+                        folders: next_folders,
+                        cover: resolved_cover,
+                        total,
+                    },
+                )?;
+                output["nextCursor"] = json!(token);
+            }
+            Ok(output)
+        })
+        .await;
+        if let Err(error) = &page
+            && corpus::is_cursor_stale(error)
+        {
+            rollback_page_error = true;
+            if stale_child_cursor {
+                // The discarded page may name a vanished folder. Keep the selector and path
+                // witnesses, then prove the live directory or its visible project.
+                call.rollback_egress(page_checkpoint);
+            }
+            witness_cursor_error(call).await?;
+            // A child cursor can observe a nested project change even if the parent is unchanged.
+            let space_id = &scope.scope().space_id;
+            if stale_child_cursor && scope.auth().can_access_space_wide(space_id) {
+                call.invalidate_provider_selection(space_id);
+                corpus::admit_space_root_boundary(call, &scope, None).await?;
+                call.record_space_metadata_witness(space_id)?;
+            }
         }
-        Ok(output)
+        page
     }
     .await;
     if let Err(error) = outcome {
+        // Either live check can lose access. Discard the whole page before foreign error settlement.
+        if rollback_page_error && corpus::hidden(&error) {
+            call.rollback_egress(err_checkpoint);
+            return Err(call.collapse_hidden(error));
+        }
         let commit = notarium_core::auth::PendingTaint::commits_on_error(&error);
         if commit {
             call.settle_rejected_egress(err_checkpoint)?;
@@ -835,18 +877,24 @@ async fn folder_page(
         match note {
             Ok((metadata, parent, provenance)) => {
                 if metadata.class() == DocClass::UserDoc {
-                    if provenance.as_ref().is_some_and(|p| {
+                    let moved = provenance.as_ref().is_some_and(|p| {
                         p.path.rsplit_once('/').map_or("", |(dir, _)| dir) != folder.path
-                    }) {
-                        return Err(invalid(ValidationReason::CursorStale));
-                    }
-                    if metadata.reference().note_id != *id
+                    });
+                    if moved {
+                        if !call.is_in_app() {
+                            return Err(invalid(ValidationReason::CursorStale));
+                        }
+                    } else if metadata.reference().note_id != *id
                         || (parent.as_ref() != Some(&folder.reference.folder_id)
                             && (parent.is_some() || !folder.is_root))
                     {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
                     match corpus::note_metadata(call, scope, &metadata).await {
+                        Ok(()) if moved => {
+                            corpus::record_note_path(call, scope, &metadata)?;
+                            return Err(invalid(ValidationReason::CursorStale));
+                        }
                         Ok(()) => {
                             let mut page = marker("present");
                             page["noteId"] = json!(id);

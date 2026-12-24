@@ -391,19 +391,23 @@ impl ClassifiedMetadata {
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
     }
+    fn current_visible_ancestors(&self, auth: &EngineAuthContext) -> Option<&[FolderId]> {
+        let current = self.facts.current();
+        auth.can_view_resource(current).ok()?;
+        auth.can_view_folder(&current.space, current.project.as_ref())
+            .ok()?;
+        let visible = auth
+            .visible_ancestor_count(&self.reference.space_id, &current.ancestor_folders)
+            .ok()?;
+        Some(&current.ancestor_folders[..visible])
+    }
     /// Direct parent of the note's current placement within the caller's
     /// visible ancestor prefix. The Space root is omitted as in note snapshots.
     pub fn current_visible_parent(&self, auth: &EngineAuthContext) -> Option<FolderId> {
-        let current = self.facts.current();
-        let space = &self.reference.space_id;
-        let ancestors = &current.ancestor_folders;
-        // Approval for an individual Space skill does not expose its directory.
-        let folders_visible = current.project.is_some() || auth.can_access_space_wide(space);
-        if !folders_visible || ancestors.len() <= 1 {
+        if self.facts.current().ancestor_folders.len() <= 1 {
             return None;
         }
-        let visible = auth.visible_ancestor_count(space, ancestors).ok()?;
-        ancestors[..visible].first().cloned()
+        self.current_visible_ancestors(auth)?.first().cloned()
     }
     /// True if `folder` lies within the caller's visible portion of the
     /// note's current ancestor chain.
@@ -411,9 +415,8 @@ impl ClassifiedMetadata {
         if self.reference.space_id != folder.space_id {
             return false;
         }
-        let current = self.facts.current();
-        auth.visible_ancestor_count(&folder.space_id, &current.ancestor_folders)
-            .is_ok_and(|visible| current.ancestor_folders[..visible].contains(&folder.folder_id))
+        self.current_visible_ancestors(auth)
+            .is_some_and(|ancestors| ancestors.contains(&folder.folder_id))
     }
     /// True if delivering this note's path discloses parents above its project.
     pub fn path_requires_space_wide(&self, auth: &EngineAuthContext) -> bool {
@@ -2288,4 +2291,123 @@ fn current_in_folder_hides_ancestors_above_pinned_project_root() {
     let mut moved = meta;
     moved.bind_current(current, Lifecycle::Active).unwrap();
     assert_eq!(moved.current_visible_parent(&pinned_auth), Some(project_id));
+}
+
+#[cfg(test)]
+#[test]
+fn current_visible_parent_and_in_folder_require_current_authorization() {
+    use crate::auth::{EngineAuthContext, SpaceGrant, SpaceLifecycle, SpaceRole, VerifiedHuman};
+    use crate::ids::{GrantId, NoteId, PrincipalId};
+
+    let space_id = SpaceId::from_bytes([0x51; 16]);
+    let root_id = FolderId::from_bytes([0x52; 16]);
+    let team_id = FolderId::from_bytes([0x53; 16]);
+    let docs_id = FolderId::from_bytes([0x54; 16]);
+    let sub_id = FolderId::from_bytes([0x55; 16]);
+    let abilities_id = FolderId::from_bytes([0x56; 16]);
+    let note_id = NoteId::from_bytes([0x57; 16]);
+    let revision = RevisionId::from_bytes([0x58; 16]);
+
+    let fref = |folder_id: FolderId| FolderRef {
+        space_id: space_id.clone(),
+        folder_id,
+    };
+    let make_auth = |read_classes: &[DocClass], project_root: Option<FolderId>| {
+        let mut grants = std::collections::BTreeMap::new();
+        grants.insert(
+            space_id.clone(),
+            SpaceGrant {
+                role: SpaceRole::Editor,
+                read_classes: read_classes.iter().copied().collect(),
+                write_classes: read_classes.iter().copied().collect(),
+                project_root,
+            },
+        );
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            PrincipalId::from_bytes([0x5a; 16]),
+            GrantId::from_bytes([0x5b; 16]),
+            grants,
+            false,
+        ))
+    };
+
+    // 1. Nested project `Root/Team/Docs/sub` must stay hidden from a `Team`-pinned caller.
+    let nested_meta = ClassifiedMetadata::from_canonical(
+        NoteRef {
+            space_id: space_id.clone(),
+            note_id: note_id.clone(),
+        },
+        revision.clone(),
+        ResourceFacts {
+            space: Space {
+                id: space_id.clone(),
+                kind: SpaceKind::Shared,
+                lifecycle: SpaceLifecycle::Active,
+            },
+            class: DocClass::UserDoc,
+            project: Some(docs_id.clone()),
+            ancestor_folders: vec![
+                sub_id.clone(),
+                docs_id.clone(),
+                team_id.clone(),
+                root_id.clone(),
+            ],
+            space_ability: false,
+            folder_write_locked: false,
+            note: Some(note_id.clone()),
+        },
+        Lifecycle::Active,
+        ContentDigest::from_bytes([0x5c; 32]),
+    )
+    .unwrap();
+    let team_pin = make_auth(&[DocClass::UserDoc], Some(team_id.clone()));
+    assert_eq!(nested_meta.current_visible_parent(&team_pin), None);
+    assert!(!nested_meta.current_in_folder(&fref(sub_id.clone()), &team_pin));
+    assert!(!nested_meta.current_in_folder(&fref(docs_id.clone()), &team_pin));
+    assert!(!nested_meta.current_in_folder(&fref(team_id.clone()), &team_pin));
+
+    // 2. Revoked read class and inactive Space hide both parent and folder membership.
+    let revoked_class = make_auth(&[DocClass::AgentMemory], Some(docs_id.clone()));
+    assert_eq!(nested_meta.current_visible_parent(&revoked_class), None);
+    assert!(!nested_meta.current_in_folder(&fref(sub_id.clone()), &revoked_class));
+    assert!(!nested_meta.current_in_folder(&fref(docs_id.clone()), &revoked_class));
+
+    let mut archived_current = nested_meta.facts.current().clone();
+    archived_current.space.lifecycle = SpaceLifecycle::Archived;
+    let mut archived_meta = nested_meta.clone();
+    archived_meta
+        .bind_current(archived_current, Lifecycle::Active)
+        .unwrap();
+    let docs_pin = make_auth(&[DocClass::UserDoc], Some(docs_id.clone()));
+    assert_eq!(archived_meta.current_visible_parent(&docs_pin), None);
+    assert!(!archived_meta.current_in_folder(&fref(sub_id), &docs_pin));
+
+    // 3. Space-level skill under `Root/.abilities` stays hidden from a `Root`-pinned caller.
+    let space_skill = ClassifiedMetadata::from_canonical(
+        NoteRef {
+            space_id: space_id.clone(),
+            note_id: note_id.clone(),
+        },
+        revision,
+        ResourceFacts {
+            space: Space {
+                id: space_id.clone(),
+                kind: SpaceKind::Shared,
+                lifecycle: SpaceLifecycle::Active,
+            },
+            class: DocClass::Skill,
+            project: None,
+            ancestor_folders: vec![abilities_id.clone(), root_id.clone()],
+            space_ability: true,
+            folder_write_locked: false,
+            note: Some(note_id),
+        },
+        Lifecycle::Active,
+        ContentDigest::from_bytes([0x5d; 32]),
+    )
+    .unwrap();
+    let root_pin = make_auth(&[DocClass::Skill], Some(root_id.clone()));
+    assert_eq!(space_skill.current_visible_parent(&root_pin), None);
+    assert!(!space_skill.current_in_folder(&fref(abilities_id), &root_pin));
+    assert!(!space_skill.current_in_folder(&fref(root_id), &root_pin));
 }
