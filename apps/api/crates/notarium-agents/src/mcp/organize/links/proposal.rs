@@ -1,6 +1,6 @@
 use notarium_core::ports::ChatProposalWitness;
 
-use crate::mcp::EgressTarget;
+use crate::mcp::{EgressTarget, note_tools::post_commit_error};
 
 use super::*;
 
@@ -421,17 +421,16 @@ pub(in crate::mcp) async fn apply_links(
             };
             call.mark_write_outcome(persisted.replayed);
             if persisted.value.note != plan.source || persisted.receipt.scope() != &plan.scope {
-                return Err(finish_commit_receipt_error(
+                return Err(post_commit_error(
                     "notarium.confirmed-link-receipt.v1",
-                    persisted.replayed,
                     invalid(ValidationReason::SourceMismatch),
                 ));
             }
-            Ok::<_, PortError>((persisted.value.revision, persisted.replayed))
+            Ok::<_, PortError>(persisted.value.revision)
         }
         .await;
         match attempt {
-            Ok((revision, replayed)) => {
+            Ok(revision) => {
                 // Revalidate live human authority on the Space, source, and target
                 // after reading the newly committed revision so a revoked member
                 // never receives newly-read metadata while preserving the receipt.
@@ -445,7 +444,7 @@ pub(in crate::mcp) async fn apply_links(
                     ) => error,
                     other => finish_commit_receipt_error(
                         "notarium.confirmed-link-receipt.v1",
-                        replayed,
+                        !call.has_real_commit(),
                         other,
                     ),
                 };

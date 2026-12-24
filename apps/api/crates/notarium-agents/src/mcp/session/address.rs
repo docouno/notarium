@@ -237,7 +237,6 @@ pub(in super::super) async fn resolve_project_for_direct_write(
                 scope
                     .auth()
                     .authorize_memory_write_static(space_id, conditional)?;
-                call.authorize_space_write(scope)?;
             }
             DirectWriteKind::FolderMutation => {
                 scope.auth().folder_mutation_class(space_id)?;

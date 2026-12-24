@@ -813,7 +813,6 @@ mod tests {
                 incarnation: HistoryIncarnation::from_bytes([2; 16]),
             },
             note: NoteId::from_bytes([3; 16]),
-            class: DocClass::UserDoc,
             revision: RevisionId::from_bytes([4; 16]),
             project: None,
         }

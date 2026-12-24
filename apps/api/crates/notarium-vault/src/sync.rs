@@ -139,6 +139,7 @@ pub struct VaultWork {
     pub parsed_carriers: u64,
     pub pending_intents_examined: u64,
     pub folder_attempts: u64,
+    pub folder_alias_scans: u64,
     pub write_batches: u64,
     /// Handoff rows loaded by the regular worker poll.
     pub polled_handoffs: u64,
@@ -5431,6 +5432,111 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_rename_keeps_a_confirmed_move_when_its_destination_disappears() {
+        for back_in_slot in [false, true] {
+            let env = TestEnv::open().await;
+            let mut worker = env.open_worker().await;
+            let old = unsafe_withdrawal_path(&worker);
+            let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+            assert!(worker.recover_confirmed(&intent).await.unwrap());
+            let target = env.root.join(&intent.target);
+            let slot = env.root.join(publication::slot(&intent).unwrap());
+            if back_in_slot {
+                fs::rename(target, &slot).unwrap();
+            } else {
+                fs::remove_file(target).unwrap();
+            }
+            env.store
+                .rename_note(
+                    test_context(&env.scope),
+                    Mutation {
+                        identity: test_identity(&env.scope, 62),
+                        preconditions: Preconditions::default(),
+                        input: RenameNote {
+                            plan: None,
+                            note: observation.note.clone(),
+                            slug: "renamed".into(),
+                            title: None,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            worker.materialize(&observation.note).await.unwrap();
+            assert_retained_move(&worker, &intent, &old, &stamp, None);
+            assert_eq!(slot.exists(), back_in_slot);
+            assert_eq!(
+                worker.displaced_owners(&stamp).await.unwrap(),
+                Some(BTreeSet::from([observation.note]))
+            );
+            drop(worker);
+            env.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identical_atomic_save_keeps_the_move_confirmation_through_trash_and_purge() {
+        for disposition in [DeleteDisposition::Trash, DeleteDisposition::Purge] {
+            let env = TestEnv::open().await;
+            let mut worker = env.open_worker().await;
+            let old = unsafe_withdrawal_path(&worker);
+            let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+            assert!(worker.recover_confirmed(&intent).await.unwrap());
+            drop(worker);
+
+            // Save offline so no pending watcher event can defer materialization.
+            let target = env.root.join(&intent.target);
+            let temp = env.root.join("save.tmp");
+            fs::copy(&target, &temp).unwrap();
+            fs::rename(temp, target).unwrap();
+            let mut worker = env.open_worker().await;
+            let saved = worker.read_disk(&intent.target).unwrap().unwrap().stamp;
+            assert_ne!(file_identity(&saved.identity), observation.file.identity);
+            assert_eq!(saved.digest, observation.file.digest);
+            worker.materialize(&observation.note).await.unwrap();
+            assert!(!worker.deferred.contains(&observation.note));
+            let ctx = test_context(&env.scope);
+            assert_eq!(
+                env.store
+                    .vault_observation_for(&ctx, &worker.binding, &observation.note)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&observation)
+            );
+
+            let purge = matches!(disposition, DeleteDisposition::Purge);
+            delete_for_recovery(&env, observation.note.clone(), disposition).await;
+            let handoffs = HandoffTracker::load(&env.store, &ctx, &worker.binding)
+                .await
+                .unwrap();
+            if purge {
+                assert_eq!(handoffs[0].observation, observation);
+            } else {
+                assert!(handoffs.is_empty());
+                worker.materialize(&observation.note).await.unwrap();
+                assert_eq!(worker.known["short.md"], observation);
+            }
+            worker.recover_publications(&handoffs).await.unwrap();
+            worker.apply_handoffs(&handoffs, None).await.unwrap();
+            assert_retained_publication(&worker, &intent, &old);
+            assert!(worker.vault.matches_stamp(&old, Some(&stamp)).unwrap());
+            assert!(
+                worker
+                    .vault
+                    .matches_stamp(&intent.target, Some(&saved))
+                    .unwrap()
+            );
+            assert_eq!(
+                worker.displaced_owners(&stamp).await.unwrap(),
+                (!purge).then(|| BTreeSet::from([observation.note]))
+            );
+            drop(worker);
+            env.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn trash_keeps_the_installed_move_and_binding_when_the_old_slot_is_too_long() {
         let env = TestEnv::open().await;
         let mut worker = env.open_worker().await;
@@ -5484,6 +5590,107 @@ mod tests {
         assert!(!worker.known.contains_key("short.md"));
         assert!(worker.journal.intents().next().is_none());
         assert!(worker.journal.captures().is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    async fn record_deleted_replacement(
+        env: &TestEnv,
+        worker: &mut Worker<'_>,
+    ) -> (VaultObservation, Intent, PathBuf) {
+        let note = env.create("short", 61, "# Original\n").await;
+        worker.materialize(&note).await.unwrap();
+        let target = Path::new("short.md");
+        let previous = worker.known["short.md"].clone();
+        let original = worker.read_disk(target).unwrap().unwrap().stamp;
+        env.edit(&note, 62, "# Updated\n").await;
+        let head = env
+            .store
+            .read_vault_note(&worker.config.context, &note)
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = crate::carrier::materialize(&head.carrier, head.class, &note).unwrap();
+        let (intent, placement) = worker
+            .place(
+                target.to_owned(),
+                Some(original),
+                crate::journal::DesiredFile {
+                    note,
+                    revision: head.note.revision.clone(),
+                    carrier_digest: head.carrier_digest,
+                    disk_digest: crate::paths::digest(bytes.as_bytes()),
+                    conversion_path: None,
+                },
+                PublishPurpose::Note,
+                None,
+                bytes.as_bytes(),
+            )
+            .unwrap()
+            .unwrap();
+        let publication::Placement::Applied {
+            stamp,
+            captured: Some(captured),
+        } = placement
+        else {
+            panic!("expected an in-place replacement");
+        };
+        let observation = VaultObservation {
+            revision: head.note.revision,
+            carrier_digest: head.carrier_digest,
+            file: crate::paths::file_stamp(&stamp),
+            ..previous.clone()
+        };
+        worker
+            .confirm_observation(Some(previous), observation.clone())
+            .await
+            .unwrap();
+
+        // The target disappears after confirmation but before slot cleanup.
+        fs::remove_file(env.root.join(target)).unwrap();
+        (observation, intent, env.root.join(captured.path))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purge_cleans_the_displaced_slot_of_a_deleted_confirmed_replacement() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let (observation, intent, slot) = record_deleted_replacement(&env, &mut worker).await;
+        delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Purge).await;
+        let handoffs = HandoffTracker::load(&env.store, &worker.config.context, &worker.binding)
+            .await
+            .unwrap();
+        assert_eq!(handoffs[0].observation, observation);
+        assert!(worker.has_unresolved_purge_work(&handoffs[0]));
+        worker.recover_publications(&handoffs).await.unwrap();
+        assert!(!slot.exists());
+        assert!(worker.journal.intent(intent.id).is_none());
+        assert!(worker.journal.captures().is_empty());
+        assert!(!worker.has_unresolved_purge_work(&handoffs[0]));
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trash_keeps_the_replacement_confirmation_until_the_displaced_file_returns() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let (observation, intent, slot) = record_deleted_replacement(&env, &mut worker).await;
+        let displaced = env.root.join("displaced");
+        fs::rename(&slot, &displaced).unwrap();
+        fs::write(&slot, "# Other file\n").unwrap();
+        delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Trash).await;
+        worker.materialize(&observation.note).await.unwrap();
+        assert_eq!(worker.known["short.md"], observation);
+        assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+        assert_eq!(fs::read_to_string(&slot).unwrap(), "# Other file\n");
+
+        fs::rename(displaced, &slot).unwrap();
+        worker.materialize(&observation.note).await.unwrap();
+        assert!(!slot.exists());
+        assert!(worker.journal.intent(intent.id).is_none());
+        assert!(worker.journal.captures().is_empty());
+        assert!(!worker.known.contains_key("short.md"));
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }
@@ -5683,6 +5890,58 @@ mod tests {
         assert!(worker.has_unresolved_purge_work(handoff));
         assert_eq!(worker.displaced_owners(&replacement).await.unwrap(), None);
         drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_folder_case_rename_scans_siblings_once_and_rechecks_later_arrivals() {
+        let env = TestEnv::open().await;
+        fs::create_dir_all(env.root.join("team/alpha")).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(env.root.join(format!("team/alpha/{name}.md")), "# Note\n").unwrap();
+        }
+        let mut worker = env.open_worker().await;
+        sync_until_watching(&mut worker).await;
+        let before = worker.known.clone();
+        drop(worker);
+
+        fs::rename(env.root.join("team/alpha"), env.root.join("team/Alpha")).unwrap();
+        let mut worker = env.open_worker().await;
+        let arrivals = HashSet::from([
+            PathBuf::from("team/Alpha/a.md"),
+            PathBuf::from("team/Alpha/b.md"),
+        ]);
+        worker
+            .reconcile_disk(arrivals, Vec::new(), false)
+            .await
+            .unwrap();
+        assert!(worker.journal.conflicts().is_empty());
+        assert_eq!(worker.work.folder_alias_scans, 1);
+        for name in ["a", "b"] {
+            let key = format!("team/alpha/{name}.md");
+            let after = &worker.known[&key];
+            assert_eq!(after.note, before[&key].note);
+            assert_eq!(after.path.relative, format!("team/Alpha/{name}.md"));
+        }
+        drop(worker);
+
+        // The last binding still uses the old spelling, but the canonical
+        // folder already has the new name. A new sibling must still block it.
+        let alias = env.root.join("team/ALPHA");
+        if !alias.exists() {
+            fs::create_dir(alias).unwrap();
+            let mut worker = env.open_worker().await;
+            let last = "team/Alpha/c.md";
+            worker
+                .reconcile_disk(HashSet::from([PathBuf::from(last)]), Vec::new(), false)
+                .await
+                .unwrap();
+            assert_eq!(
+                worker.journal.conflicts()[last].reason,
+                ConflictReason::NameCollision
+            );
+            assert_eq!(worker.known["team/alpha/c.md"], before["team/alpha/c.md"]);
+        }
         env.runtime.shutdown().await.unwrap();
     }
 

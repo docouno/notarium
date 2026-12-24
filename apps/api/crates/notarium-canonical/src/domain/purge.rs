@@ -345,7 +345,9 @@ impl CanonicalStore {
                 return permanent_failure.map_or(Ok(()), Err);
             }
             for (id, scheduled_gc) in ids {
-                if scheduled_gc {
+                // Lease takeover must still await the first attempt for private
+                // uploads left by an earlier owner, even when queued for retry.
+                if scheduled_gc && (gc_only || !id.starts_with("pub_")) {
                     if !sweep_retries_woken {
                         self.wake_gc_retries();
                         sweep_retries_woken = true;

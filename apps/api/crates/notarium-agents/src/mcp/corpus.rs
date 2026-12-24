@@ -1332,13 +1332,22 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
         if trashed.reference != parent || trashed.ancestors.first() != Some(&parent.folder_id) {
             return Err(DomainError::ResourceNotFound.into());
         }
+        let trashed_project = trashed.project;
         for folder_id in trashed.ancestors.into_iter().skip(1) {
             let ancestor = FolderRef {
                 space_id: space_id.clone(),
                 folder_id,
             };
             match record_folder_origin_info(call, post_scope, &ancestor).await {
-                Ok(Some(origin)) => return check_project(origin),
+                Ok(Some(origin)) => {
+                    if can_wide
+                        && (origin.project != trashed_project
+                            || trashed_project.as_ref() != expected_project)
+                    {
+                        witness_space()?;
+                    }
+                    return Ok(());
+                }
                 Ok(None) => return Err(DomainError::ResourceNotFound.into()),
                 Err(error) if hidden(&error) => {}
                 Err(error) => return Err(error),

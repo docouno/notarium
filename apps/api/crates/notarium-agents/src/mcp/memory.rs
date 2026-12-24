@@ -74,16 +74,15 @@ impl MemoryArgs {
         expected: Option<&HistoryScope>,
     ) -> Result<MemoryTargetSnapshot, PortError> {
         let read = self.has_version_token().then_some(DocClass::AgentMemory);
-        let boundary_scope = if call.is_in_app() {
-            match target {
-                MemoryTarget::Project { folder } => {
-                    let scope = expected.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                    let confined = call.confined_space(scope.clone()).await?;
-                    confined.auth().authorize_memory_write_static(
-                        &confined.scope().space_id,
-                        self.has_version_token(),
-                    )?;
-                    call.authorize_space_write(&confined)?;
+        let boundary_scope = match target {
+            MemoryTarget::Project { folder } => {
+                let scope = expected.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                let confined = call.confined_space(scope.clone()).await?;
+                confined.auth().authorize_memory_write_static(
+                    &confined.scope().space_id,
+                    self.has_version_token(),
+                )?;
+                if call.is_in_app() {
                     // The catalog checks that this exact folder is a live
                     // project as part of the authorized slot lookup.
                     corpus::admit_folder_boundary(
@@ -94,15 +93,14 @@ impl MemoryArgs {
                         read,
                     )
                     .await?;
-                    Some(confined)
                 }
-                MemoryTarget::User { .. } => Some(
-                    admit_user_boundary(call, self.has_version_token(), UserMemoryAccess::Direct)
-                        .await?,
-                ),
+                Some(confined)
             }
-        } else {
-            None
+            MemoryTarget::User { .. } if call.is_in_app() => Some(
+                admit_user_boundary(call, self.has_version_token(), UserMemoryAccess::Direct)
+                    .await?,
+            ),
+            MemoryTarget::User { .. } => None,
         };
         let snapshot = match call
             .registry
@@ -303,7 +301,6 @@ pub(super) async fn admit_user_boundary(
         scope
             .auth()
             .authorize_memory_write_static(&scope.scope().space_id, has_version_token)?;
-        call.authorize_space_write(&scope)?;
     }
     corpus::admit_space_root_boundary(
         call,

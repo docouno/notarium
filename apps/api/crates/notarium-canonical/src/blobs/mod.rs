@@ -496,10 +496,9 @@ impl Drop for RetirementHandoff {
 #[derive(Debug)]
 struct PublicationDiscard {
     store: crate::CanonicalStore,
-    scope: HistoryScope,
-    epoch: LeaseEpoch,
-    publication: String,
+    pin: Arc<ReusePin>,
     armed: AtomicBool,
+    registration_confirmed: AtomicBool,
     selected_for_bind: AtomicBool,
 }
 
@@ -511,11 +510,8 @@ tokio::task_local! {
 impl Drop for PublicationDiscard {
     fn drop(&mut self) {
         if self.armed.load(Ordering::Acquire) {
-            self.store.schedule_retirements(
-                &self.scope,
-                self.epoch,
-                vec![self.publication.clone()],
-            );
+            self.pin.release();
+            self.store.schedule_drop_retirement(self);
         }
     }
 }
@@ -616,6 +612,7 @@ impl StagedBlobTicket {
             && discard.selected_for_bind.load(Ordering::Acquire)
         {
             discard.armed.store(false, Ordering::Release);
+            discard.pin.release();
         }
     }
 
@@ -2038,12 +2035,15 @@ impl crate::runtime::CanonicalStore {
         sql_budget: Option<&CallBudget>,
         guard: Option<StagingGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
+        let publication = new_prefixed_hex_id("pub_")?;
         let discard = Arc::new(PublicationDiscard {
             store: self.clone(),
-            scope: scope.clone(),
-            epoch,
-            publication: new_prefixed_hex_id("pub_")?,
+            pin: self
+                .inner
+                .reused_publications
+                .pin(scope, epoch, &publication),
             armed: AtomicBool::new(false),
+            registration_confirmed: AtomicBool::new(false),
             selected_for_bind: AtomicBool::new(false),
         });
         let mut ticket = self
@@ -2080,8 +2080,7 @@ impl crate::runtime::CanonicalStore {
         sql_budget: Option<&CallBudget>,
         guard: Option<StagingGuard>,
     ) -> Result<StagedBlobTicket, PortError> {
-        let scope = discard.scope.clone();
-        let active_epoch = discard.epoch;
+        let (scope, active_epoch, pub_id) = discard.pin.key.clone();
         if let Some(guard) = &guard {
             guard.check()?;
         }
@@ -2090,7 +2089,6 @@ impl crate::runtime::CanonicalStore {
             guard.check()?;
         }
 
-        let pub_id = discard.publication.clone();
         let scope_cl = scope.clone();
         let prepared_cl = prepared.clone();
         let pub_id_cl = pub_id.clone();
@@ -2101,6 +2099,7 @@ impl crate::runtime::CanonicalStore {
         // register the Staging publication and ALL part keys BEFORE sending any HTTP PUT!
         let inner_reg = Arc::clone(&self.inner);
         let reg_guard = guard.clone();
+        let registering = discard.clone();
         let registration = self.with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
                 lock_and_check_space_tx(&inner_reg, tx, &scope_cl, active_epoch).await?;
@@ -2121,12 +2120,15 @@ impl crate::runtime::CanonicalStore {
                     record_publication_discard_tx(tx, &scope_cl, active_epoch, &pub_id_cl).await?;
                     // Arm before COMMIT to cover a lost acknowledgement. Earlier
                     // cancellation (e.g. waiting for the Space lock) owns no work.
-                    discard.armed.store(true, Ordering::Release);
+                    registering.armed.store(true, Ordering::Release);
                 }
                 Ok(registration)
             })
         });
         let registration = run_blob_io_with_budget(sql_budget, registration).await?;
+        discard
+            .registration_confirmed
+            .store(true, Ordering::Release);
 
         let registered_parts = match registration {
             S3StageRegistration::ReusedActive {
@@ -3518,7 +3520,7 @@ pub(crate) async fn activate_and_bind_blob_ref_tx(
     }
 
     if let Some(discard) = &claim.ticket.discard {
-        let selected = effective_pub_id == discard.publication;
+        let selected = effective_pub_id == claim.ticket.publication_id;
         if selected {
             disarm_publication_discard_tx(tx, space_id, &effective_pub_id).await?;
         }
@@ -4847,7 +4849,10 @@ async fn record_publication_discard_tx(
                 .map(|_| ())
         }
     }
-    .map_err(|err| internal_not_committed("plan_publication_discard_parts", err.to_string()))
+    .map_err(|err| internal_not_committed("plan_publication_discard_parts", err.to_string()))?;
+    // Queue immediately, independent of clock skew between the host and SQL.
+    // The ticket pins the plan until drop. Binding deletes both rows by cascade.
+    gc_retry::enqueue_tx(tx, &scope.space_id, publication, 0).await
 }
 
 async fn disarm_publication_discard_tx(
@@ -6240,10 +6245,13 @@ async fn s3_stage_publication_checks_staging_guard_and_arms_discard() {
     let new_discard = |suffix: &str| {
         Arc::new(PublicationDiscard {
             store: store.clone(),
-            scope: scope.clone(),
-            epoch: active_epoch,
-            publication: format!("pub_s3_guard_{suffix}"),
+            pin: store.inner.reused_publications.pin(
+                &scope,
+                active_epoch,
+                &format!("pub_s3_guard_{suffix}"),
+            ),
             armed: AtomicBool::new(false),
+            registration_confirmed: AtomicBool::new(false),
             selected_for_bind: AtomicBool::new(false),
         })
     };

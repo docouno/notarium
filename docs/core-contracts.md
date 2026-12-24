@@ -80,9 +80,10 @@ project slug and archive flag, while `FolderSnapshot.project` identifies the
 nearest project that contains it. Confirmed chat steps record explicit
 `ConfirmedProject` assignments and are fingerprinted with the command identity.
 `NoteWritePort` receipt-only replay uses `replay_create_note_at` with
-`CreateNoteAtProof` and `replay_note_write` with explicit `NoteWriteProof`
-variants (`Edit`, `Rename`, `Move`, `Link`), returning `InvalidState` when
-replay preconditions do not match.
+`CreateNoteAtProof`, `replay_note_placement_parent` with `NotePlacementReplayProof`,
+and `replay_note_write` with `NoteWriteProof` (`Edit`, `Rename`, `Move`, `Link`).
+Reusing a key returns `IdempotencyKeyReused` if the command fingerprint
+changes, including when a precondition bound to it differs.
 See [project mutations](storage.md#projects-in-the-folder-tree) for revision,
 rename and archive rules.
 

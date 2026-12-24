@@ -538,10 +538,7 @@ async fn authorize_trashed_replay_source(
     observed.metadata.listing(scope.auth())?;
     corpus::admit_note_metadata_write(call, scope, &observed.metadata).await?;
     super::super::note_tools::authorize_metadata_note_write_with_witness(
-        call,
-        scope,
-        note,
-        &observed.metadata,
+        call, scope, note, &observed,
     )
     .await?;
     Ok(observed.metadata.class())
@@ -854,10 +851,9 @@ async fn render_batch(
     if committed_items.is_empty() {
         return Ok(());
     }
-    let replayed = committed_items.iter().all(|(_, _, item)| item.replayed);
-    let receipt_error = |error| finish_commit_receipt_error(LABEL, replayed, error);
+    let pure_replay = !call.has_real_commit();
+    let receipt_error = |error| finish_commit_receipt_error(LABEL, pure_replay, error);
     for (_, prepared, committed) in &committed_items {
-        let receipt_error = |error| finish_commit_receipt_error(LABEL, committed.replayed, error);
         scope
             .scope()
             .check(committed.receipt.scope())
@@ -873,9 +869,8 @@ async fn render_batch(
         let mut requests = Vec::with_capacity(committed_items.len());
         let mut target_receipts: BTreeMap<NoteId, ReceiptSet> = BTreeMap::new();
         for (_, prepared, committed) in &committed_items {
-            let receipts = ReceiptSet::new([committed.receipt.clone()]).map_err(|error| {
-                finish_commit_receipt_error(LABEL, committed.replayed, error.into())
-            })?;
+            let receipts = ReceiptSet::new([committed.receipt.clone()])
+                .map_err(|error| receipt_error(error.into()))?;
             requests.push(GetNote {
                 note: prepared.plan.source.clone(),
                 revision: Some(committed.value.revision.clone()),
@@ -958,8 +953,6 @@ async fn render_batch(
                 for ((index, prepared, committed), maybe_meta) in
                     committed_items.into_iter().zip(metas)
                 {
-                    let receipt_error =
-                        |error| finish_commit_receipt_error(LABEL, committed.replayed, error);
                     let exact_rev = committed.value.revision.clone();
                     let target_ok = match &prepared.plan.target {
                         Target::Stable { note, .. } => witnessed_targets.contains(note),
@@ -1002,8 +995,6 @@ async fn render_batch(
             }
             Err(error) if corpus::hidden(&error) => {
                 for (index, prepared, committed) in committed_items {
-                    let receipt_error =
-                        |error| finish_commit_receipt_error(LABEL, committed.replayed, error);
                     super::super::note_tools::witness_hidden_note_receipt(
                         call,
                         scope,

@@ -924,7 +924,6 @@ fn preview_note_route() -> NoteRoute {
             incarnation: HistoryIncarnation::from_bytes([2; 16]),
         },
         note: NoteId::from_bytes([3; 16]),
-        class: DocClass::UserDoc,
         revision: RevisionId::from_bytes([4; 16]),
         project: None,
     }
@@ -1924,7 +1923,6 @@ async fn observe_note_for_proposal(
     let route = NoteRoute {
         scope: scope.scope().clone(),
         note: note.clone(),
-        class: current_meta.class(),
         revision,
         project: project.map(|p| p.folder_id),
     };
@@ -2280,16 +2278,15 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            let replayed = result.replayed;
-            receipt_result(owner, post_scope, &route.note, replayed, result, "trashed")
-                .await
-                .map_err(|error| {
-                    super::finish_commit_receipt_error(
-                        "notarium.mcp.confirmed-delete-note.v1",
-                        replayed,
-                        error,
-                    )
-                })
+            receipt_result(
+                owner,
+                post_scope,
+                &route.note,
+                result.replayed,
+                result,
+                "trashed",
+            )
+            .await
         }
         PreparedNoteAction::Move {
             route,
@@ -2297,7 +2294,6 @@ pub(in crate::mcp) async fn apply_proposal(
             slug,
             ..
         } => {
-            const LABEL: &str = "notarium.mcp.confirmed-move-note.v1";
             let (scope, identity) = step(&route.scope, "move_note", 0)?;
             let bound = destination.bind(scope.clone(), Some(&route))?;
             super::verify_proposal_note_replay_write(
@@ -2332,10 +2328,15 @@ pub(in crate::mcp) async fn apply_proposal(
                 receipt: result.receipt,
                 replayed: result.replayed,
             };
-            let replayed = result.replayed;
-            receipt_result(owner, post_scope, &route.note, replayed, result, "moved")
-                .await
-                .map_err(|error| super::finish_commit_receipt_error(LABEL, replayed, error))
+            receipt_result(
+                owner,
+                post_scope,
+                &route.note,
+                result.replayed,
+                result,
+                "moved",
+            )
+            .await
         }
         PreparedNoteAction::Rename { route, slug, title } => {
             let (scope, identity) = step(&route.scope, "rename_note", 0)?;
@@ -2371,16 +2372,15 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            let replayed = result.replayed;
-            receipt_result(owner, post_scope, &route.note, replayed, result, "renamed")
-                .await
-                .map_err(|error| {
-                    super::finish_commit_receipt_error(
-                        "notarium.mcp.confirmed-rename-note.v1",
-                        replayed,
-                        error,
-                    )
-                })
+            receipt_result(
+                owner,
+                post_scope,
+                &route.note,
+                result.replayed,
+                result,
+                "renamed",
+            )
+            .await
         }
     }
 }

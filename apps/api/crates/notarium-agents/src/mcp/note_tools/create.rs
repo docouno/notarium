@@ -9,8 +9,8 @@ use notarium_core::{
     model::{FolderRef, Lifecycle, PathTarget},
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     ports::{
-        Committed, EditNote, FolderSnapshot, LinkTarget, Mutation, NoteRevision, Preconditions,
-        SpaceContext,
+        Committed, EditNote, FolderSnapshot, LinkTarget, Mutation, NotePlacement, NoteRevision,
+        Preconditions, SpaceContext,
     },
     receipt::{CausalBasis, CommandIdentity, ReceiptSet},
     span::ByteSpan,
@@ -748,7 +748,7 @@ async fn prepare_links_journaled(
                                 call,
                                 &scope,
                                 &draft.note,
-                                &created_meta.metadata,
+                                &created_meta,
                             )
                             .await?;
                             let observed = super::metadata_snapshot(
@@ -809,6 +809,25 @@ struct JournaledCreatePath {
     stripped_segments: u16,
     space_metadata_probed: bool,
     raw_path_digest: ContentDigest,
+}
+
+fn check_create_receipt(
+    label: &str,
+    scope: &SpaceContext,
+    note: &NoteId,
+    committed: &Committed<NotePlacement>,
+) -> Result<(), PortError> {
+    scope
+        .scope()
+        .check(committed.receipt.scope())
+        .map_err(|error| post_commit_error(label, error.into()))?;
+    if &committed.value.note != note {
+        return Err(post_commit_error(
+            label,
+            invalid(ValidationReason::SourceMismatch),
+        ));
+    }
+    Ok(())
 }
 
 async fn execute(
@@ -967,9 +986,8 @@ async fn execute(
                         {
                             Ok(observed) => {
                                 if super::can_write_note_class(&post_scope, &observed.metadata) {
-                                    corpus::note_metadata(call, &post_scope, &observed.metadata)
-                                        .await
-                                        .map_err(|err| call.collapse_hidden(err))?;
+                                    super::witness_readonly_note(call, &post_scope, &observed)
+                                        .await?;
                                 }
                                 matches!(
                                     super::authorize_metadata_note_write(
@@ -1019,20 +1037,21 @@ async fn execute(
             }
         }
     };
-    if committed.replayed {
-        call.mark_replayed();
-        if !checked_before {
-            super::verify_note_replay_write(
-                call,
-                &replay_scope,
-                &prepared.note,
-                false,
-                CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
-            )
-            .await?;
-        }
-    } else {
-        call.mark_committed();
+    const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
+    call.mark_write_outcome(committed.replayed);
+    check_create_receipt(LABEL, &placement.write_scope, &prepared.note, &committed)?;
+    if committed.replayed && !checked_before {
+        super::verify_note_replay_write(
+            call,
+            &replay_scope,
+            &prepared.note,
+            false,
+            CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
+        )
+        .await
+        .map_err(|error| {
+            super::finish_commit_receipt_error(LABEL, !call.has_real_commit(), error)
+        })?;
     }
     let parent = committed.value.parent.clone();
     let committed = Committed {
@@ -1047,20 +1066,14 @@ async fn result(
     call: &mut ToolCallContext<'_>,
     mut post_scope: SpaceContext,
     prepared: &PreparedDraft,
+    pure_replay: bool,
     committed: Committed<NoteRevision>,
     parent: FolderId,
 ) -> Result<Value, PortError> {
     let note = &prepared.note;
     post_scope.budget = call.budget();
-    let mut result = receipt_result(
-        call,
-        post_scope,
-        note,
-        committed.replayed,
-        committed,
-        "created",
-    )
-    .await?;
+    let mut result =
+        receipt_result(call, post_scope, note, pure_replay, committed, "created").await?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(prepared.draft.body.len());
         result["bodyHash"] = json!(notarium_syntax::content_digest(&prepared.draft.body));
@@ -1117,7 +1130,15 @@ pub(super) async fn create_one(
             return Err(error);
         }
     };
-    result(call, post_scope, &prepared, committed, parent).await
+    result(
+        call,
+        post_scope,
+        &prepared,
+        committed.replayed,
+        committed,
+        parent,
+    )
+    .await
 }
 
 struct CreatedDraft {
@@ -1152,21 +1173,6 @@ async fn create_draft(
             return Err(error);
         }
     };
-    let receipt_error = |error| {
-        super::finish_commit_receipt_error(
-            "notarium.mcp.create-notes-batch.v1",
-            committed.replayed,
-            error,
-        )
-    };
-    placement
-        .write_scope
-        .scope()
-        .check(committed.receipt.scope())
-        .map_err(|error| receipt_error(error.into()))?;
-    if committed.value.note != prepared.note {
-        return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
-    }
     Ok(CreatedDraft {
         prepared,
         links,
@@ -1474,7 +1480,7 @@ pub(super) async fn create_many(
                                 .map_err(|err| {
                                     super::finish_commit_receipt_error(
                                         LABEL,
-                                        draft.committed.replayed,
+                                        !call.has_real_commit(),
                                         call.collapse_hidden(err),
                                     )
                                 })?;
@@ -1484,7 +1490,16 @@ pub(super) async fn create_many(
                     }
                 }
             };
-        let mut value = result(call, post_scope, &draft.prepared, committed, draft.parent).await?;
+        let pure_replay = !call.has_real_commit();
+        let mut value = result(
+            call,
+            post_scope,
+            &draft.prepared,
+            pure_replay,
+            committed,
+            draft.parent,
+        )
+        .await?;
         if let Some(error) = link_error
             && value.get("noteId").is_some()
         {

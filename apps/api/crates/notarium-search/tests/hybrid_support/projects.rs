@@ -8,7 +8,7 @@ use notarium_core::{
     auth::SpaceKind,
     ids::LeaseEpoch,
     model::FolderRef,
-    ports::{ChangeKind, SearchPort, SetProjectArchived},
+    ports::{ChangeKind, MoveNote, SearchPort, SetProjectArchived},
     receipt::{AwaitReason, CausalBasis, MutationEffect, MutationReceiptToken, ReceiptSet},
 };
 
@@ -105,15 +105,14 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
             profile.clone(),
         ])),
     });
+    type HydratePause = (
+        tokio::sync::oneshot::Sender<Vec<NoteId>>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
     struct HookedProjection {
         inner: Arc<Projection>,
         hydrate_calls: Arc<AtomicUsize>,
-        on_hydrate: tokio::sync::Mutex<
-            Option<(
-                tokio::sync::oneshot::Sender<()>,
-                tokio::sync::oneshot::Receiver<()>,
-            )>,
-        >,
+        on_hydrate: tokio::sync::Mutex<Option<HydratePause>>,
     }
     impl StructuralReadPort for HookedProjection {
         fn acquire_snapshot(
@@ -134,15 +133,17 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
         fn hydrate(
             &self,
             ctx: SpaceContext,
-            cut: SnapshotCut,
+            mut cut: SnapshotCut,
             notes: Vec<NoteId>,
         ) -> PortFuture<'_, Vec<Option<NoteCard>>> {
             Box::pin(async move {
                 self.hydrate_calls.fetch_add(1, Ordering::SeqCst);
                 let hook = self.on_hydrate.lock().await.take();
                 if let Some((entered, proceed)) = hook {
-                    let _ = entered.send(());
+                    let _ = entered.send(notes.clone());
                     let _ = proceed.await;
+                    cut.canonical_seq = cut.projected_seq;
+                    return self.inner.store.hydrate_cards(ctx, cut, notes).await;
                 }
                 self.inner.hydrate(ctx, cut, notes).await
             })
@@ -477,7 +478,7 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
             &scope,
             lease,
             &owner,
-            vec![note(&lag_note, &docs, "Lag probe", "pathprobe")],
+            vec![note(&lag_note, &docs, "pathprobe", "pathprobe")],
         )
         .await
         .unwrap();
@@ -603,6 +604,44 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     assert!(
         retry_ids.contains(&nested) && !retry_ids.contains(&lag_note),
         "preflight retry must exclude candidate rejected by recipient.admit, got {retry_ids:?}"
+    );
+
+    // Keep the ranking cut pinned. Move the title match out of the project
+    // before canonical hydration reads it, leaving the body match as reserve.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel();
+    *hooked_projection.on_hydrate.lock().await = Some((entered_tx, proceed_rx));
+    hydrate_calls.store(0, Ordering::SeqCst);
+    let mut request = query("pathprobe");
+    request.top_k = PageLimit::new(1).unwrap();
+    let (result, ()) = tokio::join!(engine.search(pin(&docs), request), async {
+        let selected = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, std::slice::from_ref(&lag_note));
+        store
+            .move_note(
+                ctx.clone(),
+                mutation(
+                    &ctx,
+                    MoveNote {
+                        note: lag_note.clone(),
+                        parent: Some(team.clone()),
+                        slug: "moved-probe".into(),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        proceed_tx.send(()).unwrap();
+    });
+    let hits = result.unwrap().hits;
+    assert_eq!(hydrate_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].card.document.provenance().reference().note_id,
+        nested
     );
     changes.release();
 

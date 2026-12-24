@@ -11,7 +11,10 @@ use notarium_core::{
 
 use super::CommandIdentitySpec;
 use crate::{
-    domain::common::{build_resource_facts_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx},
+    domain::common::{
+        FolderAncestryCache, build_resource_facts_tx, combine_lifecycle, load_folder_ancestry_tx,
+        load_note_head_row_opt_tx, load_note_heads_batch_tx, load_purge_fenced_notes_batch_tx,
+    },
     runtime::{SpaceRecord, load_space_record, taint::BoundaryTaint},
     sql_exec::BackendConn,
 };
@@ -525,11 +528,46 @@ impl CommandIdentitySpec {
             // A completed create keeps its original bytes. As with link
             // receipts, replay checks live readability (including trash)
             // without treating the old target assignment as a fresh write.
-            for note in targets.keys() {
-                taint_bits |= take_pending_bits(
-                    authorize_resource(tx, srec, auth, &ReplayResource::Read(note.clone()), None)
-                        .await?,
+            let note_ids: Vec<_> = targets.keys().cloned().collect();
+            let fenced = load_purge_fenced_notes_batch_tx(tx, &srec.space.id, &note_ids).await?;
+            if !fenced.is_empty() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let heads = load_note_heads_batch_tx(tx, &srec.space.id, &note_ids).await?;
+            if heads.len() != note_ids.len() {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            let parents: Vec<_> = heads.values().map(|h| h.parent_folder_id.clone()).collect();
+            let mut folders = FolderAncestryCache::default();
+            folders
+                .preload_batch_tx(tx, &srec.space.id, &parents)
+                .await?;
+            for (note, head) in heads {
+                let ancestry = folders
+                    .load_ancestry_tx(tx, &srec.space.id, &head.parent_folder_id, false)
+                    .await?;
+                let project_memory = if head.lifecycle == notarium_core::model::Lifecycle::Purged
+                    && head.doc_class == DocClass::AgentMemory
+                    && head.parent_folder_id == srec.root_folder_id
+                {
+                    crate::domain::purge::was_project_memory_tx(tx, &srec.space.id, &note).await?
+                } else {
+                    head.memory_slot
+                        .as_ref()
+                        .is_some_and(|slot| slot.is_project())
+                };
+                let (facts, ancestry) = ancestry.for_resource_scope(
+                    &srec.space,
+                    head.doc_class,
+                    project_memory,
+                    Some(head.note_id),
                 );
+                taint_bits |= take_pending_bits(authorize_head(
+                    auth,
+                    &ReplayResource::Read(note),
+                    &facts,
+                    combine_lifecycle(head.lifecycle, ancestry.folder_lifecycle),
+                )?);
             }
         }
         match policy {

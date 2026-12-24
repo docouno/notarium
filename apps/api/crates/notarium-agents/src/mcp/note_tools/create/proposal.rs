@@ -393,20 +393,19 @@ async fn apply_one(
             },
         )
         .await?;
-    if committed.replayed {
-        owner.mark_replayed();
-        if !checked_before {
-            super::super::verify_proposal_note_replay_write(
-                owner,
-                &check_scope,
-                &draft.note,
-                false,
-                CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
-            )
-            .await?;
-        }
-    } else {
-        owner.mark_committed();
+    owner.mark_write_outcome(committed.replayed);
+    super::check_create_receipt(LABEL, &check_scope, &draft.note, &committed)?;
+    let pure_replay = !owner.has_real_commit();
+    if committed.replayed && !checked_before {
+        super::super::verify_proposal_note_replay_write(
+            owner,
+            &check_scope,
+            &draft.note,
+            false,
+            CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
+        )
+        .await
+        .map_err(|error| super::super::finish_commit_receipt_error(LABEL, pure_replay, error))?;
     }
     let parent = committed.value.parent.clone();
     let committed = notarium_core::ports::Committed {
@@ -414,17 +413,15 @@ async fn apply_one(
         receipt: committed.receipt,
         replayed: committed.replayed,
     };
-    let replayed = committed.replayed;
     let mut result = receipt_result(
         owner,
         check_scope,
         &draft.note,
-        replayed,
+        pure_replay,
         committed,
         "created",
     )
-    .await
-    .map_err(|error| super::super::finish_commit_receipt_error(LABEL, replayed, error))?;
+    .await?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(draft.body_bytes);
         result["bodyHash"] = json!(draft.body_hash);

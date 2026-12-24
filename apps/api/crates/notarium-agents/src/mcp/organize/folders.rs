@@ -425,12 +425,15 @@ async fn witness_folder_pair(
     scope: &SpaceContext,
     folder: &FolderRef,
     dest_folder: Option<&FolderRef>,
+    planned_project: Option<&FolderId>,
 ) -> Result<(), PortError> {
-    corpus::record_folder_origin(call, scope, folder).await?;
-    if let Some(dest) = dest_folder
-        && dest != folder
-    {
-        corpus::record_folder_origin(call, scope, dest).await?;
+    for target in std::iter::once(folder).chain(dest_folder.filter(|dest| *dest != folder)) {
+        if let Some(origin) = corpus::record_folder_origin_info(call, scope, target).await?
+            && origin.project.as_ref() != planned_project
+        {
+            authorize_space_wide_project_folder_op(call, scope).await?;
+            call.record_space_metadata_witness(&scope.scope().space_id)?;
+        }
     }
     Ok(())
 }
@@ -440,6 +443,7 @@ async fn map_folder_error(
     scope: &SpaceContext,
     folder: &FolderRef,
     dest_folder: Option<&FolderRef>,
+    planned_project: Option<&FolderId>,
     error: PortError,
 ) -> PortError {
     if !call.is_in_app() {
@@ -450,13 +454,14 @@ async fn map_folder_error(
         Err(err) => return call.collapse_hidden(err),
     };
     let scope = &scope;
+    let witness_pair = || witness_folder_pair(call, scope, folder, dest_folder, planned_project);
     match error {
         PortError::Domain(DomainError::AbilityWriteForbidden) => {
             let result = witness_ability_write_forbidden(call, scope, folder).await;
             if matches!(
                 result,
                 PortError::Domain(DomainError::AbilityWriteForbidden)
-            ) && let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await
+            ) && let Err(err) = witness_pair().await
             {
                 return call.collapse_hidden(err);
             }
@@ -468,7 +473,7 @@ async fn map_folder_error(
             {
                 return call.collapse_hidden(err);
             }
-            if let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await {
+            if let Err(err) = witness_pair().await {
                 return call.collapse_hidden(err);
             }
             error
@@ -486,7 +491,7 @@ async fn map_folder_error(
             if scope.auth().authorize_space_write(&space.space).is_ok()
                 && scope.auth().folder_mutation_class(&space.space.id).is_ok()
             {
-                if let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await {
+                if let Err(err) = witness_pair().await {
                     return call.collapse_hidden(err);
                 }
                 if let Err(err) = witness_space_wide_folder_projects(call, scope).await {
@@ -505,7 +510,9 @@ async fn map_folder_error(
                 folder_id: id.clone(),
             });
             let destination = dest_folder.or(parent.as_ref());
-            if let Err(err) = witness_folder_pair(call, scope, folder, destination).await {
+            if let Err(err) =
+                witness_folder_pair(call, scope, folder, destination, planned_project).await
+            {
                 return call.collapse_hidden(err);
             }
             if destination.is_none()
@@ -526,7 +533,7 @@ async fn map_folder_error(
                     | ValidationReason::InvalidPathComponent
             ) =>
         {
-            if let Err(err) = witness_folder_pair(call, scope, folder, dest_folder).await {
+            if let Err(err) = witness_pair().await {
                 return call.collapse_hidden(err);
             }
             if diagnostic.reason == ValidationReason::InvalidState
@@ -618,9 +625,12 @@ async fn authorize_source_write(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     source: &FolderSnapshot,
+    planned_project: Option<&FolderId>,
 ) -> Result<(), PortError> {
     if let Err(error) = authorize_folder_direct_write(call, scope, source).await {
-        return Err(map_folder_error(call, scope, &source.reference, None, error).await);
+        return Err(
+            map_folder_error(call, scope, &source.reference, None, planned_project, error).await,
+        );
     }
     Ok(())
 }
@@ -638,13 +648,19 @@ async fn plan(
             if source.project_meta.is_some() {
                 authorize_space_wide_project_folder_op(call, &address.scope).await?;
             }
-            authorize_source_write(call, &address.scope, &source).await?;
+            let addressed_project = address
+                .project
+                .as_ref()
+                .map(|p| p.reference.folder_id.clone());
+            let planned_project = addressed_project.as_ref().or(source.project.as_ref());
+            authorize_source_write(call, &address.scope, &source, planned_project).await?;
             if source.is_root {
                 return Err(map_folder_error(
                     call,
                     &address.scope,
                     &source.reference,
                     None,
+                    planned_project,
                     invalid(ValidationReason::InvalidState),
                 )
                 .await);
@@ -657,6 +673,7 @@ async fn plan(
                     &address.scope,
                     &source.reference,
                     Some(&dest.reference),
+                    planned_project,
                     error,
                 )
                 .await);
@@ -682,12 +699,12 @@ async fn plan(
                         &address.scope,
                         &source.reference,
                         Some(&dest.reference),
+                        planned_project,
                         error,
                     )
                     .await);
                 }
             };
-            let addressed_project = address.project.map(|p| p.reference.folder_id);
             match outcome {
                 FolderPreflightOutcome::Unchanged => FolderRoute::new(
                     source,
@@ -715,13 +732,19 @@ async fn plan(
             if source.project_meta.is_some() {
                 authorize_space_wide_project_folder_op(call, &address.scope).await?;
             }
-            authorize_source_write(call, &address.scope, &source).await?;
+            let addressed_project = address
+                .project
+                .as_ref()
+                .map(|p| p.reference.folder_id.clone());
+            let planned_project = addressed_project.as_ref().or(source.project.as_ref());
+            authorize_source_write(call, &address.scope, &source, planned_project).await?;
             if source.is_root {
                 return Err(map_folder_error(
                     call,
                     &address.scope,
                     &source.reference,
                     None,
+                    planned_project,
                     invalid(ValidationReason::InvalidState),
                 )
                 .await);
@@ -746,6 +769,7 @@ async fn plan(
                         &address.scope,
                         &source.reference,
                         None,
+                        planned_project,
                         error,
                     )
                     .await);
@@ -761,7 +785,7 @@ async fn plan(
                 source,
                 operation,
                 None,
-                address.project.map(|p| p.reference.folder_id),
+                addressed_project,
                 address.space_metadata_probed,
             )
         }
@@ -774,12 +798,14 @@ async fn plan(
             .await?;
             authorize_space_wide_project_folder_op(call, &scope).await?;
             let source = snapshot_by_id(call, &scope, &project.folder.folder_id).await?;
+            let planned_project = Some(&project.folder.folder_id);
             if source.revision != project.revision {
                 return Err(map_folder_error(
                     call,
                     &scope,
                     &source.reference,
                     None,
+                    planned_project,
                     DomainError::RevisionConflict {
                         current: source.revision,
                         lineage: None,
@@ -789,7 +815,7 @@ async fn plan(
                 .await);
             }
             admit_folder_snapshot(call, &scope, &source).await?;
-            authorize_source_write(call, &scope, &source).await?;
+            authorize_source_write(call, &scope, &source, planned_project).await?;
             let outcome = match call
                 .registry
                 .catalog
@@ -806,9 +832,15 @@ async fn plan(
             {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    return Err(
-                        map_folder_error(call, &scope, &source.reference, None, error).await,
-                    );
+                    return Err(map_folder_error(
+                        call,
+                        &scope,
+                        &source.reference,
+                        None,
+                        planned_project,
+                        error,
+                    )
+                    .await);
                 }
             };
             let operation = match outcome {
@@ -1051,6 +1083,7 @@ pub(super) async fn handle(
                         &post_scope,
                         &folder_ref,
                         Some(&dest_ref),
+                        route.planned_project.as_ref(),
                         error,
                     )
                     .await);
@@ -1079,9 +1112,15 @@ pub(super) async fn handle(
             {
                 Ok(committed) => committed,
                 Err(error) => {
-                    return Err(
-                        map_folder_error(call, &post_scope, &folder_ref, None, error).await,
-                    );
+                    return Err(map_folder_error(
+                        call,
+                        &post_scope,
+                        &folder_ref,
+                        None,
+                        route.planned_project.as_ref(),
+                        error,
+                    )
+                    .await);
                 }
             };
             Some((committed, post_scope))
@@ -1108,9 +1147,15 @@ pub(super) async fn handle(
             {
                 Ok(committed) => committed,
                 Err(error) => {
-                    return Err(
-                        map_folder_error(call, &post_scope, &folder_ref, None, error).await,
-                    );
+                    return Err(map_folder_error(
+                        call,
+                        &post_scope,
+                        &folder_ref,
+                        None,
+                        route.planned_project.as_ref(),
+                        error,
+                    )
+                    .await);
                 }
             };
             Some((committed, post_scope))
@@ -1205,7 +1250,7 @@ pub(super) async fn handle(
     };
     let current = match live_attempt {
         Ok(current) => current,
-        Err(error)
+        Err(error) => {
             if matches!(
                 error,
                 PortError::Domain(
@@ -1214,9 +1259,7 @@ pub(super) async fn handle(
                         | DomainError::PathConflict { .. }
                         | DomainError::ValidationFailed { .. }
                 )
-            ) =>
-        {
-            if call
+            ) && call
                 .lookup_journal::<bool>("folder-unchanged-settled")
                 .await?
                 .unwrap_or(false)
@@ -1225,14 +1268,15 @@ pub(super) async fn handle(
                 return replay_folder_unchanged(call, &post_scope, &route, dest_parent, in_app)
                     .await;
             }
-            return Err(
-                map_folder_error(call, &post_scope, &folder_ref, dest_ref.as_ref(), error).await,
-            );
-        }
-        Err(error) => {
-            return Err(
-                map_folder_error(call, &post_scope, &folder_ref, dest_ref.as_ref(), error).await,
-            );
+            return Err(map_folder_error(
+                call,
+                &post_scope,
+                &folder_ref,
+                dest_ref.as_ref(),
+                route.planned_project.as_ref(),
+                error,
+            )
+            .await);
         }
     };
     let (_, settled_replayed) = call
@@ -1325,6 +1369,16 @@ async fn replay_folder_unchanged(
         space_id: post_scope.scope().space_id.clone(),
         folder_id: parent.clone(),
     });
+    let map_error = |error| {
+        map_folder_error(
+            call,
+            &post_scope,
+            &folder_ref,
+            parent_ref.as_ref(),
+            route.planned_project.as_ref(),
+            error,
+        )
+    };
     // A settled no-op survives trash, but it never bypasses the current
     // project's subtree checks or destination write authority.
     if let Err(error) = call
@@ -1334,26 +1388,20 @@ async fn replay_folder_unchanged(
         .await
     {
         drop(fenced);
-        return Err(
-            map_folder_error(call, &post_scope, &folder_ref, parent_ref.as_ref(), error).await,
-        );
+        return Err(map_error(error).await);
     }
     if let Some(parent) = move_parent
         && let Err(error) =
             authorize_move_parent_direct_write(call, &post_scope, parent, true).await
     {
         drop(fenced);
-        return Err(
-            map_folder_error(call, &post_scope, &folder_ref, parent_ref.as_ref(), error).await,
-        );
+        return Err(map_error(error).await);
     }
     if let Some(effect) = fenced.canonical_effect()
         && let Err(error) = effect.check()
     {
         drop(fenced);
-        return Err(
-            map_folder_error(call, &post_scope, &folder_ref, parent_ref.as_ref(), error).await,
-        );
+        return Err(map_error(error).await);
     }
     drop(fenced);
     let receipt_error = |error| finish_commit_receipt_error(LABEL, true, error);

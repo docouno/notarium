@@ -878,12 +878,37 @@ async fn prepare_create_note_tx(
     if let Some(step) = confirmed
         && let Some(targets) = step.create_link_targets()
     {
+        let mut ids: Vec<_> = targets.keys().cloned().collect();
+        let fenced =
+            super::common::load_purge_fenced_notes_batch_tx(tx, &space.space.id, &ids).await?;
+        ids.retain(|id| !fenced.contains(id));
+        let heads = super::common::load_note_heads_batch_tx(tx, &space.space.id, &ids).await?;
+        let parents: Vec<_> = heads
+            .values()
+            .filter(|head| head.lifecycle == Lifecycle::Active)
+            .map(|head| head.parent_folder_id.clone())
+            .collect();
+        folders
+            .preload_batch_tx(tx, &space.space.id, &parents)
+            .await?;
+        // Check in command order so earlier reads still commit their taint
+        // before a later missing, fenced or inactive target fails.
         for (target, project) in targets {
-            let facts = folders
-                .live_note_facts(tx, &space.space, target, true)
-                .await?
-                .ok_or(DomainError::ResourceNotFound)?
-                .facts;
+            let head = heads
+                .get(target)
+                .filter(|head| head.lifecycle == Lifecycle::Active)
+                .ok_or(DomainError::ResourceNotFound)?;
+            let (facts, _) = folders
+                .build_resource_facts_tx(
+                    tx,
+                    &space.space,
+                    &head.parent_folder_id,
+                    head.doc_class,
+                    head.memory_slot.as_ref(),
+                    Some(target.clone()),
+                    true,
+                )
+                .await?;
             if facts.project.as_ref() != project.as_option() {
                 return Err(DomainError::ResourceNotFound.into());
             }

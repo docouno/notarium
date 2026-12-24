@@ -91,6 +91,21 @@ pub(crate) async fn handoff_outcome(
 }
 
 impl crate::CanonicalStore {
+    pub(super) fn schedule_drop_retirement(&self, discard: &PublicationDiscard) {
+        let (scope, epoch, id) = &discard.pin.key;
+        let Ok(slot) = self.inner.gc_retirements.clone().try_acquire_owned() else {
+            if !discard.registration_confirmed.load(Ordering::Acquire) {
+                self.inner
+                    .retirement_workers
+                    .retries
+                    .registration_in_doubt(&scope.space_id);
+            }
+            self.wake_gc_retries();
+            return;
+        };
+        self.schedule_retirements_with_slot(scope, *epoch, vec![id.clone()], Some(slot));
+    }
+
     /// Concurrent callers join the durable ID's existing attempt, including its backoff.
     pub(crate) fn schedule_retirements(
         &self,
@@ -330,4 +345,126 @@ async fn run(mut pending: Vec<Work>, shutdown: notarium_core::ports::Cancellatio
             backoff = (backoff * 2).min(Duration::from_secs(5));
         }
     }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+#[tokio::test]
+async fn dropped_publications_share_gc_capacity_and_retry_failed_markers() {
+    use super::gc::MAX_GC_RETIREMENTS;
+    use super::s3::{ReqwestS3Transport, S3RawRequest, S3RawResponse, admin_ensure_bucket};
+    use crate::{CanonicalRuntime, CreateSpaceSpec, S3BucketModePolicy, support};
+    use notarium_core::auth::SpaceKind;
+
+    #[derive(Debug)]
+    struct MarkerFault {
+        origin: ReqwestS3Transport,
+        blocked: AtomicBool,
+    }
+
+    impl S3Transport for MarkerFault {
+        fn send<'a>(
+            &'a self,
+            request: S3RawRequest,
+        ) -> futures_util::future::BoxFuture<'a, Result<S3RawResponse, PortError>> {
+            if self.blocked.load(Ordering::Acquire)
+                && request.method == reqwest::Method::PUT
+                && TerminalMarkerMeta::is_terminal_marker(&request.body)
+            {
+                return Box::pin(async {
+                    Ok(S3RawResponse {
+                        status: 503,
+                        headers: Default::default(),
+                        body: Default::default(),
+                    })
+                });
+            }
+            self.origin.send(request)
+        }
+    }
+
+    let fixtures = support::StorageTestFixtures::load_required();
+    let schema = fixtures.fresh_pg_schema();
+    let s3 = fixtures.s3_config(
+        fixtures.fresh_s3_bucket("drop-retry"),
+        S3BucketModePolicy::ExplicitNeverVersioned,
+    );
+    admin_ensure_bucket(&s3, None).await.unwrap();
+    let fault = Arc::new(MarkerFault {
+        origin: ReqwestS3Transport::new(&s3).unwrap(),
+        blocked: AtomicBool::new(false),
+    });
+    let config = fixtures.pg_s3_config(support::sample_installation_id(76), &schema, s3);
+    let (store, runtime) = CanonicalRuntime::open_with_s3_transport(config, Some(fault.clone()))
+        .await
+        .unwrap();
+    let epoch = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: support::sample_space_id(76),
+            incarnation: support::sample_incarnation(76),
+            root_folder_id: support::sample_folder_id(76),
+            slug: "drop-retry".into(),
+            kind: SpaceKind::Personal,
+            owner: support::sample_principal_id(76),
+            active_epoch: epoch,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let mut tickets = Vec::new();
+    for i in 0..=32u8 {
+        let prepared = store.prepare_blob(&[i]).unwrap();
+        let ticket = store.stage_blob(&scope, epoch, &prepared).await.unwrap();
+        assert!(ticket.discard_armed_for_test());
+        tickets.push(ticket);
+    }
+    let live = tickets.pop().unwrap();
+    fault.blocked.store(true, Ordering::Release);
+    drop(tickets);
+    // On the current-thread runtime no worker has polled yet.
+    assert_eq!(
+        store.active_retirement_workers_for_test(),
+        MAX_GC_RETIREMENTS
+    );
+    assert_eq!(store.inner.gc_retirements.available_permits(), 0);
+    let count = async |sql: &str| {
+        store
+            .execute_diagnostic_read_sql_for_test(None, sql)
+            .await
+            .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while count("SELECT COUNT(*) FROM blob_gc_retries WHERE backoff_ms > 250").await != 32 {
+            assert!(store.active_retirement_workers_for_test() <= MAX_GC_RETIREMENTS);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            count("SELECT COUNT(*) FROM blob_publications WHERE state='staging'").await,
+            1
+        );
+        fault.blocked.store(false, Ordering::Release);
+        while count("SELECT COUNT(*) FROM blob_retirements WHERE status='completed'").await != 32 {
+            assert!(store.active_retirement_workers_for_test() <= MAX_GC_RETIREMENTS);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(live);
+        while !store.storage_cleanup_idle_for_test() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all discarded uploads must drain without a new sweep or lease change");
+    assert_eq!(count("SELECT COUNT(*) FROM blob_gc_retries").await, 0);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM blob_retirements WHERE status='completed'").await,
+        33
+    );
+    assert_eq!(
+        store.inner.gc_retirements.available_permits(),
+        MAX_GC_RETIREMENTS
+    );
+    runtime.shutdown().await.unwrap();
+    fixtures.drop_pg_schema(&schema).await;
 }

@@ -75,6 +75,17 @@ impl Worker<'_> {
         );
     }
 
+    fn staged_note_intent(&self, old: &VaultObservation) -> Option<Intent> {
+        self.journal
+            .intents_at(Path::new(&old.path.relative))
+            .find(|intent| {
+                matches!(&intent.action, Action::Publish(action)
+                    if action.purpose == PublishPurpose::Note && !action.abandoned
+                        && action.desired.note == old.note && action.staged.is_some())
+            })
+            .cloned()
+    }
+
     // Keep an installed stage until both names of a move can be withdrawn.
     fn note_stage_blocked(
         &mut self,
@@ -237,16 +248,7 @@ impl Worker<'_> {
                 }
                 // Trash can precede replay. Use the last confirmation before
                 // dropping the binding, even if the destination has vanished.
-                let moved = self
-                    .journal
-                    .intents_at(path)
-                    .find(|intent| {
-                        matches!(&intent.action, Action::Publish(action)
-                            if action.purpose == PublishPurpose::Note && !action.abandoned
-                                && action.retire.is_some() && action.desired.note == *id)
-                    })
-                    .cloned();
-                if let Some(intent) = moved
+                if let Some(intent) = self.staged_note_intent(old)
                     && self.recover_observed_installation(&intent, old, None)?
                     && self.journal.intent(intent.id).is_some()
                 {
@@ -492,6 +494,14 @@ impl Worker<'_> {
                         let actual = observation(&current, &target, &observed.stamp)?;
                         if &actual == old {
                             return Ok(());
+                        }
+                        // An identical save or a metadata edit can replace the
+                        // only proof that an earlier publication was installed.
+                        if let Some(intent) = self.staged_note_intent(old) {
+                            self.recover_observed_installation(&intent, old, None)?;
+                            if self.journal.intent(intent.id).is_some() {
+                                return Ok(());
+                            }
                         }
                         return match self.confirm_observation(previous, actual).await {
                             Err(VaultError::Canonical(PortError::Domain(_))) => {
@@ -1105,24 +1115,40 @@ impl Worker<'_> {
         if let Action::Publish(action) = &intent.action
             && action.purpose == PublishPurpose::Note
             && action.staged.is_some()
-            && let Some(handoff) = self
-                .store
-                .vault_handoff_for(&self.config.context, &self.binding, &action.desired.note)
-                .await?
         {
-            owner = handoff
-                .new_note
-                .map(|next| CaptureOwner::conversion(Some(handoff.old_note), next.note));
+            let ctx = &self.config.context;
+            let note = &action.desired.note;
+            let mut handoff = self
+                .store
+                .vault_handoff_for(ctx, &self.binding, note)
+                .await?;
+            let mut installed = None;
+            if handoff.is_none() && !action.abandoned {
+                installed = self
+                    .store
+                    .vault_observation_for(ctx, &self.binding, note)
+                    .await?;
+                if installed.is_none() {
+                    // A purge or conversion can transfer the observation
+                    // between the two reads.
+                    handoff = self
+                        .store
+                        .vault_handoff_for(ctx, &self.binding, note)
+                        .await?;
+                }
+            }
+            if let Some(handoff) = handoff {
+                owner = handoff
+                    .new_note
+                    .map(|next| CaptureOwner::conversion(Some(handoff.old_note), next.note));
+                installed = Some(handoff.observation);
+            }
+            // A missing destination cannot turn a confirmed installation
+            // back into a preparation, even after its proof changed hands.
             if !action.abandoned
-                && action.retire.is_some()
-                && self.recover_observed_installation(
-                    intent,
-                    &handoff.observation,
-                    owner.clone(),
-                )?
+                && let Some(installed) = installed
+                && self.recover_observed_installation(intent, &installed, owner.clone())?
             {
-                // Purge or conversion transferred the installation proof to the
-                // handoff. A missing destination cannot turn it back into a preparation.
                 return Ok(if self.journal.intent(intent.id).is_some() {
                     Abandon::ConflictRecorded
                 } else {
@@ -2093,7 +2119,10 @@ impl Worker<'_> {
                     .is_none_or(|id| *id == handoff.old_note)
                 && same_file(&handoff.observation.file, stamp)
             {
-                if !self.withdraw(path, stamp, &handoff.old_note)? {
+                let blocked = self.note_stage_blocked(&handoff.old_note, path, |stage| {
+                    same_file_content(stage, stamp)
+                })?;
+                if blocked || !self.withdraw(path, stamp, &handoff.old_note)? {
                     self.inventory_incomplete = true;
                 }
             } else if let Some(next) = &handoff.new_note

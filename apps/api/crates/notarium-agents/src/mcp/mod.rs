@@ -1091,7 +1091,8 @@ struct ToolCallContext<'a> {
     selection_cache: SelectionCache,
     witnessed_project_skill_containers:
         std::sync::Mutex<std::collections::HashMap<(SpaceId, FolderId), bool>>,
-    witnessed_hidden_folders: std::sync::Mutex<std::collections::HashSet<HiddenFolderKey>>,
+    witnessed_hidden_folders:
+        std::sync::Mutex<std::collections::HashMap<HiddenFolderKey, Option<FolderId>>>,
     tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
     pending_retrieval: std::sync::Mutex<Option<notarium_core::ports::AgentRetrieval>>,
     committed: std::sync::atomic::AtomicBool,

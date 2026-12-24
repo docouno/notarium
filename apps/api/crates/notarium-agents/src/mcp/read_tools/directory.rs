@@ -303,11 +303,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         ))
         .map_err(|_| invalid(ValidationReason::InvalidState))?;
         let fingerprint = ContentDigest::from_bytes(*blake3::hash(&encoded).as_bytes());
-        if let Some(previous) = &previous
-            && (previous.folder != folder.reference || previous.fingerprint != fingerprint)
-        {
-            return Err(invalid(ValidationReason::CursorScopeMismatch));
-        }
         // The folder cursor may already be exhausted while the retained
         // note cursor still points at the previous tree.
         let placement = ContentDigest::from_bytes(
@@ -317,11 +312,22 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             )
             .as_bytes(),
         );
-        if previous
-            .as_ref()
-            .is_some_and(|cursor| cursor.placement != placement)
-        {
-            return Err(invalid(ValidationReason::CursorStale));
+        if let Some(previous) = &previous {
+            let mismatch =
+                previous.folder != folder.reference || previous.fingerprint != fingerprint;
+            if mismatch || previous.placement != placement {
+                if target.project.is_none()
+                    && folder.project.is_none()
+                    && args.path.as_deref().is_some_and(|path| !path.is_empty())
+                {
+                    call.record_space_metadata_witness(&scope.scope().space_id)?;
+                }
+                return Err(invalid(if mismatch {
+                    ValidationReason::CursorScopeMismatch
+                } else {
+                    ValidationReason::CursorStale
+                }));
+            }
         }
         let folder_info = match corpus::folder_metadata(call, &scope, &folder).await {
             Ok(info) => info,
@@ -610,7 +616,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         }
         if allow_user_doc
             && let Some(previous) = &previous
-            && previous.notes.is_none()
             && previous.cover != resolved_cover
         {
             return Err(invalid(ValidationReason::CursorStale));

@@ -9,9 +9,17 @@ pub(super) struct Dispatcher {
     // None is idle. While running, a wakeup requires another pass before exit.
     state: std::sync::Mutex<Option<bool>>,
     wake: tokio::sync::Notify,
+    registrations: std::sync::Mutex<BTreeSet<SpaceId>>,
 }
 
 impl Dispatcher {
+    pub(super) fn registration_in_doubt(&self, space: &SpaceId) {
+        self.registrations
+            .lock()
+            .expect("GC registrations")
+            .insert(space.clone());
+    }
+
     /// Wake the existing scanner, or acquire ownership of a new one.
     pub(super) fn request(&self) -> bool {
         let mut state = self.state.lock().expect("GC dispatcher");
@@ -175,6 +183,30 @@ impl crate::CanonicalStore {
     }
 
     async fn gc_retry_pass(&self) -> Result<Option<Duration>, PortError> {
+        // Cancellation can race COMMIT. A direct attempt takes the Space lock,
+        // but an overflow scan could otherwise miss the uncommitted retry row.
+        // Wait once per affected Space before taking the scan snapshot.
+        let registrations = &self.inner.retirement_workers.retries.registrations;
+        let mut pending = std::mem::take(&mut *registrations.lock().expect("GC registrations"));
+        while let Some(space) = pending.first().cloned() {
+            if let Err(error) = self
+                .with_write_tx_for_space(Some(space.clone()), |tx| {
+                    Box::pin(async move {
+                        crate::runtime::load_space_record_for_update_opt(tx, &space)
+                            .await
+                            .map(|_| ())
+                    })
+                })
+                .await
+            {
+                registrations
+                    .lock()
+                    .expect("GC registrations")
+                    .extend(pending);
+                return Err(error);
+            }
+            pending.pop_first();
+        }
         // Snapshot the end key so new arrivals cannot prevent a wrap to earlier Spaces.
         const END: &str = "SELECT retry_at_ms,space_id,retirement_id FROM blob_gc_retries
             ORDER BY retry_at_ms DESC,space_id DESC,retirement_id DESC LIMIT 1";
@@ -245,6 +277,15 @@ impl crate::CanonicalStore {
                     // All remaining local entries are due at this time or later.
                     let delay = Duration::from_millis(due.saturating_sub(now).max(0) as u64);
                     return Ok(Some(wait.map_or(delay, |previous| previous.min(delay))));
+                }
+                // A provisional discard is queued before the first PUT. Its
+                // last owner releases the pin before scheduling cleanup.
+                if self
+                    .inner
+                    .reused_publications
+                    .contains(&scope, epoch, id.clone())
+                {
+                    continue;
                 }
                 let remaining = {
                     let _slot = self

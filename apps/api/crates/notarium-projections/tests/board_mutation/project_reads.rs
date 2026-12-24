@@ -62,6 +62,7 @@ async fn lens(
 }
 
 pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+    Box::pin(hydration_during_project_move(store, runtime)).await;
     Box::pin(folder_page_during_move(store, runtime)).await;
     Box::pin(rank_and_view_revisions(store, runtime)).await;
     Box::pin(lagging_cut_moved_ancestor(store, runtime)).await;
@@ -70,6 +71,65 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
     ))
     .await;
     Box::pin(project_listings(store, runtime)).await;
+}
+
+async fn hydration_during_project_move(store: &CanonicalStore, runtime: &ProjectorRuntime) {
+    let (scope, owner) = open_space(store).await;
+    let team = folder(store, &owner, None, "team", true).await.unwrap();
+    let other = folder(store, &owner, None, "other", true).await.unwrap();
+    let reader = project_pat(&owner, &team);
+    let first = create_note(store, &owner, Some(team.clone()), "first", "# First".into()).await;
+    let second = create_note(store, &owner, Some(team), "second", "# Second".into()).await;
+    let engine = runtime.engine();
+    for move_out in [true, false] {
+        sync(store, runtime, &scope).await;
+        let snapshot = engine
+            .acquire_snapshot(reader.clone(), causal())
+            .await
+            .unwrap();
+        // A head change between the two fast pages forces canonical fallback.
+        let mut ids = vec![second.note.clone(); 201];
+        if move_out {
+            ids[0] = first.note.clone();
+        }
+        let mut pause = engine.pause_after_read_payload_for_test(&scope).unwrap();
+        let hydrate = engine.hydrate(reader.clone(), snapshot.cut().clone(), ids);
+        let (result, ()) = tokio::join!(hydrate, async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                pause.reached_feed_boundary_for_test(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if move_out {
+                let mut request = mutation(
+                    &owner,
+                    MoveNote {
+                        note: first.note.clone(),
+                        parent: Some(other.clone()),
+                        slug: "first".into(),
+                    },
+                );
+                request.preconditions.revision = Some(first.revision.clone());
+                store.move_note(owner.clone(), request).await.unwrap();
+            } else {
+                rename(store, &owner, &second, "renamed").await;
+            }
+            pause.resume_for_test().await.unwrap();
+        });
+        if move_out {
+            let cards = result.unwrap();
+            assert_eq!(cards.len(), 201);
+            assert!(cards[0].is_none());
+            assert!(cards[1..].iter().all(Option::is_some));
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                PortError::Domain(DomainError::validation(ValidationReason::CursorStale))
+            );
+        }
+    }
 }
 
 async fn project_listings(store: &CanonicalStore, runtime: &ProjectorRuntime) {

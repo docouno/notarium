@@ -4005,19 +4005,23 @@ impl StructuralReadPort for ProjectionEngine {
                     if historical.projected_seq < permit.required_erasure_seq() {
                         return Err(stale());
                     }
-                    if permit.head() != head {
-                        // Each canonical page was authorized independently.
-                        // A later edit can invalidate an earlier page.
-                        let mut changed = permit.revisions_since(head).ok_or_else(stale)?;
-                        let requested: BTreeSet<_> = notes.iter().collect();
-                        if changed.any(|id| requested.contains(id)) {
-                            return Err(stale());
+                    authorize_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
+                    for (card, id) in cards.iter_mut().zip(&notes) {
+                        if card.is_some() && ensure_active(&permit, &staged, id).is_err() {
+                            *card = None;
                         }
                     }
-                    authorize_space_entry(&permit, &staged, permit.root_folder_id(), true)?;
-                    for (card, id) in cards.iter_mut().zip(notes) {
-                        if card.is_some() && ensure_active(&permit, &staged, &id).is_err() {
-                            *card = None;
+                    if permit.head() != head {
+                        // Only delivered cards can expose an earlier page's stale revision.
+                        // Missing cards let search retry selection under live authority.
+                        let mut changed = permit.revisions_since(head).ok_or_else(stale)?;
+                        let surviving: BTreeSet<_> = cards
+                            .iter()
+                            .zip(&notes)
+                            .filter_map(|(card, id)| card.as_ref().map(|_| id))
+                            .collect();
+                        if changed.any(|id| surviving.contains(id)) {
+                            return Err(stale());
                         }
                     }
                     Ok(cards)
