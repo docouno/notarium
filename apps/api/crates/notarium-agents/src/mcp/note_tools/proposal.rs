@@ -925,6 +925,7 @@ fn preview_note_route() -> NoteRoute {
         },
         note: NoteId::from_bytes([3; 16]),
         revision: RevisionId::from_bytes([4; 16]),
+        class: DocClass::UserDoc,
         project: None,
     }
 }
@@ -1941,6 +1942,7 @@ async fn observe_note_for_proposal(
         scope: scope.scope().clone(),
         note: note.clone(),
         revision,
+        class: current_meta.current_class(),
         project: project.map(|p| p.folder_id),
     };
     Ok((route, scope, doc_snap, meta_snap))

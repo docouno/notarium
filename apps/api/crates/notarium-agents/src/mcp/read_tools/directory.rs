@@ -231,6 +231,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 return Err(DomainError::ResourceNotFound.into());
             }
             if foreign_space {
+                call.invalidate_provider_selection(&scope.scope().space_id);
                 match corpus::admit_space_root_boundary(call, &scope, None).await {
                     Ok(()) => call.record_space_metadata_witness(&scope.scope().space_id)?,
                     Err(error) if corpus::hidden(&error) => {}
@@ -242,40 +243,56 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         // A missing and an inaccessible child disclose the same visible project.
         let witness_stale_directory = async |call: &ToolCallContext<'_>,
                                              folder: Option<&FolderSnapshot>,
-                                             hidden: Option<&FolderRef>|
+                                             hidden: Option<&FolderRef>,
+                                             probed: bool|
                -> Result<(), PortError> {
             if external {
                 return Ok(());
             }
             let space_id = &scope.scope().space_id;
             call.invalidate_provider_selection(space_id);
+            let mut witnessed_space_root = false;
             if let Some(project) = &target.project {
                 if Some(project) == hidden {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                return corpus::record_folder_origin(call, &scope, project)
+                corpus::record_folder_origin(call, &scope, project)
                     .await
-                    .map_err(|error| call.collapse_hidden(error));
-            }
-            if let Some(project) = folder.and_then(|f| f.project.as_ref()) {
-                let project = FolderRef {
-                    space_id: space_id.clone(),
-                    folder_id: project.clone(),
-                };
-                if Some(&project) != hidden {
-                    match corpus::record_folder_origin(call, &scope, &project).await {
-                        Ok(()) => return Ok(()),
-                        Err(error) if corpus::hidden(&error) => {}
-                        Err(error) => return Err(error),
+                    .map_err(|error| call.collapse_hidden(error))?;
+            } else {
+                let mut project_witnessed = false;
+                if let Some(project) = folder.and_then(|f| f.project.as_ref()) {
+                    let project = FolderRef {
+                        space_id: space_id.clone(),
+                        folder_id: project.clone(),
+                    };
+                    if Some(&project) != hidden {
+                        match corpus::record_folder_origin(call, &scope, &project).await {
+                            Ok(()) => project_witnessed = true,
+                            Err(error) if corpus::hidden(&error) => {}
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
+                if !project_witnessed && (folder.is_some() || !cleaned_path.is_empty()) {
+                    corpus::admit_space_root_boundary(call, &scope, None)
+                        .await
+                        .map_err(|error| {
+                            if corpus::hidden(&error) {
+                                // The path lookup may already have witnessed a missing prefix.
+                                call.rollback_egress(err_checkpoint.clone());
+                            }
+                            call.collapse_hidden(error)
+                        })?;
+                    call.record_space_metadata_witness(space_id)?;
+                    witnessed_space_root = true;
+                }
             }
-            if folder.is_some() || !cleaned_path.is_empty() {
+            if probed && !witnessed_space_root {
                 corpus::admit_space_root_boundary(call, &scope, None)
                     .await
                     .map_err(|error| {
                         if corpus::hidden(&error) {
-                            // The path lookup may already have witnessed a missing prefix.
                             call.rollback_egress(err_checkpoint.clone());
                         }
                         call.collapse_hidden(error)
@@ -284,20 +301,75 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             }
             Ok(())
         };
-        let folder = match directory(call, &target, &scope, &cleaned_path).await? {
-            Some(folder) if target.project.is_none() || folder.project.is_some() => folder,
-            _ => {
+        let finish_hidden_page = async |call: &ToolCallContext<'_>,
+                                        probed: bool|
+               -> Result<Value, PortError> {
+            call.rollback_egress(err_checkpoint.clone());
+            if !external {
+                let space_id = &scope.scope().space_id;
+                call.invalidate_provider_selection(space_id);
+                let mut witnessed_root = false;
+                if targeted_project && let Some(project) = &target.project {
+                    match corpus::record_folder_origin(call, &scope, project).await {
+                        Ok(()) => {}
+                        Err(err) if corpus::hidden(&err) => {
+                            if foreign_space {
+                                match corpus::admit_space_root_boundary(call, &scope, None).await {
+                                    Ok(()) => {
+                                        call.record_space_metadata_witness(space_id)?;
+                                        witnessed_root = true;
+                                    }
+                                    Err(err) if corpus::hidden(&err) => {}
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
+                    match corpus::admit_space_root_boundary(call, &scope, None).await {
+                        Ok(()) => {
+                            call.record_space_metadata_witness(space_id)?;
+                            witnessed_root = true;
+                        }
+                        Err(err) if corpus::hidden(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                if probed && !witnessed_root {
+                    match corpus::admit_space_root_boundary(call, &scope, None).await {
+                        Ok(()) => call.record_space_metadata_witness(space_id)?,
+                        Err(err) if corpus::hidden(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Ok(empty(external))
+        };
+        let (folder, space_probed) = match directory(call, &target, &scope, &cleaned_path).await {
+            Ok((Some(folder), probed)) if target.project.is_none() || folder.project.is_some() => {
+                (folder, probed)
+            }
+            Ok((_, probed)) => {
                 if has_previous {
                     rollback_hidden_error = true;
-                    witness_stale_directory(call, None, None).await?;
+                    call.rollback_egress(err_checkpoint.clone());
+                    witness_stale_directory(call, None, None, probed).await?;
                     return Err(invalid(ValidationReason::CursorStale));
                 }
                 if foreign_space && args.path.is_some() {
                     call.auth.taint().mark_external_read();
-                    call.record_space_metadata_witness(&scope.scope().space_id)?;
                 }
-                return Ok(empty(external));
+                return finish_hidden_page(call, probed).await;
             }
+            Err(error) if corpus::hidden(&error) => {
+                if has_previous {
+                    rollback_hidden_error = true;
+                    return Err(error);
+                }
+                return finish_hidden_page(call, false).await;
+            }
+            Err(error) => return Err(error),
         };
         if let Err(error) = corpus::admit_folder_boundary(
             call,
@@ -311,14 +383,20 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             if corpus::hidden(&error) {
                 if has_previous {
                     rollback_hidden_error = true;
-                    witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
+                    call.rollback_egress(err_checkpoint.clone());
+                    witness_stale_directory(
+                        call,
+                        Some(&folder),
+                        Some(&folder.reference),
+                        space_probed,
+                    )
+                    .await?;
                     return Err(invalid(ValidationReason::CursorStale));
                 }
                 if foreign_space && args.path.is_some() {
                     call.auth.taint().mark_external_read();
-                    call.record_space_metadata_witness(&scope.scope().space_id)?;
                 }
-                return Ok(empty(external));
+                return finish_hidden_page(call, space_probed).await;
             }
             return Err(error);
         }
@@ -387,24 +465,37 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 return Ok(true);
             }
             call.invalidate_provider_selection(&scope.scope().space_id);
-            let origin = match corpus::record_folder_origin_info(call, &scope, &folder.reference)
-                .await
-            {
-                Ok(Some(origin)) => origin,
-                Err(err) if !corpus::hidden(&err) => return Err(err),
-                _ => {
-                    witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
-                    return Ok(false);
-                }
-            };
+            let origin =
+                match corpus::record_folder_origin_info(call, &scope, &folder.reference).await {
+                    Ok(Some(origin)) => origin,
+                    Err(err) if !corpus::hidden(&err) => return Err(err),
+                    _ => {
+                        witness_stale_directory(
+                            call,
+                            Some(&folder),
+                            Some(&folder.reference),
+                            space_probed,
+                        )
+                        .await?;
+                        return Ok(false);
+                    }
+                };
             if let Some(project) = &target.project {
-                if origin.project.as_ref() != Some(&project.folder_id) {
+                if origin.project.as_ref() != Some(&project.folder_id)
+                    || (targeted_project && project != &folder.reference)
+                {
                     corpus::record_folder_origin(call, &scope, project)
                         .await
                         .map_err(|err| call.collapse_hidden(err))?;
                 }
             } else if folder.project.is_none() || origin.project != folder.project {
-                witness_stale_directory(call, Some(&folder), None).await?;
+                witness_stale_directory(call, Some(&folder), None, space_probed).await?;
+            }
+            if space_probed {
+                corpus::admit_space_root_boundary(call, &scope, None)
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
+                call.record_space_metadata_witness(&scope.scope().space_id)?;
             }
             Ok(true)
         };
@@ -413,6 +504,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 previous.folder != folder.reference || previous.fingerprint != fingerprint;
             if mismatch || previous.placement != placement {
                 rollback_hidden_error = true;
+                call.rollback_egress(err_checkpoint.clone());
                 let folder_visible = witness_cursor_error(call).await?;
                 return Err(invalid(if mismatch && folder_visible {
                     ValidationReason::CursorScopeMismatch
@@ -421,57 +513,34 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 }));
             }
         }
-        let finish_hidden_page = async |call: &ToolCallContext<'_>| -> Result<Value, PortError> {
-            call.rollback_egress(err_checkpoint.clone());
-            if !external {
-                call.invalidate_provider_selection(&scope.scope().space_id);
-                if targeted_project && let Some(project) = &target.project {
-                    match corpus::record_folder_origin(call, &scope, project).await {
-                        Ok(()) => {}
-                        Err(err) if corpus::hidden(&err) => {
-                            if foreign_space {
-                                match corpus::admit_space_root_boundary(call, &scope, None).await {
-                                    Ok(()) => {
-                                        call.record_space_metadata_witness(&scope.scope().space_id)?
-                                    }
-                                    Err(err) if corpus::hidden(&err) => {}
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                        }
-                        Err(err) => return Err(err),
-                    }
-                } else if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
-                    match corpus::admit_space_root_boundary(call, &scope, None).await {
-                        Ok(()) => call.record_space_metadata_witness(&scope.scope().space_id)?,
-                        Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            Ok(empty(external))
-        };
-        let page_checkpoint = call.egress_checkpoint();
         let folder_info = match corpus::folder_metadata(call, &scope, &folder).await {
             Ok(info) => info,
             Err(error) if corpus::is_cursor_stale(&error) => {
                 rollback_hidden_error = true;
+                call.rollback_egress(err_checkpoint.clone());
                 witness_cursor_error(call).await?;
                 return Err(error);
             }
             Err(error) if corpus::hidden(&error) => {
                 if has_previous {
                     rollback_hidden_error = true;
-                    witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
+                    call.rollback_egress(err_checkpoint.clone());
+                    witness_stale_directory(
+                        call,
+                        Some(&folder),
+                        Some(&folder.reference),
+                        space_probed,
+                    )
+                    .await?;
                     return Err(invalid(ValidationReason::CursorStale));
                 }
-                return finish_hidden_page(call).await;
+                return finish_hidden_page(call, space_probed).await;
             }
             Err(error) => return Err(error),
         };
 
         let mut stale_child: Option<FolderSnapshot> = None;
-        let mut stale_witness: Option<notarium_core::ports::BranchEgressScope> = None;
+        let mut stale_cover: Option<notarium_core::classes::ClassifiedMetadata> = None;
         let page: Result<Value, PortError> = Box::pin(async {
             let mut observe_cut_error = |error: &PortError| {
                 stale_child_cursor = !external && corpus::is_cursor_stale(error);
@@ -547,6 +616,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                             Some(&note.document.reference().note_id) != folder.cover_note.as_ref()
                         })
                     {
+                        stale_child_cursor = !external;
                         return Err(invalid(ValidationReason::CursorStale));
                     }
                 }
@@ -751,7 +821,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 &folder_info,
                 cover,
                 target.project.is_some() && (external || args.project.is_some()),
-                &mut stale_witness,
+                &mut stale_cover,
             )
             .await?;
             let mut resolved_cover = None;
@@ -795,13 +865,14 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         if let Err(error) = &page {
             if corpus::is_cursor_stale(error) {
                 rollback_hidden_error = true;
-                // Discard partial page witnesses (notes, children, or stale folder project),
-                // then retain only live witnesses proving why the cursor went stale.
-                call.rollback_egress(page_checkpoint);
-                if let Some(delta) = stale_witness {
-                    call.merge_egress(delta)?;
-                }
+                // Discard partial page and pre-page witnesses, then retain only live
+                // witnesses proving why the cursor went stale.
+                call.rollback_egress(err_checkpoint.clone());
                 witness_cursor_error(call).await?;
+                if !external && let Some(cover) = &stale_cover {
+                    corpus::note_metadata(call, &scope, cover).await?;
+                    corpus::record_note_path(call, &scope, cover)?;
+                }
                 if let Some(child) = &stale_child {
                     corpus::witness_stale_child(call, &scope, folder.project.as_ref(), child)
                         .await?;
@@ -816,11 +887,17 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             } else if corpus::hidden(error) {
                 if has_previous {
                     rollback_hidden_error = true;
-                    call.rollback_egress(page_checkpoint);
-                    witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
+                    call.rollback_egress(err_checkpoint.clone());
+                    witness_stale_directory(
+                        call,
+                        Some(&folder),
+                        Some(&folder.reference),
+                        space_probed,
+                    )
+                    .await?;
                     return Err(invalid(ValidationReason::CursorStale));
                 }
-                return finish_hidden_page(call).await;
+                return finish_hidden_page(call, space_probed).await;
             }
         }
         page
@@ -828,7 +905,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     .await;
     if let Err(error) = outcome {
         // Either live check can lose access. Discard the whole page before foreign error settlement.
-        if rollback_hidden_error && corpus::hidden(&error) {
+        if (rollback_hidden_error || corpus::provider_hidden(&error)) && corpus::hidden(&error) {
             call.rollback_egress(err_checkpoint);
             if foreign_space && !external {
                 call.invalidate_provider_selection(&scope.scope().space_id);
@@ -875,12 +952,12 @@ async fn directory(
     target: &ReadTarget,
     scope: &SpaceContext,
     path: &str,
-) -> Result<Option<FolderSnapshot>, PortError> {
+) -> Result<(Option<FolderSnapshot>, bool), PortError> {
     let home = if let Some(project) = &target.project {
         let Some(home) =
             corpus::lookup_folder_path(call, scope, Some(project.folder_id.clone()), "").await?
         else {
-            return Ok(None);
+            return Ok((None, false));
         };
         if home.reference != *project {
             return Err(invalid(ValidationReason::SourceMismatch));
@@ -889,9 +966,7 @@ async fn directory(
     } else {
         None
     };
-    let (folder, _) =
-        corpus::resolve_existing_project_folder(call, scope, home.as_ref(), path).await?;
-    Ok(folder)
+    corpus::resolve_existing_project_folder(call, scope, home.as_ref(), path).await
 }
 
 fn check_child(
@@ -927,7 +1002,7 @@ async fn folder_page(
     folder_info: &Value,
     cover: Option<notarium_core::ports::NoteSnapshot>,
     offer_creation: bool,
-    stale_witness: &mut Option<notarium_core::ports::BranchEgressScope>,
+    stale_cover: &mut Option<notarium_core::classes::ClassifiedMetadata>,
 ) -> Result<Option<(Value, Option<CoverVersion>)>, PortError> {
     if !allow_user_doc {
         return Ok(None);
@@ -940,6 +1015,7 @@ async fn folder_page(
         })
     };
     if let Some(id) = &folder.cover_note {
+        let from_live = cover.is_none();
         let note = if let Some(cover) = cover {
             Ok((cover.document.metadata(), cover.parent, cover.provenance))
         } else {
@@ -962,25 +1038,21 @@ async fn folder_page(
                     if metadata.reference().note_id != *id {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
+                    let parent_mismatch = parent.as_ref() != Some(&folder.reference.folder_id)
+                        && (parent.is_some() || !folder.is_root);
                     let moved = provenance.as_ref().is_some_and(|p| {
                         p.path.rsplit_once('/').map_or("", |(dir, _)| dir) != folder.path
-                    });
+                    }) || (from_live && parent_mismatch);
                     if moved {
                         if !call.is_in_app() {
                             return Err(invalid(ValidationReason::CursorStale));
                         }
-                    } else if parent.as_ref() != Some(&folder.reference.folder_id)
-                        && (parent.is_some() || !folder.is_root)
-                    {
+                    } else if parent_mismatch {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
-                    let moved_checkpoint = moved.then(|| call.egress_checkpoint());
                     match corpus::note_metadata(call, scope, &metadata).await {
                         Ok(()) if moved => {
-                            corpus::record_note_path(call, scope, &metadata)?;
-                            if let Some(checkpoint) = moved_checkpoint {
-                                *stale_witness = Some(call.take_egress_since(checkpoint));
-                            }
+                            *stale_cover = Some(metadata);
                             return Err(invalid(ValidationReason::CursorStale));
                         }
                         Ok(()) => {
@@ -988,10 +1060,9 @@ async fn folder_page(
                             page["noteId"] = json!(id);
                             page["versionToken"] = json!(metadata.revision());
                             page["title"] = json!(provenance.as_ref().map(|facts| &facts.title));
-                            return Ok(Some((
-                                page,
-                                Some((id.clone(), metadata.revision().clone())),
-                            )));
+                            let version = Some((id.clone(), metadata.revision().clone()));
+                            *stale_cover = Some(metadata);
+                            return Ok(Some((page, version)));
                         }
                         Err(error) if corpus::hidden(&error) => (),
                         Err(error) => return Err(error),

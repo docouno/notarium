@@ -1097,8 +1097,12 @@ struct ToolCallContext<'a> {
     egress_overflowed: std::sync::atomic::AtomicBool,
     preserve_error_egress: std::sync::atomic::AtomicBool,
     selection_cache: SelectionCache,
-    witnessed_project_skill_containers:
-        std::sync::Mutex<std::collections::HashMap<(SpaceId, FolderId), bool>>,
+    witnessed_project_skill_containers: std::sync::Mutex<
+        std::collections::HashMap<
+            (SpaceId, FolderId),
+            Option<notarium_core::classes::ClassifiedMetadata>,
+        >,
+    >,
     witnessed_hidden_folders:
         std::sync::Mutex<std::collections::HashMap<HiddenFolderKey, CachedFolderWitness>>,
     tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
@@ -2003,7 +2007,7 @@ impl<'a> ToolCallContext<'a> {
         checkpoint: BranchEgressScope,
         error: &PortError,
     ) {
-        if !self.has_real_commit() && corpus::hidden(error) {
+        if !self.has_real_commit() && corpus::provider_hidden(error) {
             self.rollback_egress(checkpoint);
         }
     }
@@ -2026,11 +2030,9 @@ impl<'a> ToolCallContext<'a> {
     }
 
     fn take_egress_since(&self, checkpoint: BranchEgressScope) -> BranchEgressScope {
-        self.clear_witness_caches();
-        take_egress_since(&self.egress, checkpoint)
-    }
-
-    fn take_egress_since_keep_cache(&self, checkpoint: BranchEgressScope) -> BranchEgressScope {
+        // Both witness caches re-emit their exact egress witnesses on cache hit,
+        // so isolating an item's egress preserves batch deduplication without
+        // losing witnesses if an earlier item's delta is discarded.
         take_egress_since(&self.egress, checkpoint)
     }
 

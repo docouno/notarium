@@ -1663,7 +1663,22 @@ impl ExplicitAbility {
     ) -> Result<AbilitySummary, PortError> {
         match self {
             Self::Loaded(summary) => Ok(*summary),
-            Self::Key(identity) => call.ability_summary(identity).await,
+            Self::Key(identity) => {
+                if call.is_in_app()
+                    && let AbilityIdentity::Note { note } = &identity
+                {
+                    let ctx = session::space(call, &note.space_id)
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
+                    let account = AccountContext::new(ctx.auth().clone(), call.budget());
+                    return call
+                        .registry
+                        .catalog
+                        .ability_summary(account, identity)
+                        .await;
+                }
+                call.ability_summary(identity).await
+            }
         }
     }
 }
@@ -3561,6 +3576,13 @@ pub async fn bind_chat_role(
     project: Option<&FolderRef>,
     run: &AgentRunId,
 ) -> Result<(), PortError> {
+    if !selection
+        .policy
+        .allowed_classes
+        .contains(&notarium_core::classes::DocClass::Skill)
+    {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let mutes = registry
         .control
         .ability_mute_filter(owner_account.clone())

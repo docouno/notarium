@@ -273,10 +273,11 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &place.read_scope,
                 Some(&place.project.reference.folder_id),
                 &draft,
+                None,
             )
             .await?;
             let mut link_targets = BTreeMap::new();
-            for (target, project) in targets {
+            for (target, project, _) in targets {
                 if let LinkTarget::Note(note) = target
                     && let Some(previous) = link_targets.insert(note, project.clone())
                     && previous != project

@@ -1,7 +1,7 @@
 mod folders;
 pub(super) mod links;
 
-use notarium_core::{DomainError, error::PortError};
+use notarium_core::error::{PortError, ValidationReason};
 use serde_json::Value;
 
 pub(super) use links::{
@@ -10,7 +10,7 @@ pub(super) use links::{
     validate_link_proposal_input, validated_link_line,
 };
 
-use super::{ToolCallContext, ToolName};
+use super::{ToolCallContext, ToolName, invalid};
 
 pub(super) async fn handle(
     call: &mut ToolCallContext<'_>,
@@ -22,6 +22,6 @@ pub(super) async fn handle(
             Box::pin(folders::handle(call, name, args)).await
         }
         ToolName::Link | ToolName::LinkMany => Box::pin(links::handle(call, name, args)).await,
-        _ => Err(DomainError::ResourceNotFound.into()),
+        _ => Err(invalid(ValidationReason::InvalidQuery)),
     }
 }

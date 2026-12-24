@@ -114,7 +114,14 @@ impl MemoryArgs {
                     if matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
                         && let Some(scope) = &boundary_scope
                     {
-                        witness_memory_readonly(call, scope, scope, target).await?;
+                        witness_memory_readonly(
+                            call,
+                            scope,
+                            scope,
+                            target,
+                            self.has_version_token(),
+                        )
+                        .await?;
                         return Err(error);
                     }
                     if corpus::provider_hidden(&error) {
@@ -233,12 +240,28 @@ async fn witness_memory_target_origin(
     witness_call: &ToolCallContext<'_>,
     witness_scope: &SpaceContext,
     target: &MemoryTarget,
+    required_read: Option<DocClass>,
 ) -> Result<(), PortError> {
     let space_id = &witness_scope.scope().space_id;
     witness_call.invalidate_provider_selection(space_id);
+    let fresh_scope = witness_call
+        .confine_scope(witness_scope.clone())
+        .await
+        .map_err(|err| witness_call.collapse_hidden(err))?;
     match target {
         MemoryTarget::Project { folder } => {
-            corpus::record_folder_origin(witness_call, witness_scope, folder)
+            if let Some(class) = required_read {
+                corpus::admit_folder_boundary(
+                    witness_call,
+                    &fresh_scope,
+                    folder,
+                    Some(&folder.folder_id),
+                    Some(class),
+                )
+                .await
+                .map_err(|err| witness_call.collapse_hidden(err))?;
+            }
+            corpus::record_folder_origin(witness_call, &fresh_scope, folder)
                 .await
                 .map_err(|err| witness_call.collapse_hidden(err))?;
         }
@@ -247,11 +270,7 @@ async fn witness_memory_target_origin(
             // is a root project. Re-check live Space-wide provider consent and emit
             // a Space-wide metadata witness so narrowing to `project_only = Some(root)`
             // cannot bypass `admit_provider_egress`.
-            let fresh_scope = witness_call
-                .confine_scope(witness_scope.clone())
-                .await
-                .map_err(|err| witness_call.collapse_hidden(err))?;
-            corpus::admit_space_root_boundary(witness_call, &fresh_scope, None)
+            corpus::admit_space_root_boundary(witness_call, &fresh_scope, required_read)
                 .await
                 .map_err(|err| witness_call.collapse_hidden(err))?;
             corpus::record_nearest_live_folder_origin(witness_call, &fresh_scope, None, "").await?;
@@ -266,11 +285,38 @@ pub(super) async fn witness_memory_readonly(
     witness_scope: &SpaceContext,
     write_scope: &SpaceContext,
     target: &MemoryTarget,
+    conditional: bool,
 ) -> Result<(), PortError> {
     if !witness_call.is_in_app() {
         return Ok(());
     }
     let space_id = &witness_scope.scope().space_id;
+    let required_read = conditional.then_some(DocClass::AgentMemory);
+    if conditional {
+        witness_call.invalidate_provider_selection(space_id);
+        let fresh_scope = witness_call
+            .confine_scope(witness_scope.clone())
+            .await
+            .map_err(|err| witness_call.collapse_hidden(err))?;
+        match target {
+            MemoryTarget::Project { folder } => {
+                corpus::admit_folder_boundary(
+                    witness_call,
+                    &fresh_scope,
+                    folder,
+                    Some(&folder.folder_id),
+                    required_read,
+                )
+                .await
+                .map_err(|err| witness_call.collapse_hidden(err))?;
+            }
+            MemoryTarget::User { .. } => {
+                corpus::admit_space_root_boundary(witness_call, &fresh_scope, required_read)
+                    .await
+                    .map_err(|err| witness_call.collapse_hidden(err))?;
+            }
+        }
+    }
     let space = witness_call
         .registry
         .catalog
@@ -289,7 +335,7 @@ pub(super) async fn witness_memory_readonly(
     if !can_write_memory_space {
         return Ok(());
     }
-    witness_memory_target_origin(witness_call, witness_scope, target).await
+    witness_memory_target_origin(witness_call, witness_scope, target, required_read).await
 }
 
 pub(super) enum UserMemoryAccess {
@@ -370,16 +416,21 @@ pub(super) async fn handle(
                 target,
             })
         })
-        .await?;
+        .await
+        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
     let resolved = if replayed {
         args.inspect_direct(call, &route.target, Some(&route.scope))
-            .await?
+            .await
+            .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?
             .resolved
     } else {
         resolved.ok_or_else(|| invalid(ValidationReason::InvalidState))?
     };
     let conditional = args.has_version_token();
-    let scope = call.confined_space(route.scope.clone()).await?;
+    let scope = call
+        .confined_space(route.scope.clone())
+        .await
+        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
     let category = resolved.category.clone();
     let note = resolved.note.clone();
     let identity = call.command_identity(&route.scope, "append_memory", 0);
@@ -388,7 +439,10 @@ pub(super) async fn handle(
         identity,
         MemoryWriteMode::CreateIfMissing,
     )?;
-    let writer = call.corpus_writer(scope).await?;
+    let writer = call
+        .corpus_writer(scope)
+        .await
+        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
     let post_scope = call
         .is_in_app()
         .then(|| call.post_write_scope(&writer))
@@ -396,12 +450,35 @@ pub(super) async fn handle(
     let committed = match call.registry.engine.append_memory(writer, mutation).await {
         Ok(committed) => committed,
         Err(error) => {
+            if call.is_in_app() && corpus::provider_hidden(&error) {
+                let collapsed = call.collapse_hidden(error);
+                call.rollback_uncommitted_hidden(pre_commit, &collapsed);
+                return Err(collapsed);
+            }
             if let Some(provider_scope) = post_scope {
                 let witness_result: Result<(), PortError> = async {
                     let confined = async {
-                        call.confine_post_write_scope(provider_scope)
+                        let scope = call
+                            .confine_post_write_scope(provider_scope)
                             .await
-                            .map_err(|err| call.collapse_hidden(err))
+                            .map_err(|err| call.collapse_hidden(err))?;
+                        let space_id = &scope.scope().space_id;
+                        let target_allowed = match &route.target {
+                            MemoryTarget::User { .. } => {
+                                scope.auth().can_access_space_wide(space_id)
+                            }
+                            MemoryTarget::Project { folder } => {
+                                scope.auth().can_access_project(space_id, &folder.folder_id)
+                            }
+                        };
+                        let class_allowed = !conditional
+                            || scope.auth().spaces().get(space_id).is_some_and(|grant| {
+                                grant.read_classes.contains(&DocClass::AgentMemory)
+                            });
+                        if !target_allowed || !class_allowed {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        Ok::<_, PortError>(scope)
                     };
                     match &error {
                         PortError::Domain(DomainError::RevisionConflict { .. }) => {
@@ -411,13 +488,30 @@ pub(super) async fn handle(
                         }
                         PortError::Domain(DomainError::SpaceReadOnly) => {
                             let scope = confined.await?;
-                            witness_memory_readonly(call, &scope, &scope, &route.target).await?;
+                            witness_memory_readonly(
+                                call,
+                                &scope,
+                                &scope,
+                                &route.target,
+                                conditional,
+                            )
+                            .await?;
                         }
                         PortError::Domain(
                             DomainError::PathConflict { .. } | DomainError::ValidationFailed { .. },
                         ) if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
                             let scope = confined.await?;
-                            witness_memory_target_origin(call, &scope, &route.target).await?;
+                            witness_memory_target_origin(
+                                call,
+                                &scope,
+                                &route.target,
+                                conditional.then_some(DocClass::AgentMemory),
+                            )
+                            .await?;
+                            if conditional {
+                                witness_memory_revision(call, &scope, &route.target, &note.note_id)
+                                    .await?;
+                            }
                         }
                         _ if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
                             let _ = confined.await?;
@@ -462,7 +556,7 @@ pub(super) async fn handle(
             admit_receipt_metadata(call, &confined, &route.target, &note, &committed).await;
         if let Err(error) = receipt_check {
             if !conditional && corpus::hidden(&error) {
-                witness_memory_target_origin(call, &confined, &route.target)
+                witness_memory_target_origin(call, &confined, &route.target, None)
                     .await
                     .map_err(receipt_error)?;
                 return Ok(json!({

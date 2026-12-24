@@ -306,9 +306,10 @@ pub(in crate::mcp) async fn describe_links(
             &plan.source,
             plan.source_project.as_ref(),
             false,
+            None,
         )
         .await?;
-        authorize_target(call, &scope, &plan.target, false, None, None).await?;
+        authorize_target(call, &scope, &plan.source, &plan.target, false, None, None).await?;
         super::super::super::note_tools::authorize_proposal_note_class(class)?;
         let endpoints = groups.entry(&plan.scope).or_default();
         endpoints.push(PreviewEndpoint {
@@ -332,6 +333,7 @@ pub(in crate::mcp) async fn describe_links(
                 note,
                 project,
                 alias,
+                ..
             } => json!({
                 "noteId": note,
                 "projectFolder": project,

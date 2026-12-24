@@ -282,6 +282,7 @@ async fn admit_proposal_targets(
                             &user_scope,
                             &planning_scope,
                             &target,
+                            parsed.has_version_token(),
                         )
                         .await?;
                     }
@@ -1220,6 +1221,7 @@ async fn plan_memory(
                     &provider_scope,
                     &owner_scope,
                     &input.target,
+                    input.version_token.is_some(),
                 )
                 .await?;
             }

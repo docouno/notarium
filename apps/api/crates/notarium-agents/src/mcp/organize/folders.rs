@@ -51,6 +51,7 @@ struct FolderRoute {
     scope: HistoryScope,
     folder: FolderId,
     revision: RevisionId,
+    mutation_class: DocClass,
     is_project: bool,
     addressed_project: Option<FolderId>,
     planned_project: Option<FolderId>,
@@ -98,28 +99,42 @@ fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError
             }
             Ok(ParsedFolderArgs::RenameProject(args))
         }
-        _ => Err(DomainError::ResourceNotFound.into()),
+        _ => Err(invalid(ValidationReason::InvalidQuery)),
     }
 }
 
-fn has_folder_read_class(
-    auth: &notarium_core::auth::EngineAuthContext,
-    space_id: &notarium_core::ids::SpaceId,
-) -> bool {
-    let Some(grant) = auth.spaces().get(space_id) else {
-        return false;
-    };
-    if auth.is_instance_space(space_id) {
-        return grant
-            .read_classes
-            .contains(&notarium_core::classes::DocClass::Skill);
+async fn confine_folder_scope(
+    call: &ToolCallContext<'_>,
+    post_scope: SpaceContext,
+    mutation_class: DocClass,
+    addressed_project: Option<&FolderId>,
+    requires_space_wide: bool,
+    record_space_metadata: bool,
+) -> Result<SpaceContext, PortError> {
+    let confined = call.confine_post_write_scope(post_scope).await?;
+    if call.is_in_app() {
+        let space_id = &confined.scope().space_id;
+        if !confined
+            .auth()
+            .spaces()
+            .get(space_id)
+            .is_some_and(|grant| grant.read_classes.contains(&mutation_class))
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        if let Some(addressed) = addressed_project
+            && !confined.auth().can_access_project(space_id, addressed)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        if requires_space_wide {
+            authorize_space_wide_project_folder_op(call, &confined).await?;
+            if record_space_metadata {
+                call.record_space_metadata_witness(space_id)?;
+            }
+        }
     }
-    grant.read_classes.iter().any(|class| {
-        !matches!(
-            class,
-            notarium_core::classes::DocClass::AgentMemory | notarium_core::classes::DocClass::Skill
-        ) && (grant.project_root.is_none() || *class != notarium_core::classes::DocClass::Profile)
-    })
+    Ok(confined)
 }
 
 impl FolderRoute {
@@ -136,21 +151,20 @@ impl FolderRoute {
         post_scope: SpaceContext,
         name: ToolName,
     ) -> Result<SpaceContext, PortError> {
-        let confined = call.confine_post_write_scope(post_scope).await?;
-        if call.is_in_app() {
-            if !has_folder_read_class(confined.auth(), &confined.scope().space_id) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            if self.requires_space_wide_post_write(name) {
-                authorize_space_wide_project_folder_op(call, &confined).await?;
-                call.record_space_metadata_witness(&confined.scope().space_id)?;
-            }
-        }
-        Ok(confined)
+        let requires_space_wide = self.requires_space_wide_post_write(name);
+        confine_folder_scope(
+            call,
+            post_scope,
+            self.mutation_class,
+            self.addressed_project.as_ref(),
+            requires_space_wide,
+            requires_space_wide,
+        )
+        .await
     }
 
     async fn witness_project_drift(
-        &self,
+        &mut self,
         call: &ToolCallContext<'_>,
         scope: &SpaceContext,
         live_project: Option<&FolderId>,
@@ -158,12 +172,14 @@ impl FolderRoute {
         if live_project != self.planned_project.as_ref() {
             authorize_space_wide_project_folder_op(call, scope).await?;
             call.record_space_metadata_witness(&scope.scope().space_id)?;
+            self.space_metadata_probed = true;
         }
         Ok(())
     }
 
     fn new(
         source: FolderSnapshot,
+        mutation_class: DocClass,
         operation: FolderOperation,
         destination: Option<&FolderSnapshot>,
         addressed_project: Option<FolderId>,
@@ -189,6 +205,7 @@ impl FolderRoute {
             scope: source.history,
             folder: source.reference.folder_id,
             revision: source.revision,
+            mutation_class,
             is_project: source.project_meta.is_some(),
             planned_project: addressed_project.clone().or(source.project),
             addressed_project,
@@ -485,7 +502,13 @@ async fn witness_folder_pair(
 }
 
 enum FolderErrorContext<'a> {
-    Preflight(Option<&'a FolderId>),
+    Preflight {
+        mutation_class: DocClass,
+        addressed_project: Option<&'a FolderId>,
+        planned_project: Option<&'a FolderId>,
+        requires_space_wide: bool,
+        pre_commit: &'a notarium_core::ports::BranchEgressScope,
+    },
     PostWrite(&'a FolderRoute, &'a notarium_core::ports::BranchEgressScope),
 }
 
@@ -500,15 +523,35 @@ async fn map_folder_error(
     if !call.is_in_app() {
         return error;
     }
-    let rollback_checkpoint = match context {
-        FolderErrorContext::Preflight(_) => None,
-        FolderErrorContext::PostWrite(_, checkpoint) => Some(checkpoint),
+    let pre_commit = match context {
+        FolderErrorContext::Preflight { pre_commit, .. } => pre_commit,
+        FolderErrorContext::PostWrite(_, checkpoint) => checkpoint,
     };
+    if corpus::provider_hidden(&error) {
+        let collapsed = call.collapse_hidden(error);
+        call.rollback_uncommitted_hidden(pre_commit.clone(), &collapsed);
+        return collapsed;
+    }
     let confined = async {
         let pair = match context {
-            FolderErrorContext::Preflight(project) => {
-                (call.confine_post_write_scope(scope.clone()).await?, project)
-            }
+            FolderErrorContext::Preflight {
+                mutation_class,
+                addressed_project,
+                planned_project,
+                requires_space_wide,
+                ..
+            } => (
+                confine_folder_scope(
+                    call,
+                    scope.clone(),
+                    mutation_class,
+                    addressed_project,
+                    requires_space_wide,
+                    false,
+                )
+                .await?,
+                planned_project,
+            ),
             FolderErrorContext::PostWrite(route, _) => (
                 route
                     .confine_post_write(call, scope.clone(), call.tool)
@@ -523,7 +566,12 @@ async fn map_folder_error(
         match &error {
             PortError::Domain(DomainError::AbilityWriteForbidden) => {
                 let (scope, project) = confined.await?;
-                let result = witness_ability_write_forbidden(call, &scope, folder).await;
+                let mut result = witness_ability_write_forbidden(call, &scope, folder).await;
+                if matches!(result, PortError::Domain(DomainError::ResourceNotFound))
+                    && let Some(dest) = dest_folder.filter(|dest| *dest != folder)
+                {
+                    result = witness_ability_write_forbidden(call, &scope, dest).await;
+                }
                 if !matches!(
                     result,
                     PortError::Domain(DomainError::AbilityWriteForbidden)
@@ -596,9 +644,7 @@ async fn map_folder_error(
                     witness_space_wide_folder_projects(call, &scope).await?;
                 }
             }
-            _ if matches!(context, FolderErrorContext::PostWrite(..))
-                && notarium_core::auth::PendingTaint::commits_on_error(&error) =>
-            {
+            _ if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
                 let _ = confined.await?;
             }
             _ => {}
@@ -610,12 +656,7 @@ async fn map_folder_error(
         Ok(()) => error,
         Err(err) => {
             let collapsed = call.collapse_hidden(err);
-            if let Some(checkpoint) = rollback_checkpoint
-                && !call.has_real_commit()
-                && corpus::hidden(&collapsed)
-            {
-                call.rollback_egress(checkpoint.clone());
-            }
+            call.rollback_uncommitted_hidden(pre_commit.clone(), &collapsed);
             collapsed
         }
     }
@@ -695,11 +736,16 @@ async fn authorize_move_parent_direct_write(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authorize_source_write(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     source: &FolderSnapshot,
+    mutation_class: DocClass,
+    addressed_project: Option<&FolderId>,
     planned_project: Option<&FolderId>,
+    requires_space_wide: bool,
+    pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<(), PortError> {
     if let Err(error) = authorize_folder_direct_write(call, scope, source).await {
         return Err(map_folder_error(
@@ -707,7 +753,13 @@ async fn authorize_source_write(
             scope,
             &source.reference,
             None,
-            FolderErrorContext::Preflight(planned_project),
+            FolderErrorContext::Preflight {
+                mutation_class,
+                addressed_project,
+                planned_project,
+                requires_space_wide,
+                pre_commit,
+            },
             error,
         )
         .await);
@@ -718,42 +770,75 @@ async fn authorize_source_write(
 async fn plan(
     call: &ToolCallContext<'_>,
     parsed: &ParsedFolderArgs,
+    pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<FolderRoute, PortError> {
     match parsed {
         ParsedFolderArgs::Move(args) => {
             let mut address =
                 FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
+            let mutation_class = address
+                .scope
+                .auth()
+                .folder_mutation_class(&address.scope.scope().space_id)?;
             let source = address.resolve(call, &args.folder).await?;
             admit_folder_snapshot(call, &address.scope, &source).await?;
             if source.project_meta.is_some() {
-                authorize_space_wide_project_folder_op(call, &address.scope).await?;
+                authorize_space_wide_project_folder_op(call, &address.scope)
+                    .await
+                    .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
             }
             let addressed_project = address
                 .project
                 .as_ref()
                 .map(|p| p.reference.folder_id.clone());
             let planned_project = addressed_project.as_ref().or(source.project.as_ref());
-            authorize_source_write(call, &address.scope, &source, planned_project).await?;
+            let source_wide = addressed_project.is_none()
+                || address.space_metadata_probed
+                || source.project_meta.is_some();
+            authorize_source_write(
+                call,
+                &address.scope,
+                &source,
+                mutation_class,
+                addressed_project.as_ref(),
+                planned_project,
+                source_wide,
+                pre_commit,
+            )
+            .await?;
             if source.is_root {
                 return Err(map_folder_error(
                     call,
                     &address.scope,
                     &source.reference,
                     None,
-                    FolderErrorContext::Preflight(planned_project),
+                    FolderErrorContext::Preflight {
+                        mutation_class,
+                        addressed_project: addressed_project.as_ref(),
+                        planned_project,
+                        requires_space_wide: source_wide,
+                        pre_commit,
+                    },
                     invalid(ValidationReason::InvalidState),
                 )
                 .await);
             }
             let dest = address.resolve(call, &args.to_folder).await?;
             admit_folder_snapshot(call, &address.scope, &dest).await?;
+            let requires_space_wide = source_wide || address.space_metadata_probed;
             if let Err(error) = authorize_folder_direct_write(call, &address.scope, &dest).await {
                 return Err(map_folder_error(
                     call,
                     &address.scope,
                     &source.reference,
                     Some(&dest.reference),
-                    FolderErrorContext::Preflight(planned_project),
+                    FolderErrorContext::Preflight {
+                        mutation_class,
+                        addressed_project: addressed_project.as_ref(),
+                        planned_project,
+                        requires_space_wide,
+                        pre_commit,
+                    },
                     error,
                 )
                 .await);
@@ -779,7 +864,13 @@ async fn plan(
                         &address.scope,
                         &source.reference,
                         Some(&dest.reference),
-                        FolderErrorContext::Preflight(planned_project),
+                        FolderErrorContext::Preflight {
+                            mutation_class,
+                            addressed_project: addressed_project.as_ref(),
+                            planned_project,
+                            requires_space_wide,
+                            pre_commit,
+                        },
                         error,
                     )
                     .await);
@@ -788,6 +879,7 @@ async fn plan(
             match outcome {
                 FolderPreflightOutcome::Unchanged => FolderRoute::new(
                     source,
+                    mutation_class,
                     FolderOperation::Unchanged {
                         move_parent: Some(parent),
                     },
@@ -797,6 +889,7 @@ async fn plan(
                 ),
                 FolderPreflightOutcome::WouldApply => FolderRoute::new(
                     source,
+                    mutation_class,
                     FolderOperation::Move { parent },
                     Some(&dest),
                     addressed_project,
@@ -807,24 +900,49 @@ async fn plan(
         ParsedFolderArgs::Rename(args) => {
             let mut address =
                 FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
+            let mutation_class = address
+                .scope
+                .auth()
+                .folder_mutation_class(&address.scope.scope().space_id)?;
             let source = address.resolve(call, &args.folder).await?;
             admit_folder_snapshot(call, &address.scope, &source).await?;
             if source.project_meta.is_some() {
-                authorize_space_wide_project_folder_op(call, &address.scope).await?;
+                authorize_space_wide_project_folder_op(call, &address.scope)
+                    .await
+                    .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
             }
             let addressed_project = address
                 .project
                 .as_ref()
                 .map(|p| p.reference.folder_id.clone());
             let planned_project = addressed_project.as_ref().or(source.project.as_ref());
-            authorize_source_write(call, &address.scope, &source, planned_project).await?;
+            let requires_space_wide = addressed_project.is_none()
+                || address.space_metadata_probed
+                || source.project_meta.is_some();
+            authorize_source_write(
+                call,
+                &address.scope,
+                &source,
+                mutation_class,
+                addressed_project.as_ref(),
+                planned_project,
+                requires_space_wide,
+                pre_commit,
+            )
+            .await?;
             if source.is_root {
                 return Err(map_folder_error(
                     call,
                     &address.scope,
                     &source.reference,
                     None,
-                    FolderErrorContext::Preflight(planned_project),
+                    FolderErrorContext::Preflight {
+                        mutation_class,
+                        addressed_project: addressed_project.as_ref(),
+                        planned_project,
+                        requires_space_wide,
+                        pre_commit,
+                    },
                     invalid(ValidationReason::InvalidState),
                 )
                 .await);
@@ -849,7 +967,13 @@ async fn plan(
                         &address.scope,
                         &source.reference,
                         None,
-                        FolderErrorContext::Preflight(planned_project),
+                        FolderErrorContext::Preflight {
+                            mutation_class,
+                            addressed_project: addressed_project.as_ref(),
+                            planned_project,
+                            requires_space_wide,
+                            pre_commit,
+                        },
                         error,
                     )
                     .await);
@@ -863,6 +987,7 @@ async fn plan(
             };
             FolderRoute::new(
                 source,
+                mutation_class,
                 operation,
                 None,
                 addressed_project,
@@ -876,7 +1001,12 @@ async fn plan(
                 session::DirectWriteKind::FolderMutation,
             )
             .await?;
-            authorize_space_wide_project_folder_op(call, &scope).await?;
+            let mutation_class = scope
+                .auth()
+                .folder_mutation_class(&scope.scope().space_id)?;
+            authorize_space_wide_project_folder_op(call, &scope)
+                .await
+                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
             let source = snapshot_by_id(call, &scope, &project.folder.folder_id).await?;
             let planned_project = Some(&project.folder.folder_id);
             if source.revision != project.revision {
@@ -885,7 +1015,13 @@ async fn plan(
                     &scope,
                     &source.reference,
                     None,
-                    FolderErrorContext::Preflight(planned_project),
+                    FolderErrorContext::Preflight {
+                        mutation_class,
+                        addressed_project: planned_project,
+                        planned_project,
+                        requires_space_wide: true,
+                        pre_commit,
+                    },
                     DomainError::RevisionConflict {
                         current: source.revision,
                         lineage: None,
@@ -895,7 +1031,17 @@ async fn plan(
                 .await);
             }
             admit_folder_snapshot(call, &scope, &source).await?;
-            authorize_source_write(call, &scope, &source, planned_project).await?;
+            authorize_source_write(
+                call,
+                &scope,
+                &source,
+                mutation_class,
+                planned_project,
+                planned_project,
+                true,
+                pre_commit,
+            )
+            .await?;
             let outcome = match call
                 .registry
                 .catalog
@@ -917,7 +1063,13 @@ async fn plan(
                         &scope,
                         &source.reference,
                         None,
-                        FolderErrorContext::Preflight(planned_project),
+                        FolderErrorContext::Preflight {
+                            mutation_class,
+                            addressed_project: planned_project,
+                            planned_project,
+                            requires_space_wide: true,
+                            pre_commit,
+                        },
                         error,
                     )
                     .await);
@@ -930,7 +1082,14 @@ async fn plan(
                 FolderPreflightOutcome::WouldApply => FolderOperation::RenameProject,
             };
             let addressed_project = Some(source.reference.folder_id.clone());
-            FolderRoute::new(source, operation, None, addressed_project, false)
+            FolderRoute::new(
+                source,
+                mutation_class,
+                operation,
+                None,
+                addressed_project,
+                false,
+            )
         }
     }
 }
@@ -1000,7 +1159,7 @@ async fn witness_hidden_folder_receipt(
 async fn witness_destination_project(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
-    route: &FolderRoute,
+    route: &mut FolderRoute,
     parent: &FolderId,
     replayed: bool,
 ) -> Result<(), PortError> {
@@ -1043,86 +1202,98 @@ pub(super) async fn handle(
 ) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
     let parsed = parse_args(name, args)?;
-    let (route, replayed) = call
-        .journal_plan("folder-route", || Box::pin(plan(call, &parsed)))
+    let (mut route, replayed) = call
+        .journal_plan("folder-route", || {
+            Box::pin(plan(call, &parsed, &pre_commit))
+        })
         .await?;
-    let scope = call.confined_space(route.scope.clone()).await?;
+    let scope = call
+        .confined_space(route.scope.clone())
+        .await
+        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
     let space_id = &scope.scope().space_id;
-    call.authorize_space_write(&scope)?;
-    scope.auth().folder_mutation_class(space_id)?;
-    if replayed {
-        if let Some(addressed) = &route.addressed_project
-            && !scope.auth().can_access_project(space_id, addressed)
-        {
-            return Err(DomainError::ResourceNotFound.into());
+    let pre_write: Result<Option<FolderId>, PortError> = async {
+        call.authorize_space_write(&scope)?;
+        scope.auth().folder_mutation_class(space_id)?;
+        if replayed {
+            if let Some(addressed) = &route.addressed_project
+                && !scope.auth().can_access_project(space_id, addressed)
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if route.addressed_project.is_none() || route.space_metadata_probed {
+                authorize_space_wide_project_folder_op(call, &scope).await?;
+                call.record_space_metadata_witness(space_id)?;
+            }
         }
-        if route.addressed_project.is_none() || route.space_metadata_probed {
+        let target_is_project = route.is_project;
+        let is_project_folder_op = matches!(name, ToolName::RenameFolder | ToolName::MoveFolder);
+        if name == ToolName::RenameProject || (is_project_folder_op && target_is_project) {
             authorize_space_wide_project_folder_op(call, &scope).await?;
-            call.record_space_metadata_witness(space_id)?;
-        }
-    }
-    let target_is_project = route.is_project;
-    let is_project_folder_op = matches!(name, ToolName::RenameFolder | ToolName::MoveFolder);
-    if name == ToolName::RenameProject || (is_project_folder_op && target_is_project) {
-        authorize_space_wide_project_folder_op(call, &scope).await?;
-        if name == ToolName::RenameProject {
-            witness_space_wide_folder_projects(call, &scope).await?;
-        }
-    }
-    let dest_parent = match &route.operation {
-        FolderOperation::Move { parent } => Some(parent),
-        FolderOperation::Unchanged { move_parent } => move_parent.as_ref(),
-        _ => None,
-    };
-    let in_app = call.is_in_app();
-    if in_app || (is_project_folder_op && !target_is_project) || replayed {
-        let live_project = match snapshot_by_id(call, &scope, &route.folder).await {
-            Ok(source) => {
-                if source.project_meta.is_some() && is_project_folder_op {
-                    authorize_space_wide_project_folder_op(call, &scope).await?;
-                }
-                if in_app {
-                    admit_folder_snapshot(call, &scope, &source).await?;
-                }
-                source.project
+            if name == ToolName::RenameProject {
+                witness_space_wide_folder_projects(call, &scope).await?;
             }
-            Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {
-                let live = admit_trashed_replay_folder(call, &scope, &route.folder).await?;
-                if is_project_folder_op
-                    && !target_is_project
-                    && live.project.as_ref() == Some(&route.folder)
-                {
-                    authorize_space_wide_project_folder_op(call, &scope).await?;
-                }
-                live.project
-            }
-            Err(error) => return Err(error),
+        }
+        let dest_parent = match &route.operation {
+            FolderOperation::Move { parent } => Some(parent.clone()),
+            FolderOperation::Unchanged { move_parent } => move_parent.clone(),
+            _ => None,
         };
-        route
-            .witness_project_drift(call, &scope, live_project.as_ref())
-            .await?;
-        if (in_app || replayed)
-            && let Some(parent) = dest_parent
-        {
-            let live_dest_project = match snapshot_by_id(call, &scope, parent).await {
-                Ok(live_dest) => {
-                    if in_app {
-                        admit_folder_snapshot(call, &scope, &live_dest).await?;
+        let in_app = call.is_in_app();
+        if in_app || (is_project_folder_op && !target_is_project) || replayed {
+            let live_project = match snapshot_by_id(call, &scope, &route.folder).await {
+                Ok(source) => {
+                    if source.project_meta.is_some() && is_project_folder_op {
+                        authorize_space_wide_project_folder_op(call, &scope).await?;
                     }
-                    live_dest.project
+                    if in_app {
+                        admit_folder_snapshot(call, &scope, &source).await?;
+                    }
+                    source.project
                 }
                 Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {
-                    admit_trashed_replay_folder(call, &scope, parent)
-                        .await?
-                        .project
+                    let live = admit_trashed_replay_folder(call, &scope, &route.folder).await?;
+                    if is_project_folder_op
+                        && !target_is_project
+                        && live.project.as_ref() == Some(&route.folder)
+                    {
+                        authorize_space_wide_project_folder_op(call, &scope).await?;
+                    }
+                    live.project
                 }
                 Err(error) => return Err(error),
             };
             route
-                .witness_project_drift(call, &scope, live_dest_project.as_ref())
+                .witness_project_drift(call, &scope, live_project.as_ref())
                 .await?;
+            if (in_app || replayed)
+                && let Some(parent) = &dest_parent
+            {
+                let live_dest_project = match snapshot_by_id(call, &scope, parent).await {
+                    Ok(live_dest) => {
+                        if in_app {
+                            admit_folder_snapshot(call, &scope, &live_dest).await?;
+                        }
+                        live_dest.project
+                    }
+                    Err(PortError::Domain(DomainError::ResourceNotFound)) if replayed => {
+                        admit_trashed_replay_folder(call, &scope, parent)
+                            .await?
+                            .project
+                    }
+                    Err(error) => return Err(error),
+                };
+                route
+                    .witness_project_drift(call, &scope, live_dest_project.as_ref())
+                    .await?;
+            }
         }
+        Ok(dest_parent)
     }
+    .await;
+    let dest_parent =
+        pre_write.inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let in_app = call.is_in_app();
     let identity = call.command_identity(&route.scope, name.name(), 0);
     let preconditions = Preconditions {
         revision: Some(route.revision.clone()),
@@ -1139,7 +1310,10 @@ pub(super) async fn handle(
                 space_id: route.scope.space_id.clone(),
                 folder_id: parent.clone(),
             };
-            let fenced = call.corpus_writer(scope.clone()).await?;
+            let fenced = call
+                .corpus_writer(scope.clone())
+                .await
+                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
             let post_scope = call.post_write_scope(&fenced)?;
             let committed = match call
                 .registry
@@ -1173,7 +1347,10 @@ pub(super) async fn handle(
             Some((committed, post_scope))
         }
         (FolderOperation::Rename, ParsedFolderArgs::Rename(args)) => {
-            let fenced = call.corpus_writer(scope.clone()).await?;
+            let fenced = call
+                .corpus_writer(scope.clone())
+                .await
+                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
             let post_scope = call.post_write_scope(&fenced)?;
             let committed = match call
                 .registry
@@ -1207,7 +1384,10 @@ pub(super) async fn handle(
             Some((committed, post_scope))
         }
         (FolderOperation::RenameProject, ParsedFolderArgs::RenameProject(args)) => {
-            let fenced = call.corpus_writer(scope.clone()).await?;
+            let fenced = call
+                .corpus_writer(scope.clone())
+                .await
+                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
             let post_scope = call.post_write_scope(&fenced)?;
             let committed = match call
                 .registry
@@ -1248,7 +1428,8 @@ pub(super) async fn handle(
     if let Some((committed, post_scope)) = committed {
         call.mark_write_outcome(committed.replayed);
         let map_err = |call: &ToolCallContext<'_>, error| {
-            let mapped = finish_commit_receipt_error(LABEL, committed.replayed, error);
+            let mapped =
+                finish_commit_receipt_error(LABEL, committed.replayed, call.collapse_hidden(error));
             call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
             mapped
         };
@@ -1271,11 +1452,11 @@ pub(super) async fn handle(
             .confine_post_write(call, post_scope, name)
             .await
             .map_err(|err| map_err(call, err))?;
-        if in_app && let Some(parent) = dest_parent {
+        if in_app && let Some(parent) = dest_parent.as_ref() {
             witness_destination_project(
                 call,
                 &post_scope,
-                &route,
+                &mut route,
                 parent,
                 replayed || committed.replayed,
             )
@@ -1286,7 +1467,7 @@ pub(super) async fn handle(
         return folder_receipt(
             call,
             &post_scope,
-            &route,
+            &mut route,
             current,
             &committed.value.revision,
             "applied",
@@ -1300,12 +1481,22 @@ pub(super) async fn handle(
         .unwrap_or(false);
     if unchanged_settled {
         call.mark_replayed();
-        return replay_folder_unchanged(call, &scope, &route, dest_parent, in_app, &pre_commit)
-            .await;
+        return replay_folder_unchanged(
+            call,
+            &scope,
+            &mut route,
+            dest_parent.as_ref(),
+            in_app,
+            &pre_commit,
+        )
+        .await;
     }
-    let fenced = call.corpus_writer(scope.clone()).await?;
+    let fenced = call
+        .corpus_writer(scope.clone())
+        .await
+        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
     let post_scope = call.post_write_scope(&fenced)?;
-    let dest_ref = dest_parent.map(|parent| FolderRef {
+    let dest_ref = dest_parent.as_ref().map(|parent| FolderRef {
         space_id: route.scope.space_id.clone(),
         folder_id: parent.clone(),
     });
@@ -1318,7 +1509,7 @@ pub(super) async fn handle(
                 FolderWriteCheck::Live(route.revision.clone()),
             )
             .await?;
-        if let Some(parent) = dest_parent {
+        if let Some(parent) = dest_parent.as_ref() {
             authorize_move_parent_direct_write(call, &post_scope, parent, false).await?;
         }
         if let Some(effect) = fenced.canonical_effect() {
@@ -1367,8 +1558,8 @@ pub(super) async fn handle(
                 return replay_folder_unchanged(
                     call,
                     &post_scope,
-                    &route,
-                    dest_parent,
+                    &mut route,
+                    dest_parent.as_ref(),
                     in_app,
                     &pre_commit,
                 )
@@ -1390,7 +1581,8 @@ pub(super) async fn handle(
         .await?;
     call.mark_write_outcome(settled_replayed);
     let map_err = |call: &ToolCallContext<'_>, error| {
-        let mapped = finish_commit_receipt_error(LABEL, settled_replayed, error);
+        let mapped =
+            finish_commit_receipt_error(LABEL, settled_replayed, call.collapse_hidden(error));
         call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
         mapped
     };
@@ -1398,23 +1590,24 @@ pub(super) async fn handle(
         .confine_post_write(call, post_scope, name)
         .await
         .map_err(|err| map_err(call, err))?;
-    if in_app && let Some(parent) = dest_parent {
+    if in_app && let Some(parent) = dest_parent.as_ref() {
         witness_destination_project(
             call,
             &post_scope,
-            &route,
+            &mut route,
             parent,
             replayed || settled_replayed,
         )
         .await
         .map_err(|err| map_err(call, err))?;
     }
+    let revision = route.revision.clone();
     folder_receipt(
         call,
         &post_scope,
-        &route,
+        &mut route,
         Ok(current),
-        &route.revision,
+        &revision,
         "unchanged",
     )
     .await
@@ -1424,7 +1617,7 @@ pub(super) async fn handle(
 async fn folder_receipt(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
-    route: &FolderRoute,
+    route: &mut FolderRoute,
     current: Result<FolderSnapshot, PortError>,
     revision: &RevisionId,
     outcome: &str,
@@ -1467,15 +1660,18 @@ async fn folder_receipt(
 async fn replay_folder_unchanged(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
-    route: &FolderRoute,
+    route: &mut FolderRoute,
     move_parent: Option<&FolderId>,
     in_app: bool,
     pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.folder-unchanged-replay.v1";
-    let fenced = call.corpus_writer(scope.clone()).await?;
+    let fenced = call
+        .corpus_writer(scope.clone())
+        .await
+        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
     let post_scope = call.post_write_scope(&fenced)?;
-    let folder = &route.folder;
+    let folder = route.folder.clone();
     let folder_ref = FolderRef {
         space_id: post_scope.scope().space_id.clone(),
         folder_id: folder.clone(),
@@ -1520,7 +1716,7 @@ async fn replay_folder_unchanged(
     }
     drop(fenced);
     let map_err = |call: &ToolCallContext<'_>, error| {
-        let mapped = finish_commit_receipt_error(LABEL, true, error);
+        let mapped = finish_commit_receipt_error(LABEL, true, call.collapse_hidden(error));
         call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
         mapped
     };
@@ -1533,17 +1729,11 @@ async fn replay_folder_unchanged(
             .await
             .map_err(|err| map_err(call, err))?;
     }
-    let current = snapshot_by_id(call, &post_scope, folder).await;
-    folder_receipt(
-        call,
-        &post_scope,
-        route,
-        current,
-        &route.revision,
-        "unchanged",
-    )
-    .await
-    .map_err(|err| map_err(call, err))
+    let current = snapshot_by_id(call, &post_scope, &folder).await;
+    let revision = route.revision.clone();
+    folder_receipt(call, &post_scope, route, current, &revision, "unchanged")
+        .await
+        .map_err(|err| map_err(call, err))
 }
 
 #[cfg(test)]

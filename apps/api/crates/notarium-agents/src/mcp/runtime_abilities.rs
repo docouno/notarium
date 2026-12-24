@@ -85,6 +85,11 @@ pub async fn interactive(
     ) {
         return Err(DomainError::ResourceNotFound.into());
     }
+    if let Some(limit) = &selection.project_only
+        && !role.reference.scope.in_project(limit)
+    {
+        return Err(DomainError::AccessDenied.into());
+    }
     let skills = reader.resolve_role_skills(&role, &mutes).await?;
     reader.load(role, skills, true).await
 }
@@ -232,8 +237,18 @@ pub(super) fn confine_interactive_primary(
         .copied()
         .filter(|class| *class != notarium_core::classes::DocClass::EncryptedNote)
         .collect();
-    if !allowed.is_empty() {
-        confined = confined.restrict_read_classes(&allowed)?;
+    if allowed.is_empty() {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    confined = confined.restrict_read_classes(&allowed)?;
+    if !allowed.contains(&notarium_core::classes::DocClass::Skill)
+        && let Some(inst) = confined.auth().instance_space().cloned()
+        && confined.auth().spaces().contains_key(&inst)
+    {
+        let auth = confined
+            .auth()
+            .restrict_read_classes(&inst, &BTreeSet::new())?;
+        confined = SpaceContext::new(auth, confined.scope().clone(), confined.budget.clone())?;
     }
     if let Some(limit) = &selection.project_only {
         confined = confined.restrict_to_project(limit)?;
@@ -389,11 +404,21 @@ impl<'a> Reader<'a> {
         mutes: &notarium_core::ports::AbilityMuteFilter,
     ) -> Result<Vec<AbilitySummary>, PortError> {
         let confined_primary = confine_interactive_primary(self.primary, self.selection)?;
+        let primary_allows_skill = self
+            .selection
+            .policy
+            .allowed_classes
+            .contains(&notarium_core::classes::DocClass::Skill);
+        let instance_space = primary_allows_skill
+            .then(|| confined_primary.auth().instance_space())
+            .flatten();
+        let allow_system =
+            primary_allows_skill && confined_primary.auth().can_view_any_system_ability();
         super::ability_tools::resolve_attached_skills_with(
             self.registry.catalog.as_ref(),
             || AccountContext::new(confined_primary.auth().clone(), self.budget()),
-            confined_primary.auth().instance_space(),
-            confined_primary.auth().can_view_any_system_ability(),
+            instance_space,
+            allow_system,
             |space_id| {
                 let space_id = space_id.clone();
                 let confined_primary = confined_primary.clone();
@@ -402,8 +427,15 @@ impl<'a> Reader<'a> {
                         let mut current = confined_primary;
                         current.budget = self.budget();
                         Ok(current)
+                    } else if !confined_primary.auth().spaces().contains_key(&space_id) {
+                        Err(DomainError::ResourceNotFound.into())
                     } else {
-                        self.source(&space_id).await
+                        let source = self.source(&space_id).await?;
+                        Ok(SpaceContext::new(
+                            confined_primary.auth().clone(),
+                            source.scope().clone(),
+                            source.budget,
+                        )?)
                     }
                 }
             },

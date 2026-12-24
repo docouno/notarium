@@ -2710,14 +2710,383 @@ async fn verify_project_only_colliding_note_id_shadow(
             && !po_proj_rendered.contains("HIDDEN_SHADOW_BODY"),
         "expected project role + Instance skill without Space-root shadow, got: {po_proj_rendered}"
     );
+    Box::pin(verify_interactive_ability_confinement(
+        fixture,
+        admin_refreshed,
+        shared_history,
+        &shared_space_ctx,
+        &shared_abilities_folder,
+        &shadow_proj_ref,
+        &po_local,
+        &po_space_ctx,
+        &po_selection,
+        &po_ep,
+    ))
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_interactive_ability_confinement(
+    fixture: &RuntimeFixture,
+    admin_refreshed: &AccountContext,
+    shared_history: &notarium_core::model::HistoryScope,
+    shared_space_ctx: &SpaceContext,
+    shared_abilities_folder: &FolderId,
+    shadow_proj_ref: &FolderRef,
+    po_local: &super::runtime_ability_cases::LoopbackProvider,
+    po_space_ctx: &SpaceContext,
+    po_selection: &ProviderSelection,
+    po_ep: &EpisodeId,
+) {
+    // 1. Empty `allowed_classes` fails closed with `ResourceNotFound` (never fails open).
+    let mut empty_selection = po_selection.clone();
+    empty_selection.policy.allowed_classes.clear();
+    let empty_err = notarium_agents::mcp::bind_chat_role_for_test(
+        &po_local.registry,
+        admin_refreshed.clone(),
+        po_space_ctx.clone(),
+        &empty_selection,
+        po_ep,
+        "shadow-inst-role",
+        Some(shadow_proj_ref),
+        &AgentRunId::from_bytes([232; 16]),
+    )
+    .await
+    .expect_err("bind_chat_role with empty allowed_classes must fail closed");
+    assert_eq!(empty_err, PortError::Domain(DomainError::ResourceNotFound));
+
+    // 2. `{UserDoc}`-only consent (excluding `Skill`) rejects `Instance` and `System` roles in `bind_chat_role`.
+    let mut doc_only_selection = po_selection.clone();
+    doc_only_selection.policy.allowed_classes = [DocClass::UserDoc].into();
+    doc_only_selection.project_only = None;
+    for selector in ["shadow-inst-role", "system:notarium-guide"] {
+        let err = notarium_agents::mcp::bind_chat_role_for_test(
+            &po_local.registry,
+            admin_refreshed.clone(),
+            po_space_ctx.clone(),
+            &doc_only_selection,
+            po_ep,
+            selector,
+            Some(shadow_proj_ref),
+            &AgentRunId::from_bytes([233; 16]),
+        )
+        .await
+        .expect_err("bind_chat_role without Skill consent must reject Instance and System roles");
+        assert_eq!(err, PortError::Domain(DomainError::ResourceNotFound));
+    }
+
+    // 3. `runtime_abilities::interactive` rejects a `Space(primary)` role outside `selection.project_only`
+    // with `AccessDenied` BEFORE `resolve_role_skills` (even if the role attaches an ambiguous skill slug).
+    let ambig_slug = "ambig-skill-scope";
+    for (tag, sub) in [(234u8, "a"), (235u8, "b")] {
+        let id = NoteId::from_bytes([tag; 16]);
+        fixture
+            .canonical
+            .create_note(
+                shared_space_ctx.clone(),
+                super::project_tree::mutation(
+                    shared_space_ctx,
+                    CreateNote {
+                        note: id,
+                        slug: format!("{ambig_slug}-{sub}"),
+                        class: DocClass::Skill,
+                        carrier: format!(
+                            "---\nkind: skill\nname: {ambig_slug}\n---\nAmbig {sub}\n"
+                        ),
+                        folder_page: false,
+                        parent: Some(shared_abilities_folder.clone()),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let space_ambig_role_id = NoteId::from_bytes([236; 16]);
+    let space_ambig_role = fixture
+        .canonical
+        .create_note(
+            shared_space_ctx.clone(),
+            super::project_tree::mutation(
+                shared_space_ctx,
+                CreateNote {
+                    note: space_ambig_role_id.clone(),
+                    slug: "space-ambig-role".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: role\nname: space-ambig-role\nskills:\n  - {ambig_slug}\n---\nSPACE_AMBIG_ROLE\n"
+                    ),
+                    folder_page: false,
+                    parent: Some(shared_abilities_folder.clone()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let po_ep_space_role = EpisodeId::from_bytes([236; 16]);
+    fixture
+        .control
+        .start_or_resume_episode(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(fixture, admin_refreshed, 236).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: po_ep_space_role.clone(),
+                        name: None,
+                    },
+                    project_hint: Some(shadow_proj_ref.clone()),
+                    active_role: Some(AbilityRef {
+                        identity: AbilityIdentity::Note {
+                            note: NoteRef {
+                                space_id: shared_history.space_id.clone(),
+                                note_id: space_ambig_role_id.clone(),
+                            },
+                        },
+                        scope: AbilityScope::Space(shared_history.space_id.clone()),
+                        revision: space_ambig_role.value.revision.clone(),
+                    }),
+                    expected_project_hint: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let po_run_space_role = admin_refreshed
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([236; 16]),
+            shared_history.space_id.clone(),
+            ChatAudience::Shared,
+            admin_refreshed.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(po_ep_space_role.clone());
+    let po_ctx_space_role =
+        SpaceContext::new(po_run_space_role, shared_history.clone(), budget()).unwrap();
+    let po_order_err = runtime_abilities::interactive(
+        &po_local.registry,
+        &po_ctx_space_role,
+        po_selection,
+        &po_ep_space_role,
+    )
+    .await
+    .err()
+    .expect("Space(primary) role under project_only must fail with AccessDenied before resolve_role_skills");
+    assert_eq!(po_order_err, PortError::Domain(DomainError::AccessDenied));
+
+    Box::pin(verify_personal_doc_only_skips_unconsented_instance(
+        fixture,
+        admin_refreshed,
+        shared_history,
+        shared_space_ctx,
+        shared_abilities_folder,
+        shadow_proj_ref,
+        po_local,
+        po_selection,
+    ))
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_personal_doc_only_skips_unconsented_instance(
+    fixture: &RuntimeFixture,
+    admin_refreshed: &AccountContext,
+    shared_history: &notarium_core::model::HistoryScope,
+    shared_space_ctx: &SpaceContext,
+    shared_abilities_folder: &FolderId,
+    shadow_proj_ref: &FolderRef,
+    po_local: &super::runtime_ability_cases::LoopbackProvider,
+    po_selection: &ProviderSelection,
+) {
+    // 4. Personal chat with `{UserDoc}`-only primary consent (no `Skill`) and a `Space(shared)`
+    // active role must NOT scan unconsented `Instance` Space (so colliding `Instance` skill slugs
+    // do not abort a valid chat turn with `InvalidState`).
+    let inst_space_id = admin_refreshed.auth().instance_space().unwrap().clone();
+    let inst_rec = fixture.canonical.read_space(&inst_space_id).await.unwrap();
+    let inst_ctx = SpaceContext::new(
+        admin_refreshed.auth().clone(),
+        inst_rec.scope.clone(),
+        budget(),
+    )
+    .unwrap();
+    let inst_ab_folder = fixture
+        .canonical
+        .resolve_folder_path(inst_ctx.clone(), None, ".abilities".into())
+        .await
+        .unwrap()
+        .unwrap()
+        .reference
+        .folder_id;
+    let inst_ambig_slug = "inst-ambig-scope";
+    for (tag, sub) in [(237u8, "a"), (238u8, "b")] {
+        fixture
+            .canonical
+            .create_note(
+                inst_ctx.clone(),
+                super::project_tree::mutation(
+                    &inst_ctx,
+                    CreateNote {
+                        note: NoteId::from_bytes([tag; 16]),
+                        slug: format!("{inst_ambig_slug}-{sub}"),
+                        class: DocClass::Skill,
+                        carrier: format!(
+                            "---\nkind: skill\nname: {inst_ambig_slug}\n---\nInst Ambig {sub}\n"
+                        ),
+                        folder_page: false,
+                        parent: Some(inst_ab_folder.clone()),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let shared_role_inst_slug_id = NoteId::from_bytes([239; 16]);
+    let shared_role_inst_slug = fixture
+        .canonical
+        .create_note(
+            shared_space_ctx.clone(),
+            super::project_tree::mutation(
+                shared_space_ctx,
+                CreateNote {
+                    note: shared_role_inst_slug_id.clone(),
+                    slug: "shared-inst-ambig-role".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: role\nname: shared-inst-ambig-role\nskills:\n  - {inst_ambig_slug}\n---\nSHARED_INST_AMBIG_ROLE\n"
+                    ),
+                    folder_page: false,
+                    parent: Some(shared_abilities_folder.clone()),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let personal_space_id = admin_refreshed
+        .auth()
+        .spaces()
+        .keys()
+        .find(|id| **id != shared_history.space_id && **id != inst_space_id)
+        .expect("admin has personal space")
+        .clone();
+    let personal_rec = fixture
+        .canonical
+        .read_space(&personal_space_id)
+        .await
+        .unwrap();
+    let ep_personal_s2 = EpisodeId::from_bytes([239; 16]);
+    fixture
+        .control
+        .start_or_resume_episode(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(fixture, admin_refreshed, 239).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: ep_personal_s2.clone(),
+                        name: None,
+                    },
+                    project_hint: None,
+                    active_role: Some(AbilityRef {
+                        identity: AbilityIdentity::Note {
+                            note: NoteRef {
+                                space_id: shared_history.space_id.clone(),
+                                note_id: shared_role_inst_slug_id.clone(),
+                            },
+                        },
+                        scope: AbilityScope::Space(shared_history.space_id.clone()),
+                        revision: shared_role_inst_slug.value.revision.clone(),
+                    }),
+                    expected_project_hint: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // Swap `Project(shadow_proj_ref)` for Space-wide `[UserDoc, Skill]` on `shared`
+    // so `load_one` admits the `Space(shared)` role while primary Personal has `{UserDoc}` only.
+    let proj_att = po_local
+        .provider
+        .list_attachments(
+            admin_refreshed.clone(),
+            po_local.resource.id.clone(),
+            ControlPageRequest::new(10, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|a| matches!(&a.target, ProviderAttachmentTarget::Project(p) if p == shadow_proj_ref))
+        .unwrap();
+    po_local
+        .provider
+        .revoke_attachment(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(fixture, admin_refreshed, 245).await,
+                input: RevokeProviderAttachment {
+                    id: proj_att.id,
+                    expected: proj_att.revision,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    approve_disclosure(
+        fixture,
+        admin_refreshed,
+        po_local,
+        246,
+        ProviderAttachmentTarget::Space(shared_history.space_id.clone()),
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+    let personal_run = admin_refreshed
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([239; 16]),
+            personal_space_id.clone(),
+            ChatAudience::Personal,
+            admin_refreshed.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(ep_personal_s2.clone());
+    let personal_space_ctx =
+        SpaceContext::new(personal_run, personal_rec.scope.clone(), budget()).unwrap();
+    let mut personal_doc_only_sel = po_selection.clone();
+    personal_doc_only_sel.policy.audience =
+        notarium_core::classes::ProviderAudience::Personal { consented: true };
+    personal_doc_only_sel.policy.allowed_classes = [DocClass::UserDoc].into();
+    personal_doc_only_sel.project = None;
+    personal_doc_only_sel.project_only = None;
+    let loaded_s2 = runtime_abilities::interactive(
+        &po_local.registry,
+        &personal_space_ctx,
+        &personal_doc_only_sel,
+        &ep_personal_s2,
+    )
+    .await
+    .expect("Personal run without Skill consent on primary must skip unconsented Instance scan");
+    let rendered_s2: String = loaded_s2
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ProviderMessage::Document(doc) => Some(doc.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered_s2.contains("SHARED_INST_AMBIG_ROLE") && !rendered_s2.contains("Inst Ambig"),
+        "expected Space(shared) role without unconsented Instance skills, got: {rendered_s2}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_instance_space_taint_admin_and_keeper() {
-    instance_space_taint_admin_and_keeper(false).await;
+    Box::pin(instance_space_taint_admin_and_keeper(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_instance_space_taint_admin_and_keeper() {
-    instance_space_taint_admin_and_keeper(true).await;
+    Box::pin(instance_space_taint_admin_and_keeper(true)).await;
 }
