@@ -25,7 +25,9 @@ use serde_json::{Value, json};
 
 use super::super::{
     ToolCallContext, ToolName, corpus, decode, derive_digest, invalid,
-    note_tools::{finish_commit_receipt_error, post_commit_error},
+    note_tools::{
+        finish_commit_receipt_error, post_commit_error, witness_hidden_note_container_parts,
+    },
 };
 
 #[derive(Clone, Deserialize)]
@@ -602,15 +604,15 @@ async fn resolve_link_label(
     }
 }
 
-async fn authorize(
+async fn authorize_source(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
-    plan: &LinkPlan,
+    source_id: &NoteId,
+    source_project: Option<&FolderId>,
     allow_trashed_replay: bool,
-    hydrated_alias: Option<NoteMetadataSnapshot>,
 ) -> Result<DocClass, PortError> {
     call.authorize_space_write(scope)?;
-    let source_class = match corpus::note_in_space_preflight(call, scope, &plan.source).await {
+    match corpus::note_in_space_preflight(call, scope, source_id).await {
         Ok(source) => {
             corpus::admit_note_write(call, scope, &source).await?;
             super::super::note_tools::authorize_note_write_with_witness(
@@ -619,25 +621,34 @@ async fn authorize(
                 false,
                 call,
                 scope,
-                &plan.source,
+                source_id,
                 None,
             )
             .await?;
-            if !allow_trashed_replay && source.facts.project != plan.source_project {
+            if !allow_trashed_replay && source.facts.project.as_ref() != source_project {
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
-            source.facts.class
+            Ok(source.facts.class)
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_replay => {
-            authorize_trashed_replay_source(call, scope, &plan.source).await?
+            authorize_trashed_replay_source(call, scope, source_id).await
         }
-        Err(error) => return Err(error),
-    };
+        Err(error) => Err(error),
+    }
+}
+
+async fn authorize_target(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    target: &Target,
+    allow_trashed_replay: bool,
+    hydrated_alias: Option<NoteMetadataSnapshot>,
+) -> Result<(), PortError> {
     if let Target::Stable {
         note,
         project,
         alias,
-    } = &plan.target
+    } = target
     {
         let mut target_trashed = false;
         match corpus::note_in_space(call, scope, note).await {
@@ -708,7 +719,7 @@ async fn authorize(
             corpus::record_note_origin_by_id(call, scope, note).await?;
         }
     }
-    Ok(source_class)
+    Ok(())
 }
 
 async fn hydrate_journaled(
@@ -724,6 +735,14 @@ async fn hydrate_journaled(
     if relation.is_empty() {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
+    authorize_source(
+        call,
+        scope,
+        &journaled.source,
+        journaled.source_project.as_ref(),
+        replayed,
+    )
+    .await?;
     let target = match journaled.target {
         JournaledTarget::Authored { name_digest } => {
             let raw = edge
@@ -753,10 +772,6 @@ async fn hydrate_journaled(
             }
             let alias = match (alias_revision, alias_title_digest) {
                 (Some(revision), Some(expected_digest)) => {
-                    // Label hydration reads the target before source authorization.
-                    if replayed {
-                        call.authorize_space_write(scope)?;
-                    }
                     hydrated_alias =
                         resolve_link_label(call, scope, &note, revision, expected_digest, replayed)
                             .await?;
@@ -794,7 +809,7 @@ async fn hydrate_journaled(
         relation: relation.to_owned(),
         target,
     };
-    authorize(call, scope, &plan, replayed, hydrated_alias).await?;
+    authorize_target(call, scope, &plan.target, replayed, hydrated_alias).await?;
     Ok((plan, proof))
 }
 
@@ -956,78 +971,103 @@ async fn render_batch(
                 }
             }
         }
-        match call
+        let metas = match call
             .registry
             .engine
             .get_note_metadata_batch(batch_scope, requests)
             .await
         {
-            Ok(metas) => {
-                if metas.len() != committed_items.len() {
+            Ok(metas) if metas.len() == committed_items.len() => metas,
+            Ok(_) => return Err(mismatch()),
+            Err(error) if corpus::hidden(&error) => vec![None; committed_items.len()],
+            Err(error) => return Err(receipt_error(error)),
+        };
+        let mut hidden_sources = Vec::new();
+        let mut fallback_requests = Vec::new();
+        for ((index, prepared, committed), maybe_meta) in committed_items.into_iter().zip(metas) {
+            let source = prepared.plan.source;
+            if let Some(current) = maybe_meta {
+                if current.reference().space_id != scope.scope().space_id
+                    || current.reference().note_id != source
+                    || current.revision() != &committed.value.revision
+                {
                     return Err(mismatch());
                 }
-                for ((index, prepared, committed), maybe_meta) in
-                    committed_items.into_iter().zip(metas)
-                {
-                    let exact_rev = committed.value.revision.clone();
-                    let target_ok = match &prepared.plan.target {
-                        Target::Stable { note, .. } => witnessed_targets.contains(note),
-                        Target::Authored { .. } => true,
-                    };
-                    if let Some(current) = &maybe_meta
-                        && (current.reference().space_id != scope.scope().space_id
-                            || current.reference().note_id != prepared.plan.source
-                            || current.revision() != &exact_rev)
+                let target_ok = match &prepared.plan.target {
+                    Target::Stable { note, .. } => witnessed_targets.contains(note),
+                    Target::Authored { .. } => true,
+                };
+                if target_ok && !super::super::note_tools::is_note_metadata_hidden(&current, true) {
+                    match corpus::note_metadata(call, scope, &current).await {
+                        Ok(()) => {
+                            results[index] = Some(json!({
+                                "index": index,
+                                "ok": true,
+                                "noteId": source,
+                                "versionToken": committed.value.revision,
+                            }));
+                            continue;
+                        }
+                        Err(error) if corpus::hidden(&error) => {}
+                        Err(error) => return Err(receipt_error(error)),
+                    }
+                }
+                hidden_sources.push(current);
+            } else {
+                fallback_requests.push(GetNote {
+                    note: source,
+                    revision: None,
+                    causal: CausalBasis::Exact(
+                        ReceiptSet::new([committed.receipt])
+                            .map_err(|error| post_commit_error(LABEL, error.into()))?,
+                    ),
+                });
+            }
+            results[index] = Some(json!({"index": index, "ok": true}));
+        }
+        if !hidden_sources.is_empty() || !fallback_requests.is_empty() {
+            let confined = call
+                .confined_space(scope.scope().clone())
+                .await
+                .map_err(receipt_error)?;
+            // Exact revisions already carry current placement. Only missing rows need a head read.
+            if !fallback_requests.is_empty() {
+                let sources: Vec<_> = fallback_requests
+                    .iter()
+                    .map(|req| req.note.clone())
+                    .collect();
+                let heads = call
+                    .registry
+                    .engine
+                    .get_note_metadata_batch(confined.clone(), fallback_requests)
+                    .await
+                    .map_err(receipt_error)?;
+                if heads.len() != sources.len() {
+                    return Err(mismatch());
+                }
+                for (source, head) in sources.into_iter().zip(heads) {
+                    let current =
+                        head.ok_or_else(|| receipt_error(DomainError::ResourceNotFound.into()))?;
+                    if current.reference().space_id != scope.scope().space_id
+                        || current.reference().note_id != source
                     {
                         return Err(mismatch());
                     }
-                    let visible = maybe_meta.filter(|current| {
-                        target_ok
-                            && !super::super::note_tools::is_note_metadata_hidden(current, true)
-                    });
-                    if let Some(current) = visible {
-                        match corpus::note_metadata(call, scope, &current).await {
-                            Ok(()) => {
-                                results[index] = Some(json!({
-                                    "index": index,
-                                    "ok": true,
-                                    "noteId": prepared.plan.source,
-                                    "versionToken": exact_rev,
-                                }));
-                                continue;
-                            }
-                            Err(error) if corpus::hidden(&error) => {}
-                            Err(error) => {
-                                return Err(receipt_error(error));
-                            }
-                        }
+                    if super::super::note_tools::is_note_metadata_hidden(&current, true) {
+                        return Err(receipt_error(DomainError::ResourceNotFound.into()));
                     }
-                    super::super::note_tools::witness_hidden_note_receipt(
-                        call,
-                        scope,
-                        &prepared.plan.source,
-                        &committed,
-                    )
-                    .await
-                    .map_err(receipt_error)?;
-                    results[index] = Some(json!({"index": index, "ok": true}));
+                    hidden_sources.push(current);
                 }
             }
-            Err(error) if corpus::hidden(&error) => {
-                for (index, prepared, committed) in committed_items {
-                    super::super::note_tools::witness_hidden_note_receipt(
-                        call,
-                        scope,
-                        &prepared.plan.source,
-                        &committed,
-                    )
-                    .await
-                    .map_err(receipt_error)?;
-                    results[index] = Some(json!({"index": index, "ok": true}));
-                }
-            }
-            Err(error) => {
-                return Err(receipt_error(error));
+            for current in hidden_sources {
+                witness_hidden_note_container_parts(
+                    call,
+                    &confined,
+                    &current,
+                    current.current_visible_parent(confined.auth()).as_ref(),
+                )
+                .await
+                .map_err(receipt_error)?;
             }
         }
     } else {

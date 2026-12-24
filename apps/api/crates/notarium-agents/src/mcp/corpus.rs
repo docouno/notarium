@@ -342,10 +342,12 @@ pub(super) async fn lookup_folder_path(
         .resolve_folder_path(call.refresh_space(scope)?, base, path.to_owned())
         .await?;
     if let Some(folder) = &folder {
-        scope.scope().check(&folder.history)?;
-        if folder.reference.space_id != scope.scope().space_id {
+        if folder.reference.space_id != scope.scope().space_id
+            || folder.history.space_id != scope.scope().space_id
+        {
             return Err(invalid(ValidationReason::SourceMismatch));
         }
+        scope.scope().check(&folder.history)?;
     }
     Ok(folder)
 }
@@ -772,10 +774,10 @@ pub(super) async fn record_folder_origin_info(
     else {
         return Err(invalid(ValidationReason::SourceMismatch));
     };
-    scope.scope().check(history)?;
-    if reference != folder {
+    if reference != folder || history.space_id != scope.scope().space_id {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
+    scope.scope().check(history)?;
     if let Some(selection) = source_policy(call, &scope, |project| proof.in_project(project))
         .await
         .map_err(|err| call.collapse_hidden(err))?
@@ -928,10 +930,10 @@ pub(super) async fn folder_metadata_proof(
     else {
         return Err(invalid(ValidationReason::SourceMismatch));
     };
-    scope.scope().check(history)?;
-    if reference != &folder.reference {
+    if reference != &folder.reference || history.space_id != scope.scope().space_id {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
+    scope.scope().check(history)?;
     let project = project.clone();
     let revision = revision.clone();
     let ancestor_folders = ancestor_folders.clone();
@@ -977,9 +979,39 @@ pub(super) async fn folder_project_metadata(
     admit_folder_disclosure(call, scope, folder, &target, proof).await
 }
 
+pub(super) fn is_cursor_stale(error: &PortError) -> bool {
+    matches!(error, PortError::Domain(DomainError::ValidationFailed { diagnostic })
+        if diagnostic.reason == ValidationReason::CursorStale)
+}
+
+async fn witness_stale_child(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    parent_project: Option<&FolderId>,
+    folder: &FolderSnapshot,
+) -> Result<(), PortError> {
+    let space_id = &scope.scope().space_id;
+    let wide = scope.auth().can_access_space_wide(space_id);
+    if !call.is_in_app() || (!wide && parent_project == folder.project.as_ref()) {
+        return Ok(());
+    }
+    call.invalidate_provider_selection(space_id);
+    match record_folder_origin_info(call, scope, &folder.reference).await {
+        Ok(Some(origin)) if origin.project == folder.project => return Ok(()),
+        Err(error) if !hidden(&error) => return Err(error),
+        _ => {}
+    }
+    if wide {
+        admit_space_root_boundary(call, scope, None).await?;
+        call.record_space_metadata_witness(space_id)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn folder_metadata_batch(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
+    parent_project: Option<&FolderId>,
     folders: &[FolderSnapshot],
 ) -> Result<Vec<Value>, PortError> {
     if folders.is_empty() {
@@ -1028,15 +1060,23 @@ pub(super) async fn folder_metadata_batch(
     }
     let mut out = Vec::with_capacity(admitted_folders.len());
     for folder in admitted_folders {
-        let Some(proof) = by_ref.remove(&(
+        let proof = by_ref.remove(&(
             folder.reference.space_id.clone(),
             folder.reference.folder_id.clone(),
-        )) else {
-            return Err(invalid(ValidationReason::CursorStale));
+        ));
+        let card = match proof {
+            Some(proof) => {
+                admit_folder_disclosure(call, scope, folder, &folder.reference, proof).await
+            }
+            None => Err(invalid(ValidationReason::CursorStale)),
         };
-        match admit_folder_disclosure(call, scope, folder, &folder.reference, proof).await {
+        match card {
             Ok(card) => out.push(card),
             Err(error) if hidden(&error) => (),
+            Err(error) if is_cursor_stale(&error) => {
+                witness_stale_child(call, scope, parent_project, folder).await?;
+                return Err(error);
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1290,13 +1330,17 @@ pub(super) async fn record_nearest_live_folder_origin(
     if !call.is_in_app() {
         return Ok(());
     }
+    let scope = &call
+        .confine_scope(scope.clone())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     let (anchor, _) = resolve_nearest_live_folder(call, scope, base, suffix)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
     record_folder_origin(call, scope, &anchor.reference).await
 }
 
-fn witness_folder_project_change(
+pub(super) fn witness_folder_project_change(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
 ) -> Result<(), PortError> {
@@ -1378,10 +1422,6 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
     if !call.is_in_app() {
         return Ok(());
     }
-    let post_scope = &call
-        .confine_scope(post_scope.clone())
-        .await
-        .map_err(|err| call.collapse_hidden(err))?;
     if let Some(parent) = replayed_parent {
         return witness_readonly_folder_or_trashed_ancestry(
             call,
@@ -1391,6 +1431,10 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
         )
         .await;
     }
+    let post_scope = &call
+        .confine_scope(post_scope.clone())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     let can_wide = post_scope
         .auth()
         .can_access_space_wide(&post_scope.scope().space_id);

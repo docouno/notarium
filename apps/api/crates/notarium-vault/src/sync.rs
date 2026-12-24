@@ -6094,6 +6094,62 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_sibling_folder_case_renames_share_one_scan_and_detect_aliases() {
+        let env = TestEnv::open().await;
+        let team = env.root.join("team");
+        let folders = [
+            ("alpha", "Alpha", "a.md"),
+            ("beta", "Beta", "b.md"),
+            ("gamma", "Gamma", "c.md"),
+            ("delta", "Delta", "d.md"),
+        ];
+        for (old, _, file) in folders {
+            fs::create_dir_all(team.join(old)).unwrap();
+            fs::write(team.join(old).join(file), "# Note\n").unwrap();
+        }
+        let mut worker = env.open_worker().await;
+        sync_until_watching(&mut worker).await;
+        let before = worker.known.clone();
+        drop(worker);
+
+        let mut arrivals = HashSet::new();
+        for (old, new, file) in folders {
+            fs::rename(team.join(old), team.join(new)).unwrap();
+            arrivals.insert(PathBuf::from("team").join(new).join(file));
+        }
+        // Only case-sensitive volumes can hold both spellings at once.
+        let collision = !team.join("delta").exists();
+        if collision {
+            fs::create_dir(team.join("delta")).unwrap();
+        }
+
+        let mut worker = env.open_worker().await;
+        worker
+            .reconcile_disk(arrivals, Vec::new(), false)
+            .await
+            .unwrap();
+        assert_eq!(worker.work.folder_alias_scans, 1);
+        assert_eq!(worker.journal.conflicts().len(), usize::from(collision));
+        for (old, new, file) in folders {
+            let key = format!("team/{old}/{file}");
+            let target = format!("team/{new}/{file}");
+            let after = &worker.known[&key];
+            if old == "delta" && collision {
+                assert_eq!(
+                    worker.journal.conflicts()[&target].reason,
+                    ConflictReason::NameCollision
+                );
+                assert_eq!(after, &before[&key]);
+            } else {
+                assert_eq!(after.note, before[&key].note);
+                assert_eq!(after.path.relative, target);
+            }
+        }
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unpublishable_import_and_move_leave_canonical_folders_unchanged() {
         let env = TestEnv::open().await;
         let ctx = test_context(&env.scope);

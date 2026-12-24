@@ -1,6 +1,6 @@
 use super::{Eligible, hydrate::NoteAdmission, retry_snapshot};
 use crate::{
-    engine::{Clock, SearchEngine, internal},
+    engine::{Clock, SearchEngine},
     lexical::{HitKey, LexicalHit},
     vector::{ChunkMetadata, VectorHit},
 };
@@ -547,14 +547,8 @@ async fn resolve_graph_notes<'a>(
             let mut ctx = admission.context.clone();
             ctx.budget = admission.clock.remaining()?;
             let flags = engine
-                .services
-                .deps
-                .structural
-                .filter_live_visible(&ctx, chunk, admission.placement)
+                .live_flags(&ctx, admission.cut, chunk, admission.placement)
                 .await?;
-            if flags.len() != chunk.len() {
-                return Err(internal("projection_live_batch"));
-            }
             for (note, visible) in chunk.iter().zip(flags) {
                 cache.insert(note.clone(), visible);
             }

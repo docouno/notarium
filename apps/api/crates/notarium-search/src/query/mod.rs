@@ -652,8 +652,12 @@ impl SearchEngine {
                 };
                 continue;
             }
+            // A hard note purge invalidates the cut even when zero candidates survive
+            // or hydration was bypassed (e.g. preflight drop or overlay-only hits).
+            // Pure chat redaction does not invalidate note hits already live-verified
+            // before/after chat live-scrubbing unless hydration or retry crossed it.
+            self.ensure_cut_not_purged(&aligned.base_cut)?;
             if retry.is_none() {
-                // Preflight can drop every candidate, bypassing hydration on retry.
                 self.ensure_cut_not_erased(&aligned.base_cut)?;
             }
             ctx.commit_staged_taint(&delivery_ctx);
@@ -668,6 +672,17 @@ impl SearchEngine {
                     || packing_truncated,
             });
         }
+    }
+
+    fn ensure_cut_not_purged(&self, cut: &SnapshotCut) -> Result<(), PortError> {
+        let fence = self.services.deps.canonical.live_visibility_fence();
+        if fence
+            .retired_floor(&cut.scope)
+            .is_some_and(|floor| cut.projected_seq < floor)
+        {
+            return Err(invalid(ValidationReason::CursorStale));
+        }
+        Ok(())
     }
 
     fn ensure_cut_not_erased(&self, cut: &SnapshotCut) -> Result<(), PortError> {

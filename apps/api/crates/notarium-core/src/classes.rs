@@ -391,6 +391,20 @@ impl ClassifiedMetadata {
     pub fn in_project(&self, project: &FolderRef) -> bool {
         self.facts.in_project(project)
     }
+    /// Direct parent of the note's current placement within the caller's
+    /// visible ancestor prefix. The Space root is omitted as in note snapshots.
+    pub fn current_visible_parent(&self, auth: &EngineAuthContext) -> Option<FolderId> {
+        let current = self.facts.current();
+        let space = &self.reference.space_id;
+        let ancestors = &current.ancestor_folders;
+        // Approval for an individual Space skill does not expose its directory.
+        let folders_visible = current.project.is_some() || auth.can_access_space_wide(space);
+        if !folders_visible || ancestors.len() <= 1 {
+            return None;
+        }
+        let visible = auth.visible_ancestor_count(space, ancestors).ok()?;
+        ancestors[..visible].first().cloned()
+    }
     /// True if `folder` lies within the caller's visible portion of the
     /// note's current ancestor chain.
     pub fn current_in_folder(&self, folder: &FolderRef, auth: &EngineAuthContext) -> bool {
@@ -2253,8 +2267,12 @@ fn current_in_folder_hides_ancestors_above_pinned_project_root() {
         space_id: space_id.clone(),
         folder_id,
     };
+    assert_eq!(
+        meta.current_visible_parent(&pinned_auth),
+        Some(child_id.clone())
+    );
     assert!(meta.current_in_folder(&fref(child_id), &pinned_auth));
-    assert!(meta.current_in_folder(&fref(project_id), &pinned_auth));
+    assert!(meta.current_in_folder(&fref(project_id.clone()), &pinned_auth));
     assert!(
         !meta.current_in_folder(&fref(parent_id), &pinned_auth),
         "ancestor above pinned project_root must not be disclosed"
@@ -2263,4 +2281,11 @@ fn current_in_folder_hides_ancestors_above_pinned_project_root() {
         !meta.current_in_folder(&fref(root_id), &pinned_auth),
         "space root above pinned project_root must not be disclosed"
     );
+
+    // Moving directly into the pinned project leaves just one visible ancestor.
+    let mut current = meta.facts.current().clone();
+    current.ancestor_folders.remove(0);
+    let mut moved = meta;
+    moved.bind_current(current, Lifecycle::Active).unwrap();
+    assert_eq!(moved.current_visible_parent(&pinned_auth), Some(project_id));
 }

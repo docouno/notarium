@@ -232,23 +232,59 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         }
         // A missing and an inaccessible child disclose the same visible project.
         // Foreign project selectors were already witnessed above.
-        let stale_directory = async |call: &ToolCallContext<'_>, hidden: Option<&FolderRef>| {
-            if !external
-                && !foreign_space
-                && let Some(project) = &target.project
-                && Some(project) != hidden
-                && let Err(error) = corpus::record_folder_origin(call, &scope, project).await
-                && !corpus::hidden(&error)
-            {
-                return error;
+        let witness_stale_directory = async |call: &ToolCallContext<'_>,
+                                             folder: Option<&FolderSnapshot>,
+                                             hidden: Option<&FolderRef>|
+               -> Result<(), PortError> {
+            if external {
+                return Ok(());
             }
-            invalid(ValidationReason::CursorStale)
+            let space_id = &scope.scope().space_id;
+            call.invalidate_provider_selection(space_id);
+            if let Some(project) = &target.project {
+                if foreign_space {
+                    return Ok(());
+                }
+                if Some(project) == hidden {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                return corpus::record_folder_origin(call, &scope, project)
+                    .await
+                    .map_err(|error| call.collapse_hidden(error));
+            }
+            if let Some(project) = folder.and_then(|f| f.project.as_ref()) {
+                let project = FolderRef {
+                    space_id: space_id.clone(),
+                    folder_id: project.clone(),
+                };
+                if Some(&project) != hidden {
+                    match corpus::record_folder_origin(call, &scope, &project).await {
+                        Ok(()) => return Ok(()),
+                        Err(error) if corpus::hidden(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            if folder.is_some() || !cleaned_path.is_empty() {
+                corpus::admit_space_root_boundary(call, &scope, None)
+                    .await
+                    .map_err(|error| {
+                        if corpus::hidden(&error) {
+                            // The path lookup may already have witnessed a missing prefix.
+                            call.rollback_egress(err_checkpoint.clone());
+                        }
+                        call.collapse_hidden(error)
+                    })?;
+                call.record_space_metadata_witness(space_id)?;
+            }
+            Ok(())
         };
         let folder = match directory(call, &target, &scope, &cleaned_path).await? {
             Some(folder) if target.project.is_none() || folder.project.is_some() => folder,
             _ => {
                 if has_previous {
-                    return Err(stale_directory(call, None).await);
+                    witness_stale_directory(call, None, None).await?;
+                    return Err(invalid(ValidationReason::CursorStale));
                 }
                 if foreign_space && args.path.is_some() {
                     call.auth.taint().mark_external_read();
@@ -268,7 +304,8 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         {
             if corpus::hidden(&error) {
                 if has_previous {
-                    return Err(stale_directory(call, Some(&folder.reference)).await);
+                    witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
+                    return Err(invalid(ValidationReason::CursorStale));
                 }
                 if foreign_space && args.path.is_some() {
                     call.auth.taint().mark_external_read();
@@ -326,22 +363,37 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             )
             .as_bytes(),
         );
+        let witness_cursor_error = async |call: &ToolCallContext<'_>| -> Result<(), PortError> {
+            if external {
+                return Ok(());
+            }
+            call.invalidate_provider_selection(&scope.scope().space_id);
+            let origin = match corpus::record_folder_origin_info(call, &scope, &folder.reference)
+                .await
+            {
+                Ok(Some(origin)) => origin,
+                Err(err) if !corpus::hidden(&err) => return Err(err),
+                _ => {
+                    witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
+                    return Err(invalid(ValidationReason::CursorStale));
+                }
+            };
+            if let Some(project) = &target.project {
+                if origin.project.as_ref() != Some(&project.folder_id) {
+                    corpus::record_folder_origin(call, &scope, project)
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
+                }
+            } else if folder.project.is_none() || origin.project != folder.project {
+                witness_stale_directory(call, Some(&folder), None).await?;
+            }
+            Ok(())
+        };
         if let Some(previous) = &previous {
             let mismatch =
                 previous.folder != folder.reference || previous.fingerprint != fingerprint;
             if mismatch || previous.placement != placement {
-                if !external {
-                    match corpus::record_folder_origin(call, &scope, &folder.reference).await {
-                        Ok(()) => {}
-                        Err(error) if corpus::hidden(&error) => {
-                            return Err(stale_directory(call, Some(&folder.reference)).await);
-                        }
-                        Err(error) => return Err(error),
-                    }
-                    if target.project.is_none() && folder.project.is_none() {
-                        call.record_space_metadata_witness(&scope.scope().space_id)?;
-                    }
-                }
+                witness_cursor_error(call).await?;
                 return Err(invalid(if mismatch {
                     ValidationReason::CursorScopeMismatch
                 } else {
@@ -351,9 +403,14 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         }
         let folder_info = match corpus::folder_metadata(call, &scope, &folder).await {
             Ok(info) => info,
+            Err(error) if corpus::is_cursor_stale(&error) => {
+                witness_cursor_error(call).await?;
+                return Err(error);
+            }
             Err(error) if corpus::hidden(&error) => {
                 if has_previous {
-                    return Err(stale_directory(call, Some(&folder.reference)).await);
+                    witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
+                    return Err(invalid(ValidationReason::CursorStale));
                 }
                 if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
                     call.record_space_metadata_witness(&scope.scope().space_id)?;
@@ -564,7 +621,9 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             for child in &page.items {
                 check_child(&folder, child)?;
             }
-            folders = corpus::folder_metadata_batch(call, &scope, &page.items).await?;
+            folders =
+                corpus::folder_metadata_batch(call, &scope, folder.project.as_ref(), &page.items)
+                    .await?;
             if !external && let Some(peek_after) = next_folders.clone() {
                 const MAX_OVERFLOW_PEEK_FOLDERS: usize = 64;
                 let peek_limit = PageLimit::new(MAX_OVERFLOW_PEEK_FOLDERS as u16)?;
@@ -597,9 +656,14 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     }
                     // Use the same live proof as the page itself. Losing an
                     // admitted child invalidates the cursor, even on lookahead.
-                    if !corpus::folder_metadata_batch(call, &scope, std::slice::from_ref(child))
-                        .await?
-                        .is_empty()
+                    if !corpus::folder_metadata_batch(
+                        call,
+                        &scope,
+                        folder.project.as_ref(),
+                        std::slice::from_ref(child),
+                    )
+                    .await?
+                    .is_empty()
                     {
                         admitted_after = Some(prev_cursor);
                         break;

@@ -356,23 +356,6 @@ pub(super) async fn selected_project_for_direct_write(
     Ok(target)
 }
 
-pub(super) async fn selected_project(
-    call: &ToolCallContext<'_>,
-    project: Option<&str>,
-    episode: Option<&EpisodeId>,
-) -> Result<Option<FolderRef>, PortError> {
-    let loaded = match episode {
-        Some(id) => Some(
-            call.registry
-                .control
-                .get_episode(call.account(), id.clone())
-                .await?,
-        ),
-        None => None,
-    };
-    selected_project_for_episode(call, project, loaded.as_ref()).await
-}
-
 async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     let principal = call.registry.control.whoami(call.account()).await?;
     let kind = match principal.kind {

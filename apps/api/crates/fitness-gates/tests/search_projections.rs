@@ -583,6 +583,8 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
         .find(|hit| hit.card.document.provenance().reference().note_id == exact_note)
         .expect("exact receipt overlay must surface the newly written note among top hits");
     assert!(exact_hit.card.preview.contains("exactoverlaymarker"));
+    let root_child = exact_hit.card.document.provenance();
+    assert_eq!(root_child.current_visible_parent(owner.auth()), None);
 
     // MoveFolder updates projected folder visibility cleanly.
     let mut move_query = query(&space.scope, seq, "movedprojectiontoken");
@@ -1108,7 +1110,33 @@ async fn verify_folder_hydration_retry(
     assert_eq!(ids(&retried), [&second]);
     assert!(!retried.truncated);
 
-    // Purging the only remaining match invalidates the cut even if retry would find nothing.
+    // Hold a second search after its first live check. Rejecting the only
+    // candidate after the purge skips both hydration and retry in this search.
+    #[derive(Default)]
+    struct RejectAfterPurge {
+        reached: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+    impl notarium_core::ports::SearchRecipient for RejectAfterPurge {
+        fn admit<'a>(
+            &'a self,
+            _: &'a notarium_core::classes::ClassifiedMetadata,
+        ) -> PortFuture<'a, bool> {
+            Box::pin(async move {
+                self.reached.notify_one();
+                self.resume.notified().await;
+                Ok(false)
+            })
+        }
+    }
+    let recipient = RejectAfterPurge::default();
+    let mut preflight = search.search_for(owner.clone(), browse(moved), Some(&recipient));
+    tokio::select! {
+        () = recipient.reached.notified() => {}
+        result = &mut preflight => panic!("search finished before admission: {result:?}"),
+    }
+
+    // The same purge invalidates the cut for both searches.
     let mut purge = mutation(
         owner,
         DeleteNote {
@@ -1118,10 +1146,10 @@ async fn verify_folder_hydration_retry(
     );
     purge.preconditions.revision = Some(revision(&retried));
     let (erased, _) = during_hydration(moved, store.delete_note(owner.clone(), purge)).await;
-    assert_eq!(
-        erased.unwrap_err(),
-        PortError::Domain(DomainError::validation(ValidationReason::CursorStale))
-    );
+    recipient.resume.notify_one();
+    let stale = PortError::Domain(DomainError::validation(ValidationReason::CursorStale));
+    assert_eq!(erased.unwrap_err(), stale);
+    assert_eq!(preflight.await.unwrap_err(), stale);
 }
 
 struct ControlSearchModelResolver(Arc<ProviderService>);

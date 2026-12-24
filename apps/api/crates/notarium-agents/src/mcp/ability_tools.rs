@@ -693,6 +693,16 @@ async fn resolve_ability_target_scope(
         None
     };
     let loaded_episode = preloaded_episode.or(fetched_episode.as_ref());
+    let implicit_chat_episode_primary = !external
+        && loaded_episode.is_some_and(|ep| {
+            call.auth.chat_episode() == Some(&ep.id)
+                && !ep
+                    .diagnostics
+                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
+                && matches!(&call.target, EgressTarget::InAppProvider {
+                    primary_project: Some(pp), ..
+                } if ep.project_hint.as_ref() == Some(pp))
+        });
     if !explicit_project_constraint && let Some(sp) = explicit_space {
         let resolved = session::resolve_space_raw(call, sp).await?;
         let space_id = resolved.scope().space_id.clone();
@@ -753,8 +763,19 @@ async fn resolve_ability_target_scope(
             err_witnesses.record_skill_space(call, &space_id);
             call.witness_foreign_space_error(&space_id, super::ForeignSpaceWitnessKind::Skill)?;
         }
-        if foreign_non_instance && let Some(proj) = project.as_ref() {
-            corpus::record_folder_origin(call, &resolved, proj).await?;
+        let targeted_hint = !include_all_projects
+            && !implicit_chat_episode_primary
+            && loaded_episode
+                .and_then(|ep| ep.project_hint.as_ref())
+                .is_some_and(|hint| hint.space_id == space_id);
+        if !external
+            && !call.auth.is_instance_space(&space_id)
+            && (foreign_non_instance || targeted_hint)
+            && let Some(proj) = project.as_ref()
+        {
+            corpus::record_folder_origin(call, &resolved, proj)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
         }
         return Ok(AbilityTargetScope {
             explicit_space_id: Some(space_id),
@@ -765,20 +786,6 @@ async fn resolve_ability_target_scope(
         });
     }
 
-    let implicit_chat_episode_primary = !external
-        && loaded_episode.is_some_and(|ep| {
-            call.auth.chat_episode() == Some(&ep.id)
-                && !ep
-                    .diagnostics
-                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
-                && match &call.target {
-                    EgressTarget::InAppProvider {
-                        primary_project: Some(pp),
-                        ..
-                    } => ep.project_hint.as_ref() == Some(pp),
-                    _ => false,
-                }
-        });
     let has_explicit_project = project_ref.is_some()
         || admitted_project.is_some()
         || explicit_project.is_some()
@@ -815,6 +822,19 @@ async fn resolve_ability_target_scope(
                 project_is_implicit_default = true;
             }
         }
+    }
+    if !external
+        && !project_is_implicit_default
+        && let Some(proj) = &project
+        && !is_foreign_non_instance(call, &proj.space_id)
+        && !call.auth.is_instance_space(&proj.space_id)
+    {
+        let scope = cached_space_ctx(call, &proj.space_id, &mut space_cache)
+            .await?
+            .ok_or(DomainError::ResourceNotFound)?;
+        corpus::record_folder_origin(call, &scope, proj)
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
     }
     let explicit_space_id = match explicit_space {
         Some(sp) => {
@@ -1789,8 +1809,23 @@ async fn resolve_ability(
 ) -> Result<ResolvedAbility, PortError> {
     let trimmed = selector.trim();
     let explicit_syntax = trimmed.starts_with("note:") || trimmed.starts_with("system:");
-    if explicit_syntax && AbilityIdentity::parse_mute_key(trimmed).is_err() {
-        return Err(invalid(ValidationReason::InvalidId));
+    if explicit_syntax {
+        let identity = AbilityIdentity::parse_mute_key(trimmed)
+            .map_err(|_| invalid(ValidationReason::InvalidId))?;
+        // A foreign note key is statically incompatible with a primary project.
+        // Reject it before resolving or witnessing the project slug.
+        if call.is_in_app()
+            && explicit_space.is_none()
+            && let AbilityIdentity::Note { note } = identity
+            && is_foreign_non_instance(call, &note.space_id)
+            && let Some(handle) = explicit_project
+        {
+            let (space, _) = session::project_handle(handle)?;
+            let history = session::space_history_by_slug(call, space).await?;
+            if call.auth.pinned_write_space() == Some(&history.space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        }
     }
     if !explicit_syntax && NoteId::parse_v1(trimmed).is_err() {
         let _ = normalize_ability_name(trimmed)?;

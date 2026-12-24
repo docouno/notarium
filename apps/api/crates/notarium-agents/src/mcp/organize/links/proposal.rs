@@ -300,9 +300,16 @@ pub(in crate::mcp) async fn describe_links(
         // A ready step remains executable in the persisted plan. A failed
         // recheck must stop preview, never display it as a rejected step.
         let scope = call.confined_space(plan.scope.clone()).await?;
-        super::super::super::note_tools::authorize_proposal_note_class(
-            authorize(call, &scope, plan, false, None).await?,
-        )?;
+        let class = authorize_source(
+            call,
+            &scope,
+            &plan.source,
+            plan.source_project.as_ref(),
+            false,
+        )
+        .await?;
+        authorize_target(call, &scope, &plan.target, false, None).await?;
+        super::super::super::note_tools::authorize_proposal_note_class(class)?;
         let endpoints = groups.entry(&plan.scope).or_default();
         endpoints.push(PreviewEndpoint {
             note: &plan.source,

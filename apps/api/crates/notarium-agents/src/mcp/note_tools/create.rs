@@ -746,9 +746,14 @@ async fn prepare_links_journaled(
                     {
                         Ok((target, _)) => target,
                         Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                            let write_scope = if call.is_in_app() {
+                                call.refresh_space(&placement.write_scope)?
+                            } else {
+                                scope.clone()
+                            };
                             let created_meta = super::metadata_snapshot(
                                 call,
-                                &scope,
+                                &write_scope,
                                 &draft.note,
                                 None,
                                 notarium_core::receipt::CausalBasis::Await(Default::default()),
@@ -757,12 +762,16 @@ async fn prepare_links_journaled(
                             if super::is_note_metadata_hidden(&created_meta.metadata, true) {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
-                            created_meta.metadata.listing(scope.auth())?;
-                            corpus::admit_note_metadata_write(call, &scope, &created_meta.metadata)
-                                .await?;
+                            created_meta.metadata.listing(write_scope.auth())?;
+                            corpus::admit_note_metadata_write(
+                                call,
+                                &write_scope,
+                                &created_meta.metadata,
+                            )
+                            .await?;
                             super::authorize_metadata_note_write_with_witness(
                                 call,
-                                &scope,
+                                &write_scope,
                                 &draft.note,
                                 &created_meta,
                             )
@@ -1032,20 +1041,38 @@ async fn execute(
                         }
                     }
                     error
-                        if matches!(error, PortError::Domain(DomainError::PathConflict { .. }))
-                            || crate::mcp::is_destination_validation_error(error) =>
+                        if call.is_in_app()
+                            && (matches!(
+                                error,
+                                PortError::Domain(DomainError::PathConflict { .. })
+                            ) || crate::mcp::is_destination_validation_error(error)) =>
                     {
                         // Physical depth includes the ancestors above the write pin.
                         let origin_scope = call
                             .confine_scope(call.refresh_space(&placement.read_scope)?)
                             .await?;
-                        corpus::record_nearest_live_folder_origin(
+                        let (anchor, _) = corpus::resolve_nearest_live_folder(
                             call,
                             &origin_scope,
-                            Some(project_id),
+                            Some(project_id.clone()),
                             &suffix,
                         )
-                        .await?;
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
+                        let origin = corpus::record_folder_origin_info(
+                            call,
+                            &origin_scope,
+                            &anchor.reference,
+                        )
+                        .await?
+                        .ok_or(DomainError::ResourceNotFound)?;
+                        if origin_scope
+                            .auth()
+                            .can_access_space_wide(&origin_scope.scope().space_id)
+                            && origin.project.as_ref() != Some(&project_id)
+                        {
+                            corpus::witness_folder_project_change(call, &origin_scope)?;
+                        }
                     }
                     _ => {}
                 }

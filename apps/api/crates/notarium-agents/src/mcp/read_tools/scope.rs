@@ -42,16 +42,25 @@ pub(super) fn targets_with_episode<'a>(
     preloaded_episode: Option<&'a notarium_core::ports::AgentEpisode>,
 ) -> notarium_core::ports::PortFuture<'a, ReadTargets> {
     Box::pin(async move {
-        let target = if preloaded_episode.is_some() {
-            session::selected_project_for_episode(call, project, preloaded_episode).await?
-        } else {
-            session::selected_project(call, project, episode).await?
+        let loaded = match (preloaded_episode, episode) {
+            (None, Some(id)) => Some(
+                call.registry
+                    .control
+                    .get_episode(call.account(), id.clone())
+                    .await?,
+            ),
+            _ => None,
         };
+        let episode = preloaded_episode.or(loaded.as_ref());
+        // The resolver can also supply the chat's implicit primary project.
+        let targeted_project =
+            project.is_some() || episode.is_some_and(|ep| ep.project_hint.is_some());
+        let target = session::selected_project_for_episode(call, project, episode).await?;
         if let Some(project) = target {
             let info = session::project_for_folder(call, &project).await?;
             return Ok(ReadTargets {
                 target: Some(one(call, &project.space_id, Some(info), None).await?),
-                targeted_project: true,
+                targeted_project,
             });
         }
         let Some((id, project_root)) = session::default_space_and_project_pin(call).await? else {

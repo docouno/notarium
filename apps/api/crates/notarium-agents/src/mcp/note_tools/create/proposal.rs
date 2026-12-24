@@ -241,7 +241,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &draft.raw_path,
             )
             .await?;
-            let (anchor, tail, space_wide_dest) = resolve_destination(
+            let (anchor, tail) = resolve_destination(
                 owner,
                 provider,
                 &place.read_scope,
@@ -252,9 +252,6 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 DocClass::UserDoc,
             )
             .await?;
-            if space_wide_dest {
-                corpus::witness_space_metadata(provider, &provider_scope)?;
-            }
             if draft.folder_page {
                 super::check_cover_destination_with_witness(
                     provider,

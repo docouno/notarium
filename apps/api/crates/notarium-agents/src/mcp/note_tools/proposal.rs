@@ -12,7 +12,7 @@ use notarium_core::{
         ConfirmedMoveSource, ConfirmedNoteDestination, DeleteDisposition, DeleteNote, EditNote,
         FolderSnapshot, Mutation, NoteSnapshot, RenameNote, SpaceContext,
     },
-    receipt::{CausalBasis, CommandIdentity},
+    receipt::{CausalBasis, CommandIdentity, ReceiptSet},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1548,7 +1548,7 @@ pub(super) async fn resolve_destination(
     base: Option<FolderId>,
     path: &str,
     class: DocClass,
-) -> Result<(FolderSnapshot, String, bool), PortError> {
+) -> Result<(FolderSnapshot, String), PortError> {
     let confined_provider = provider
         .confine_scope(provider_scope.clone())
         .await
@@ -1626,7 +1626,10 @@ pub(super) async fn resolve_destination(
         }
         return Err(error);
     }
-    Ok((anchor, tail, space_wide_dest))
+    if space_wide_dest {
+        corpus::witness_space_metadata(provider, &confined_provider)?;
+    }
+    Ok((anchor, tail))
 }
 
 impl Destination {
@@ -1819,7 +1822,7 @@ pub(in crate::mcp) async fn preflight_move(
 ) -> Result<(), PortError> {
     let input: MoveInput = decode(args.clone())?;
     let (base, path) = move_path(provider, provider_scope, clean_path(&input.to_folder)?).await?;
-    let (_, _, space_wide_dest) = resolve_destination(
+    resolve_destination(
         owner,
         provider,
         owner_scope,
@@ -1830,9 +1833,6 @@ pub(in crate::mcp) async fn preflight_move(
         class,
     )
     .await?;
-    if space_wide_dest {
-        corpus::witness_space_metadata(provider, provider_scope)?;
-    }
     Ok(())
 }
 
@@ -2025,7 +2025,7 @@ pub(in crate::mcp) async fn plan_proposal(
                 .map_err(|err| provider.collapse_hidden(err))?;
             let (base, path) =
                 move_path(provider, &provider_scope, clean_path(&input.to_folder)?).await?;
-            let (anchor, tail, space_wide_dest) = resolve_destination(
+            let (anchor, tail) = resolve_destination(
                 owner,
                 provider,
                 &scope,
@@ -2050,9 +2050,6 @@ pub(in crate::mcp) async fn plan_proposal(
             corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            if space_wide_dest {
-                corpus::witness_space_metadata(provider, &provider_scope)?;
-            }
             PreparedNoteAction::Move {
                 route,
                 destination,
@@ -2177,14 +2174,31 @@ pub(in crate::mcp) async fn apply_proposal(
                 .await?
                 {
                     owner.mark_write_outcome(committed.replayed);
+                    const LABEL: &str = "notarium.mcp.confirmed-edit-note.v1";
+                    post_scope
+                        .scope()
+                        .check(committed.receipt.scope())
+                        .map_err(|err| super::post_commit_error(LABEL, err.into()))?;
+                    if committed.value.note != route.note {
+                        return Err(super::post_commit_error(
+                            LABEL,
+                            invalid(ValidationReason::SourceMismatch),
+                        ));
+                    }
                     super::verify_proposal_note_replay_write(
                         owner,
                         &post_scope,
                         &route.note,
                         false,
-                        CausalBasis::Await(Default::default()),
+                        CausalBasis::Exact(
+                            ReceiptSet::new([committed.receipt.clone()])
+                                .map_err(|err| super::post_commit_error(LABEL, err.into()))?,
+                        ),
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| {
+                        super::finish_commit_receipt_error(LABEL, !owner.has_real_commit(), err)
+                    })?;
                     return receipt_result(owner, post_scope, &route.note, committed, "edited")
                         .await;
                 }

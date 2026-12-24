@@ -215,9 +215,9 @@ pub(super) async fn retrieve(
                             // when class intersection leaves no searchable classes or zero hits.
                             call.auth.taint().mark_external_read();
                             observed_foreign_space = Some(scope.scope().space_id.clone());
-                            if let Some(proj) = &effective_project {
-                                corpus::record_folder_origin(call, &scope, proj).await?;
-                            }
+                        }
+                        if targeted_project && let Some(proj) = &effective_project {
+                            corpus::record_folder_origin(call, &scope, proj).await?;
                         }
                         source_classes = narrowed.allowed_classes;
                         source_project = Some(narrowed.project_only);

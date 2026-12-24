@@ -346,6 +346,18 @@ pub(in crate::mcp) async fn witness_commit_note_error(
     let post_scope = call
         .post_write_scope(fenced_scope)
         .map_err(|err| call.collapse_hidden(err))?;
+    // A move can lose its Space grant as soon as the writer releases the lease.
+    // Recheck before reading either endpoint of a rejected destination.
+    let post_scope = if destination.is_some()
+        && (matches!(error, PortError::Domain(DomainError::PathConflict { .. }))
+            || crate::mcp::is_destination_validation_error(error))
+    {
+        call.confine_scope(post_scope)
+            .await
+            .map_err(|err| call.collapse_hidden(err))?
+    } else {
+        post_scope
+    };
     let witness_move_drift = async |project: Option<FolderId>| -> Result<(), PortError> {
         if let Some(dest) = destination
             && project != dest.route.project
@@ -364,17 +376,13 @@ pub(in crate::mcp) async fn witness_commit_note_error(
             let project = corpus::record_note_origin_by_id(call, &post_scope, note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
-            if matches!(
-                error,
-                PortError::Domain(DomainError::RevisionConflict { .. })
-            ) {
-                witness_move_drift(project).await?;
-            }
+            witness_move_drift(project).await?;
         }
         PortError::Domain(DomainError::PathConflict { target }) => {
-            corpus::record_note_origin_by_id(call, &post_scope, note)
+            let project = corpus::record_note_origin_by_id(call, &post_scope, note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            witness_move_drift(project).await?;
             if let Some(dest) = destination {
                 corpus::record_nearest_live_folder_origin(
                     call,
@@ -403,9 +411,10 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                 .map_err(|err| call.collapse_hidden(err))?;
         }
         error if crate::mcp::is_destination_validation_error(error) => {
-            corpus::record_note_origin_by_id(call, &post_scope, note)
+            let project = corpus::record_note_origin_by_id(call, &post_scope, note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            witness_move_drift(project).await?;
             if let Some(dest) = destination {
                 corpus::record_nearest_live_folder_origin(
                     call,
@@ -949,8 +958,7 @@ async fn route_inner(
         let witness_rejected_probe = |live_project: Option<&FolderId>, error: PortError| {
             if matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
                 && (space_metadata_probed
-                    || (replayed
-                        && matches!(saved.proof, DirectProof::Move { .. })
+                    || (matches!(saved.proof, DirectProof::Move { .. })
                         && live_project != route.project.as_ref()))
             {
                 corpus::witness_space_metadata(call, &scope)?;
@@ -1016,11 +1024,10 @@ async fn route_inner(
             }
             Err(error) => return Err(error),
         };
-        if replayed
-            && let DirectProof::Move {
-                space_metadata_probed: false,
-                ..
-            } = &saved.proof
+        if let DirectProof::Move {
+            space_metadata_probed: false,
+            ..
+        } = &saved.proof
             && live_project != route.project
         {
             corpus::witness_space_metadata(call, &scope)?;
@@ -1369,7 +1376,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                 slug_digest,
                 base,
                 stripped_segments,
-                ..
+                space_metadata_probed,
             },
     } = saved
     else {
@@ -1402,6 +1409,12 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
             corpus::note_metadata(call, &scope, &before.metadata)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+        }
+        if call.is_in_app()
+            && before.metadata.current_project().map(|p| p.folder_id) != route.project
+        {
+            let confined = call.confine_scope(scope.clone()).await?;
+            corpus::witness_space_metadata(call, &confined)?;
         }
         return Err(error);
     }
@@ -1456,6 +1469,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                 committed,
                 base.is_none(),
                 route_replayed,
+                space_metadata_probed,
             )
             .await;
         }
@@ -1501,6 +1515,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         committed,
         base.is_none(),
         route_replayed,
+        space_metadata_probed,
     )
     .await
 }
@@ -1512,11 +1527,24 @@ async fn move_receipt(
     committed: Committed<NoteRevision>,
     base_is_none: bool,
     route_replayed: bool,
+    space_metadata_probed: bool,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.move-note.v1";
     let replayed = committed.replayed;
     call.mark_write_outcome(replayed);
     let receipt_error = |err| finish_commit_receipt_error(LABEL, replayed, err);
+    let post_scope = if call.is_in_app() {
+        let confined = call
+            .confine_scope(post_scope)
+            .await
+            .map_err(receipt_error)?;
+        if space_metadata_probed {
+            corpus::witness_space_metadata(call, &confined).map_err(receipt_error)?;
+        }
+        confined
+    } else {
+        post_scope
+    };
     let (result, project) = read_note_receipt(call, &post_scope, &route.note, &committed, "moved")
         .await
         .map_err(receipt_error)?;
@@ -1796,9 +1824,19 @@ pub(super) async fn witness_hidden_note_container(
     scope: &SpaceContext,
     observed: &NoteMetadataSnapshot,
 ) -> Result<Option<FolderId>, PortError> {
+    witness_hidden_note_container_parts(call, scope, &observed.metadata, observed.parent.as_ref())
+        .await
+}
+
+pub(super) async fn witness_hidden_note_container_parts(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    metadata: &notarium_core::classes::ClassifiedMetadata,
+    parent: Option<&FolderId>,
+) -> Result<Option<FolderId>, PortError> {
     let space_id = &scope.scope().space_id;
-    let is_skill = observed.metadata.class() == DocClass::Skill
-        || observed.metadata.current_class() == DocClass::Skill;
+    let is_skill =
+        metadata.class() == DocClass::Skill || metadata.current_class() == DocClass::Skill;
     let selection = call.provider_selection(scope).await?;
     let project_pin = scope
         .auth()
@@ -1867,13 +1905,13 @@ pub(super) async fn witness_hidden_note_container(
             call.record_skill_space_witness(space_id)?;
         }
     }
-    let project = observed.metadata.current_project();
+    let project = metadata.current_project();
     if project.is_none() {
         // Unbound memory remains a Space service even under a marked root.
         corpus::admit_space_root_boundary(call, scope, None).await?;
         call.record_space_metadata_witness(space_id)?;
     }
-    if let Some(folder_id) = observed.parent.clone() {
+    if let Some(folder_id) = parent.cloned() {
         let parent = FolderRef {
             space_id: space_id.clone(),
             folder_id,
@@ -1907,10 +1945,7 @@ pub(in crate::mcp) fn finish_commit_receipt_error(
     // A follow-up read can detect a mismatched receipt even on a pure replay.
     match &error {
         PortError::Domain(DomainError::ValidationFailed { diagnostic })
-            if matches!(
-                diagnostic.reason,
-                ValidationReason::SourceMismatch | ValidationReason::HistoryIncarnationMismatch
-            ) =>
+            if diagnostic.reason == ValidationReason::SourceMismatch =>
         {
             post_commit_error(label, error)
         }

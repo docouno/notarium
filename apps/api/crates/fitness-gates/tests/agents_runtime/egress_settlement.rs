@@ -358,6 +358,10 @@ async fn exercise(pg: bool) {
     Box::pin(nested_writes(&case, &nested)).await;
     let peer = case.folder("peer").await;
     case.mark(&peer, "peer").await;
+    Box::pin(primary_project_reads(&case, &project, &peer)).await;
+    Box::pin(stale_child_disclosure(&case, &project)).await;
+    Box::pin(link_replay_authority(&case, &project, &peer)).await;
+    Box::pin(conflict_after_project_mark(&case)).await;
     Box::pin(readonly_note_replays(&case, &project, &peer)).await;
     Box::pin(readonly_folder_replays(&case, &project)).await;
     Box::pin(move_project_drift(&case, &project, &peer)).await;
@@ -388,6 +392,7 @@ async fn exercise(pg: bool) {
     case.mark(&skills, "skill-links").await;
     Box::pin(trashed_skill_link(&case, &skills)).await;
     Box::pin(revoked_receipts(&case, &project)).await;
+    Box::pin(link_replay_after_restore(&case, &project)).await;
     drop(case);
     fixture.close().await;
 }
@@ -523,6 +528,32 @@ async fn marked_cursor_rejections(
         assert_eq!(egress.space_metadata.contains(&root.space_id), wide);
         verify_narrowing(case, tag, project, egress, !wide).await;
     }
+}
+
+async fn stale_child_disclosure(case: &Case<'_>, work: &FolderRef) {
+    let child = case.folder("work/stale-parent/child").await;
+    let (entered, resume) = case.fixture.projections.pause_after_child_folders();
+    let pending = case.local.registry.call_tool_with_egress_for_test(
+        case.ctx(57, None),
+        "list_notes",
+        json!({"project":format!("{}/work",case.slug),"path":"stale-parent"}),
+    );
+    let (result, ()) = tokio::join!(pending, async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        case.mark(&child, "stale-child").await;
+        resume.send(()).unwrap();
+    });
+    let (error, egress) = *result.err().expect("project changed before disclosure");
+    assert_eq!(
+        error,
+        PortError::Domain(DomainError::validation(ValidationReason::CursorStale))
+    );
+    assert!(has_folder(&egress, &child, &child));
+    assert!(egress.space_metadata.contains(&work.space_id));
+    verify_narrowing(case, 57, work, egress, false).await;
 }
 
 async fn delete_receipts(case: &Case<'_>, root: &FolderRef) {
@@ -1225,6 +1256,52 @@ async fn readonly_folder_replays(case: &Case<'_>, work: &FolderRef) {
     case.set_lock(&parent, false).await;
 }
 
+async fn conflict_after_project_mark(case: &Case<'_>) {
+    for (tag, tool) in [(38, "move_note"), (45, "create_note")] {
+        let path = format!("group-{tag}");
+        let group = case.folder(&path).await;
+        let dest = format!("{path}/dest");
+        let folder = case.folder(&dest).await;
+        case.note(
+            &folder,
+            NoteId::from_bytes([tag; 16]),
+            "occupied",
+            DocClass::UserDoc,
+        )
+        .await;
+        let args = if tool == "move_note" {
+            let source = NoteId::from_bytes([39; 16]);
+            case.note(&group, source.clone(), "occupied", DocClass::UserDoc)
+                .await;
+            json!({"ref":source,"toFolder":dest})
+        } else {
+            json!({"project":case.slug,"path":dest,"fileName":"occupied","title":"Conflict","body":"Text"})
+        };
+        let (entered, resume) = case.fixture.projections.pause_after_note_write();
+        let request =
+            case.local
+                .registry
+                .call_tool_with_egress_for_test(case.ctx(tag, None), tool, args);
+        let (result, ()) = tokio::join!(request, async {
+            tokio::time::timeout(budget().remaining, entered)
+                .await
+                .unwrap()
+                .unwrap();
+            // Both the source and destination now belong to a new project under the marked root.
+            case.mark(&group, &path).await;
+            resume.send(()).unwrap();
+        });
+        let (error, egress) = *result.err().expect("occupied destination");
+        assert!(matches!(
+            error,
+            PortError::Domain(DomainError::PathConflict { .. })
+        ));
+        assert!(has_folder(&egress, &folder, &group));
+        assert!(egress.space_metadata.contains(&group.space_id), "{tool}");
+        verify_narrowing(case, tag, &group, egress, false).await;
+    }
+}
+
 async fn move_project_drift(case: &Case<'_>, work: &FolderRef, peer: &FolderRef) {
     let registry = &case.local.registry;
     let store = &case.fixture.canonical;
@@ -1880,6 +1957,122 @@ async fn nested_writes(case: &Case<'_>, project: &FolderRef) {
     assert_eq!(replay[2]["noteId"], first[2]["noteId"]);
 }
 
+async fn link_replay_after_restore(case: &Case<'_>, work: &FolderRef) {
+    let source = NoteId::from_bytes([35; 16]);
+    case.note(work, source.clone(), "restore-source", DocClass::UserDoc)
+        .await;
+    // An authored target needs no historical label read before batch execution.
+    let args = json!({"links":[{"from":source,"relation":"references","toTitle":"Later"}]});
+    let run = || {
+        call(
+            case.fixture,
+            &case.fixture.human,
+            35,
+            "link_many",
+            args.clone(),
+        )
+    };
+    assert_eq!(
+        run().await.unwrap().structured_content["results"][0]["ok"],
+        true
+    );
+    let store = &case.fixture.canonical;
+    let mut space = store.read_space(&work.space_id).await.unwrap();
+    space.scope.incarnation = HistoryIncarnation::from_bytes([35; 16]);
+    store
+        .restore_cursors(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::Restore),
+                budget: budget(),
+            },
+            vec![notarium_core::receipt::ChangeCursor {
+                scope: space.scope,
+                after: space.last_seq,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        run().await.err().expect("the route predates the restore"),
+        PortError::Domain(DomainError::validation(
+            ValidationReason::HistoryIncarnationMismatch
+        ))
+    );
+}
+
+async fn link_replay_authority(case: &Case<'_>, work: &FolderRef, peer: &FolderRef) {
+    let source = NoteId::from_bytes([30; 16]);
+    let target = NoteId::from_bytes([31; 16]);
+    case.note(work, source.clone(), "alias-source", DocClass::UserDoc)
+        .await;
+    case.note(work, target.clone(), "alias-target", DocClass::UserDoc)
+        .await;
+    let registry = &case.local.registry;
+    let link = || {
+        registry.call_tool_with_egress_for_test(
+            case.ctx(30, None),
+            "link",
+            json!({"from":source,"relation":"references","to":target}),
+        )
+    };
+    let create = || {
+        registry.call_tool_with_egress_for_test(
+            case.ctx(31, None),
+            "create_note",
+            json!({
+                "project":format!("{}/work",case.slug),"title":"Alias draft","body":"Text",
+                "links":[{"relation":"references","to":target}]
+            }),
+        )
+    };
+    link().await.unwrap();
+    let draft = create().await.unwrap().structured_content;
+    for (tag, id) in [(33, json!(target)), (34, draft["noteId"].clone())] {
+        call(
+            case.fixture,
+            &case.fixture.human,
+            tag,
+            "move_note",
+            json!({"ref":id,"toFolder":"peer"}),
+        )
+        .await
+        .unwrap();
+    }
+    case.set_lock(work, true).await;
+    let reads = &case.fixture.projections.note_metadata_calls;
+    reads.store(0, Ordering::SeqCst);
+    let (error, egress) = *link().await.err().expect("locked source");
+    case.set_lock(work, false).await;
+    assert_eq!(error, PortError::Domain(DomainError::SpaceReadOnly));
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        1,
+        "only the locked source may be read"
+    );
+    assert!(
+        egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == source && w.matches_project(work))
+    );
+    verify_narrowing(case, 30, work, egress, true).await;
+
+    call(
+        case.fixture,
+        &case.fixture.human,
+        37,
+        "delete_note",
+        json!({"ref":target}),
+    )
+    .await
+    .unwrap();
+    case.set_lock(peer, true).await;
+    let (error, egress) = *create().await.err().expect("draft left its write project");
+    case.set_lock(peer, false).await;
+    assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(!egress.notes.iter().any(|w| w.matches_project(peer)));
+}
+
 async fn trashed_project_links(case: &Case<'_>, work: &FolderRef) {
     let project = case.folder("hidden-links").await;
     case.mark(&project, "hidden-links").await;
@@ -1914,7 +2107,36 @@ async fn trashed_project_links(case: &Case<'_>, work: &FolderRef) {
             .await
             .unwrap();
     }
-    case.trash(&project).await;
+    // Hide the targets between replay authorization and receipt rendering.
+    let reads = &case.fixture.projections;
+    let (entered, resume) = reads.pause_after_note_write();
+    let (tag, tool, args) = &requests[1];
+    let pending = case.local.registry.call_tool_with_egress_for_test(
+        case.ctx(*tag, None),
+        tool,
+        args.clone(),
+    );
+    let (replay, ()) = tokio::join!(pending, async {
+        tokio::time::timeout(budget().remaining, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        case.trash(&project).await;
+        // Count only rendering. Authorization reads each target's origin before the write.
+        reads.note_metadata_calls.store(0, Ordering::SeqCst);
+        reads.note_metadata_batch_calls.store(0, Ordering::SeqCst);
+        resume.send(()).unwrap();
+    });
+    let replay = replay.unwrap();
+    let results = replay.structured_content["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(
+        results
+            .iter()
+            .all(|item| item["ok"] == true && item.get("noteId").is_none())
+    );
+    assert_eq!(reads.note_metadata_batch_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(reads.note_metadata_calls.load(Ordering::SeqCst), 0);
     let folders = Arc::new(AtomicUsize::new(0));
     let registry = case.registry_with_fault(
         &case.local,
@@ -2380,6 +2602,21 @@ async fn root_link_receipts(case: &Case<'_>, root: &FolderRef) {
         .expect("a pure replay preserves the hidden container error");
     assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
 
+    // Every item is now a replay. A swapped source is still a broken receipt.
+    case.fixture
+        .projections
+        .swap_next_note_metadata_batch_for_test
+        .store(true, Ordering::SeqCst);
+    let (error, _) = *case
+        .local
+        .registry
+        .call_tool_with_egress_for_test(ctx(), "link_many", args.clone())
+        .await
+        .err()
+        .expect("swapped source metadata");
+    assert!(matches!(error, PortError::Unavailable(failure)
+        if failure.effect() == CommitEffect::Unknown && failure.retry() == RetryAdvice::RetrySameCommand));
+
     let folders = Arc::new(AtomicUsize::new(0));
     let counted = case.registry_with_fault(
         &case.local,
@@ -2486,6 +2723,70 @@ async fn link_settlement(case: &Case<'_>, project: &FolderRef, root: &FolderRef)
                 "{egress:?}"
             );
         }
+    }
+}
+
+async fn primary_project_reads(case: &Case<'_>, work: &FolderRef, peer: &FolderRef) {
+    let registry = &case.local.registry;
+    let handle = format!("{}/work", case.slug);
+    for tag in [46, 47] {
+        call(
+            case.fixture,
+            &case.fixture.human,
+            tag,
+            "create_ability",
+            json!({
+                "kind":"skill","scope":{"kind":"project","project":handle},
+                "name":format!("page-guide-{tag}"),"instructions":"Review the page."
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let page = registry
+        .call_tool_with_egress_for_test(
+            case.ctx(48, None),
+            "list_abilities",
+            json!({"view":"authoring","scope":"project","project":handle,"limit":1}),
+        )
+        .await
+        .unwrap();
+    let cursor = page.structured_content["nextCursor"].as_str().unwrap();
+    let handle = format!("{}/peer", case.slug);
+    let (error, egress) = *registry.call_tool_with_egress_for_test(
+        invocation(&case.local, case.run(48), 49, None), "list_abilities",
+        json!({"view":"authoring","scope":"project","project":handle,"limit":1,"cursor":cursor}),
+    ).await.err().expect("different project in the same Space");
+    assert_eq!(
+        error,
+        PortError::Domain(DomainError::validation(
+            ValidationReason::CursorScopeMismatch
+        ))
+    );
+    assert!(has_folder(&egress, peer, peer));
+    verify_narrowing(case, 49, work, egress, false).await;
+
+    for (tag, tool, field, args) in [
+        (
+            55,
+            "list_abilities",
+            "items",
+            json!({"view":"authoring","scope":"project","project":handle}),
+        ),
+        (
+            56,
+            "search",
+            "results",
+            json!({"project":handle,"query":"unmatched-search-term"}),
+        ),
+    ] {
+        let result = registry
+            .call_tool_with_egress_for_test(case.ctx(tag, None), tool, args)
+            .await
+            .unwrap();
+        assert_eq!(result.structured_content[field], json!([]));
+        assert!(has_folder(&result.egress, peer, peer), "{tool}");
+        verify_narrowing(case, tag, work, result.egress, false).await;
     }
 }
 
@@ -3295,33 +3596,134 @@ async fn verify_narrowing_with_move(
     }
 }
 
+async fn narrow_after_move(
+    case: &Case<'_>,
+    ctx: &SpaceContext,
+    tree: &super::project_tree::ProjectTree,
+) {
+    let fixture = case.fixture;
+    let human = AccountContext::new(ctx.auth().clone(), budget());
+    // Both destinations are in the source project. The nested path still probes the Space.
+    for (tag, local, project, note, dest, committed) in [
+        (
+            100,
+            &case.local,
+            &tree.docs,
+            &tree.notes[2],
+            "Team/Docs/Received",
+            true,
+        ),
+        (115, &case.blind, &tree.team, &tree.notes[5], "Team", false),
+    ] {
+        let space = project.space_id.clone();
+        let approve = |key, target| {
+            approve_disclosure(
+                fixture,
+                &human,
+                local,
+                key,
+                target,
+                [DocClass::UserDoc].into(),
+            )
+        };
+        approve(
+            tag,
+            ProviderAttachmentTarget::Personal {
+                owner: human.auth().principal().clone(),
+                space: space.clone(),
+            },
+        )
+        .await;
+        approve(tag + 4, ProviderAttachmentTarget::Space(space.clone())).await;
+        let auth = ctx
+            .auth()
+            .for_agent_run(
+                AgentRunId::from_bytes([tag; 16]),
+                space.clone(),
+                ChatAudience::Shared,
+                ctx.auth().spaces().clone(),
+            )
+            .unwrap();
+        let wide = local
+            .provider
+            .list_attachments(
+                human.clone(),
+                local.resource.id.clone(),
+                ControlPageRequest::new(10, None).unwrap(),
+            )
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|a| matches!(&a.target, ProviderAttachmentTarget::Space(id) if id == &space))
+            .unwrap();
+        let request = invocation(local, auth, tag, None);
+        let reads = &fixture.projections.note_metadata_calls;
+        let (entered, resume) = fixture.projections.pause_after_note_write();
+        let pending = local.registry.call_tool_with_egress_for_test(
+            request,
+            "move_note",
+            json!({"ref":note,"toFolder":dest}),
+        );
+        let (result, ()) = tokio::join!(pending, async {
+            tokio::time::timeout(budget().remaining, entered)
+                .await
+                .unwrap()
+                .unwrap();
+            // The canonical writer has released its lease. Switch to project-only consent.
+            reads.store(0, Ordering::SeqCst);
+            local
+                .provider
+                .revoke_attachment(
+                    human.clone(),
+                    AccountMutation {
+                        identity: identity(fixture, &human, tag + 8).await,
+                        input: RevokeProviderAttachment {
+                            id: wide.id,
+                            expected: wide.revision,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            approve(tag + 9, ProviderAttachmentTarget::Project(project.clone())).await;
+            resume.send(()).unwrap();
+        });
+        let (error, egress) = *result
+            .err()
+            .expect("the Space path is no longer authorized");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "no reads under the released Space grant"
+        );
+        assert!(egress.is_empty());
+        if committed {
+            assert!(matches!(error, PortError::Unavailable(failure)
+                if failure.effect() == CommitEffect::Unknown && failure.retry() == RetryAdvice::RetrySameCommand));
+        } else {
+            assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
+        }
+    }
+}
+
 async fn shared_root_delete(case: &Case<'_>) {
     use super::project_tree::{ProjectTree, owner, shared_history};
     let fixture = case.fixture;
     let ctx = owner(&fixture.control, shared_history(fixture).await).await;
     let human = AccountContext::new(ctx.auth().clone(), budget());
     let tree = ProjectTree::create(&fixture.canonical, &ctx).await;
+    Box::pin(narrow_after_move(case, &ctx, &tree)).await;
     let root = &tree.root;
-    for (tag, target) in [
-        (
-            232,
-            ProviderAttachmentTarget::Personal {
-                owner: human.auth().principal().clone(),
-                space: root.space_id.clone(),
-            },
-        ),
-        (236, ProviderAttachmentTarget::Project(root.clone())),
-    ] {
-        approve_disclosure(
-            fixture,
-            &human,
-            &case.local,
-            tag,
-            target,
-            [DocClass::UserDoc].into(),
-        )
-        .await;
-    }
+    approve_disclosure(
+        fixture,
+        &human,
+        &case.local,
+        236,
+        ProviderAttachmentTarget::Project(root.clone()),
+        [DocClass::UserDoc].into(),
+    )
+    .await;
     let selection = case
         .local
         .provider

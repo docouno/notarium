@@ -13,9 +13,9 @@ use notarium_core::{
     patch::{CarrierEditOrigin, CarrierPatchPlan},
     ports::{
         AbilityIdentity, AbilityRef, AbilityScope, AbilitySummary, AbilityVersion, AccountMutation,
-        CanonicalEffect, CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, GetNote,
-        MAX_ATTACHED_SKILLS, Mutation, NoteDestination, Preconditions, RenameNote, SetAbilityMute,
-        SpaceContext,
+        CanonicalEffect, Committed, CreateNoteAt, DeleteDisposition, DeleteNote, EditNote, GetNote,
+        MAX_ATTACHED_SKILLS, Mutation, NoteDestination, NoteRevision, Preconditions, RenameNote,
+        SetAbilityMute, SpaceContext,
     },
     receipt::{CausalBasis, ReceiptSet},
     value::YamlValue,
@@ -38,6 +38,11 @@ use super::{
     validate_summary,
 };
 use crate::abilities::is_reserved_ability_name;
+use crate::mcp::note_tools::{finish_commit_receipt_error, post_commit_error};
+
+const CREATE_ABILITY_LABEL: &str = "notarium.mcp.create-ability.v1";
+const EDIT_ABILITY_LABEL: &str = "notarium.mcp.edit-ability.v1";
+const DELETE_ABILITY_LABEL: &str = "notarium.mcp.delete-ability.v1";
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -355,6 +360,24 @@ fn stable_note_id(call: &ToolCallContext<'_>, label: &str) -> NoteId {
     NoteId::from_bytes(bytes)
 }
 
+fn check_ability_receipt(
+    label: &'static str,
+    expected_scope: &HistoryScope,
+    expected_note: &NoteId,
+    committed: &Committed<NoteRevision>,
+) -> Result<(), PortError> {
+    expected_scope
+        .check(committed.receipt.scope())
+        .map_err(|err| post_commit_error(label, err.into()))?;
+    if committed.value.note != *expected_note {
+        return Err(post_commit_error(
+            label,
+            invalid(ValidationReason::SourceMismatch),
+        ));
+    }
+    Ok(())
+}
+
 async fn verify_ability_replay_write(
     call: &ToolCallContext<'_>,
     space_ctx: &SpaceContext,
@@ -380,6 +403,11 @@ async fn verify_ability_replay_write(
         Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_absent => return Ok(false),
         Err(err) => return Err(err),
     };
+    if observed.metadata.reference().space_id != space_ctx.scope().space_id
+        || observed.metadata.reference().note_id != *note_id
+    {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
     if observed.metadata.lifecycle() == Lifecycle::Purged
         || observed.metadata.current_lifecycle() == Lifecycle::Purged
         || observed.current_ability_scope.as_ref() != Some(scope)
@@ -498,7 +526,7 @@ pub(super) async fn create(
                     ..Preconditions::default()
                 },
                 input: CreateNoteAt {
-                    note: plan.note_id,
+                    note: plan.note_id.clone(),
                     destination: plan.destination,
                     slug: name.clone(),
                     class: DocClass::Skill,
@@ -508,24 +536,35 @@ pub(super) async fn create(
             },
         )
         .await?;
-    if committed.replayed {
-        call.mark_replayed();
-        if !replay_observed_live {
-            // Distinguish a concurrent replay whose target is still live from a
-            // replay after the created note was hard-purged or reclassified
-            // (including after the 7-day mcp_dedup TTL expired).
-            verify_ability_replay_write(
-                call,
-                &post_scope,
-                &committed.value.note,
-                &plan.scope,
-                false,
-                CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
-            )
-            .await?;
-        }
-    } else {
-        call.mark_committed();
+    call.mark_write_outcome(committed.replayed);
+    let committed = Committed {
+        value: committed.value.note_revision(),
+        receipt: committed.receipt,
+        replayed: committed.replayed,
+    };
+    check_ability_receipt(
+        CREATE_ABILITY_LABEL,
+        post_scope.scope(),
+        &plan.note_id,
+        &committed,
+    )?;
+    if committed.replayed && !replay_observed_live {
+        // A concurrent replay can also follow a purge or reclassification.
+        verify_ability_replay_write(
+            call,
+            &post_scope,
+            &plan.note_id,
+            &plan.scope,
+            false,
+            CausalBasis::Exact(
+                ReceiptSet::new([committed.receipt.clone()])
+                    .map_err(|err| post_commit_error(CREATE_ABILITY_LABEL, err.into()))?,
+            ),
+        )
+        .await
+        .map_err(|err| {
+            finish_commit_receipt_error(CREATE_ABILITY_LABEL, !call.has_real_commit(), err)
+        })?;
     }
 
     let note_ref = notarium_core::model::NoteRef {
@@ -691,11 +730,14 @@ async fn load_saved_edit_source(
             space_ctx.clone(),
             GetNote {
                 note: note.note_id.clone(),
-                revision: Some(revision),
+                revision: Some(revision.clone()),
                 causal: CausalBasis::Await(Default::default()),
             },
         )
         .await?;
+    if snapshot.document.reference() != note || snapshot.document.revision() != &revision {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
     let metadata = snapshot.document.metadata();
     if metadata.lifecycle() == Lifecycle::Purged
         || metadata.current_lifecycle() == Lifecycle::Purged
@@ -981,7 +1023,6 @@ async fn edit_mute(
 }
 
 async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<Value, PortError> {
-    const EDIT_ABILITY_LABEL: &str = "notarium.mcp.edit-ability.v1";
     let validated_name = match args.name.as_deref() {
         Some(raw) => {
             let name = validate_authored_name(raw)?;
@@ -1165,7 +1206,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
         };
         let replay_ctx = writer(call, space_ctx.scope()).await?;
         let post_scope = call.post_write_scope(&replay_ctx)?;
-        let revision = call
+        let committed = call
             .registry
             .engine
             .replay_note_write(
@@ -1176,12 +1217,17 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                     input: proof,
                 },
             )
-            .await?
-            .map(|result| result.value.revision);
-        if revision.is_some() {
-            call.mark_replayed();
+            .await?;
+        if let Some(result) = &committed {
+            call.mark_write_outcome(result.replayed);
+            check_ability_receipt(
+                EDIT_ABILITY_LABEL,
+                post_scope.scope(),
+                &note.note_id,
+                result,
+            )?;
         }
-        (revision, post_scope)
+        (committed, post_scope)
     } else {
         (None, space_ctx.clone())
     };
@@ -1196,15 +1242,23 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 note,
                 &saved,
                 committed
-                    .clone()
+                    .as_ref()
+                    .map(|result| result.value.revision.clone())
                     .unwrap_or_else(|| saved.version.revision.clone()),
                 validated_name.clone(),
                 validated_desc.clone(),
             )
-            .await?
+            .await
+            .map_err(|err| {
+                if committed.is_some() {
+                    finish_commit_receipt_error(EDIT_ABILITY_LABEL, !call.has_real_commit(), err)
+                } else {
+                    err
+                }
+            })?
         };
-    let (version_token, replayed) = if let Some(revision) = committed {
-        (revision, true)
+    let version_token = if let Some(result) = committed {
+        result.value.revision
     } else {
         let write_ctx = writer(call, space_ctx.scope()).await?;
         let plan = build_edit_plan(
@@ -1250,7 +1304,13 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 .await?
         };
         call.mark_write_outcome(result.replayed);
-        (result.value.revision, result.replayed)
+        check_ability_receipt(
+            EDIT_ABILITY_LABEL,
+            space_ctx.scope(),
+            &note.note_id,
+            &result,
+        )?;
+        result.value.revision
     };
 
     let muted = call
@@ -1259,7 +1319,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
         .ability_mute_filter(call.account())
         .await
         .map_err(|err| {
-            super::super::note_tools::finish_commit_receipt_error(EDIT_ABILITY_LABEL, replayed, err)
+            finish_commit_receipt_error(EDIT_ABILITY_LABEL, !call.has_real_commit(), err)
         })?
         .is_muted(&AbilityRef {
             identity: saved.identity.clone(),
@@ -1355,6 +1415,12 @@ pub(super) async fn delete(
         )
         .await?;
     call.mark_write_outcome(committed.replayed);
+    check_ability_receipt(
+        DELETE_ABILITY_LABEL,
+        space_ctx.scope(),
+        &plan.note_id,
+        &committed,
+    )?;
 
     Ok(json!({
         "ref": identity.mute_key(),

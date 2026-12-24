@@ -345,7 +345,7 @@ pub(super) struct HydratedHit {
 }
 
 impl SearchEngine {
-    async fn live_flags(
+    pub(super) async fn live_flags(
         &self,
         ctx: &SpaceContext,
         cut: &SnapshotCut,
@@ -360,11 +360,15 @@ impl SearchEngine {
             .await;
         match flags {
             Ok(flags) if flags.len() != ids.len() => Err(internal("projection_live_batch")),
+            Ok(flags) => {
+                self.ensure_cut_not_purged(cut)?;
+                Ok(flags)
+            }
             Err(PortError::Domain(error)) if super::is_not_ready(&error) => {
                 self.ensure_cut_not_erased(cut)?;
                 Err(error.into())
             }
-            result => result,
+            Err(error) => Err(error),
         }
     }
 

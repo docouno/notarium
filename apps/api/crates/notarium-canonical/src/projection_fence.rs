@@ -763,7 +763,7 @@ impl LiveLifecycleFence {
         self.floors(scope).map_or(SpaceSeq::ZERO, |f| f.required)
     }
 
-    fn retired_floor(&self, scope: &HistoryScope) -> Option<SpaceSeq> {
+    pub fn retired_floor(&self, scope: &HistoryScope) -> Option<SpaceSeq> {
         self.floors(scope)?.retired_before
     }
 

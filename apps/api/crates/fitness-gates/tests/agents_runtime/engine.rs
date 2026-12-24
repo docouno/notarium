@@ -15,7 +15,7 @@ use notarium_core::{
 };
 use std::{
     collections::BTreeMap,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::oneshot;
@@ -76,6 +76,9 @@ pub struct ProjectionFixtures {
     pub(super) real: OnceLock<super::real_reads::DerivedReads>,
     pub admitted_sql_effects: AtomicUsize,
     pub(super) get_note_calls: AtomicUsize,
+    pub(super) note_metadata_calls: AtomicUsize,
+    pub(super) note_metadata_batch_calls: AtomicUsize,
+    pub(super) swap_next_note_metadata_batch_for_test: AtomicBool,
     pub(super) fail_next_project_counts: Mutex<Option<DomainError>>,
     pub(super) fail_next_query_graph: Mutex<Option<DomainError>>,
     pub(super) fail_next_search: Mutex<Option<DomainError>>,
@@ -90,6 +93,7 @@ pub struct ProjectionFixtures {
     before_note_metadata: Mutex<Option<MutationPause>>,
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
+    after_note_write: Mutex<Option<MutationPause>>,
     before_folder_lookup: Mutex<Option<MutationPause>>,
     before_folder_write: Mutex<Option<MutationPause>>,
     rejected_note_edit: Mutex<Option<MutationPause>>,
@@ -232,6 +236,10 @@ impl ProjectionFixtures {
 
     pub fn pause_note_move(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_note_move)
+    }
+
+    pub fn pause_after_note_write(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.after_note_write)
     }
 
     pub fn pause_folder_lookup(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
@@ -484,7 +492,10 @@ canonical_port!(NoteWritePort;
                 batch.items.insert(fail_idx, Err(domain_err));
                 return Ok(batch);
             }
-            NoteWritePort::link_many(&self.0, ctx, request).await
+            let cancellation = ctx.budget.cancellation.clone();
+            let result = NoteWritePort::link_many(&self.0, ctx, request).await;
+            MutationPause::enter(&self.1.after_note_write, cancellation).await;
+            result
         })
     }
 
@@ -570,7 +581,10 @@ canonical_port!(NoteWritePort;
                     .unwrap(),
                 ));
             }
-            let committed = NoteWritePort::create_note_at(&self.0, ctx, request).await?;
+            let cancellation = ctx.budget.cancellation.clone();
+            let result = NoteWritePort::create_note_at(&self.0, ctx, request).await;
+            MutationPause::enter(&self.1.after_note_write, cancellation).await;
+            let committed = result?;
             if lose_ack(&self.1.lose_note_create_acks) {
                 return Err(PortError::Unavailable(
                     OperationalFailure::new(
@@ -634,7 +648,10 @@ canonical_port!(NoteWritePort;
                     .unwrap(),
                 ));
             }
-            NoteWritePort::move_note_to(&self.0, ctx, request).await
+            let cancellation = ctx.budget.cancellation.clone();
+            let result = NoteWritePort::move_note_to(&self.0, ctx, request).await;
+            MutationPause::enter(&self.1.after_note_write, cancellation).await;
+            result
         })
     }
 
@@ -1078,6 +1095,7 @@ impl NoteReadPort for TestEngine {
         request: GetNote,
     ) -> PortFuture<'_, NoteMetadataSnapshot> {
         Box::pin(async move {
+            self.1.note_metadata_calls.fetch_add(1, Ordering::Relaxed);
             MutationPause::enter(
                 &self.1.before_note_metadata,
                 ctx.budget.cancellation.clone(),
@@ -1095,10 +1113,24 @@ impl NoteReadPort for TestEngine {
         ctx: SpaceContext,
         requests: Vec<GetNote>,
     ) -> PortFuture<'_, Vec<Option<ClassifiedMetadata>>> {
-        if let Some(real) = self.1.real.get() {
-            return real.notes.get_note_metadata_batch(ctx, requests);
-        }
-        Box::pin(self.0.get_note_metadata_batch(ctx, requests))
+        Box::pin(async move {
+            self.1
+                .note_metadata_batch_calls
+                .fetch_add(1, Ordering::Relaxed);
+            let mut rows = if let Some(real) = self.1.real.get() {
+                real.notes.get_note_metadata_batch(ctx, requests).await?
+            } else {
+                self.0.get_note_metadata_batch(ctx, requests).await?
+            };
+            if self
+                .1
+                .swap_next_note_metadata_batch_for_test
+                .swap(false, Ordering::SeqCst)
+            {
+                rows.swap(0, 1);
+            }
+            Ok(rows)
+        })
     }
 
     fn list_notes(

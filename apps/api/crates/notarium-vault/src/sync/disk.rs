@@ -24,7 +24,9 @@ use notarium_core::{
 use super::{PAGE, VaultError, Worker};
 use crate::{
     carrier::{self, NoteCarrier},
-    filesystem::{EntryFingerprint, EntryKind, FileStamp, ObservedFile, path_error},
+    filesystem::{
+        EntryFingerprint, EntryKind, FileStamp, ObservedFile, SiblingInventory, path_error,
+    },
     journal::{Action, ConflictReason, PendingMove, PublishPurpose},
     paths::{
         PathUse, digest, file_identity, file_stamp, is_note, note_path, path_use, same_file,
@@ -268,7 +270,7 @@ struct Candidate {
     clear_quarantine: bool,
 }
 
-type VerifiedPrefixes = HashMap<PathBuf, EntryFingerprint>;
+type SiblingCache = HashMap<PathBuf, (EntryFingerprint, SiblingInventory)>;
 
 enum SourceName {
     Present,
@@ -1372,7 +1374,7 @@ impl Worker<'_> {
         let mut moved = HashSet::new();
         let mut batch = Vec::new();
         let mut batch_bytes = 0;
-        let mut verified_prefixes = VerifiedPrefixes::new();
+        let mut sibling_cache = SiblingCache::new();
         for candidate in candidates {
             self.check_stop()?;
             if collisions.contains(&candidate.path.key) {
@@ -1393,7 +1395,7 @@ impl Worker<'_> {
                 batch_bytes = 0;
             }
             if let Some(write) = self
-                .prepare_candidate(candidate, loss, &mut verified_prefixes)
+                .prepare_candidate(candidate, loss, &mut sibling_cache)
                 .await?
             {
                 let size = write.byte_size();
@@ -1633,7 +1635,7 @@ impl Worker<'_> {
         &mut self,
         candidate: Candidate,
         loss: u64,
-        verified_prefixes: &mut VerifiedPrefixes,
+        sibling_cache: &mut SiblingCache,
     ) -> Result<Option<Write>, VaultError> {
         let observed = match self.read_disk(&candidate.relative) {
             Ok(Some(observed)) => observed,
@@ -1685,7 +1687,7 @@ impl Worker<'_> {
                 text,
                 loss,
                 candidate.clear_quarantine,
-                verified_prefixes,
+                sibling_cache,
             ))
             .await?;
             Ok(None)
@@ -1835,7 +1837,7 @@ impl Worker<'_> {
         source: &str,
         loss: u64,
         clear_quarantine: bool,
-        verified_prefixes: &mut VerifiedPrefixes,
+        sibling_cache: &mut SiblingCache,
     ) -> Result<(), VaultError> {
         let watched = [PathBuf::from(&old.path.relative), relative.clone()];
         if self.git_busy() || !self.watcher.paths_quiet_since(loss, &watched) {
@@ -1896,12 +1898,7 @@ impl Worker<'_> {
             None
         } else {
             if !self
-                .reconcile_folder_spelling_or_conflict(
-                    &old.path,
-                    &path,
-                    &relative,
-                    verified_prefixes,
-                )
+                .reconcile_folder_spelling_or_conflict(&old.path, &path, &relative, sibling_cache)
                 .await?
             {
                 return Ok(());
@@ -1997,7 +1994,7 @@ impl Worker<'_> {
                     loss,
                     &watched,
                     clear_quarantine,
-                    verified_prefixes,
+                    sibling_cache,
                 ))
                 .await?
                 else {
@@ -2026,7 +2023,7 @@ impl Worker<'_> {
         loss: u64,
         watched: &[PathBuf; 2],
         clear_quarantine: bool,
-        verified_prefixes: &mut VerifiedPrefixes,
+        sibling_cache: &mut SiblingCache,
     ) -> Result<Option<VaultObservation>, VaultError> {
         let Some(current) = self
             .store
@@ -2063,7 +2060,7 @@ impl Worker<'_> {
             return Ok(None);
         }
         if !self
-            .reconcile_folder_spelling_or_conflict(&old.path, &path, relative, verified_prefixes)
+            .reconcile_folder_spelling_or_conflict(&old.path, &path, relative, sibling_cache)
             .await?
         {
             return Ok(None);
@@ -2688,10 +2685,10 @@ impl Worker<'_> {
         old: &VaultPath,
         path: &VaultPath,
         relative: &Path,
-        verified_prefixes: &mut VerifiedPrefixes,
+        sibling_cache: &mut SiblingCache,
     ) -> Result<bool, VaultError> {
         let reason = match self
-            .reconcile_folder_spelling(old, path, verified_prefixes)
+            .reconcile_folder_spelling(old, path, sibling_cache)
             .await
         {
             Ok(()) => return Ok(true),
@@ -2712,7 +2709,7 @@ impl Worker<'_> {
         &mut self,
         old: &VaultPath,
         new: &VaultPath,
-        verified_prefixes: &mut VerifiedPrefixes,
+        sibling_cache: &mut SiblingCache,
     ) -> Result<(), VaultError> {
         // A shared ancestor can change spelling during a move to a different
         // subfolder. Only compare directories up to the first divergent key.
@@ -2745,24 +2742,28 @@ impl Worker<'_> {
                 .await?
                 .ok_or_else(invalid)?;
             if previous != new || folder.name != new {
-                // Later notes still carry the old spelling after the first
-                // rename. Reuse only the sibling scan of an unchanged parent.
+                // Sibling renames share a listing while their parent is unchanged.
                 let directory = new_prefix.parent().unwrap_or(Path::new(""));
                 let metadata = self.vault.open_dir(directory)?.dir_metadata()?;
                 let fingerprint = EntryFingerprint::from_metadata(&metadata);
-                let verified =
-                    folder.name == new && verified_prefixes.get(&new_prefix) == Some(&fingerprint);
-                #[cfg(feature = "test-support")]
-                if !verified {
-                    self.work.folder_alias_scans += 1;
-                }
-                if (!verified && self.vault.has_sibling_alias(&new_prefix)?)
-                    || self.vault.entry_kind_exact(&new_prefix)? != Some(EntryKind::Directory)
+                let alias = if let Some((cached, inventory)) = sibling_cache.get(directory)
+                    && *cached == fingerprint
+                {
+                    inventory.has_alias(new.as_ref())
+                } else {
+                    #[cfg(feature = "test-support")]
+                    {
+                        self.work.folder_alias_scans += 1;
+                    }
+                    let (alias, inventory) = self.vault.scan_sibling_aliases(&new_prefix)?;
+                    if let Some(inventory) = inventory {
+                        sibling_cache.insert(directory.to_owned(), (fingerprint, inventory));
+                    }
+                    alias
+                };
+                if alias || self.vault.entry_kind_exact(&new_prefix)? != Some(EntryKind::Directory)
                 {
                     return Err(invalid().into());
-                }
-                if !verified {
-                    verified_prefixes.insert(new_prefix.clone(), fingerprint);
                 }
                 if folder.name != new {
                     if folder.name != previous {

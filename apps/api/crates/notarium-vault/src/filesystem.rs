@@ -1,5 +1,6 @@
 //! Capability-scoped access to a private data root and an optional Markdown vault.
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs::{File, TryLockError},
     io::{self, Read, Write},
@@ -173,6 +174,20 @@ pub(crate) struct VaultEntry {
     pub(crate) name: OsString,
     pub(crate) kind: EntryKind,
     pub(crate) fingerprint: EntryFingerprint,
+}
+
+#[derive(Default)]
+pub(crate) struct SiblingInventory {
+    // None marks a key with more than one distinct spelling.
+    spellings: HashMap<String, Option<OsString>>,
+}
+
+impl SiblingInventory {
+    pub(crate) fn has_alias(&self, name: &OsStr) -> bool {
+        self.spellings
+            .get(&logical_name(name))
+            .is_some_and(|spelling| spelling.as_deref() != Some(name))
+    }
 }
 
 macro_rules! publication_types {
@@ -613,12 +628,44 @@ impl VaultDir {
         Ok(platform::file_name_matches(&file, leaf)?.then_some(kind))
     }
 
-    pub(crate) fn has_sibling_alias(&self, path: &Path) -> io::Result<bool> {
+    /// Return the alias verdict for this leaf and only cache a complete listing.
+    pub(crate) fn scan_sibling_aliases(
+        &self,
+        path: &Path,
+    ) -> io::Result<(bool, Option<SiblingInventory>)> {
         let (parent, leaf) = split_target(path)?;
         let Some(dir) = self.open_dir_exact(parent)? else {
-            return Ok(false);
+            return Ok((false, None));
         };
-        has_alias_entry(&dir, leaf, None)
+        let mut inventory = SiblingInventory::default();
+        for entry in dir.entries()? {
+            let entry = match present(entry) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => continue,
+                // A single-leaf scan would have stopped at the earlier alias.
+                Err(_) if inventory.has_alias(leaf) => return Ok((true, None)),
+                Err(error) => return Err(error),
+            };
+            let actual = entry.file_name();
+            let Some(name) = actual.to_str() else {
+                continue;
+            };
+            let key = if name.is_ascii() {
+                name.to_ascii_lowercase()
+            } else {
+                lookup_key(name)
+            };
+            inventory
+                .spellings
+                .entry(key)
+                .and_modify(|spelling| {
+                    if spelling.as_ref() != Some(&actual) {
+                        *spelling = None;
+                    }
+                })
+                .or_insert(Some(actual));
+        }
+        Ok((inventory.has_alias(leaf), Some(inventory)))
     }
 
     /// Returns only a held directory whose components have the requested spelling.
