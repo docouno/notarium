@@ -93,9 +93,11 @@ pub struct ProjectionFixtures {
     before_note_metadata: Mutex<Option<MutationPause>>,
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
+    before_note_write: Mutex<Option<MutationPause>>,
     after_note_write: Mutex<Option<MutationPause>>,
     before_folder_lookup: Mutex<Option<MutationPause>>,
     before_folder_write: Mutex<Option<MutationPause>>,
+    after_folder_write: Mutex<Option<MutationPause>>,
     rejected_note_edit: Mutex<Option<MutationPause>>,
     before_memory_append: Mutex<Option<MutationPause>>,
     after_memory_append: Mutex<Option<MutationPause>>,
@@ -238,12 +240,24 @@ impl ProjectionFixtures {
         MutationPause::install(&self.before_note_move)
     }
 
+    pub fn pause_before_note_write(
+        &self,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.before_note_write)
+    }
+
     pub fn pause_after_note_write(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.after_note_write)
     }
 
     pub fn pause_folder_lookup(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_folder_lookup)
+    }
+
+    pub fn pause_after_folder_write(
+        &self,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.after_folder_write)
     }
 
     pub fn pause_folder_write(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
@@ -384,14 +398,39 @@ macro_rules! canonical_port {
 canonical_port!(NoteWritePort;
     replay_create_note_at(Mutation<notarium_core::ports::CreateNoteAtProof>) -> Option<Committed<NotePlacement>>,
     replay_note_placement_parent(Mutation<notarium_core::ports::NotePlacementReplayProof>) -> Option<FolderRef>,
-    replay_note_write(Mutation<NoteWriteProof>) -> Option<Committed<NoteRevision>>,
     mint_and_purge(Mutation<MintAndPurge>) -> Committed<MintAndPurgeResult>,
     rename_note(Mutation<RenameNote>) -> Committed<NoteRevision>,
-    rename_project(Mutation<RenameProject>) -> Committed<FolderRevision>,
     mark_project(Mutation<MarkProject>) -> Committed<FolderRevision>,
     set_project_archived(Mutation<SetProjectArchived>) -> Committed<FolderRevision>,
     accept_batch(AcceptBatch) -> BatchResult<NoteRevision>,
     accept_external_observation(Mutation<ExternalObservation>) -> ExternalObservationResult;
+
+    fn replay_note_write(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<NoteWriteProof>,
+    ) -> PortFuture<'_, Option<Committed<NoteRevision>>> {
+        Box::pin(async move {
+            let cancellation = ctx.budget.cancellation.clone();
+            let result = NoteWritePort::replay_note_write(&self.0, ctx, request).await;
+            MutationPause::enter(&self.1.after_note_write, cancellation).await;
+            result
+        })
+    }
+
+    fn rename_project(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<RenameProject>,
+    ) -> PortFuture<'_, Committed<FolderRevision>> {
+        Box::pin(async move {
+            let cancellation = ctx.budget.cancellation.clone();
+            MutationPause::enter(&self.1.before_folder_write, cancellation.clone()).await;
+            let result = NoteWritePort::rename_project(&self.0, ctx, request).await;
+            MutationPause::enter(&self.1.after_folder_write, cancellation).await;
+            result
+        })
+    }
 
     fn move_folder(
         &self,
@@ -399,8 +438,11 @@ canonical_port!(NoteWritePort;
         request: Mutation<MoveFolder>,
     ) -> PortFuture<'_, Committed<FolderRevision>> {
         Box::pin(async move {
-            MutationPause::enter(&self.1.before_folder_write, ctx.budget.cancellation.clone()).await;
-            NoteWritePort::move_folder(&self.0, ctx, request).await
+            let cancellation = ctx.budget.cancellation.clone();
+            MutationPause::enter(&self.1.before_folder_write, cancellation.clone()).await;
+            let result = NoteWritePort::move_folder(&self.0, ctx, request).await;
+            MutationPause::enter(&self.1.after_folder_write, cancellation).await;
+            result
         })
     }
 
@@ -410,8 +452,11 @@ canonical_port!(NoteWritePort;
         request: Mutation<RenameFolder>,
     ) -> PortFuture<'_, Committed<FolderRevision>> {
         Box::pin(async move {
-            MutationPause::enter(&self.1.before_folder_write, ctx.budget.cancellation.clone()).await;
-            NoteWritePort::rename_folder(&self.0, ctx, request).await
+            let cancellation = ctx.budget.cancellation.clone();
+            MutationPause::enter(&self.1.before_folder_write, cancellation.clone()).await;
+            let result = NoteWritePort::rename_folder(&self.0, ctx, request).await;
+            MutationPause::enter(&self.1.after_folder_write, cancellation).await;
+            result
         })
     }
 
@@ -424,7 +469,10 @@ canonical_port!(NoteWritePort;
             if let Some(err) = self.1.fail_next_link_domain.lock().unwrap().take() {
                 return Err(err.into());
             }
-            NoteWritePort::link(&self.0, ctx, request).await
+            let cancellation = ctx.budget.cancellation.clone();
+            let result = NoteWritePort::link(&self.0, ctx, request).await;
+            MutationPause::enter(&self.1.after_note_write, cancellation).await;
+            result
         })
     }
 
@@ -493,6 +541,7 @@ canonical_port!(NoteWritePort;
                 return Ok(batch);
             }
             let cancellation = ctx.budget.cancellation.clone();
+            MutationPause::enter(&self.1.before_note_write, cancellation.clone()).await;
             let result = NoteWritePort::link_many(&self.0, ctx, request).await;
             MutationPause::enter(&self.1.after_note_write, cancellation).await;
             result
@@ -582,6 +631,7 @@ canonical_port!(NoteWritePort;
                 ));
             }
             let cancellation = ctx.budget.cancellation.clone();
+            MutationPause::enter(&self.1.before_note_write, cancellation.clone()).await;
             let result = NoteWritePort::create_note_at(&self.0, ctx, request).await;
             MutationPause::enter(&self.1.after_note_write, cancellation).await;
             let committed = result?;
@@ -701,9 +751,7 @@ canonical_port!(NoteWritePort;
             let cancel = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_memory_append, cancel.clone()).await;
             let result = NoteWritePort::append_memory(&self.0, ctx, request).await;
-            if result.is_ok() {
-                MutationPause::enter(&self.1.after_memory_append, cancel).await;
-            }
+            MutationPause::enter(&self.1.after_memory_append, cancel).await;
             result
         })
     }

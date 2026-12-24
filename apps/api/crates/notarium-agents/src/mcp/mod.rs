@@ -1075,7 +1075,10 @@ pub(in crate::mcp) fn is_destination_validation_error(error: &PortError) -> bool
 type HiddenFolderKey = (SpaceId, Option<FolderId>, FolderId);
 
 pub(super) enum CachedFolderWitness {
-    Visible(Option<FolderId>),
+    Visible {
+        project: Option<FolderId>,
+        wide: bool,
+    },
     Hidden,
 }
 
@@ -1434,10 +1437,7 @@ impl<'a> ToolCallContext<'a> {
         &self,
         scope: SpaceContext,
     ) -> Result<SpaceContext, PortError> {
-        let space_id = scope.scope().space_id.clone();
-        self.invalidate_provider_selection(&space_id);
-        self.clear_witness_caches();
-        let scope = SpaceContext::new(scope.auth().clone(), scope.scope().clone(), self.budget())?;
+        let scope = self.post_write_scope(&scope)?;
         if self.is_in_app() {
             self.confine_scope(scope).await
         } else {
@@ -1998,6 +1998,16 @@ impl<'a> ToolCallContext<'a> {
         self.clear_witness_caches();
     }
 
+    pub(super) fn rollback_uncommitted_hidden(
+        &self,
+        checkpoint: BranchEgressScope,
+        error: &PortError,
+    ) {
+        if !self.has_real_commit() && corpus::hidden(error) {
+            self.rollback_egress(checkpoint);
+        }
+    }
+
     fn hidden_folder_witnesses(
         &self,
     ) -> std::sync::MutexGuard<'_, std::collections::HashMap<HiddenFolderKey, CachedFolderWitness>>
@@ -2017,6 +2027,10 @@ impl<'a> ToolCallContext<'a> {
 
     fn take_egress_since(&self, checkpoint: BranchEgressScope) -> BranchEgressScope {
         self.clear_witness_caches();
+        take_egress_since(&self.egress, checkpoint)
+    }
+
+    fn take_egress_since_keep_cache(&self, checkpoint: BranchEgressScope) -> BranchEgressScope {
         take_egress_since(&self.egress, checkpoint)
     }
 

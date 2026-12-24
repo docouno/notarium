@@ -314,12 +314,14 @@ pub(super) async fn handle(
     args: Value,
 ) -> Result<Value, PortError> {
     match tool {
-        ToolName::ListAbilities => list(call, decode(args)?).await,
-        ToolName::GetAbility => get(call, decode(args)?).await,
-        ToolName::UseRole | ToolName::UseSkill => use_ability(call, tool, decode(args)?).await,
-        ToolName::CreateAbility => author::create(call, decode(args)?).await,
-        ToolName::EditAbility => author::edit(call, decode(args)?).await,
-        ToolName::DeleteAbility => author::delete(call, decode(args)?).await,
+        ToolName::ListAbilities => Box::pin(list(call, decode(args)?)).await,
+        ToolName::GetAbility => Box::pin(get(call, decode(args)?)).await,
+        ToolName::UseRole | ToolName::UseSkill => {
+            Box::pin(use_ability(call, tool, decode(args)?)).await
+        }
+        ToolName::CreateAbility => Box::pin(author::create(call, decode(args)?)).await,
+        ToolName::EditAbility => Box::pin(author::edit(call, decode(args)?)).await,
+        ToolName::DeleteAbility => Box::pin(author::delete(call, decode(args)?)).await,
         _ => Err(invalid(ValidationReason::InvalidQuery)),
     }
 }
@@ -1677,26 +1679,29 @@ pub(super) async fn parse_explicit_identity(
 
 // Filter project membership before picking a Space. A matching ID in an
 // unrelated project must not shadow the Instance ability.
-async fn scoped_note_identity(
+async fn scoped_note_identity<F, Fut>(
     registry: &ToolRegistry,
-    account: AccountContext,
+    mut account_for_space: F,
     note_id: NoteId,
     primary: &SpaceId,
     instance: Option<&SpaceId>,
     project_allowed: impl Fn(&FolderId) -> bool,
-) -> Result<Option<AbilitySummary>, PortError> {
+) -> Result<Option<AbilitySummary>, PortError>
+where
+    F: FnMut(&SpaceId) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<AccountContext>, PortError>>,
+{
     for space_id in std::iter::once(primary).chain(instance.filter(|id| *id != primary)) {
+        let Some(account) = account_for_space(space_id).await? else {
+            continue;
+        };
         let identity = AbilityIdentity::Note {
             note: NoteRef {
                 space_id: space_id.clone(),
                 note_id: note_id.clone(),
             },
         };
-        match registry
-            .catalog
-            .ability_summary(account.clone(), identity)
-            .await
-        {
+        match registry.catalog.ability_summary(account, identity).await {
             Ok(summary)
                 if match &summary.reference.scope {
                     AbilityScope::Project(folder) => {
@@ -1744,14 +1749,29 @@ pub(super) async fn parse_explicit_identity_scoped(
                 .flatten()
         });
         if let Some(space_id) = target_space {
-            return Ok(scoped_note_identity(
+            return Ok(Box::pin(scoped_note_identity(
                 call.registry,
-                call.account(),
+                |candidate_space| {
+                    let candidate_space = candidate_space.clone();
+                    async move {
+                        if call.is_in_app() {
+                            match session::space(call, &candidate_space).await {
+                                Ok(ctx) => {
+                                    Ok(Some(AccountContext::new(ctx.auth().clone(), call.budget())))
+                                }
+                                Err(err) if corpus::hidden(&err) => Ok(None),
+                                Err(err) => Err(err),
+                            }
+                        } else {
+                            Ok(Some(call.account()))
+                        }
+                    }
+                },
                 note_id,
                 space_id,
                 call.auth.instance_space(),
                 |id| allow_any_project || project.is_some_and(|p| &p.folder_id == id),
-            )
+            ))
             .await?
             .map(|summary| ExplicitAbility::Loaded(Box::new(summary))));
         }
@@ -2328,7 +2348,7 @@ where
     F: FnMut(&SpaceId) -> Fut,
     Fut: std::future::Future<Output = Result<SpaceContext, PortError>>,
 {
-    resolve_attached_skills_inner(
+    Box::pin(resolve_attached_skills_inner(
         catalog,
         account,
         instance_space,
@@ -2338,7 +2358,7 @@ where
         mutes,
         None,
         None,
-    )
+    ))
     .await
 }
 
@@ -2404,18 +2424,27 @@ where
                             note_id: note_id.clone(),
                         },
                     };
-                    if let Some(call) = in_app_call
-                        && call.auth.is_instance_space(&space)
-                    {
-                        let _ = witness_scanned_instance_space(
-                            call,
-                            &mut in_app_space_cache,
-                            &space,
-                            err_witnesses.as_deref_mut(),
-                        )
-                        .await?;
-                    }
-                    match catalog.ability_summary(account(), id).await {
+                    let lookup_account =
+                        if let Some(call) = in_app_call.filter(|call| call.is_in_app()) {
+                            if call.auth.is_instance_space(&space) {
+                                let _ = witness_scanned_instance_space(
+                                    call,
+                                    &mut in_app_space_cache,
+                                    &space,
+                                    err_witnesses.as_deref_mut(),
+                                )
+                                .await?;
+                            }
+                            let Some(ctx) =
+                                cached_space_ctx(call, &space, &mut in_app_space_cache).await?
+                            else {
+                                continue;
+                            };
+                            AccountContext::new(ctx.auth().clone(), call.budget())
+                        } else {
+                            account()
+                        };
+                    match catalog.ability_summary(lookup_account, id).await {
                         Ok(summary) => {
                             if !role.reference.scope.can_attach(&summary.reference.scope) {
                                 continue;
@@ -2564,7 +2593,7 @@ async fn resolve_attached_skills(
     mutes: &notarium_core::ports::AbilityMuteFilter,
     err_witnesses: &mut AbilityErrorWitnesses,
 ) -> Result<Vec<AbilitySummary>, PortError> {
-    resolve_attached_skills_inner(
+    Box::pin(resolve_attached_skills_inner(
         call.registry.catalog.as_ref(),
         || call.account(),
         call.auth.instance_space(),
@@ -2577,7 +2606,7 @@ async fn resolve_attached_skills(
         mutes,
         Some(call),
         Some(err_witnesses),
-    )
+    ))
     .await
 }
 
@@ -3536,6 +3565,7 @@ pub async fn bind_chat_role(
         .control
         .ability_mute_filter(owner_account.clone())
         .await?;
+    let primary = super::runtime_abilities::confine_interactive_primary(&primary, selection)?;
     let run_account = AccountContext::new(primary.auth().clone(), primary.budget.clone());
     let trimmed = selector.trim();
     let explicit_ability = if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
@@ -3548,7 +3578,10 @@ pub async fn bind_chat_role(
     } else if let Ok(note_id) = NoteId::parse_v1(trimmed) {
         scoped_note_identity(
             registry,
-            run_account.clone(),
+            |_| {
+                let acc = run_account.clone();
+                async move { Ok(Some(acc)) }
+            },
             note_id,
             &primary.scope().space_id,
             primary.auth().instance_space(),

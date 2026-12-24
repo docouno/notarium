@@ -324,14 +324,36 @@ pub(in crate::mcp::note_tools) async fn prepare(
     {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
-    let mut witnessed_anchors = std::collections::BTreeSet::new();
+    let mut witnessed_anchors = std::collections::BTreeSet::from([place.project.reference.clone()]);
+    let mut extra_anchors = Vec::new();
     for step in &steps {
         if let CreateStep::Ready(draft) = step
             && witnessed_anchors.insert(draft.destination.anchor.clone())
         {
-            corpus::record_folder_origin(provider, &provider_scope, &draft.destination.anchor)
+            extra_anchors.push(draft.destination.anchor.clone());
+        }
+    }
+    if !extra_anchors.is_empty() && provider.is_in_app() {
+        let project_pin = crate::mcp::note_tools::hidden_note_project_pin(
+            &provider_scope,
+            provider
+                .provider_selection(&provider_scope)
                 .await
-                .map_err(|err| provider.collapse_hidden(err))?;
+                .map_err(|err| provider.collapse_hidden(err))?
+                .as_ref(),
+        );
+        corpus::preload_folder_origins(provider, &provider_scope, &project_pin, &extra_anchors)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
+        for anchor in &extra_anchors {
+            crate::mcp::note_tools::witness_cached_folder(
+                provider,
+                &provider_scope,
+                &project_pin,
+                anchor,
+            )
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
         }
     }
     Ok(ProposedCreates {

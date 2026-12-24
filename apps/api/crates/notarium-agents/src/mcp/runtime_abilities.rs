@@ -220,6 +220,27 @@ fn role_scope_matches_interactive(
     }
 }
 
+pub(super) fn confine_interactive_primary(
+    primary: &SpaceContext,
+    selection: &ProviderSelection,
+) -> Result<SpaceContext, PortError> {
+    let mut confined = primary.clone();
+    let allowed: BTreeSet<notarium_core::classes::DocClass> = selection
+        .policy
+        .allowed_classes
+        .iter()
+        .copied()
+        .filter(|class| *class != notarium_core::classes::DocClass::EncryptedNote)
+        .collect();
+    if !allowed.is_empty() {
+        confined = confined.restrict_read_classes(&allowed)?;
+    }
+    if let Some(limit) = &selection.project_only {
+        confined = confined.restrict_to_project(limit)?;
+    }
+    Ok(confined)
+}
+
 struct Reader<'a> {
     registry: &'a ToolRegistry,
     primary: &'a SpaceContext,
@@ -367,14 +388,24 @@ impl<'a> Reader<'a> {
         role: &AbilitySummary,
         mutes: &notarium_core::ports::AbilityMuteFilter,
     ) -> Result<Vec<AbilitySummary>, PortError> {
+        let confined_primary = confine_interactive_primary(self.primary, self.selection)?;
         super::ability_tools::resolve_attached_skills_with(
             self.registry.catalog.as_ref(),
-            || self.account(),
-            self.primary.auth().instance_space(),
-            self.primary.auth().can_view_any_system_ability(),
+            || AccountContext::new(confined_primary.auth().clone(), self.budget()),
+            confined_primary.auth().instance_space(),
+            confined_primary.auth().can_view_any_system_ability(),
             |space_id| {
                 let space_id = space_id.clone();
-                async move { self.source(&space_id).await }
+                let confined_primary = confined_primary.clone();
+                async move {
+                    if space_id == confined_primary.scope().space_id {
+                        let mut current = confined_primary;
+                        current.budget = self.budget();
+                        Ok(current)
+                    } else {
+                        self.source(&space_id).await
+                    }
+                }
             },
             role,
             mutes,

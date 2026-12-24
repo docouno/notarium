@@ -2261,6 +2261,14 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         .expect("idempotent edit_ability(muted: true) replay must succeed after project trash");
     assert_eq!(muted_replay.structured_content["muted"], json!(true));
 
+    Box::pin(verify_project_only_colliding_note_id_shadow(
+        &fixture,
+        &admin_refreshed,
+        &shared.history,
+        &listener,
+    ))
+    .await;
+
     fixture
         .storage
         .clock
@@ -2268,6 +2276,440 @@ async fn instance_space_taint_admin_and_keeper(pg: bool) {
         .store(orig_clock, std::sync::atomic::Ordering::SeqCst);
 
     fixture.close().await;
+}
+
+/// Under `selection.project_only`, a hidden Space-root `.abilities/` skill/role with the same
+/// bare NoteId as an `Instance` ability must NOT shadow the visible `Instance` ability in
+/// `get_ability`, `use_skill`, `use_role` (`AbilitySkillLink::Note`), `bind_chat_role`, or
+/// interactive `runtime_abilities` (`Reader::resolve_role_skills`).
+async fn verify_project_only_colliding_note_id_shadow(
+    fixture: &RuntimeFixture,
+    admin_refreshed: &AccountContext,
+    shared_history: &notarium_core::model::HistoryScope,
+    listener: &TcpListener,
+) {
+    let shadow_proj_id = FolderId::from_bytes([243; 16]);
+    let shared_space_shadow = fixture
+        .canonical
+        .read_space(&shared_history.space_id)
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: shared_history.clone(),
+            active_epoch: shared_space_shadow.active_epoch,
+            folder_id: shadow_proj_id.clone(),
+            parent: None,
+            slug: "shadow-proj".into(),
+            display_name: "Shadow Proj".into(),
+            is_project: true,
+            project_slug: Some("shadow-proj".into()),
+            actor: admin_refreshed.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let shadow_proj_ref = FolderRef {
+        space_id: shared_history.space_id.clone(),
+        folder_id: shadow_proj_id.clone(),
+    };
+    let shadow_inst_skill = call(
+        fixture,
+        admin_refreshed,
+        244,
+        "create_ability",
+        json!({
+            "kind": "skill",
+            "name": "shadow-inst-skill",
+            "description": "Instance skill for project_only shadowing regression",
+            "instructions": "SHADOW_INST_SKILL_TEXT",
+            "scope": { "kind": "instance" },
+        }),
+    )
+    .await
+    .unwrap();
+    let shadow_inst_skill_ref = shadow_inst_skill.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shadow_inst_skill_note_id =
+        match AbilityIdentity::parse_mute_key(&shadow_inst_skill_ref).unwrap() {
+            AbilityIdentity::Note { note } => note.note_id,
+            other => panic!("expected note identity, got {other:?}"),
+        };
+    let shadow_inst_role = call(
+        fixture,
+        admin_refreshed,
+        245,
+        "create_ability",
+        json!({
+            "kind": "role",
+            "name": "shadow-inst-role",
+            "description": "Instance role attaching bare NoteId skill",
+            "instructions": "SHADOW_INST_ROLE_TEXT",
+            "skills": [shadow_inst_skill_note_id.to_string()],
+            "scope": { "kind": "instance" },
+        }),
+    )
+    .await
+    .unwrap();
+    let shadow_inst_role_ref = shadow_inst_role.structured_content["ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shadow_inst_role_note_id =
+        match AbilityIdentity::parse_mute_key(&shadow_inst_role_ref).unwrap() {
+            AbilityIdentity::Note { note } => note.note_id,
+            other => panic!("expected note identity, got {other:?}"),
+        };
+    // Place healthy Space-root `.abilities/` notes with the exact same NoteIds.
+    let shared_space_ctx = SpaceContext::new(
+        admin_refreshed.auth().clone(),
+        shared_history.clone(),
+        budget(),
+    )
+    .unwrap();
+    let shared_abilities_folder = fixture
+        .canonical
+        .resolve_folder_path(shared_space_ctx.clone(), None, ".abilities".into())
+        .await
+        .unwrap()
+        .expect("space-root .abilities folder")
+        .reference
+        .folder_id;
+    for (tag, collide_id, kind, slug) in [
+        (
+            246u8,
+            shadow_inst_skill_note_id.clone(),
+            "skill",
+            "shadow-space-skill",
+        ),
+        (
+            247u8,
+            shadow_inst_role_note_id.clone(),
+            "role",
+            "shadow-space-role",
+        ),
+    ] {
+        let carrier = format!(
+            "---\nkind: {kind}\nname: {slug}\ndescription: Hidden space-root shadow\n---\nHIDDEN_SHADOW_BODY\n"
+        );
+        fixture
+            .canonical
+            .create_note(
+                shared_space_ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        actor: admin_refreshed.auth().principal().clone(),
+                        scope: shared_history.clone(),
+                        key: CommandKey::from_bytes([tag; 16]),
+                        hash: ContentDigest::from_bytes([tag; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: notarium_core::ports::CreateNote {
+                        note: collide_id.clone(),
+                        slug: slug.into(),
+                        class: DocClass::Skill,
+                        carrier,
+                        folder_page: false,
+                        parent: Some(shared_abilities_folder.clone()),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let shadow_check = fixture
+            .canonical
+            .ability_summary(
+                admin_refreshed.clone(),
+                AbilityIdentity::Note {
+                    note: notarium_core::model::NoteRef {
+                        space_id: shared_history.space_id.clone(),
+                        note_id: collide_id,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            shadow_check.healthy,
+            "space-root colliding {kind} must be genuinely healthy to prove confinement"
+        );
+    }
+    // Create a project role directly with an UNQUALIFIED bare NoteId skill link
+    // (`AbilitySkillLink::Note { space_id: None, note_id }`) so both `use_role` and
+    // interactive `Reader::resolve_role_skills` probe `[shared, instance]` in order.
+    let proj_role_note_id = NoteId::from_bytes([248; 16]);
+    fixture
+        .canonical
+        .create_note_at(
+            shared_space_ctx.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    actor: admin_refreshed.auth().principal().clone(),
+                    scope: shared_history.clone(),
+                    key: CommandKey::from_bytes([248; 16]),
+                    hash: ContentDigest::from_bytes([248; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: proj_role_note_id.clone(),
+                    destination: notarium_core::ports::NoteDestination::EnsureSuffix {
+                        base: Some(shadow_proj_id.clone()),
+                        suffix: ".abilities".into(),
+                    },
+                    slug: "shadow-proj-role".into(),
+                    class: DocClass::Skill,
+                    carrier: format!(
+                        "---\nkind: role\nname: shadow-proj-role\ndescription: Attaches colliding bare NoteId skill\nskills:\n  - {}\n---\nSHADOW_PROJ_ROLE_TEXT\n",
+                        shadow_inst_skill_note_id.as_str()
+                    ),
+                    folder_page: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let proj_role_summary = fixture
+        .canonical
+        .ability_summary(
+            admin_refreshed.clone(),
+            AbilityIdentity::Note {
+                note: notarium_core::model::NoteRef {
+                    space_id: shared_history.space_id.clone(),
+                    note_id: proj_role_note_id,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        proj_role_summary.skill_links,
+        vec![notarium_core::ports::AbilitySkillLink::Note {
+            space_id: None,
+            note_id: shadow_inst_skill_note_id.clone(),
+        }]
+    );
+
+    let po_local = loopback_provider(fixture, admin_refreshed, listener, 220, false).await;
+    approve_disclosure(
+        fixture,
+        admin_refreshed,
+        &po_local,
+        225,
+        ProviderAttachmentTarget::Personal {
+            owner: admin_refreshed.auth().principal().clone(),
+            space: shared_history.space_id.clone(),
+        },
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+    approve_disclosure(
+        fixture,
+        admin_refreshed,
+        &po_local,
+        226,
+        ProviderAttachmentTarget::Project(shadow_proj_ref.clone()),
+        [DocClass::UserDoc, DocClass::Skill].into(),
+    )
+    .await;
+    let po_ep = EpisodeId::from_bytes([230; 16]);
+    fixture
+        .control
+        .start_or_resume_episode(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(fixture, admin_refreshed, 230).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: po_ep.clone(),
+                        name: None,
+                    },
+                    project_hint: Some(shadow_proj_ref.clone()),
+                    active_role: None,
+                    expected_project_hint: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let po_run = admin_refreshed
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([230; 16]),
+            shared_history.space_id.clone(),
+            ChatAudience::Shared,
+            admin_refreshed.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(po_ep.clone());
+    let po_ctx_for = |tag: u8| McpInvocationContext {
+        account: AccountContext::new(po_run.clone(), budget()),
+        target: EgressTarget::InAppProvider {
+            provider: po_local.resource.id.clone(),
+            model: po_local.model.clone(),
+            primary_project: Some(shadow_proj_ref.clone()),
+        },
+        request_key: CommandKey::from_bytes([0xAB, tag, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+    };
+    let got_skill = po_local
+        .registry
+        .call_tool(
+            po_ctx_for(1),
+            "get_ability",
+            json!({ "ref": shadow_inst_skill_note_id.to_string() }),
+        )
+        .await
+        .expect("bare NoteId get_ability must resolve Instance skill under project_only");
+    assert_eq!(
+        got_skill.structured_content["name"],
+        json!("shadow-inst-skill")
+    );
+    let used_skill = po_local
+        .registry
+        .call_tool(
+            po_ctx_for(2),
+            "use_skill",
+            json!({ "skill": shadow_inst_skill_note_id.to_string() }),
+        )
+        .await
+        .expect("bare NoteId use_skill must resolve Instance skill under project_only");
+    assert_eq!(
+        used_skill.structured_content["name"],
+        json!("shadow-inst-skill")
+    );
+    let used_role = po_local
+        .registry
+        .call_tool(
+            po_ctx_for(3),
+            "use_role",
+            json!({ "role": "shadow-proj-role" }),
+        )
+        .await
+        .expect("project role attaching colliding bare NoteId must resolve Instance skill");
+    assert_eq!(
+        used_role.structured_content["skills"][0]["name"],
+        json!("shadow-inst-skill")
+    );
+    let po_space_ctx = SpaceContext::new(po_run.clone(), shared_history.clone(), budget()).unwrap();
+    let po_selection = po_local
+        .provider
+        .select_provider(
+            po_space_ctx.clone(),
+            SelectProvider {
+                kind: PreferenceModelKind::Completion,
+                resource: Some(po_local.resource.id.clone()),
+                model: Some(po_local.model.clone()),
+                project: Some(shadow_proj_ref.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(po_selection.project_only.as_ref(), Some(&shadow_proj_ref));
+    notarium_agents::mcp::bind_chat_role_for_test(
+        &po_local.registry,
+        admin_refreshed.clone(),
+        po_space_ctx.clone(),
+        &po_selection,
+        &po_ep,
+        &shadow_inst_role_note_id.to_string(),
+        Some(&shadow_proj_ref),
+        &AgentRunId::from_bytes([230; 16]),
+    )
+    .await
+    .expect("bind_chat_role with colliding bare NoteId must bind Instance role under project_only");
+    let po_loaded =
+        runtime_abilities::interactive(&po_local.registry, &po_space_ctx, &po_selection, &po_ep)
+            .await
+            .expect(
+                "interactive runtime_abilities must resolve attached bare NoteId to Instance skill",
+            );
+    let po_rendered: String = po_loaded
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ProviderMessage::Document(doc) => Some(doc.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        po_rendered.contains("SHADOW_INST_ROLE_TEXT")
+            && po_rendered.contains("SHADOW_INST_SKILL_TEXT")
+            && !po_rendered.contains("HIDDEN_SHADOW_BODY"),
+        "expected Instance role + skill without Space-root shadow, got: {po_rendered}"
+    );
+    // Also bind the project role (`AbilityScope::Project(shadow_proj)`) with its
+    // unqualified bare NoteId link on a fresh episode so `Reader::resolve_role_skills`
+    // probes `[shared, instance]` under `selection.project_only`.
+    let po_ep_proj = EpisodeId::from_bytes([231; 16]);
+    fixture
+        .control
+        .start_or_resume_episode(
+            admin_refreshed.clone(),
+            AccountMutation {
+                identity: identity(fixture, admin_refreshed, 231).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: po_ep_proj.clone(),
+                        name: None,
+                    },
+                    project_hint: Some(shadow_proj_ref.clone()),
+                    active_role: None,
+                    expected_project_hint: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let po_run_proj = admin_refreshed
+        .auth()
+        .for_agent_run(
+            AgentRunId::from_bytes([231; 16]),
+            shared_history.space_id.clone(),
+            ChatAudience::Shared,
+            admin_refreshed.auth().spaces().clone(),
+        )
+        .unwrap()
+        .with_chat_episode(po_ep_proj.clone());
+    let po_space_ctx_proj =
+        SpaceContext::new(po_run_proj, shared_history.clone(), budget()).unwrap();
+    notarium_agents::mcp::bind_chat_role_for_test(
+        &po_local.registry,
+        admin_refreshed.clone(),
+        po_space_ctx_proj.clone(),
+        &po_selection,
+        &po_ep_proj,
+        "shadow-proj-role",
+        Some(&shadow_proj_ref),
+        &AgentRunId::from_bytes([231; 16]),
+    )
+    .await
+    .expect("bind_chat_role for shadow-proj-role must succeed under project_only");
+    let po_proj_loaded = runtime_abilities::interactive(
+        &po_local.registry,
+        &po_space_ctx_proj,
+        &po_selection,
+        &po_ep_proj,
+    )
+    .await
+    .expect("interactive runtime_abilities must resolve project role's unqualified bare NoteId to Instance skill");
+    let po_proj_rendered: String = po_proj_loaded
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ProviderMessage::Document(doc) => Some(doc.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        po_proj_rendered.contains("SHADOW_PROJ_ROLE_TEXT")
+            && po_proj_rendered.contains("SHADOW_INST_SKILL_TEXT")
+            && !po_proj_rendered.contains("HIDDEN_SHADOW_BODY"),
+        "expected project role + Instance skill without Space-root shadow, got: {po_proj_rendered}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

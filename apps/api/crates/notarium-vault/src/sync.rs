@@ -6767,4 +6767,175 @@ mod tests {
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn superseded_confirmed_move_defers_new_revision_instead_of_dropping_it() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("alpha", 175, "# Alpha\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old = worker.known["alpha.md"].clone();
+        let old_stamp = worker
+            .read_disk(Path::new("alpha.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        env.store
+            .rename_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 176),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: "beta".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let r2 = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .expect("renamed r2 head");
+        let r2_bytes = crate::carrier::materialize(&r2.carrier, r2.class, &note).unwrap();
+        fs::write(env.root.join("beta.md"), &r2_bytes).unwrap();
+        let installed = worker
+            .read_disk(Path::new("beta.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+        let confirmed = VaultObservation {
+            note: note.clone(),
+            revision: r2.note.revision.clone(),
+            path: vault_path(Path::new("beta.md")).unwrap(),
+            file: crate::paths::file_stamp(&installed),
+            carrier_digest: notarium_syntax::content_digest(&r2.carrier),
+        };
+        record_installation(
+            &mut worker,
+            &confirmed,
+            PublishPurpose::Note,
+            None,
+            Some((PathBuf::from("alpha.md"), old_stamp.clone())),
+        );
+        worker
+            .confirm_observation(Some(old.clone()), confirmed)
+            .await
+            .unwrap();
+        // Produce a newer canonical revision R3 while the R2 intent is still in the journal.
+        env.edit(&note, 177, "# Beta R3\n").await;
+        let r3 = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .expect("edited r3 head");
+        let r3_bytes = crate::carrier::materialize(&r3.carrier, r3.class, &note).unwrap();
+
+        let placed = worker
+            .place_note(
+                PathBuf::from("beta.md"),
+                &r3,
+                r3_bytes,
+                Some(old),
+                None,
+                Some((PathBuf::from("alpha.md"), old_stamp)),
+            )
+            .await
+            .unwrap();
+        assert!(!placed);
+        assert!(
+            worker.deferred.contains(&note),
+            "superseded confirmed move recovery must defer R3 for follow-up materialization"
+        );
+        assert!(!env.root.join("alpha.md").exists());
+        worker.resume_deferred().await.unwrap();
+        assert_eq!(
+            fs::read_to_string(env.root.join("beta.md")).unwrap(),
+            crate::carrier::materialize(&r3.carrier, r3.class, &note).unwrap()
+        );
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn recover_publications_clears_empty_staged_move_on_diverged_source() {
+        let env = TestEnv::open().await;
+        let ctx = test_context(&env.scope);
+        let note = env.create("alpha", 178, "# Alpha\n").await;
+        let mut worker = env.open_worker().await;
+        worker.materialize(&note).await.unwrap();
+        let old_stamp = worker
+            .read_disk(Path::new("alpha.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+
+        env.store
+            .rename_note(
+                ctx.clone(),
+                Mutation {
+                    identity: test_identity(&env.scope, 179),
+                    preconditions: Preconditions::default(),
+                    input: RenameNote {
+                        plan: None,
+                        note: note.clone(),
+                        slug: "beta".into(),
+                        title: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let head = env
+            .store
+            .read_vault_note(&ctx, &note)
+            .await
+            .unwrap()
+            .expect("renamed head");
+        let bytes = crate::carrier::materialize(&head.carrier, head.class, &note).unwrap();
+        fs::write(env.root.join("beta.md"), &bytes).unwrap();
+        let installed = worker
+            .read_disk(Path::new("beta.md"))
+            .unwrap()
+            .unwrap()
+            .stamp;
+        let unconfirmed = VaultObservation {
+            note: note.clone(),
+            revision: head.note.revision.clone(),
+            path: vault_path(Path::new("beta.md")).unwrap(),
+            file: crate::paths::file_stamp(&installed),
+            carrier_digest: notarium_syntax::content_digest(&head.carrier),
+        };
+        record_installation(
+            &mut worker,
+            &unconfirmed,
+            PublishPurpose::Note,
+            None,
+            Some((PathBuf::from("alpha.md"), old_stamp)),
+        );
+        // Local edit on alpha.md causes materialize_inner to diverge, while unconfirmed beta.md is deleted.
+        fs::write(env.root.join("alpha.md"), "# Local Diverged Edit\n").unwrap();
+        fs::remove_file(env.root.join("beta.md")).unwrap();
+
+        worker.recover_publications(&[]).await.unwrap();
+        assert!(
+            worker
+                .journal
+                .intents_at(Path::new("beta.md"))
+                .next()
+                .is_none(),
+            "recover_publications must clear an empty unconfirmed staged move even when source diverged"
+        );
+        assert!(worker.journal.conflicts().is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
 }

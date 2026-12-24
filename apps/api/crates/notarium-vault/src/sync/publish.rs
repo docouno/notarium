@@ -745,6 +745,25 @@ impl Worker<'_> {
         None
     }
 
+    fn is_empty_staged_move(&self, intent: &Intent) -> std::io::Result<bool> {
+        let Action::Publish(action) = &intent.action else {
+            return Ok(false);
+        };
+        if action.purpose != PublishPurpose::Note
+            || action.expected.is_some()
+            || action.staged.is_none()
+            || action.retire.is_none()
+            || action.abandoned
+            || intent.disposing
+        {
+            return Ok(false);
+        }
+        let slot = publication::slot(intent)?;
+        Ok(self.vault.entry_kind(&intent.target)?.is_none()
+            && self.vault.entry_kind(&slot)?.is_none()
+            && self.vault.recovered_capture(&slot)?.is_none())
+    }
+
     pub(super) async fn place_note(
         &mut self,
         target: PathBuf,
@@ -774,17 +793,7 @@ impl Worker<'_> {
             };
             let empty_staged_move = !empty
                 && prior.desired.note == desired.note
-                && prior.expected.is_none()
-                && prior.staged.is_some()
-                && prior.retire.is_some()
-                && !prior.abandoned
-                && !intent.disposing
-                && match (|| -> std::io::Result<bool> {
-                    let slot = publication::slot(&intent)?;
-                    Ok(self.vault.entry_kind(&intent.target)?.is_none()
-                        && self.vault.entry_kind(&slot)?.is_none()
-                        && self.vault.recovered_capture(&slot)?.is_none())
-                })() {
+                && match self.is_empty_staged_move(&intent) {
                     Ok(empty) => empty,
                     Err(error) if path_error(&error) => {
                         self.conflict(&target, ConflictReason::UnsafePath, None)?;
@@ -795,7 +804,16 @@ impl Worker<'_> {
             if superseded || empty || empty_staged_move {
                 match self.abandon_intent(&mut intent).await? {
                     Abandon::Done => {}
-                    Abandon::Recovered | Abandon::ConflictRecorded => return Ok(false),
+                    Abandon::Recovered => {
+                        if superseded {
+                            self.deferred.insert(desired.note);
+                            if let Some((old_path, _)) = retire {
+                                self.retry_paths.insert(old_path);
+                            }
+                        }
+                        return Ok(false);
+                    }
+                    Abandon::ConflictRecorded => return Ok(false),
                     Abandon::Active(preserved) => {
                         self.conflict(
                             &intent.target,
@@ -2911,7 +2929,16 @@ impl Worker<'_> {
                     {
                         continue;
                     }
-                    match publication::is_empty_preparation(self.vault, &self.journal, &intent) {
+                    let empty =
+                        publication::is_empty_preparation(self.vault, &self.journal, &intent)
+                            .and_then(|empty| {
+                                if empty {
+                                    Ok(true)
+                                } else {
+                                    self.is_empty_staged_move(&intent)
+                                }
+                            });
+                    match empty {
                         Ok(true) => {
                             self.abandon_intent(&mut intent).await?;
                             continue;

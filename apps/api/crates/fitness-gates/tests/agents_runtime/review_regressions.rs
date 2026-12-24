@@ -12005,11 +12005,11 @@ async fn verify_nested_chat_zero_hit_search(
         .registry
         .call_tool_with_egress_for_test(
             McpInvocationContext {
-                account: AccountContext::new(chat, budget()),
+                account: AccountContext::new(chat.clone(), budget()),
                 target: EgressTarget::InAppProvider {
                     provider: local.resource.id.clone(),
                     model: local.model.clone(),
-                    primary_project: Some(nested),
+                    primary_project: Some(nested.clone()),
                 },
                 request_key: CommandKey::from_bytes([
                     0xE9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
@@ -12021,7 +12021,36 @@ async fn verify_nested_chat_zero_hit_search(
         .await
         .unwrap();
     assert_eq!(search.structured_content["results"], json!([]));
-    assert!(!search.egress.space_metadata.contains(space_id));
+    assert!(
+        search.egress.is_empty(),
+        "0-hit search using implicit chat project must emit zero egress, got {:?}",
+        search.egress
+    );
+    let recall = local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(chat, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(nested),
+                },
+                request_key: CommandKey::from_bytes([
+                    0xE9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                ]),
+            },
+            "recall",
+            json!({ "query": "unmatched-term", "session": episode }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recall.structured_content["sources"], json!([]));
+    assert!(
+        recall.egress.is_empty(),
+        "0-hit recall using implicit chat project must emit zero egress, got {:?}",
+        recall.egress
+    );
 }
 
 async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool) {
@@ -13065,6 +13094,36 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 "pg={pg}: static mismatch on note:<S2>:<id> must not taint or emit S2 egress, got {egress:?}"
             );
         }
+        // Conflicting explicit space (Shared) and project (Personal) under InAppProvider
+        // must still reach normal scope validation and fail with ScopeMismatch.
+        let (conflict_err, _) = *local
+            .registry
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(chat_run_static.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: Some(personal_proj_ref.clone()),
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xE9, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                "get_ability",
+                json!({
+                    "ref": shared_skill_ref,
+                    "space": shared_rec.slug,
+                    "project": personal_proj_handle
+                }),
+            )
+            .await
+            .err()
+            .expect("conflicting explicit space and project must fail with ScopeMismatch");
+        assert_eq!(
+            conflict_err,
+            PortError::Domain(DomainError::validation(ValidationReason::ScopeMismatch))
+        );
 
         // Runtime-injected `chat_episode` whose `project_hint == primary_project` must keep
         // `project_is_implicit_default = true`, allowing unscoped `get_ability(note:<S2>:<id>)`

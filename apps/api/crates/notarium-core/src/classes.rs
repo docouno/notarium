@@ -392,8 +392,11 @@ impl ClassifiedMetadata {
         self.facts.in_project(project)
     }
     fn current_visible_ancestors(&self, auth: &EngineAuthContext) -> Option<&[FolderId]> {
+        if self.facts.is_purged(self.lifecycle) {
+            return None;
+        }
+        self.can_view(auth).ok()?;
         let current = self.facts.current();
-        auth.can_view_resource(current).ok()?;
         auth.can_view_folder(&current.space, current.project.as_ref())
             .ok()?;
         let visible = auth
@@ -2408,6 +2411,60 @@ fn current_visible_parent_and_in_folder_require_current_authorization() {
     .unwrap();
     let root_pin = make_auth(&[DocClass::Skill], Some(root_id.clone()));
     assert_eq!(space_skill.current_visible_parent(&root_pin), None);
-    assert!(!space_skill.current_in_folder(&fref(abilities_id), &root_pin));
-    assert!(!space_skill.current_in_folder(&fref(root_id), &root_pin));
+    assert!(!space_skill.current_in_folder(&fref(abilities_id.clone()), &root_pin));
+    assert!(!space_skill.current_in_folder(&fref(root_id.clone()), &root_pin));
+
+    // 4. Project-pinned Keeper with a pinned Space-level skill passes `can_view`,
+    //    but `can_view_folder` still hides the Space-root `.abilities` folder chain.
+    let space_wide = make_auth(&[DocClass::Skill], None);
+    let keeper_pin = space_wide
+        .for_keeper(
+            crate::ids::AgentRunId::from_bytes([0x5e; 16]),
+            space_id.clone(),
+            Some(root_id.clone()),
+            std::collections::BTreeSet::from([NoteRef {
+                space_id: space_id.clone(),
+                note_id: space_skill.reference().note_id.clone(),
+            }]),
+        )
+        .unwrap();
+    assert!(space_skill.can_view(&keeper_pin).is_ok());
+    assert_eq!(space_skill.current_visible_parent(&keeper_pin), None);
+    assert!(!space_skill.current_in_folder(&fref(abilities_id), &keeper_pin));
+    assert!(!space_skill.current_in_folder(&fref(root_id.clone()), &keeper_pin));
+
+    // 5. Purged current lifecycle or inaccessible recorded placement hides the current folder chain.
+    let mut purged_meta = nested_meta.clone();
+    purged_meta
+        .bind_current(nested_meta.facts.current().clone(), Lifecycle::Purged)
+        .unwrap();
+    assert_eq!(purged_meta.current_visible_parent(&docs_pin), None);
+    assert!(!purged_meta.current_in_folder(&fref(docs_id.clone()), &docs_pin));
+
+    let mut moved_meta = ClassifiedMetadata::from_canonical(
+        nested_meta.reference().clone(),
+        nested_meta.revision().clone(),
+        ResourceFacts {
+            space: Space {
+                id: space_id.clone(),
+                kind: SpaceKind::Shared,
+                lifecycle: SpaceLifecycle::Active,
+            },
+            class: DocClass::UserDoc,
+            project: Some(team_id.clone()),
+            ancestor_folders: vec![team_id, root_id],
+            space_ability: false,
+            folder_write_locked: false,
+            note: Some(nested_meta.reference().note_id.clone()),
+        },
+        Lifecycle::Active,
+        ContentDigest::from_bytes([0x5f; 32]),
+    )
+    .unwrap();
+    moved_meta
+        .bind_current(nested_meta.facts.current().clone(), Lifecycle::Active)
+        .unwrap();
+    assert!(moved_meta.can_view(&docs_pin).is_err());
+    assert_eq!(moved_meta.current_visible_parent(&docs_pin), None);
+    assert!(!moved_meta.current_in_folder(&fref(docs_id), &docs_pin));
 }

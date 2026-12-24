@@ -336,6 +336,7 @@ pub(super) async fn handle(
     name: ToolName,
     args: Value,
 ) -> Result<Value, PortError> {
+    let pre_commit = call.egress_checkpoint();
     let args = MemoryArgs::parse(args)?;
     // Keep the authorized resolution only for a newly journaled route. A
     // concurrent winner or retry must recheck the saved target by identity.
@@ -377,6 +378,7 @@ pub(super) async fn handle(
     } else {
         resolved.ok_or_else(|| invalid(ValidationReason::InvalidState))?
     };
+    let conditional = args.has_version_token();
     let scope = call.confined_space(route.scope.clone()).await?;
     let category = resolved.category.clone();
     let note = resolved.note.clone();
@@ -395,27 +397,39 @@ pub(super) async fn handle(
         Ok(committed) => committed,
         Err(error) => {
             if let Some(provider_scope) = post_scope {
-                let confined = async {
-                    call.confine_post_write_scope(provider_scope)
-                        .await
-                        .map_err(|err| call.collapse_hidden(err))
-                };
-                match &error {
-                    PortError::Domain(DomainError::RevisionConflict { .. }) => {
-                        let scope = confined.await?;
-                        witness_memory_revision(call, &scope, &route.target, &note.note_id).await?;
+                let witness_result: Result<(), PortError> = async {
+                    let confined = async {
+                        call.confine_post_write_scope(provider_scope)
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))
+                    };
+                    match &error {
+                        PortError::Domain(DomainError::RevisionConflict { .. }) => {
+                            let scope = confined.await?;
+                            witness_memory_revision(call, &scope, &route.target, &note.note_id)
+                                .await?;
+                        }
+                        PortError::Domain(DomainError::SpaceReadOnly) => {
+                            let scope = confined.await?;
+                            witness_memory_readonly(call, &scope, &scope, &route.target).await?;
+                        }
+                        PortError::Domain(
+                            DomainError::PathConflict { .. } | DomainError::ValidationFailed { .. },
+                        ) if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
+                            let scope = confined.await?;
+                            witness_memory_target_origin(call, &scope, &route.target).await?;
+                        }
+                        _ if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
+                            let _ = confined.await?;
+                        }
+                        _ => {}
                     }
-                    PortError::Domain(DomainError::SpaceReadOnly) => {
-                        let scope = confined.await?;
-                        witness_memory_readonly(call, &scope, &scope, &route.target).await?;
-                    }
-                    PortError::Domain(
-                        DomainError::PathConflict { .. } | DomainError::ValidationFailed { .. },
-                    ) if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
-                        let scope = confined.await?;
-                        witness_memory_target_origin(call, &scope, &route.target).await?;
-                    }
-                    _ => {}
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = witness_result {
+                    call.rollback_uncommitted_hidden(pre_commit, &err);
+                    return Err(err);
                 }
             }
             return Err(error);
@@ -431,8 +445,15 @@ pub(super) async fn handle(
         &committed.value.revision.note,
     )?;
     if let Some(provider_scope) = post_scope {
-        let receipt_error =
-            |error| note_tools::finish_commit_receipt_error(LABEL, committed.replayed, error);
+        let receipt_error = |error| {
+            let mapped = note_tools::finish_commit_receipt_error(
+                LABEL,
+                committed.replayed,
+                call.collapse_hidden(error),
+            );
+            call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
+            mapped
+        };
         let confined = call
             .confine_post_write_scope(provider_scope)
             .await
@@ -440,7 +461,7 @@ pub(super) async fn handle(
         let receipt_check =
             admit_receipt_metadata(call, &confined, &route.target, &note, &committed).await;
         if let Err(error) = receipt_check {
-            if corpus::hidden(&error) {
+            if !conditional && corpus::hidden(&error) {
                 witness_memory_target_origin(call, &confined, &route.target)
                     .await
                     .map_err(receipt_error)?;

@@ -661,6 +661,7 @@ pub(super) async fn edit_note(
     call: &mut ToolCallContext<'_>,
     arguments: Value,
 ) -> Result<Value, PortError> {
+    let pre_commit = call.egress_checkpoint();
     let input: EditInput = decode(arguments)?;
     input.validate()?;
     let (route, digest, trashed_replay, fresh_edit) = route_for_edit(call, &input).await?;
@@ -684,7 +685,7 @@ pub(super) async fn edit_note(
         {
             Ok(replayed) => replayed,
             Err(error) => {
-                super::witness_commit_note_error(
+                if let Err(err) = super::witness_commit_note_error(
                     call,
                     &post_scope,
                     &route.note,
@@ -692,13 +693,19 @@ pub(super) async fn edit_note(
                     false,
                     None,
                 )
-                .await?;
+                .await
+                {
+                    call.rollback_uncommitted_hidden(pre_commit, &err);
+                    return Err(err);
+                }
                 return Err(error);
             }
         };
         if let Some(committed) = replayed {
             call.mark_write_outcome(committed.replayed);
-            return receipt_result(call, post_scope, &route.note, committed, "edited").await;
+            return receipt_result(call, post_scope, &route.note, committed, "edited")
+                .await
+                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err));
         }
     }
     let (scope, plan, expected_schema_revision) = if !trashed_replay && let Some(fresh) = fresh_edit
@@ -771,13 +778,26 @@ pub(super) async fn edit_note(
     {
         Ok(committed) => committed,
         Err(error) => {
-            super::witness_commit_note_error(call, &post_scope, &route.note, &error, false, None)
-                .await?;
+            if let Err(err) = super::witness_commit_note_error(
+                call,
+                &post_scope,
+                &route.note,
+                &error,
+                false,
+                None,
+            )
+            .await
+            {
+                call.rollback_uncommitted_hidden(pre_commit, &err);
+                return Err(err);
+            }
             return Err(error);
         }
     };
     call.mark_write_outcome(committed.replayed);
-    receipt_result(call, post_scope, &route.note, committed, "edited").await
+    receipt_result(call, post_scope, &route.note, committed, "edited")
+        .await
+        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
 }
 
 #[cfg(test)]

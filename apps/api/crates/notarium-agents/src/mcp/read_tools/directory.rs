@@ -209,7 +209,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     let err_checkpoint = call.egress_checkpoint();
     let has_previous = previous.is_some();
     let mut stale_child_cursor = false;
-    let mut rollback_page_error = false;
+    let mut rollback_hidden_error = false;
     let outcome: Result<Value, PortError> = async {
         if let Some(previous) = &previous {
             scope.scope().check(&previous.scope)?;
@@ -227,6 +227,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 return Err(error);
             }
             if has_previous {
+                rollback_hidden_error = true;
                 return Err(DomainError::ResourceNotFound.into());
             }
             if foreign_space {
@@ -287,6 +288,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             Some(folder) if target.project.is_none() || folder.project.is_some() => folder,
             _ => {
                 if has_previous {
+                    rollback_hidden_error = true;
                     witness_stale_directory(call, None, None).await?;
                     return Err(invalid(ValidationReason::CursorStale));
                 }
@@ -308,6 +310,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         {
             if corpus::hidden(&error) {
                 if has_previous {
+                    rollback_hidden_error = true;
                     witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
                     return Err(invalid(ValidationReason::CursorStale));
                 }
@@ -360,10 +363,21 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         let fingerprint = ContentDigest::from_bytes(*blake3::hash(&encoded).as_bytes());
         // The folder cursor may already be exhausted while the retained
         // note cursor still points at the previous tree.
+        let placement_revisions = corpus::visible_placement_revisions(
+            &scope.scope().space_id,
+            folder.project.as_ref(),
+            &folder.ancestor_folders,
+            &folder.ancestor_revisions,
+            scope.auth(),
+        );
         let placement = ContentDigest::from_bytes(
             *blake3::hash(
-                &serde_json::to_vec(&(&folder.revision, &folder.ancestor_revisions))
-                    .map_err(|_| invalid(ValidationReason::InvalidState))?,
+                &serde_json::to_vec(&(
+                    &folder.revision,
+                    &folder.ancestor_folders,
+                    placement_revisions,
+                ))
+                .map_err(|_| invalid(ValidationReason::InvalidState))?,
             )
             .as_bytes(),
         );
@@ -398,6 +412,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             let mismatch =
                 previous.folder != folder.reference || previous.fingerprint != fingerprint;
             if mismatch || previous.placement != placement {
+                rollback_hidden_error = true;
                 let folder_visible = witness_cursor_error(call).await?;
                 return Err(invalid(if mismatch && folder_visible {
                     ValidationReason::CursorScopeMismatch
@@ -406,27 +421,61 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 }));
             }
         }
+        let finish_hidden_page = async |call: &ToolCallContext<'_>| -> Result<Value, PortError> {
+            call.rollback_egress(err_checkpoint.clone());
+            if !external {
+                call.invalidate_provider_selection(&scope.scope().space_id);
+                if targeted_project && let Some(project) = &target.project {
+                    match corpus::record_folder_origin(call, &scope, project).await {
+                        Ok(()) => {}
+                        Err(err) if corpus::hidden(&err) => {
+                            if foreign_space {
+                                match corpus::admit_space_root_boundary(call, &scope, None).await {
+                                    Ok(()) => {
+                                        call.record_space_metadata_witness(&scope.scope().space_id)?
+                                    }
+                                    Err(err) if corpus::hidden(&err) => {}
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
+                    match corpus::admit_space_root_boundary(call, &scope, None).await {
+                        Ok(()) => call.record_space_metadata_witness(&scope.scope().space_id)?,
+                        Err(err) if corpus::hidden(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Ok(empty(external))
+        };
         let page_checkpoint = call.egress_checkpoint();
         let folder_info = match corpus::folder_metadata(call, &scope, &folder).await {
             Ok(info) => info,
             Err(error) if corpus::is_cursor_stale(&error) => {
+                rollback_hidden_error = true;
                 witness_cursor_error(call).await?;
                 return Err(error);
             }
             Err(error) if corpus::hidden(&error) => {
                 if has_previous {
+                    rollback_hidden_error = true;
                     witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
                     return Err(invalid(ValidationReason::CursorStale));
                 }
-                if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
-                    call.record_space_metadata_witness(&scope.scope().space_id)?;
-                }
-                return Ok(empty(external));
+                return finish_hidden_page(call).await;
             }
             Err(error) => return Err(error),
         };
 
+        let mut stale_child: Option<FolderSnapshot> = None;
+        let mut stale_witness: Option<notarium_core::ports::BranchEgressScope> = None;
         let page: Result<Value, PortError> = Box::pin(async {
+            let mut observe_cut_error = |error: &PortError| {
+                stale_child_cursor = !external && corpus::is_cursor_stale(error);
+            };
             let request = if let Some(previous) = &previous {
                 previous
                     .notes
@@ -473,7 +522,8 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     .registry
                     .engine
                     .list_notes(refreshed_scope, request)
-                    .await?;
+                    .await
+                    .inspect_err(&mut observe_cut_error)?;
                 scope.scope().check(&page.children.scope)?;
                 if page.folder != folder.reference
                     || page.children.items.len() > usize::from(limit.get())
@@ -545,7 +595,8 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                                     cursor: peek_cursor.clone(),
                                 },
                             )
-                            .await?;
+                            .await
+                            .inspect_err(&mut observe_cut_error)?;
                         scope.scope().check(&peek.children.scope)?;
                         if peek.folder != folder.reference
                             || peek.children.items.len() > usize::from(limit.get())
@@ -592,9 +643,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 .as_ref()
                 .is_none_or(|cursor| cursor.folders.is_some())
             {
-                let mut observe_child_error = |error: &PortError| {
-                    stale_child_cursor = !external && corpus::is_cursor_stale(error);
-                };
                 let after = previous.as_ref().and_then(|cursor| cursor.folders.clone());
                 let request = match &after {
                     Some(cursor) => ChildFoldersRequest::Continue {
@@ -618,7 +666,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     .engine
                     .list_child_folders(refreshed_scope, request)
                     .await
-                    .inspect_err(&mut observe_child_error)?;
+                    .inspect_err(&mut observe_cut_error)?;
                 if page.items.len() > usize::from(limit.get())
                     || page.next.as_ref().is_some_and(|next| {
                         after
@@ -630,15 +678,11 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 }
                 next_folders = page.next;
                 for child in &page.items {
-                    check_child(&folder, child)?;
+                    check_child(&scope, &folder, child)?;
                 }
-                folders = corpus::folder_metadata_batch(
-                    call,
-                    &scope,
-                    folder.project.as_ref(),
-                    &page.items,
-                )
-                .await?;
+                folders =
+                    corpus::folder_metadata_batch(call, &scope, &page.items, &mut stale_child)
+                        .await?;
                 if !external && let Some(peek_after) = next_folders.clone() {
                     const MAX_OVERFLOW_PEEK_FOLDERS: usize = 64;
                     let peek_limit = PageLimit::new(MAX_OVERFLOW_PEEK_FOLDERS as u16)?;
@@ -654,7 +698,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                             },
                         )
                         .await
-                        .inspect_err(observe_child_error)?;
+                        .inspect_err(&mut observe_cut_error)?;
                     if peek.items.len() > MAX_OVERFLOW_PEEK_FOLDERS
                         || peek
                             .next
@@ -666,7 +710,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     let mut admitted_after = None;
                     let mut prev_cursor = peek_after;
                     for child in &peek.items {
-                        check_child(&folder, child)?;
+                        check_child(&scope, &folder, child)?;
                         if child.reference.folder_id <= prev_cursor.after {
                             return Err(invalid(ValidationReason::InvalidState));
                         }
@@ -675,8 +719,8 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                         if !corpus::folder_metadata_batch(
                             call,
                             &scope,
-                            folder.project.as_ref(),
                             std::slice::from_ref(child),
+                            &mut stale_child,
                         )
                         .await?
                         .is_empty()
@@ -707,6 +751,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 &folder_info,
                 cover,
                 target.project.is_some() && (external || args.project.is_some()),
+                &mut stale_witness,
             )
             .await?;
             let mut resolved_cover = None;
@@ -747,22 +792,35 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             Ok(output)
         })
         .await;
-        if let Err(error) = &page
-            && corpus::is_cursor_stale(error)
-        {
-            rollback_page_error = true;
-            if stale_child_cursor {
-                // The discarded page may name a vanished folder. Keep the selector and path
-                // witnesses, then prove the live directory or its visible project.
+        if let Err(error) = &page {
+            if corpus::is_cursor_stale(error) {
+                rollback_hidden_error = true;
+                // Discard partial page witnesses (notes, children, or stale folder project),
+                // then retain only live witnesses proving why the cursor went stale.
                 call.rollback_egress(page_checkpoint);
-            }
-            witness_cursor_error(call).await?;
-            // A child cursor can observe a nested project change even if the parent is unchanged.
-            let space_id = &scope.scope().space_id;
-            if stale_child_cursor && scope.auth().can_access_space_wide(space_id) {
-                call.invalidate_provider_selection(space_id);
-                corpus::admit_space_root_boundary(call, &scope, None).await?;
-                call.record_space_metadata_witness(space_id)?;
+                if let Some(delta) = stale_witness {
+                    call.merge_egress(delta)?;
+                }
+                witness_cursor_error(call).await?;
+                if let Some(child) = &stale_child {
+                    corpus::witness_stale_child(call, &scope, folder.project.as_ref(), child)
+                        .await?;
+                }
+                // A child cursor can observe a nested project change even if the parent is unchanged.
+                let space_id = &scope.scope().space_id;
+                if stale_child_cursor && scope.auth().can_access_space_wide(space_id) {
+                    call.invalidate_provider_selection(space_id);
+                    corpus::admit_space_root_boundary(call, &scope, None).await?;
+                    call.record_space_metadata_witness(space_id)?;
+                }
+            } else if corpus::hidden(error) {
+                if has_previous {
+                    rollback_hidden_error = true;
+                    call.rollback_egress(page_checkpoint);
+                    witness_stale_directory(call, Some(&folder), Some(&folder.reference)).await?;
+                    return Err(invalid(ValidationReason::CursorStale));
+                }
+                return finish_hidden_page(call).await;
             }
         }
         page
@@ -770,8 +828,19 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     .await;
     if let Err(error) = outcome {
         // Either live check can lose access. Discard the whole page before foreign error settlement.
-        if rollback_page_error && corpus::hidden(&error) {
+        if rollback_hidden_error && corpus::hidden(&error) {
             call.rollback_egress(err_checkpoint);
+            if foreign_space && !external {
+                call.invalidate_provider_selection(&scope.scope().space_id);
+                match corpus::admit_space_root_boundary(call, &scope, None).await {
+                    Ok(()) => call.witness_foreign_space_error(
+                        &scope.scope().space_id,
+                        super::super::ForeignSpaceWitnessKind::Metadata,
+                    )?,
+                    Err(err) if corpus::hidden(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
             return Err(call.collapse_hidden(error));
         }
         let commit = notarium_core::auth::PendingTaint::commits_on_error(&error);
@@ -825,19 +894,31 @@ async fn directory(
     Ok(folder)
 }
 
-fn check_child(parent: &FolderSnapshot, child: &FolderSnapshot) -> Result<(), PortError> {
+fn check_child(
+    scope: &SpaceContext,
+    parent: &FolderSnapshot,
+    child: &FolderSnapshot,
+) -> Result<(), PortError> {
     if child.history != parent.history || child.parent.as_ref() != Some(&parent.reference.folder_id)
     {
         return Err(invalid(ValidationReason::InvalidState));
     }
+    let parent_revisions = corpus::visible_placement_revisions(
+        &scope.scope().space_id,
+        parent.project.as_ref(),
+        &parent.ancestor_folders,
+        &parent.ancestor_revisions,
+        scope.auth(),
+    );
     if child.ancestor_folders.get(1..) != Some(parent.ancestor_folders.as_slice())
-        || child.ancestor_revisions.get(1..) != Some(parent.ancestor_revisions.as_slice())
+        || child.ancestor_revisions.get(1..1 + parent_revisions.len()) != Some(parent_revisions)
     {
         return Err(invalid(ValidationReason::CursorStale));
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn folder_page(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -846,6 +927,7 @@ async fn folder_page(
     folder_info: &Value,
     cover: Option<notarium_core::ports::NoteSnapshot>,
     offer_creation: bool,
+    stale_witness: &mut Option<notarium_core::ports::BranchEgressScope>,
 ) -> Result<Option<(Value, Option<CoverVersion>)>, PortError> {
     if !allow_user_doc {
         return Ok(None);
@@ -877,6 +959,9 @@ async fn folder_page(
         match note {
             Ok((metadata, parent, provenance)) => {
                 if metadata.class() == DocClass::UserDoc {
+                    if metadata.reference().note_id != *id {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
                     let moved = provenance.as_ref().is_some_and(|p| {
                         p.path.rsplit_once('/').map_or("", |(dir, _)| dir) != folder.path
                     });
@@ -884,15 +969,18 @@ async fn folder_page(
                         if !call.is_in_app() {
                             return Err(invalid(ValidationReason::CursorStale));
                         }
-                    } else if metadata.reference().note_id != *id
-                        || (parent.as_ref() != Some(&folder.reference.folder_id)
-                            && (parent.is_some() || !folder.is_root))
+                    } else if parent.as_ref() != Some(&folder.reference.folder_id)
+                        && (parent.is_some() || !folder.is_root)
                     {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
+                    let moved_checkpoint = moved.then(|| call.egress_checkpoint());
                     match corpus::note_metadata(call, scope, &metadata).await {
                         Ok(()) if moved => {
                             corpus::record_note_path(call, scope, &metadata)?;
+                            if let Some(checkpoint) = moved_checkpoint {
+                                *stale_witness = Some(call.take_egress_since(checkpoint));
+                            }
                             return Err(invalid(ValidationReason::CursorStale));
                         }
                         Ok(()) => {

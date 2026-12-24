@@ -1,6 +1,6 @@
 use notarium_core::ports::ChatProposalWitness;
 
-use crate::mcp::{EgressTarget, note_tools::post_commit_error};
+use crate::mcp::EgressTarget;
 
 use super::*;
 
@@ -308,7 +308,7 @@ pub(in crate::mcp) async fn describe_links(
             false,
         )
         .await?;
-        authorize_target(call, &scope, &plan.target, false, None).await?;
+        authorize_target(call, &scope, &plan.target, false, None, None).await?;
         super::super::super::note_tools::authorize_proposal_note_class(class)?;
         let endpoints = groups.entry(&plan.scope).or_default();
         endpoints.push(PreviewEndpoint {
@@ -428,12 +428,13 @@ pub(in crate::mcp) async fn apply_links(
                 call.registry.engine.link(pinned, mutation).await?
             };
             call.mark_write_outcome(persisted.replayed);
-            if persisted.value.note != plan.source || persisted.receipt.scope() != &plan.scope {
-                return Err(post_commit_error(
-                    LABEL,
-                    invalid(ValidationReason::SourceMismatch),
-                ));
-            }
+            check_note_receipt(
+                LABEL,
+                &plan.scope,
+                &plan.source,
+                persisted.receipt.scope(),
+                &persisted.value.note,
+            )?;
             Ok::<_, PortError>(persisted.value.revision)
         }
         .await;

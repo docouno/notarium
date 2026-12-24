@@ -747,6 +747,7 @@ pub(super) async fn record_folder_origin(
 pub(super) struct FolderOrigin {
     pub project: Option<FolderId>,
     pub ancestor_folders: Vec<FolderId>,
+    pub wide: bool,
 }
 
 pub(super) async fn record_folder_origin_info(
@@ -818,13 +819,13 @@ async fn admit_folder_origin_proof(
                 egress.space_metadata.insert(id.clone());
             }
         })?;
-    } else {
-        return Err(DomainError::ResourceNotFound.into());
+        return Ok(FolderOrigin {
+            project: project.clone(),
+            ancestor_folders: ancestor_folders.clone(),
+            wide,
+        });
     }
-    Ok(FolderOrigin {
-        project: project.clone(),
-        ancestor_folders: ancestor_folders.clone(),
-    })
+    Err(DomainError::ResourceNotFound.into())
 }
 
 pub(super) fn folder_witness_key(
@@ -862,7 +863,8 @@ pub(super) async fn preload_folder_origins(
             metadata_account(call, scope),
             missing.iter().cloned().collect(),
         )
-        .await?;
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     for proof in proofs {
         let ProviderCurrentContent::Folder { reference, .. } = proof.current() else {
             return Err(invalid(ValidationReason::SourceMismatch));
@@ -871,7 +873,10 @@ pub(super) async fn preload_folder_origins(
             .take(reference)
             .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
         let witness = match admit_folder_origin_proof(call, scope, &folder, proof).await {
-            Ok(origin) => CachedFolderWitness::Visible(origin.project),
+            Ok(origin) => CachedFolderWitness::Visible {
+                project: origin.project,
+                wide: origin.wide,
+            },
             Err(error) if hidden(&error) => CachedFolderWitness::Hidden,
             Err(error) => return Err(error),
         };
@@ -1062,7 +1067,34 @@ pub(super) fn is_cursor_stale(error: &PortError) -> bool {
         if diagnostic.reason == ValidationReason::CursorStale)
 }
 
-async fn witness_stale_child(
+/// Ancestor revision slice relevant to a folder's visible placement.
+///
+/// For a direct child project of the Space root (and its descendants), the
+/// Space root revision does not affect the displayed path or project scope and
+/// must not cause project-scoped reads to observe root-only mutations.
+pub(super) fn visible_placement_revisions<'a>(
+    space_id: &SpaceId,
+    project: Option<&FolderId>,
+    ancestor_folders: &[FolderId],
+    ancestor_revisions: &'a [notarium_core::ids::RevisionId],
+    auth: &notarium_core::auth::EngineAuthContext,
+) -> &'a [notarium_core::ids::RevisionId] {
+    if ancestor_folders.len() == ancestor_revisions.len()
+        && let Some(project_id) = project
+        && !notarium_core::classes::project_path_requires_space_wide(
+            space_id,
+            Some(project_id),
+            ancestor_folders,
+            auth,
+        )
+        && let Some(index) = ancestor_folders.iter().position(|id| id == project_id)
+    {
+        return &ancestor_revisions[..=index];
+    }
+    ancestor_revisions
+}
+
+pub(super) async fn witness_stale_child(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     parent_project: Option<&FolderId>,
@@ -1089,8 +1121,8 @@ async fn witness_stale_child(
 pub(super) async fn folder_metadata_batch(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
-    parent_project: Option<&FolderId>,
     folders: &[FolderSnapshot],
+    stale_child: &mut Option<FolderSnapshot>,
 ) -> Result<Vec<Value>, PortError> {
     if folders.is_empty() {
         return Ok(Vec::new());
@@ -1152,7 +1184,7 @@ pub(super) async fn folder_metadata_batch(
             Ok(card) => out.push(card),
             Err(error) if hidden(&error) => (),
             Err(error) if is_cursor_stale(&error) => {
-                witness_stale_child(call, scope, parent_project, folder).await?;
+                *stale_child = Some(folder.clone());
                 return Err(error);
             }
             Err(error) => return Err(error),
@@ -1175,6 +1207,13 @@ async fn admit_folder_disclosure(
         .iter()
         .position(|id| id == &target.folder_id)
         .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
+    let expected_revisions = visible_placement_revisions(
+        &scope.scope().space_id,
+        folder.project.as_ref(),
+        &folder.ancestor_folders,
+        &folder.ancestor_revisions,
+        scope.auth(),
+    );
     if !matches!(proof.current(), ProviderCurrentContent::Folder {
         reference, history, revision, project, ancestor_folders, ancestor_revisions, ..
     } if reference == target
@@ -1183,7 +1222,14 @@ async fn admit_folder_disclosure(
         && project == &folder.project
         && folder.ancestor_revisions.get(index) == Some(revision)
         && folder.ancestor_folders.get(index..) == Some(ancestor_folders.as_slice())
-        && folder.ancestor_revisions.get(index..) == Some(ancestor_revisions.as_slice()))
+        && expected_revisions.get(index..)
+            == Some(visible_placement_revisions(
+                &scope.scope().space_id,
+                project.as_ref(),
+                ancestor_folders,
+                ancestor_revisions,
+                scope.auth(),
+            )))
     {
         return Err(invalid(ValidationReason::CursorStale));
     }
@@ -1423,6 +1469,9 @@ pub(super) fn witness_folder_project_change(
     scope: &SpaceContext,
 ) -> Result<(), PortError> {
     let space_id = &scope.scope().space_id;
+    if !scope.auth().can_access_space_wide(space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     call.record_space_metadata_witness(space_id)?;
     call.record_space_projects_witness(space_id)
 }
@@ -1565,34 +1614,39 @@ pub(super) async fn witness_nearest_live_folder_readonly(
         .space(call.budget(), post_scope.scope().space_id.clone())
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    if post_scope
+    match post_scope
         .auth()
         .authorize_direct_class_write(&space.space, proof.input.class, false)
-        .is_ok()
     {
-        // The read-only lookup still checks write grants. Preflight would drop them.
-        let replayed_parent = call
-            .registry
-            .engine
-            .replay_note_placement_parent(
-                call.refresh_space(post_scope)?.with_staged_taint(),
-                notarium_core::ports::Mutation {
-                    identity: proof.identity,
-                    preconditions: proof.preconditions,
-                    input: notarium_core::ports::NotePlacementReplayProof::CreateAt(proof.input),
-                },
+        Ok(()) => {
+            // The read-only lookup still checks write grants. Preflight would drop them.
+            let replayed_parent = call
+                .registry
+                .engine
+                .replay_note_placement_parent(
+                    call.refresh_space(post_scope)?.with_staged_taint(),
+                    notarium_core::ports::Mutation {
+                        identity: proof.identity,
+                        preconditions: proof.preconditions,
+                        input: notarium_core::ports::NotePlacementReplayProof::CreateAt(
+                            proof.input,
+                        ),
+                    },
+                )
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+            witness_destination_readonly_on_writable_space(
+                call,
+                origin_scope,
+                Some(project.clone()),
+                suffix,
+                replayed_parent,
+                Some(project),
             )
-            .await
-            .map_err(|err| call.collapse_hidden(err))?;
-        witness_destination_readonly_on_writable_space(
-            call,
-            origin_scope,
-            Some(project.clone()),
-            suffix,
-            replayed_parent,
-            Some(project),
-        )
-        .await?;
+            .await?;
+        }
+        Err(DomainError::SpaceReadOnly) => {}
+        Err(err) => return Err(call.collapse_hidden(err.into())),
     }
     Ok(())
 }

@@ -102,6 +102,26 @@ fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError
     }
 }
 
+fn has_folder_read_class(
+    auth: &notarium_core::auth::EngineAuthContext,
+    space_id: &notarium_core::ids::SpaceId,
+) -> bool {
+    let Some(grant) = auth.spaces().get(space_id) else {
+        return false;
+    };
+    if auth.is_instance_space(space_id) {
+        return grant
+            .read_classes
+            .contains(&notarium_core::classes::DocClass::Skill);
+    }
+    grant.read_classes.iter().any(|class| {
+        !matches!(
+            class,
+            notarium_core::classes::DocClass::AgentMemory | notarium_core::classes::DocClass::Skill
+        ) && (grant.project_root.is_none() || *class != notarium_core::classes::DocClass::Profile)
+    })
+}
+
 impl FolderRoute {
     fn requires_space_wide_post_write(&self, name: ToolName) -> bool {
         self.addressed_project.is_none()
@@ -117,9 +137,14 @@ impl FolderRoute {
         name: ToolName,
     ) -> Result<SpaceContext, PortError> {
         let confined = call.confine_post_write_scope(post_scope).await?;
-        if call.is_in_app() && self.requires_space_wide_post_write(name) {
-            authorize_space_wide_project_folder_op(call, &confined).await?;
-            call.record_space_metadata_witness(&confined.scope().space_id)?;
+        if call.is_in_app() {
+            if !has_folder_read_class(confined.auth(), &confined.scope().space_id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if self.requires_space_wide_post_write(name) {
+                authorize_space_wide_project_folder_op(call, &confined).await?;
+                call.record_space_metadata_witness(&confined.scope().space_id)?;
+            }
         }
         Ok(confined)
     }
@@ -521,9 +546,16 @@ async fn map_folder_error(
                     .catalog
                     .space(call.budget(), scope.scope().space_id.clone())
                     .await?;
-                if scope.auth().authorize_space_write(&space.space).is_ok()
-                    && scope.auth().folder_mutation_class(&space.space.id).is_ok()
-                {
+                let writable = match scope.auth().authorize_space_write(&space.space) {
+                    Ok(()) => match scope.auth().folder_mutation_class(&space.space.id) {
+                        Ok(_) => true,
+                        Err(DomainError::SpaceReadOnly) => false,
+                        Err(err) => return Err(err.into()),
+                    },
+                    Err(DomainError::SpaceReadOnly) => false,
+                    Err(err) => return Err(err.into()),
+                };
+                if writable {
                     for target in
                         std::iter::once(folder).chain(dest_folder.filter(|dest| *dest != folder))
                     {
@@ -563,6 +595,11 @@ async fn map_folder_error(
                 if diagnostic.reason == ValidationReason::InvalidState {
                     witness_space_wide_folder_projects(call, &scope).await?;
                 }
+            }
+            _ if matches!(context, FolderErrorContext::PostWrite(..))
+                && notarium_core::auth::PendingTaint::commits_on_error(&error) =>
+            {
+                let _ = confined.await?;
             }
             _ => {}
         }
@@ -1210,7 +1247,11 @@ pub(super) async fn handle(
     const LABEL: &str = "notarium.mcp.folder-receipt.v1";
     if let Some((committed, post_scope)) = committed {
         call.mark_write_outcome(committed.replayed);
-        let receipt_error = |error| finish_commit_receipt_error(LABEL, committed.replayed, error);
+        let map_err = |call: &ToolCallContext<'_>, error| {
+            let mapped = finish_commit_receipt_error(LABEL, committed.replayed, error);
+            call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
+            mapped
+        };
         route
             .scope
             .check(committed.receipt.scope())
@@ -1229,7 +1270,7 @@ pub(super) async fn handle(
         let post_scope = route
             .confine_post_write(call, post_scope, name)
             .await
-            .map_err(receipt_error)?;
+            .map_err(|err| map_err(call, err))?;
         if in_app && let Some(parent) = dest_parent {
             witness_destination_project(
                 call,
@@ -1239,7 +1280,7 @@ pub(super) async fn handle(
                 replayed || committed.replayed,
             )
             .await
-            .map_err(receipt_error)?;
+            .map_err(|err| map_err(call, err))?;
         }
         let current = snapshot_by_id(call, &post_scope, &folder).await;
         return folder_receipt(
@@ -1251,7 +1292,7 @@ pub(super) async fn handle(
             "applied",
         )
         .await
-        .map_err(receipt_error);
+        .map_err(|err| map_err(call, err));
     }
     let unchanged_settled = call
         .lookup_journal::<bool>("folder-unchanged-settled")
@@ -1288,12 +1329,11 @@ pub(super) async fn handle(
     .await;
     drop(fenced);
     let live_attempt = match live_attempt {
-        Ok(()) => {
-            let confined = route
-                .confine_post_write(call, post_scope.clone(), name)
-                .await
-                .map_err(|err| call.collapse_hidden(err))?;
-            match snapshot_by_id(call, &confined, &folder).await {
+        Ok(()) => match route
+            .confine_post_write(call, post_scope.clone(), name)
+            .await
+        {
+            Ok(confined) => match snapshot_by_id(call, &confined, &folder).await {
                 Ok(current) if current.revision != route.revision => {
                     Err(DomainError::RevisionConflict {
                         current: current.revision,
@@ -1302,8 +1342,9 @@ pub(super) async fn handle(
                     .into())
                 }
                 other => other,
-            }
-        }
+            },
+            Err(err) => Err(call.collapse_hidden(err)),
+        },
         Err(error) => Err(error),
     };
     let current = match live_attempt {
@@ -1348,11 +1389,15 @@ pub(super) async fn handle(
         .journal_plan("folder-unchanged-settled", || async { Ok(true) })
         .await?;
     call.mark_write_outcome(settled_replayed);
-    let receipt_error = |error| finish_commit_receipt_error(LABEL, settled_replayed, error);
+    let map_err = |call: &ToolCallContext<'_>, error| {
+        let mapped = finish_commit_receipt_error(LABEL, settled_replayed, error);
+        call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
+        mapped
+    };
     let post_scope = route
         .confine_post_write(call, post_scope, name)
         .await
-        .map_err(receipt_error)?;
+        .map_err(|err| map_err(call, err))?;
     if in_app && let Some(parent) = dest_parent {
         witness_destination_project(
             call,
@@ -1362,7 +1407,7 @@ pub(super) async fn handle(
             replayed || settled_replayed,
         )
         .await
-        .map_err(receipt_error)?;
+        .map_err(|err| map_err(call, err))?;
     }
     folder_receipt(
         call,
@@ -1373,7 +1418,7 @@ pub(super) async fn handle(
         "unchanged",
     )
     .await
-    .map_err(receipt_error)
+    .map_err(|err| map_err(call, err))
 }
 
 async fn folder_receipt(
@@ -1474,15 +1519,19 @@ async fn replay_folder_unchanged(
         return Err(map_error(error).await);
     }
     drop(fenced);
-    let receipt_error = |error| finish_commit_receipt_error(LABEL, true, error);
+    let map_err = |call: &ToolCallContext<'_>, error| {
+        let mapped = finish_commit_receipt_error(LABEL, true, error);
+        call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
+        mapped
+    };
     let post_scope = route
         .confine_post_write(call, post_scope, call.tool)
         .await
-        .map_err(receipt_error)?;
+        .map_err(|err| map_err(call, err))?;
     if in_app && let Some(parent) = move_parent {
         witness_destination_project(call, &post_scope, route, parent, true)
             .await
-            .map_err(receipt_error)?;
+            .map_err(|err| map_err(call, err))?;
     }
     let current = snapshot_by_id(call, &post_scope, folder).await;
     folder_receipt(
@@ -1494,7 +1543,7 @@ async fn replay_folder_unchanged(
         "unchanged",
     )
     .await
-    .map_err(receipt_error)
+    .map_err(|err| map_err(call, err))
 }
 
 #[cfg(test)]
