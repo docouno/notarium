@@ -698,15 +698,7 @@ pub(super) async fn edit_note(
         };
         if let Some(committed) = replayed {
             call.mark_write_outcome(committed.replayed);
-            return receipt_result(
-                call,
-                post_scope,
-                &route.note,
-                committed.replayed,
-                committed,
-                "edited",
-            )
-            .await;
+            return receipt_result(call, post_scope, &route.note, committed, "edited").await;
         }
     }
     let (scope, plan, expected_schema_revision) = if !trashed_replay && let Some(fresh) = fresh_edit
@@ -785,15 +777,7 @@ pub(super) async fn edit_note(
         }
     };
     call.mark_write_outcome(committed.replayed);
-    receipt_result(
-        call,
-        post_scope,
-        &route.note,
-        committed.replayed,
-        committed,
-        "edited",
-    )
-    .await
+    receipt_result(call, post_scope, &route.note, committed, "edited").await
 }
 
 #[cfg(test)]

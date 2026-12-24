@@ -702,9 +702,9 @@ pub(super) async fn record_note_origin_by_id(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     note: &NoteId,
-) -> Result<(), PortError> {
+) -> Result<Option<FolderId>, PortError> {
     if !call.is_in_app() {
-        return Ok(());
+        return Ok(None);
     }
     let observed = call
         .registry
@@ -719,7 +719,8 @@ pub(super) async fn record_note_origin_by_id(
         )
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    note_metadata(call, scope, &observed.metadata).await
+    note_metadata(call, scope, &observed.metadata).await?;
+    Ok(observed.metadata.current_project().map(|p| p.folder_id))
 }
 
 // Folder paths and ancestor witnesses must use the same grant as the
@@ -769,10 +770,11 @@ pub(super) async fn record_folder_origin_info(
         ..
     } = proof.current()
     else {
-        return Err(DomainError::ResourceNotFound.into());
+        return Err(invalid(ValidationReason::SourceMismatch));
     };
-    if reference != folder || history != scope.scope() {
-        return Err(DomainError::ResourceNotFound.into());
+    scope.scope().check(history)?;
+    if reference != folder {
+        return Err(invalid(ValidationReason::SourceMismatch));
     }
     if let Some(selection) = source_policy(call, &scope, |project| proof.in_project(project))
         .await
@@ -924,10 +926,11 @@ pub(super) async fn folder_metadata_proof(
         ..
     } = proof.current()
     else {
-        return Err(DomainError::ResourceNotFound.into());
+        return Err(invalid(ValidationReason::SourceMismatch));
     };
-    if reference != &folder.reference || history != scope.scope() {
-        return Err(DomainError::ResourceNotFound.into());
+    scope.scope().check(history)?;
+    if reference != &folder.reference {
+        return Err(invalid(ValidationReason::SourceMismatch));
     }
     let project = project.clone();
     let revision = revision.clone();
@@ -1293,6 +1296,77 @@ pub(super) async fn record_nearest_live_folder_origin(
     record_folder_origin(call, scope, &anchor.reference).await
 }
 
+fn witness_folder_project_change(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+) -> Result<(), PortError> {
+    let space_id = &scope.scope().space_id;
+    call.record_space_metadata_witness(space_id)?;
+    call.record_space_projects_witness(space_id)
+}
+
+pub(super) async fn witness_readonly_folder_or_trashed_ancestry(
+    call: &ToolCallContext<'_>,
+    post_scope: &SpaceContext,
+    folder: &FolderRef,
+    expected_project: Option<&FolderId>,
+) -> Result<(), PortError> {
+    if !call.is_in_app() {
+        return Ok(());
+    }
+    let post_scope = &call
+        .confine_scope(post_scope.clone())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    let space_id = &post_scope.scope().space_id;
+    let can_wide = post_scope.auth().can_access_space_wide(space_id);
+    match record_folder_origin_info(call, post_scope, folder).await {
+        Ok(Some(origin)) => {
+            if can_wide && origin.project.as_ref() != expected_project {
+                witness_folder_project_change(call, post_scope)?;
+            }
+            return Ok(());
+        }
+        Ok(None) => return Err(DomainError::ResourceNotFound.into()),
+        Err(error) if hidden(&error) => {}
+        Err(error) => return Err(error),
+    }
+    let trashed = call
+        .registry
+        .catalog
+        .trashed_folder_ancestry(metadata_account(call, post_scope), folder.clone())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    if trashed.reference != *folder || trashed.ancestors.first() != Some(&folder.folder_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if let Some(folder_id) = trashed.nearest_active_ancestor {
+        let ancestor = FolderRef {
+            space_id: space_id.clone(),
+            folder_id,
+        };
+        match record_folder_origin_info(call, post_scope, &ancestor).await {
+            Ok(Some(origin)) => {
+                if can_wide
+                    && (origin.project != trashed.project
+                        || trashed.project.as_ref() != expected_project)
+                {
+                    witness_folder_project_change(call, post_scope)?;
+                }
+                return Ok(());
+            }
+            Ok(None) => return Err(DomainError::ResourceNotFound.into()),
+            Err(error) if hidden(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if !can_wide {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    admit_space_root_boundary(call, post_scope, None).await?;
+    witness_folder_project_change(call, post_scope)
+}
+
 pub(super) async fn witness_destination_readonly_on_writable_space(
     call: &ToolCallContext<'_>,
     post_scope: &SpaceContext,
@@ -1304,62 +1378,22 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
     if !call.is_in_app() {
         return Ok(());
     }
-    let space_id = &post_scope.scope().space_id;
-    let can_wide = post_scope.auth().can_access_space_wide(space_id);
-    let witness_space = || {
-        call.record_space_metadata_witness(space_id)?;
-        call.record_space_projects_witness(space_id)
-    };
-    let check_project = |origin: FolderOrigin| {
-        if can_wide && origin.project.as_ref() != expected_project {
-            witness_space()?;
-        }
-        Ok(())
-    };
+    let post_scope = &call
+        .confine_scope(post_scope.clone())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
     if let Some(parent) = replayed_parent {
-        match record_folder_origin_info(call, post_scope, &parent).await {
-            Ok(Some(origin)) => return check_project(origin),
-            Ok(None) => return Err(DomainError::ResourceNotFound.into()),
-            Err(error) if hidden(&error) => {}
-            Err(error) => return Err(error),
-        }
-        let trashed = call
-            .registry
-            .catalog
-            .trashed_folder_ancestry(metadata_account(call, post_scope), parent.clone())
-            .await
-            .map_err(|error| call.collapse_hidden(error))?;
-        if trashed.reference != parent || trashed.ancestors.first() != Some(&parent.folder_id) {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        let trashed_project = trashed.project;
-        for folder_id in trashed.ancestors.into_iter().skip(1) {
-            let ancestor = FolderRef {
-                space_id: space_id.clone(),
-                folder_id,
-            };
-            match record_folder_origin_info(call, post_scope, &ancestor).await {
-                Ok(Some(origin)) => {
-                    if can_wide
-                        && (origin.project != trashed_project
-                            || trashed_project.as_ref() != expected_project)
-                    {
-                        witness_space()?;
-                    }
-                    return Ok(());
-                }
-                Ok(None) => return Err(DomainError::ResourceNotFound.into()),
-                Err(error) if hidden(&error) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if !can_wide {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        admit_space_root_boundary(call, post_scope, None).await?;
-        return witness_space();
+        return witness_readonly_folder_or_trashed_ancestry(
+            call,
+            post_scope,
+            &parent,
+            expected_project,
+        )
+        .await;
     }
-
+    let can_wide = post_scope
+        .auth()
+        .can_access_space_wide(&post_scope.scope().space_id);
     // Only an uncommitted command can still be resolved by its requested path.
     let (anchor, _) = resolve_nearest_live_folder(call, post_scope, base.clone(), suffix)
         .await
@@ -1384,10 +1418,13 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
         let origin = record_folder_origin_info(call, post_scope, &folder)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
-        return check_project(origin);
+        if can_wide && origin.project.as_ref() != expected_project {
+            witness_folder_project_change(call, post_scope)?;
+        }
+        return Ok(());
     }
     if can_wide {
-        witness_space()?;
+        witness_folder_project_change(call, post_scope)?;
     }
     record_folder_origin(call, post_scope, &anchor.reference).await
 }

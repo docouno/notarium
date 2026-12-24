@@ -15,7 +15,9 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{EgressTarget, ToolCallContext, ToolName, corpus, decode, invalid, session};
+use super::{
+    CachedFolderWitness, EgressTarget, ToolCallContext, ToolName, corpus, decode, invalid, session,
+};
 
 mod create;
 mod edit;
@@ -285,6 +287,7 @@ async fn record_known_or_id_note_witness(
     } else {
         corpus::record_note_origin_by_id(provider, provider_scope, note)
             .await
+            .map(|_| ())
             .map_err(|err| provider.collapse_hidden(err))
     }
 }
@@ -343,12 +346,30 @@ pub(in crate::mcp) async fn witness_commit_note_error(
     let post_scope = call
         .post_write_scope(fenced_scope)
         .map_err(|err| call.collapse_hidden(err))?;
+    let witness_move_drift = async |project: Option<FolderId>| -> Result<(), PortError> {
+        if let Some(dest) = destination
+            && project != dest.route.project
+        {
+            let confined = call
+                .confine_scope(post_scope.clone())
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
+            corpus::witness_space_metadata(call, &confined)?;
+        }
+        Ok(())
+    };
     match error {
         PortError::Domain(DomainError::RevisionConflict { .. })
         | PortError::Domain(DomainError::AbilityWriteForbidden) => {
-            corpus::record_note_origin_by_id(call, &post_scope, note)
+            let project = corpus::record_note_origin_by_id(call, &post_scope, note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            if matches!(
+                error,
+                PortError::Domain(DomainError::RevisionConflict { .. })
+            ) {
+                witness_move_drift(project).await?;
+            }
         }
         PortError::Domain(DomainError::PathConflict { target }) => {
             corpus::record_note_origin_by_id(call, &post_scope, note)
@@ -417,6 +438,7 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                 return Ok(());
             }
             witness_readonly_note(call, &post_scope, &observed).await?;
+            witness_move_drift(observed.metadata.current_project().map(|p| p.folder_id)).await?;
             if let Some(dest) = destination
                 && !matches!(
                     authorize_metadata_note_write(&post_scope, &observed.metadata),
@@ -549,11 +571,19 @@ async fn witness_readonly_note(
     observed: &NoteMetadataSnapshot,
 ) -> Result<(), PortError> {
     match corpus::note_metadata(call, scope, &observed.metadata).await {
-        Err(error) if corpus::hidden(&error) => {
+        Err(error)
+            if corpus::hidden(&error)
+                && (observed.metadata.lifecycle() == Lifecycle::Trashed
+                    || observed.metadata.current_lifecycle() == Lifecycle::Trashed) =>
+        {
+            corpus::admit_note_metadata_write(call, scope, &observed.metadata)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
             witness_hidden_note_container(call, scope, observed).await?;
             Ok(())
         }
-        result => result,
+        Err(error) => Err(call.collapse_hidden(error)),
+        Ok(()) => Ok(()),
     }
 }
 
@@ -916,9 +946,12 @@ async fn route_inner(
     }
     let in_app = call.is_in_app();
     if in_app || replayed {
-        let witness_rejected_probe = |error| -> Result<(), PortError> {
-            if space_metadata_probed
-                && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
+        let witness_rejected_probe = |live_project: Option<&FolderId>, error: PortError| {
+            if matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
+                && (space_metadata_probed
+                    || (replayed
+                        && matches!(saved.proof, DirectProof::Move { .. })
+                        && live_project != route.project.as_ref()))
             {
                 corpus::witness_space_metadata(call, &scope)?;
             }
@@ -938,7 +971,7 @@ async fn route_inner(
                         None,
                     )
                     .await
-                    .or_else(witness_rejected_probe)?;
+                    .or_else(|err| witness_rejected_probe(catalog.facts.project.as_ref(), err))?;
                 } else {
                     authorize_note_write(&scope, &catalog.facts)?;
                 }
@@ -966,7 +999,16 @@ async fn route_inner(
                         &observed,
                     )
                     .await
-                    .or_else(witness_rejected_probe)?;
+                    .or_else(|err| {
+                        witness_rejected_probe(
+                            observed
+                                .metadata
+                                .current_project()
+                                .as_ref()
+                                .map(|p| &p.folder_id),
+                            err,
+                        )
+                    })?;
                 } else {
                     authorize_metadata_note_write(&scope, &observed.metadata)?;
                 }
@@ -1127,15 +1169,7 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
         }
     };
     call.mark_write_outcome(committed.replayed);
-    receipt_result(
-        call,
-        post_scope,
-        &route.note,
-        committed.replayed,
-        committed,
-        "trashed",
-    )
-    .await
+    receipt_result(call, post_scope, &route.note, committed, "trashed").await
 }
 
 /// Validate each component before resolving a folder or creating a missing suffix.
@@ -1483,6 +1517,9 @@ async fn move_receipt(
     let replayed = committed.replayed;
     call.mark_write_outcome(replayed);
     let receipt_error = |err| finish_commit_receipt_error(LABEL, replayed, err);
+    let (result, project) = read_note_receipt(call, &post_scope, &route.note, &committed, "moved")
+        .await
+        .map_err(receipt_error)?;
     if call.is_in_app() {
         witness_move_destination(
             call,
@@ -1494,12 +1531,9 @@ async fn move_receipt(
         )
         .await
         .map_err(receipt_error)?;
-    }
-    let (result, project) = read_note_receipt(call, &post_scope, &route.note, committed, "moved")
-        .await
-        .map_err(receipt_error)?;
-    if call.is_in_app() && project != route.project {
-        corpus::witness_space_metadata(call, &post_scope).map_err(receipt_error)?;
+        if project != route.project {
+            corpus::witness_space_metadata(call, &post_scope).map_err(receipt_error)?;
+        }
     }
     Ok(result)
 }
@@ -1527,7 +1561,7 @@ async fn witness_move_destination(
         if observed
             .parent
             .as_ref()
-            .is_some_and(|id| id != &live.reference.folder_id)
+            .map_or(!live.is_root, |id| id != &live.reference.folder_id)
         {
             return Err(invalid(ValidationReason::SourceMismatch));
         }
@@ -1566,7 +1600,7 @@ async fn witness_move_destination(
             .trashed_folder_ancestry(corpus::metadata_account(call, scope), dest.clone())
             .await?;
         if trashed.reference != dest {
-            return Err(DomainError::ResourceNotFound.into());
+            return Err(invalid(ValidationReason::SourceMismatch));
         }
         let needs_space_meta = base_is_none
             && notarium_core::classes::project_path_requires_space_wide(
@@ -1700,15 +1734,7 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
         }
     };
     call.mark_write_outcome(committed.replayed);
-    receipt_result(
-        call,
-        post_scope,
-        &route.note,
-        committed.replayed,
-        committed,
-        "renamed",
-    )
-    .await
+    receipt_result(call, post_scope, &route.note, committed, "renamed").await
 }
 
 pub(super) async fn witness_hidden_note_receipt(
@@ -1740,22 +1766,29 @@ async fn witness_cached_folder(
         project_pin.clone(),
         folder.folder_id.clone(),
     );
-    if let Some(project) = call
-        .witnessed_hidden_folders
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(&key)
-    {
-        return Ok(project.clone());
+    let cache = || {
+        call.witnessed_hidden_folders
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    };
+    if let Some(witness) = cache().get(&key) {
+        return match witness {
+            CachedFolderWitness::Visible(project) => Ok(project.clone()),
+            CachedFolderWitness::Hidden => Err(DomainError::ResourceNotFound.into()),
+        };
     }
-    let project = corpus::record_folder_origin_info(call, scope, folder)
-        .await?
-        .and_then(|origin| origin.project);
-    call.witnessed_hidden_folders
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .insert(key, project.clone());
-    Ok(project)
+    match corpus::record_folder_origin_info(call, scope, folder).await {
+        Ok(origin) => {
+            let project = origin.and_then(|origin| origin.project);
+            cache().insert(key, CachedFolderWitness::Visible(project.clone()));
+            Ok(project)
+        }
+        Err(error) if corpus::hidden(&error) => {
+            cache().insert(key, CachedFolderWitness::Hidden);
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) async fn witness_hidden_note_container(
@@ -1871,10 +1904,18 @@ pub(in crate::mcp) fn finish_commit_receipt_error(
     replayed: bool,
     error: PortError,
 ) -> PortError {
-    if replayed && matches!(error, PortError::Domain(_)) {
-        error
-    } else {
-        post_commit_error(label, error)
+    // A follow-up read can detect a mismatched receipt even on a pure replay.
+    match &error {
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if matches!(
+                diagnostic.reason,
+                ValidationReason::SourceMismatch | ValidationReason::HistoryIncarnationMismatch
+            ) =>
+        {
+            post_commit_error(label, error)
+        }
+        PortError::Domain(_) if replayed => error,
+        _ => post_commit_error(label, error),
     }
 }
 
@@ -1882,15 +1923,18 @@ async fn receipt_result(
     call: &mut ToolCallContext<'_>,
     scope: SpaceContext,
     note: &NoteId,
-    pure_replay: bool,
     committed: Committed<NoteRevision>,
     outcome: &'static str,
 ) -> Result<Value, PortError> {
-    read_note_receipt(call, &scope, note, committed, outcome)
+    read_note_receipt(call, &scope, note, &committed, outcome)
         .await
         .map(|(value, _)| value)
         .map_err(|error| {
-            finish_commit_receipt_error("notarium.mcp.note-receipt.v1", pure_replay, error)
+            finish_commit_receipt_error(
+                "notarium.mcp.note-receipt.v1",
+                !call.has_real_commit(),
+                error,
+            )
         })
 }
 
@@ -1898,17 +1942,24 @@ async fn read_note_receipt(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     note: &NoteId,
-    committed: Committed<NoteRevision>,
+    committed: &Committed<NoteRevision>,
     outcome: &'static str,
 ) -> Result<(Value, Option<FolderId>), PortError> {
-    scope.scope().check(committed.receipt.scope())?;
+    const LABEL: &str = "notarium.mcp.note-receipt.v1";
+    scope
+        .scope()
+        .check(committed.receipt.scope())
+        .map_err(|error| post_commit_error(LABEL, error.into()))?;
     if &committed.value.note != note {
-        return Err(invalid(ValidationReason::SourceMismatch));
+        return Err(post_commit_error(
+            LABEL,
+            invalid(ValidationReason::SourceMismatch),
+        ));
     }
     let mut project = None;
     if call.is_in_app() {
         let hidden = || async {
-            let project = witness_hidden_note_receipt(call, scope, note, &committed).await?;
+            let project = witness_hidden_note_receipt(call, scope, note, committed).await?;
             Ok((json!({ "outcome": outcome }), project))
         };
         if outcome == "trashed" {

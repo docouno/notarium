@@ -11,8 +11,9 @@ use crate::{
     vector::SearchBudget,
 };
 use notarium_core::{
+    DomainError,
     classes::{ClassEgressFence, ClassifiedDocument, ContentPart, SearchContent, SearchPart},
-    error::PortError,
+    error::{PortError, ValidationReason},
     ids::{ChatThreadId, NoteId, SpaceSeq, ThreadEntrySeq},
     model::SnapshotCut,
     ports::{
@@ -119,7 +120,6 @@ impl NoteAdmission<'_> {
         limit: usize,
         remember: bool,
     ) -> Result<Vec<T>, PortError> {
-        let structural = &engine.services.deps.structural;
         let mut unmasked =
             ranked.filter(|item| !self.overlay.get(note(item)).is_some_and(Option::is_none));
         let mut selected = Vec::with_capacity(limit);
@@ -142,12 +142,9 @@ impl NoteAdmission<'_> {
             let ids: Vec<_> = batch.iter().map(&note).cloned().collect();
             let mut check_ctx = self.context.clone();
             check_ctx.budget = self.clock.remaining()?;
-            let flags = structural
-                .filter_live_visible(&check_ctx, &ids, self.placement)
+            let flags = engine
+                .live_flags(&check_ctx, self.cut, &ids, self.placement)
                 .await?;
-            if flags.len() != ids.len() {
-                return Err(internal("projection_live_batch"));
-            }
             // Fallback may have dropped the next weak match on the strength
             // of an admission that a later placement check now rejects.
             self.lost_admission |= ids
@@ -239,7 +236,6 @@ impl NoteAdmission<'_> {
         ids: &[NoteId],
         prefetched: &mut HashMap<NoteId, PrefetchedCandidate>,
     ) -> Result<(), PortError> {
-        let structural = &engine.services.deps.structural;
         let mut to_check = Vec::new();
         for id in ids {
             if prefetched.contains_key(id) {
@@ -256,12 +252,9 @@ impl NoteAdmission<'_> {
         for chunk in to_check.chunks(200) {
             let mut check_ctx = self.context.clone();
             check_ctx.budget = self.clock.remaining()?;
-            let flags = structural
-                .filter_live_visible(&check_ctx, chunk, self.placement)
+            let flags = engine
+                .live_flags(&check_ctx, self.cut, chunk, self.placement)
                 .await?;
-            if flags.len() != chunk.len() {
-                return Err(internal("projection_live_batch"));
-            }
             let mut projected = Vec::new();
             let mut visible = Vec::new();
             for (id, is_live) in chunk.iter().zip(flags) {
@@ -337,6 +330,7 @@ pub(super) enum PrefetchedCandidate {
 
 pub(super) struct Hydration<'a> {
     pub admission: NoteAdmission<'a>,
+    pub can_retry: bool,
     pub text: &'a str,
     pub selected: Vec<Candidate>,
     pub embedder: Option<Arc<Embedder>>,
@@ -351,12 +345,36 @@ pub(super) struct HydratedHit {
 }
 
 impl SearchEngine {
+    async fn live_flags(
+        &self,
+        ctx: &SpaceContext,
+        cut: &SnapshotCut,
+        ids: &[NoteId],
+        placement: notarium_core::ports::NotePlacementFilter<'_>,
+    ) -> Result<Vec<bool>, PortError> {
+        let flags = self
+            .services
+            .deps
+            .structural
+            .filter_live_visible(ctx, ids, placement)
+            .await;
+        match flags {
+            Ok(flags) if flags.len() != ids.len() => Err(internal("projection_live_batch")),
+            Err(PortError::Domain(error)) if super::is_not_ready(&error) => {
+                self.ensure_cut_not_erased(cut)?;
+                Err(error.into())
+            }
+            result => result,
+        }
+    }
+
     pub(super) async fn hydrate_notes(
         &self,
         task: Hydration<'_>,
     ) -> Result<(Vec<HydratedHit>, bool, Option<OverflowNote>), PortError> {
         let Hydration {
             admission,
+            can_retry,
             text,
             mut selected,
             embedder,
@@ -394,7 +412,21 @@ impl SearchEngine {
             ctx.budget = clock.remaining()?;
             let hydrated = structural
                 .hydrate(ctx.clone(), cut.clone(), projected.to_vec())
-                .await?;
+                .await;
+            if let Err(PortError::Domain(DomainError::ValidationFailed { diagnostic })) = &hydrated
+                && matches!(
+                    diagnostic.reason,
+                    ValidationReason::CursorStale | ValidationReason::NotReady
+                )
+            {
+                // A purge can retire the live lookup before the projector rebinds it.
+                // Only a stale hydration on a still valid cut can retry selection.
+                self.ensure_cut_not_erased(cut)?;
+                if can_retry && diagnostic.reason == ValidationReason::CursorStale {
+                    return Ok((Vec::new(), true, None));
+                }
+            }
+            let hydrated = hydrated?;
             if hydrated.len() != projected.len() {
                 return Err(internal("projection_search_batch"));
             }
@@ -701,7 +733,7 @@ impl SearchEngine {
         chats: &mut Vec<ChatSearchHit>,
         chat_overflow_witness: Option<(ChatThreadId, ThreadEntrySeq)>,
         placement: notarium_core::ports::NotePlacementFilter<'_>,
-        mut visibility_head: SpaceSeq,
+        cut: &SnapshotCut,
     ) -> Result<(Vec<SearchHit>, bool, DeliveryLoss), PortError> {
         if hits.is_empty()
             && note_overflow.is_none()
@@ -734,21 +766,15 @@ impl SearchEngine {
         }
         let mut check_ctx = ctx.clone();
         let canonical = &self.services.deps.canonical;
-        let initial_head = visibility_head;
+        let initial_head = cut.canonical_seq;
+        let mut visibility_head = initial_head;
         let (flags, chat_admission) = loop {
             check_ctx.budget = clock.remaining()?;
             let mut flags = if ids.is_empty() {
                 Vec::new()
             } else {
-                self.services
-                    .deps
-                    .structural
-                    .filter_live_visible(&check_ctx, &ids, placement)
-                    .await?
+                self.live_flags(&check_ctx, cut, &ids, placement).await?
             };
-            if flags.len() != ids.len() {
-                return Err(internal("projection_live_batch"));
-            }
             if visibility_head != initial_head {
                 // The extra match has no hydrated card. Recheck the revision
                 // selected at the same indexed cut or exact receipt against

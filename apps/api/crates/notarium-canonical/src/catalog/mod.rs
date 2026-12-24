@@ -439,23 +439,10 @@ impl ControlCatalogPort for CanonicalStore {
                     if row.lifecycle == Lifecycle::Purged {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    let mut has_trashed = row.lifecycle == Lifecycle::Trashed;
                     let ancestry = ancestry_cache
                         .load_ancestry_tx(tx, &reference.space_id, &reference.folder_id, false)
                         .await?;
-                    for anc_id in &ancestry.ancestors {
-                        if anc_id == &reference.folder_id {
-                            continue;
-                        }
-                        let anc_row = ancestry_cache
-                            .cached_row(&reference.space_id, anc_id)
-                            .ok_or(DomainError::ResourceNotFound)?;
-                        if anc_row.lifecycle == Lifecycle::Purged {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        has_trashed |= anc_row.lifecycle == Lifecycle::Trashed;
-                    }
-                    if !has_trashed {
+                    if ancestry.folder_lifecycle != Lifecycle::Trashed {
                         return Err(DomainError::ResourceNotFound.into());
                     }
                     ctx.auth()
@@ -463,12 +450,27 @@ impl ControlCatalogPort for CanonicalStore {
                     let visible = ctx
                         .auth()
                         .visible_ancestor_count(&rec.space.id, &ancestry.ancestors)?;
+                    // A trashed folder hides its entire subtree, even above a project pin.
+                    let mut deepest_active = None;
+                    for (index, id) in ancestry.ancestors.iter().enumerate().rev() {
+                        let row = ancestry_cache
+                            .cached_row(&reference.space_id, id)
+                            .ok_or(DomainError::ResourceNotFound)?;
+                        if row.lifecycle != Lifecycle::Active {
+                            break;
+                        }
+                        deepest_active = Some(index);
+                    }
+                    let nearest_active_ancestor = deepest_active
+                        .filter(|&index| index > 0 && index < visible)
+                        .map(|index| ancestry.ancestors[index].clone());
                     let mut ancestors = ancestry.ancestors;
                     ancestors.truncate(visible);
                     Ok(TrashedFolderAncestry {
                         reference,
                         project: ancestry.project,
                         ancestors,
+                        nearest_active_ancestor,
                         write_locked: ancestry.write_locked,
                     })
                 })

@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use super::super::{
     ToolCallContext, ToolName, corpus, decode, derive_digest, invalid,
-    note_tools::finish_commit_receipt_error,
+    note_tools::{finish_commit_receipt_error, post_commit_error},
 };
 
 #[derive(Clone, Deserialize)]
@@ -243,6 +243,7 @@ async fn metadata_snapshot(
     allow_trashed: bool,
 ) -> Result<NoteMetadataSnapshot, PortError> {
     let expected = revision.clone();
+    let reading_receipt = !receipts.tokens().is_empty();
     let found = call
         .registry
         .engine
@@ -260,8 +261,16 @@ async fn metadata_snapshot(
         || expected
             .as_ref()
             .is_some_and(|rev| found.metadata.revision() != rev)
-        || super::super::note_tools::is_note_metadata_hidden(&found.metadata, allow_trashed)
     {
+        if reading_receipt {
+            return Err(post_commit_error(
+                LINK_RECEIPT,
+                invalid(ValidationReason::SourceMismatch),
+            ));
+        }
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    if super::super::note_tools::is_note_metadata_hidden(&found.metadata, allow_trashed) {
         return Err(DomainError::ResourceNotFound.into());
     }
     Ok(found)
@@ -789,20 +798,25 @@ async fn hydrate_journaled(
     Ok((plan, proof))
 }
 
+const LINK_RECEIPT: &str = "notarium.mcp.link-receipt.v1";
+
 async fn render(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
     plan: &LinkPlan,
     committed: Committed<NoteRevision>,
 ) -> Result<Value, PortError> {
-    const LABEL: &str = "notarium.mcp.link-receipt.v1";
-    let receipt_error = |error| finish_commit_receipt_error(LABEL, committed.replayed, error);
+    let receipt_error =
+        |error| finish_commit_receipt_error(LINK_RECEIPT, committed.replayed, error);
     scope
         .scope()
         .check(committed.receipt.scope())
-        .map_err(|error| receipt_error(error.into()))?;
+        .map_err(|error| post_commit_error(LINK_RECEIPT, error.into()))?;
     if committed.value.note != plan.source {
-        return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
+        return Err(post_commit_error(
+            LINK_RECEIPT,
+            invalid(ValidationReason::SourceMismatch),
+        ));
     }
     let exact_rev = committed.value.revision.clone();
     if matches!(
@@ -851,15 +865,15 @@ async fn render_batch(
     if committed_items.is_empty() {
         return Ok(());
     }
-    let pure_replay = !call.has_real_commit();
-    let receipt_error = |error| finish_commit_receipt_error(LABEL, pure_replay, error);
+    let receipt_error = |error| finish_commit_receipt_error(LABEL, !call.has_real_commit(), error);
+    let mismatch = || post_commit_error(LABEL, invalid(ValidationReason::SourceMismatch));
     for (_, prepared, committed) in &committed_items {
         scope
             .scope()
             .check(committed.receipt.scope())
-            .map_err(|error| receipt_error(error.into()))?;
+            .map_err(|error| post_commit_error(LABEL, error.into()))?;
         if committed.value.note != prepared.plan.source {
-            return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
+            return Err(mismatch());
         }
     }
     if matches!(
@@ -870,7 +884,7 @@ async fn render_batch(
         let mut target_receipts: BTreeMap<NoteId, ReceiptSet> = BTreeMap::new();
         for (_, prepared, committed) in &committed_items {
             let receipts = ReceiptSet::new([committed.receipt.clone()])
-                .map_err(|error| receipt_error(error.into()))?;
+                .map_err(|error| post_commit_error(LABEL, error.into()))?;
             requests.push(GetNote {
                 note: prepared.plan.source.clone(),
                 revision: Some(committed.value.revision.clone()),
@@ -901,7 +915,7 @@ async fn render_batch(
             {
                 Ok(target_metas) => {
                     if target_metas.len() != target_ids.len() {
-                        return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
+                        return Err(mismatch());
                     }
                     for (target_id, maybe_meta) in target_ids.into_iter().zip(target_metas) {
                         let Some(current) = maybe_meta else {
@@ -909,8 +923,10 @@ async fn render_batch(
                         };
                         if current.reference().space_id != scope.scope().space_id
                             || current.reference().note_id != target_id
-                            || super::super::note_tools::is_note_metadata_hidden(&current, true)
                         {
+                            return Err(mismatch());
+                        }
+                        if super::super::note_tools::is_note_metadata_hidden(&current, true) {
                             continue;
                         }
                         match corpus::note_metadata(call, scope, &current).await {
@@ -948,7 +964,7 @@ async fn render_batch(
         {
             Ok(metas) => {
                 if metas.len() != committed_items.len() {
-                    return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
+                    return Err(mismatch());
                 }
                 for ((index, prepared, committed), maybe_meta) in
                     committed_items.into_iter().zip(metas)
@@ -958,11 +974,15 @@ async fn render_batch(
                         Target::Stable { note, .. } => witnessed_targets.contains(note),
                         Target::Authored { .. } => true,
                     };
+                    if let Some(current) = &maybe_meta
+                        && (current.reference().space_id != scope.scope().space_id
+                            || current.reference().note_id != prepared.plan.source
+                            || current.revision() != &exact_rev)
+                    {
+                        return Err(mismatch());
+                    }
                     let visible = maybe_meta.filter(|current| {
                         target_ok
-                            && current.reference().space_id == scope.scope().space_id
-                            && current.reference().note_id == prepared.plan.source
-                            && current.revision() == &exact_rev
                             && !super::super::note_tools::is_note_metadata_hidden(current, true)
                     });
                     if let Some(current) = visible {
@@ -1093,14 +1113,16 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         !matches!(error, DomainError::AuthenticationFailed)
             && PendingTaint::commits_on_error(&PortError::Domain(error.clone()))
     };
-    // Keep each ready item's disclosures separate until its outcome is known.
+    // A write pin guarantees a single batch. Keep its witnesses attached so
+    // repeated targets share container checks until the write fence.
+    let single_space = call.auth.pinned_write_space().is_some();
     let plan_checkpoint = call.egress_checkpoint();
     for (index, input) in inputs.into_iter().enumerate() {
         let ordinal = u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
         let label = format!("link-route-{ordinal}");
         let observe_rev = source_counts.get(&input.source).copied().unwrap_or(0) == 1
             && input.edge.to_title.is_some();
-        let item_checkpoint = call.egress_checkpoint();
+        let item_checkpoint = (!single_space).then(|| call.egress_checkpoint());
         let planned = async {
             let (journaled, replayed): (JournaledLinkPlan, bool) = call
                 .journal_plan(&label, || async {
@@ -1124,7 +1146,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         ordinal,
                         plan,
                         proof,
-                        egress: call.take_egress_since(item_checkpoint),
+                        egress: item_checkpoint
+                            .map(|checkpoint| call.take_egress_since(checkpoint))
+                            .unwrap_or_default(),
                     });
             }
             Err(PortError::Domain(error)) if !call.egress_overflowed() && item_error(&error) => {
@@ -1254,7 +1278,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                 Err(_) => {}
                             }
                         }
-                        return Err(abort(invalid(ValidationReason::SourceMismatch), &batch));
+                        return Err(post_commit_error(
+                            LABEL,
+                            invalid(ValidationReason::SourceMismatch),
+                        ));
                     }
                     for (pos, item) in live_positions.into_iter().zip(response.items) {
                         outcomes[pos] = Some(item);
@@ -1273,9 +1300,8 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         }
         let items = outcomes
             .into_iter()
-            .map(|item| item.ok_or_else(|| invalid(ValidationReason::SourceMismatch)))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| abort(error, &batch))?;
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| post_commit_error(LABEL, invalid(ValidationReason::SourceMismatch)))?;
         // Finalize every item's tentative dedup state before performing
         // response-rendering reads so a deadline/error while rendering one
         // committed item cannot strand another failed item's tentative route.

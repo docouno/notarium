@@ -5417,6 +5417,7 @@ mod tests {
             assert_eq!(handoffs.len(), 1);
             assert!(handoffs[0].new_note.is_none());
             assert_eq!(handoffs[0].observation, observation);
+            worker.handoffs.index = disk::index_handoffs(&handoffs);
             let target = (!deleted).then_some(&observation);
             for _ in 0..2 {
                 worker.recover_publications(&handoffs).await.unwrap();
@@ -5426,9 +5427,124 @@ mod tests {
                 assert!(worker.has_unresolved_purge_work(&handoffs[0]));
                 assert_eq!(worker.displaced_owners(&stamp).await.unwrap(), None);
             }
+            if !deleted {
+                worker.inventory_incomplete = false;
+                worker
+                    .reconcile_disk(HashSet::from([intent.target.clone()]), Vec::new(), false)
+                    .await
+                    .unwrap();
+                assert!(worker.inventory_incomplete);
+                assert_ne!(
+                    worker.journal.conflicts().get("short.md").map(|c| c.reason),
+                    Some(ConflictReason::ClaimedPurgedIdentity)
+                );
+                assert_retained_move(&worker, &intent, &old, &stamp, target);
+            }
             drop(worker);
             env.runtime.shutdown().await.unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moving_a_confirmed_destination_waits_for_the_original_retirement() {
+        for blocked in [false, true] {
+            let env = TestEnv::open().await;
+            let mut worker = env.open_worker().await;
+            let old = if blocked {
+                unsafe_withdrawal_path(&worker)
+            } else {
+                PathBuf::from("old.md")
+            };
+            let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+            if blocked {
+                assert!(worker.recover_confirmed(&intent).await.unwrap());
+            }
+            drop(worker);
+
+            let moved = PathBuf::from("moved.md");
+            fs::rename(env.root.join(&intent.target), env.root.join(&moved)).unwrap();
+            let mut worker = env.open_worker().await;
+            worker
+                .reconcile_disk(
+                    HashSet::from([intent.target.clone(), moved.clone()]),
+                    Vec::new(),
+                    false,
+                )
+                .await
+                .unwrap();
+            let key = &observation.path.key;
+            assert!(worker.waiting_for_path[key].arrivals.contains(&moved));
+            assert!(!worker.retry_paths.contains(&moved));
+            let ctx = test_context(&env.scope);
+            assert_eq!(
+                env.store
+                    .vault_observation_for(&ctx, &worker.binding, &observation.note)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&observation)
+            );
+            assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+            assert!(worker.vault.matches_stamp(&old, Some(&stamp)).unwrap());
+            let live = worker.read_disk(&moved).unwrap().unwrap().stamp;
+            assert!(crate::paths::same_file(&observation.file, &live));
+            assert!(!worker.journal.has_capture_identity(live.identity));
+
+            assert!(worker.recover_confirmed(&intent).await.unwrap());
+            if blocked {
+                assert_retained_move(&worker, &intent, &old, &stamp, None);
+                assert!(!worker.retry_paths.contains(&moved));
+            } else {
+                assert!(worker.journal.intent(intent.id).is_none());
+                assert!(!env.root.join(&old).exists());
+                assert!(!worker.waiting_for_path.contains_key(key));
+                assert!(worker.retry_paths.contains(&moved));
+            }
+            assert!(worker.journal.captures().is_empty());
+            drop(worker);
+            env.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_revision_preserves_a_confirmed_move_back_in_its_slot() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let old = unsafe_withdrawal_path(&worker);
+        let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+        assert!(worker.recover_confirmed(&intent).await.unwrap());
+        drop(worker);
+
+        // Keep the installed inode in its slot and put identical bytes at
+        // the destination while the watcher is offline.
+        let slot = publication::slot(&intent).unwrap();
+        let target = env.root.join(&intent.target);
+        fs::rename(&target, env.root.join(&slot)).unwrap();
+        fs::copy(env.root.join(&old), &target).unwrap();
+        env.edit(&observation.note, 62, "# Updated\n").await;
+        let mut worker = env.open_worker().await;
+        assert_eq!(
+            publication::stage_status(worker.vault, &intent).unwrap(),
+            publication::StageStatus::Unapplied
+        );
+        worker.materialize(&observation.note).await.unwrap();
+        assert_retained_publication(&worker, &intent, &old);
+        assert!(worker.vault.matches_stamp(&old, Some(&stamp)).unwrap());
+        assert_eq!(
+            worker.journal.conflicts()["short.md"]
+                .preserved_path
+                .as_ref(),
+            Some(&slot)
+        );
+        let saved = worker.read_disk(&slot).unwrap().unwrap().stamp;
+        assert!(crate::paths::same_file(&observation.file, &saved));
+        assert_eq!(
+            fs::read(target).unwrap(),
+            fs::read(env.root.join(slot)).unwrap()
+        );
+        assert!(worker.journal.captures().is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5594,7 +5710,7 @@ mod tests {
         env.runtime.shutdown().await.unwrap();
     }
 
-    async fn record_deleted_replacement(
+    async fn record_confirmed_replacement(
         env: &TestEnv,
         worker: &mut Worker<'_>,
     ) -> (VaultObservation, Intent, PathBuf) {
@@ -5646,16 +5762,46 @@ mod tests {
             .await
             .unwrap();
 
-        // The target disappears after confirmation but before slot cleanup.
-        fs::remove_file(env.root.join(target)).unwrap();
         (observation, intent, env.root.join(captured.path))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_source_keeps_a_confirmed_replacement_back_in_its_slot() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let (observation, intent, slot) = record_confirmed_replacement(&env, &mut worker).await;
+        fs::rename(&slot, env.root.join("displaced")).unwrap();
+        fs::rename(env.root.join(&intent.target), &slot).unwrap();
+        assert_eq!(
+            publication::stage_status(worker.vault, &intent).unwrap(),
+            publication::StageStatus::Unapplied
+        );
+        for purge in [false, true] {
+            if purge {
+                delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Purge).await;
+            }
+            assert!(
+                !worker
+                    .release_changed_source(&observation.note, &intent.target, None)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+            let stage = publication::slot(&intent).unwrap();
+            let saved = worker.read_disk(&stage).unwrap().unwrap().stamp;
+            assert!(crate::paths::same_file(&observation.file, &saved));
+            assert!(worker.journal.captures().is_empty());
+        }
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn purge_cleans_the_displaced_slot_of_a_deleted_confirmed_replacement() {
         let env = TestEnv::open().await;
         let mut worker = env.open_worker().await;
-        let (observation, intent, slot) = record_deleted_replacement(&env, &mut worker).await;
+        let (observation, intent, slot) = record_confirmed_replacement(&env, &mut worker).await;
+        fs::remove_file(env.root.join(&intent.target)).unwrap();
         delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Purge).await;
         let handoffs = HandoffTracker::load(&env.store, &worker.config.context, &worker.binding)
             .await
@@ -5675,7 +5821,8 @@ mod tests {
     async fn trash_keeps_the_replacement_confirmation_until_the_displaced_file_returns() {
         let env = TestEnv::open().await;
         let mut worker = env.open_worker().await;
-        let (observation, intent, slot) = record_deleted_replacement(&env, &mut worker).await;
+        let (observation, intent, slot) = record_confirmed_replacement(&env, &mut worker).await;
+        fs::remove_file(env.root.join(&intent.target)).unwrap();
         let displaced = env.root.join("displaced");
         fs::rename(&slot, &displaced).unwrap();
         fs::write(&slot, "# Other file\n").unwrap();
@@ -5825,6 +5972,7 @@ mod tests {
         assert!(
             !worker
                 .release_changed_source(&old.note, target, Some(&stamp))
+                .await
                 .unwrap()
         );
         worker.materialize(&old.note).await.unwrap();

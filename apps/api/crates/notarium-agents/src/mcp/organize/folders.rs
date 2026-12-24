@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::super::{
     ToolCallContext, ToolName, corpus, decode, invalid,
-    note_tools::{finish_commit_receipt_error, validate_folder_path},
+    note_tools::{finish_commit_receipt_error, post_commit_error, validate_folder_path},
     session,
 };
 
@@ -491,8 +491,19 @@ async fn map_folder_error(
             if scope.auth().authorize_space_write(&space.space).is_ok()
                 && scope.auth().folder_mutation_class(&space.space.id).is_ok()
             {
-                if let Err(err) = witness_pair().await {
-                    return call.collapse_hidden(err);
+                for target in
+                    std::iter::once(folder).chain(dest_folder.filter(|dest| *dest != folder))
+                {
+                    if let Err(err) = corpus::witness_readonly_folder_or_trashed_ancestry(
+                        call,
+                        scope,
+                        target,
+                        planned_project,
+                    )
+                    .await
+                    {
+                        return call.collapse_hidden(err);
+                    }
                 }
                 if let Err(err) = witness_space_wide_folder_projects(call, scope).await {
                     return call.collapse_hidden(err);
@@ -870,7 +881,7 @@ async fn admit_trashed_replay_folder(
         .trashed_folder_ancestry(corpus::metadata_account(call, scope), reference.clone())
         .await?;
     if live.reference != reference {
-        return Err(DomainError::ResourceNotFound.into());
+        return Err(invalid(ValidationReason::SourceMismatch));
     }
     if call.is_in_app() {
         let class = scope
@@ -1170,14 +1181,17 @@ pub(super) async fn handle(
         route
             .scope
             .check(committed.receipt.scope())
-            .map_err(|error| receipt_error(error.into()))?;
+            .map_err(|error| post_commit_error(LABEL, error.into()))?;
         if committed.value.folder
             != (FolderRef {
                 space_id: route.scope.space_id.clone(),
                 folder_id: folder.clone(),
             })
         {
-            return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
+            return Err(post_commit_error(
+                LABEL,
+                invalid(ValidationReason::SourceMismatch),
+            ));
         }
         if in_app && let Some(parent) = dest_parent {
             witness_destination_project(

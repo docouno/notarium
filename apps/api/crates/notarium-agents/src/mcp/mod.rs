@@ -1074,6 +1074,11 @@ pub(in crate::mcp) fn is_destination_validation_error(error: &PortError) -> bool
 
 type HiddenFolderKey = (SpaceId, Option<FolderId>, FolderId);
 
+pub(super) enum CachedFolderWitness {
+    Visible(Option<FolderId>),
+    Hidden,
+}
+
 struct ToolCallContext<'a> {
     registry: &'a ToolRegistry,
     auth: EngineAuthContext,
@@ -1092,7 +1097,7 @@ struct ToolCallContext<'a> {
     witnessed_project_skill_containers:
         std::sync::Mutex<std::collections::HashMap<(SpaceId, FolderId), bool>>,
     witnessed_hidden_folders:
-        std::sync::Mutex<std::collections::HashMap<HiddenFolderKey, Option<FolderId>>>,
+        std::sync::Mutex<std::collections::HashMap<HiddenFolderKey, CachedFolderWitness>>,
     tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
     pending_retrieval: std::sync::Mutex<Option<notarium_core::ports::AgentRetrieval>>,
     committed: std::sync::atomic::AtomicBool,
@@ -1420,6 +1425,7 @@ impl<'a> ToolCallContext<'a> {
         writer: &SpaceContext,
     ) -> Result<SpaceContext, PortError> {
         self.invalidate_provider_selection(&writer.scope().space_id);
+        self.clear_witness_caches();
         SpaceContext::new(writer.auth().clone(), writer.scope().clone(), self.budget())
             .map_err(Into::into)
     }
@@ -1973,8 +1979,11 @@ impl<'a> ToolCallContext<'a> {
     }
 
     pub(super) fn rollback_egress(&self, checkpoint: BranchEgressScope) {
-        let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
-        *guard = checkpoint;
+        *self.egress.lock().unwrap_or_else(|err| err.into_inner()) = checkpoint;
+        self.clear_witness_caches();
+    }
+
+    fn clear_witness_caches(&self) {
         self.witnessed_project_skill_containers
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -1986,6 +1995,7 @@ impl<'a> ToolCallContext<'a> {
     }
 
     fn take_egress_since(&self, checkpoint: BranchEgressScope) -> BranchEgressScope {
+        self.clear_witness_caches();
         take_egress_since(&self.egress, checkpoint)
     }
 

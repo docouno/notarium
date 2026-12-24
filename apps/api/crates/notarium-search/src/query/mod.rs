@@ -534,6 +534,7 @@ impl SearchEngine {
             let (hits, lost, early_overflow) = self
                 .hydrate_notes(hydrate::Hydration {
                     admission,
+                    can_retry: retry.is_some(),
                     text: &request.text,
                     selected,
                     embedder,
@@ -609,7 +610,7 @@ impl SearchEngine {
                     &mut chat_hits,
                     chat_overflow_witness,
                     placement,
-                    aligned.cut.canonical_seq,
+                    &aligned.cut,
                 )
                 .await?;
             let note_retry = lost
@@ -651,6 +652,10 @@ impl SearchEngine {
                 };
                 continue;
             }
+            if retry.is_none() {
+                // Preflight can drop every candidate, bypassing hydration on retry.
+                self.ensure_cut_not_erased(&aligned.base_cut)?;
+            }
             ctx.commit_staged_taint(&delivery_ctx);
             return Ok(SearchResult {
                 hits,
@@ -663,6 +668,14 @@ impl SearchEngine {
                     || packing_truncated,
             });
         }
+    }
+
+    fn ensure_cut_not_erased(&self, cut: &SnapshotCut) -> Result<(), PortError> {
+        let fence = self.services.deps.canonical.live_visibility_fence();
+        if cut.projected_seq < fence.required_erasure_seq(&cut.scope) {
+            return Err(invalid(ValidationReason::CursorStale));
+        }
+        Ok(())
     }
 
     async fn vector_candidates(

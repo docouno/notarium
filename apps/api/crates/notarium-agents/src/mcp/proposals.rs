@@ -1332,13 +1332,10 @@ async fn commit_memory(
     const LABEL: &str = "notarium.mcp.confirmed-memory-receipt.v1";
     plan.scope
         .check(committed.receipt.scope())
-        .map_err(|error| {
-            super::note_tools::finish_commit_receipt_error(LABEL, committed.replayed, error.into())
-        })?;
+        .map_err(|error| note_tools::post_commit_error(LABEL, error.into()))?;
     if committed.value.revision.note != plan.note {
-        return Err(super::note_tools::finish_commit_receipt_error(
+        return Err(note_tools::post_commit_error(
             LABEL,
-            committed.replayed,
             invalid(ValidationReason::SourceMismatch),
         ));
     }

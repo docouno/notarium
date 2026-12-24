@@ -3887,9 +3887,7 @@ impl StructuralReadPort for ProjectionEngine {
                                 }
                                 append_cards(&mut cards, page?, &mut remaining)?;
                                 #[cfg(any(test, feature = "test-support"))]
-                                if cards.len() < keys.len() {
-                                    pause_after_read_payload(&current, &fast_staged).await;
-                                }
+                                pause_after_read_payload(&current, &fast_staged).await;
                             }
                             let mut cards = cards.into_iter();
                             let result: Vec<Option<NoteCard>> = slots
@@ -4014,13 +4012,17 @@ impl StructuralReadPort for ProjectionEngine {
                     if permit.head() != head {
                         // Only delivered cards can expose an earlier page's stale revision.
                         // Missing cards let search retry selection under live authority.
-                        let mut changed = permit.revisions_since(head).ok_or_else(stale)?;
                         let surviving: BTreeSet<_> = cards
                             .iter()
                             .zip(&notes)
                             .filter_map(|(card, id)| card.as_ref().map(|_| id))
                             .collect();
-                        if changed.any(|id| surviving.contains(id)) {
+                        if !surviving.is_empty()
+                            && permit
+                                .revisions_since(head)
+                                .ok_or_else(stale)?
+                                .any(|id| surviving.contains(id))
+                        {
                             return Err(stale());
                         }
                     }

@@ -409,9 +409,12 @@ pub(super) async fn handle(
     route
         .scope
         .check(committed.receipt.scope())
-        .map_err(|error| receipt_error(error.into()))?;
+        .map_err(|error| super::note_tools::post_commit_error(LABEL, error.into()))?;
     if committed.value.revision.note != note.note_id {
-        return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
+        return Err(super::note_tools::post_commit_error(
+            LABEL,
+            invalid(ValidationReason::SourceMismatch),
+        ));
     }
     if let (EgressTarget::InAppProvider { .. }, Some(mut provider_scope)) =
         (&call.target, post_scope)

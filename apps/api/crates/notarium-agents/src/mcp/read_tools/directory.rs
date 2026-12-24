@@ -12,7 +12,7 @@ use notarium_core::{
     classes::DocClass,
     error::{PortError, ValidationReason},
     ids::{ContentDigest, EpisodeId, SpaceId},
-    model::{Lifecycle, LifecycleMask},
+    model::{FolderRef, Lifecycle, LifecycleMask},
     ports::{
         ChildFolderContent, ChildFoldersRequest, FolderSnapshot, GetNote, NoteQuery, PageLimit,
         SpaceContext,
@@ -230,11 +230,25 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 }
             }
         }
+        // A missing and an inaccessible child disclose the same visible project.
+        // Foreign project selectors were already witnessed above.
+        let stale_directory = async |call: &ToolCallContext<'_>, hidden: Option<&FolderRef>| {
+            if !external
+                && !foreign_space
+                && let Some(project) = &target.project
+                && Some(project) != hidden
+                && let Err(error) = corpus::record_folder_origin(call, &scope, project).await
+                && !corpus::hidden(&error)
+            {
+                return error;
+            }
+            invalid(ValidationReason::CursorStale)
+        };
         let folder = match directory(call, &target, &scope, &cleaned_path).await? {
             Some(folder) if target.project.is_none() || folder.project.is_some() => folder,
             _ => {
                 if has_previous {
-                    return Err(invalid(ValidationReason::CursorStale));
+                    return Err(stale_directory(call, None).await);
                 }
                 if foreign_space && args.path.is_some() {
                     call.auth.taint().mark_external_read();
@@ -254,7 +268,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         {
             if corpus::hidden(&error) {
                 if has_previous {
-                    return Err(invalid(ValidationReason::CursorStale));
+                    return Err(stale_directory(call, Some(&folder.reference)).await);
                 }
                 if foreign_space && args.path.is_some() {
                     call.auth.taint().mark_external_read();
@@ -316,11 +330,17 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             let mismatch =
                 previous.folder != folder.reference || previous.fingerprint != fingerprint;
             if mismatch || previous.placement != placement {
-                if target.project.is_none()
-                    && folder.project.is_none()
-                    && args.path.as_deref().is_some_and(|path| !path.is_empty())
-                {
-                    call.record_space_metadata_witness(&scope.scope().space_id)?;
+                if !external {
+                    match corpus::record_folder_origin(call, &scope, &folder.reference).await {
+                        Ok(()) => {}
+                        Err(error) if corpus::hidden(&error) => {
+                            return Err(stale_directory(call, Some(&folder.reference)).await);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    if target.project.is_none() && folder.project.is_none() {
+                        call.record_space_metadata_witness(&scope.scope().space_id)?;
+                    }
                 }
                 return Err(invalid(if mismatch {
                     ValidationReason::CursorScopeMismatch
@@ -332,8 +352,8 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         let folder_info = match corpus::folder_metadata(call, &scope, &folder).await {
             Ok(info) => info,
             Err(error) if corpus::hidden(&error) => {
-                if args.cursor.is_some() {
-                    return Err(invalid(ValidationReason::CursorStale));
+                if has_previous {
+                    return Err(stale_directory(call, Some(&folder.reference)).await);
                 }
                 if foreign_space && (!args.fields.is_empty() || args.path.is_some()) {
                     call.record_space_metadata_witness(&scope.scope().space_id)?;

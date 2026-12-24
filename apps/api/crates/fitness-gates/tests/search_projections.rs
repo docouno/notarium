@@ -27,17 +27,18 @@ use notarium_core::{
     },
     classes::DocClass,
     epoch::{DataRoot, EpochClassification, EpochReason, StorageEpochState},
-    error::PortError,
+    error::{PortError, ValidationReason},
     ids::*,
     model::{FolderRef, HistoryScope, Lifecycle, NoteRef},
     ports::{
         AbilityIdentity, AccountContext, AppendChat, ApproveProviderAttachment, AuthEvidence,
         AuthEvidenceKind, BearerScope, BootstrapAccount, CallBudget, ChangePassword, ChatEntryKind,
-        ChatInputBody, ChatPort, ChatThreadKind, ClaimSchedule, CreateChat, CreateNote, CreatePat,
-        CreateSchedule, CreateSpace, EmbeddingProviderPort, EmbeddingQueryInput, EmbeddingRequest,
-        EmptyRootAuthorization, MaintenanceContext, MarkProject, MembershipChange, MoveFolder,
-        Mutation, NewAccount, NoteWritePort, PageLimit, PasswordLogin, PortFuture, PreAuthContext,
-        PreferenceModelKind, ProviderAttachmentTarget, ProviderDisclosure,
+        ChatInputBody, ChatPort, ChatThreadKind, ClaimSchedule, Committed, CreateChat, CreateNote,
+        CreatePat, CreateSchedule, CreateSpace, DeleteDisposition, DeleteNote,
+        EmbeddingProviderPort, EmbeddingQueryInput, EmbeddingRequest, EmptyRootAuthorization,
+        MaintenanceContext, MarkProject, MembershipChange, MoveFolder, MoveNote, Mutation,
+        NewAccount, NoteRevision, NoteWritePort, PageLimit, PasswordLogin, PortFuture,
+        PreAuthContext, PreferenceModelKind, ProviderAttachmentTarget, ProviderDisclosure,
         ProviderDisclosureConsent, ProviderLimits, ProviderModelKind, ProviderModelSpec,
         ProviderPreferenceScope, ProviderResourceSpec, ProviderWireKind, PutProviderModel,
         RecallQuery, RequestProviderAttachment, ScheduleClaim, ScheduleDefinition,
@@ -1009,17 +1010,118 @@ async fn exercise(store: CanonicalStore, root: DataRoot, projector: ProjectorRun
     assert!(empty.cut.projected_seq >= trashed);
     assert!(empty.hits.is_empty());
     let visible = search
-        .search(owner, query(&space.scope, trashed, "concordance"))
+        .search(owner.clone(), query(&space.scope, trashed, "concordance"))
         .await
         .unwrap();
     assert!(visible.cut.projected_seq >= trashed);
     assert_eq!(ids(&visible).first().copied(), Some(&outside));
     assert!(!ids(&visible).contains(&&inside));
 
+    verify_folder_hydration_retry(&store, &projector, &search, &owner).await;
+
     // Verify SearchEngine::shutdown(&self) works while another Arc clone exists.
     let _extra_ref = Arc::clone(&search);
     search.shutdown().await;
     projector.shutdown().await.unwrap();
+}
+
+async fn verify_folder_hydration_retry(
+    store: &CanonicalStore,
+    projector: &ProjectorRuntime,
+    search: &SearchEngine,
+    owner: &SpaceContext,
+) {
+    let docs = provider_fixture_folder(store, owner, None, "docs").await;
+    let team = provider_fixture_folder(store, owner, None, "team").await;
+    let create = async |slug: &str| {
+        create_note(
+            store,
+            owner,
+            Some(&docs.folder_id),
+            DocClass::UserDoc,
+            slug,
+            &format!("# {slug}\n"),
+        )
+        .await
+    };
+    let (a, _) = create("alpha").await;
+    let (b, last) = create("beta").await;
+    // Folder browsing ranks by note ID, independent of embeddings.
+    let (first, slug, second) = if a < b {
+        (a, "alpha", b)
+    } else {
+        (b, "beta", a)
+    };
+    let browse = |after| {
+        let mut request = query(owner.scope(), after, "");
+        request.folder = Some(docs.folder_id.clone());
+        request.top_k = PageLimit::new(1).unwrap();
+        request
+    };
+    let before = search
+        .search(owner.clone(), browse(last.seq()))
+        .await
+        .unwrap();
+    assert_eq!(ids(&before), [&first]);
+    assert!(before.truncated);
+
+    // Commit after the fast read captured its head, forcing canonical fallback.
+    let during_hydration = async |after, write: PortFuture<'_, Committed<NoteRevision>>| {
+        let engine = projector.engine();
+        let mut pause = engine
+            .pause_after_read_payload_for_test(owner.scope())
+            .unwrap();
+        let pending = search.search(owner.clone(), browse(after));
+        tokio::join!(pending, async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                pause.reached_feed_boundary_for_test(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let seq = write.await.unwrap().receipt.seq();
+            // Let the projector rebind its live lookup after a purge.
+            engine
+                .wait_for_projected(owner.scope(), seq, &owner.budget)
+                .await
+                .unwrap();
+            pause.resume_for_test().await.unwrap();
+            seq
+        })
+    };
+
+    let revision = |r: &SearchResult| r.hits[0].card.document.provenance().revision().clone();
+    let mut relocate = mutation(
+        owner,
+        MoveNote {
+            note: first,
+            parent: Some(team.folder_id),
+            slug: slug.into(),
+        },
+    );
+    relocate.preconditions.revision = Some(revision(&before));
+    let (retried, moved) =
+        during_hydration(last.seq(), store.move_note(owner.clone(), relocate)).await;
+    let retried = retried.unwrap();
+    assert_eq!(retried.cut.projected_seq, before.cut.projected_seq);
+    assert_eq!(ids(&retried), [&second]);
+    assert!(!retried.truncated);
+
+    // Purging the only remaining match invalidates the cut even if retry would find nothing.
+    let mut purge = mutation(
+        owner,
+        DeleteNote {
+            note: second,
+            disposition: DeleteDisposition::Purge,
+        },
+    );
+    purge.preconditions.revision = Some(revision(&retried));
+    let (erased, _) = during_hydration(moved, store.delete_note(owner.clone(), purge)).await;
+    assert_eq!(
+        erased.unwrap_err(),
+        PortError::Domain(DomainError::validation(ValidationReason::CursorStale))
+    );
 }
 
 struct ControlSearchModelResolver(Arc<ProviderService>);

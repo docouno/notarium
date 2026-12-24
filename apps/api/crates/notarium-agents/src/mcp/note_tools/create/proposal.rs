@@ -241,7 +241,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &draft.raw_path,
             )
             .await?;
-            let (anchor, tail) = resolve_destination(
+            let (anchor, tail, space_wide_dest) = resolve_destination(
                 owner,
                 provider,
                 &place.read_scope,
@@ -252,6 +252,9 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 DocClass::UserDoc,
             )
             .await?;
+            if space_wide_dest {
+                corpus::witness_space_metadata(provider, &provider_scope)?;
+            }
             if draft.folder_page {
                 super::check_cover_destination_with_witness(
                     provider,
@@ -395,7 +398,6 @@ async fn apply_one(
         .await?;
     owner.mark_write_outcome(committed.replayed);
     super::check_create_receipt(LABEL, &check_scope, &draft.note, &committed)?;
-    let pure_replay = !owner.has_real_commit();
     if committed.replayed && !checked_before {
         super::super::verify_proposal_note_replay_write(
             owner,
@@ -405,7 +407,9 @@ async fn apply_one(
             CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
         )
         .await
-        .map_err(|error| super::super::finish_commit_receipt_error(LABEL, pure_replay, error))?;
+        .map_err(|error| {
+            super::super::finish_commit_receipt_error(LABEL, !owner.has_real_commit(), error)
+        })?;
     }
     let parent = committed.value.parent.clone();
     let committed = notarium_core::ports::Committed {
@@ -413,15 +417,7 @@ async fn apply_one(
         receipt: committed.receipt,
         replayed: committed.replayed,
     };
-    let mut result = receipt_result(
-        owner,
-        check_scope,
-        &draft.note,
-        pure_replay,
-        committed,
-        "created",
-    )
-    .await?;
+    let mut result = receipt_result(owner, check_scope, &draft.note, committed, "created").await?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(draft.body_bytes);
         result["bodyHash"] = json!(draft.body_hash);

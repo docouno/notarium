@@ -26,6 +26,8 @@ pub struct TrashedFolderAncestry {
     pub reference: FolderRef,
     pub project: Option<FolderId>,
     pub ancestors: Vec<FolderId>,
+    /// Closest visible ancestor whose entire path to the Space root is active.
+    pub nearest_active_ancestor: Option<FolderId>,
     pub write_locked: bool,
 }
 

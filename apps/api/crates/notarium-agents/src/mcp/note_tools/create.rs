@@ -314,15 +314,31 @@ async fn project_placement(
     if let Err(error) = write_scope.auth().authorize_direct_write(&facts, &facts) {
         if matches!(error, DomainError::SpaceReadOnly) {
             let (witness_call, witness_scope) = provider_ctx.unwrap_or((call, &read_scope));
-            corpus::witness_folder_readonly_in_writable_space(
-                witness_call,
-                witness_scope,
-                &write_scope,
-                &facts.space,
-                &project.reference,
-                DocClass::UserDoc,
-            )
-            .await?;
+            if is_trashed_replay {
+                if write_scope
+                    .auth()
+                    .authorize_direct_class_write(&facts.space, DocClass::UserDoc, false)
+                    .is_ok()
+                {
+                    corpus::witness_readonly_folder_or_trashed_ancestry(
+                        witness_call,
+                        witness_scope,
+                        &project.reference,
+                        Some(&project.reference.folder_id),
+                    )
+                    .await?;
+                }
+            } else {
+                corpus::witness_folder_readonly_in_writable_space(
+                    witness_call,
+                    witness_scope,
+                    &write_scope,
+                    &facts.space,
+                    &project.reference,
+                    DocClass::UserDoc,
+                )
+                .await?;
+            }
         }
         return Err(error.into());
     }
@@ -1066,14 +1082,12 @@ async fn result(
     call: &mut ToolCallContext<'_>,
     mut post_scope: SpaceContext,
     prepared: &PreparedDraft,
-    pure_replay: bool,
     committed: Committed<NoteRevision>,
     parent: FolderId,
 ) -> Result<Value, PortError> {
     let note = &prepared.note;
     post_scope.budget = call.budget();
-    let mut result =
-        receipt_result(call, post_scope, note, pure_replay, committed, "created").await?;
+    let mut result = receipt_result(call, post_scope, note, committed, "created").await?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(prepared.draft.body.len());
         result["bodyHash"] = json!(notarium_syntax::content_digest(&prepared.draft.body));
@@ -1130,15 +1144,7 @@ pub(super) async fn create_one(
             return Err(error);
         }
     };
-    result(
-        call,
-        post_scope,
-        &prepared,
-        committed.replayed,
-        committed,
-        parent,
-    )
-    .await
+    result(call, post_scope, &prepared, committed, parent).await
 }
 
 struct CreatedDraft {
@@ -1490,16 +1496,7 @@ pub(super) async fn create_many(
                     }
                 }
             };
-        let pure_replay = !call.has_real_commit();
-        let mut value = result(
-            call,
-            post_scope,
-            &draft.prepared,
-            pure_replay,
-            committed,
-            draft.parent,
-        )
-        .await?;
+        let mut value = result(call, post_scope, &draft.prepared, committed, draft.parent).await?;
         if let Some(error) = link_error
             && value.get("noteId").is_some()
         {
@@ -1639,8 +1636,14 @@ mod tests {
             PortError::Unavailable(f)
                 if f.effect() == CommitEffect::Unknown && f.retry() == RetryAdvice::RetrySameCommand
         ));
+        let mismatch = invalid(ValidationReason::SourceMismatch);
+        let failure = post_commit_error(label, mismatch.clone());
+        assert_eq!(
+            super::super::finish_commit_receipt_error(label, true, mismatch),
+            failure
+        );
         assert!(matches!(
-            post_commit_error(label, invalid(ValidationReason::SourceMismatch)),
+            failure,
             PortError::Unavailable(f)
                 if f.effect() == CommitEffect::Unknown && f.retry() == RetryAdvice::RetrySameCommand
         ));

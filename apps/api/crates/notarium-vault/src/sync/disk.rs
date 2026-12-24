@@ -1269,11 +1269,13 @@ impl Worker<'_> {
             }
             // move_source has proved that the old name is absent.
             if let Some(old) = binding.as_ref().or(source.as_ref())
-                && !self.release_changed_source(
-                    &old.note,
-                    Path::new(&old.path.relative),
-                    binding.as_ref().map(|_| &observed.stamp),
-                )?
+                && !self
+                    .release_changed_source(
+                        &old.note,
+                        Path::new(&old.path.relative),
+                        binding.as_ref().map(|_| &observed.stamp),
+                    )
+                    .await?
             {
                 continue;
             }
@@ -1285,6 +1287,16 @@ impl Worker<'_> {
             if self.blocks_ordinary_input(&relative, allow_own_quarantine) {
                 self.waiting_for_path
                     .entry(path.key)
+                    .or_default()
+                    .arrivals
+                    .insert(relative);
+                continue;
+            }
+            if let Some(old) = &source
+                && self.blocks_ordinary_input(Path::new(&old.path.relative), false)
+            {
+                self.waiting_for_path
+                    .entry(old.path.key.clone())
                     .or_default()
                     .arrivals
                     .insert(relative);
@@ -2583,7 +2595,7 @@ impl Worker<'_> {
             return Ok(());
         }
         if !matches!(self.note_entry(path), Ok(None))
-            || !self.release_changed_source(&old.note, path, None)?
+            || !self.release_changed_source(&old.note, path, None).await?
         {
             return Ok(());
         }

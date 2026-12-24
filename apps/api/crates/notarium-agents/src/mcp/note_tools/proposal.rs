@@ -1548,7 +1548,7 @@ pub(super) async fn resolve_destination(
     base: Option<FolderId>,
     path: &str,
     class: DocClass,
-) -> Result<(FolderSnapshot, String), PortError> {
+) -> Result<(FolderSnapshot, String, bool), PortError> {
     let confined_provider = provider
         .confine_scope(provider_scope.clone())
         .await
@@ -1592,10 +1592,14 @@ pub(super) async fn resolve_destination(
     )
     .await
     .map_err(|err| provider.collapse_hidden(err))?;
+    let space_wide_dest = project.is_none();
     if !tail.is_empty() && project != visible_anchor.project.as_ref() {
         // A missing suffix cannot introduce a new project boundary after approval.
         corpus::record_folder_origin(provider, &confined_provider, &visible_anchor.reference)
             .await?;
+        if space_wide_dest {
+            corpus::witness_space_metadata(provider, &confined_provider)?;
+        }
         return Err(invalid(ValidationReason::InvalidAuthority));
     }
     super::authorize_proposal_note_class(class)?;
@@ -1604,15 +1608,25 @@ pub(super) async fn resolve_destination(
     // then authorize direct write against the caller's target write scope so
     // project-boundary checks precede write-lock checks.
     let anchor = folder_base(owner, anchor_scope, &visible_anchor.reference.folder_id).await?;
-    corpus::authorize_folder_direct_write_with_witness(
+    let before = provider.egress_checkpoint();
+    if let Err(error) = corpus::authorize_folder_direct_write_with_witness(
         owner,
         write_scope,
         Some((provider, &confined_provider)),
         &anchor.reference,
         class,
     )
-    .await?;
-    Ok((anchor, tail))
+    .await
+    {
+        if space_wide_dest
+            && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
+            && !provider.egress_checkpoint().difference(&before).is_empty()
+        {
+            corpus::witness_space_metadata(provider, &confined_provider)?;
+        }
+        return Err(error);
+    }
+    Ok((anchor, tail, space_wide_dest))
 }
 
 impl Destination {
@@ -1805,7 +1819,7 @@ pub(in crate::mcp) async fn preflight_move(
 ) -> Result<(), PortError> {
     let input: MoveInput = decode(args.clone())?;
     let (base, path) = move_path(provider, provider_scope, clean_path(&input.to_folder)?).await?;
-    resolve_destination(
+    let (_, _, space_wide_dest) = resolve_destination(
         owner,
         provider,
         owner_scope,
@@ -1816,6 +1830,9 @@ pub(in crate::mcp) async fn preflight_move(
         class,
     )
     .await?;
+    if space_wide_dest {
+        corpus::witness_space_metadata(provider, provider_scope)?;
+    }
     Ok(())
 }
 
@@ -2008,7 +2025,7 @@ pub(in crate::mcp) async fn plan_proposal(
                 .map_err(|err| provider.collapse_hidden(err))?;
             let (base, path) =
                 move_path(provider, &provider_scope, clean_path(&input.to_folder)?).await?;
-            let (anchor, tail) = resolve_destination(
+            let (anchor, tail, space_wide_dest) = resolve_destination(
                 owner,
                 provider,
                 &scope,
@@ -2033,6 +2050,9 @@ pub(in crate::mcp) async fn plan_proposal(
             corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
+            if space_wide_dest {
+                corpus::witness_space_metadata(provider, &provider_scope)?;
+            }
             PreparedNoteAction::Move {
                 route,
                 destination,
@@ -2156,7 +2176,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?
                 {
-                    owner.mark_replayed();
+                    owner.mark_write_outcome(committed.replayed);
                     super::verify_proposal_note_replay_write(
                         owner,
                         &post_scope,
@@ -2165,15 +2185,8 @@ pub(in crate::mcp) async fn apply_proposal(
                         CausalBasis::Await(Default::default()),
                     )
                     .await?;
-                    return receipt_result(
-                        owner,
-                        post_scope,
-                        &route.note,
-                        committed.replayed,
-                        committed,
-                        "edited",
-                    )
-                    .await;
+                    return receipt_result(owner, post_scope, &route.note, committed, "edited")
+                        .await;
                 }
             }
             let before = snapshot(
@@ -2236,15 +2249,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            receipt_result(
-                owner,
-                post_scope,
-                &route.note,
-                result.replayed,
-                result,
-                "edited",
-            )
-            .await
+            receipt_result(owner, post_scope, &route.note, result, "edited").await
         }
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
@@ -2278,15 +2283,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            receipt_result(
-                owner,
-                post_scope,
-                &route.note,
-                result.replayed,
-                result,
-                "trashed",
-            )
-            .await
+            receipt_result(owner, post_scope, &route.note, result, "trashed").await
         }
         PreparedNoteAction::Move {
             route,
@@ -2328,15 +2325,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 receipt: result.receipt,
                 replayed: result.replayed,
             };
-            receipt_result(
-                owner,
-                post_scope,
-                &route.note,
-                result.replayed,
-                result,
-                "moved",
-            )
-            .await
+            receipt_result(owner, post_scope, &route.note, result, "moved").await
         }
         PreparedNoteAction::Rename { route, slug, title } => {
             let (scope, identity) = step(&route.scope, "rename_note", 0)?;
@@ -2372,15 +2361,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            receipt_result(
-                owner,
-                post_scope,
-                &route.note,
-                result.replayed,
-                result,
-                "renamed",
-            )
-            .await
+            receipt_result(owner, post_scope, &route.note, result, "renamed").await
         }
     }
 }
