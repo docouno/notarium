@@ -7854,7 +7854,11 @@ pub(super) enum SettlementFault {
     SkillsBudget,
     OversizedProjects,
     NoteNotReady(Arc<std::sync::atomic::AtomicUsize>),
-    CountProjectAbilities(Arc<std::sync::atomic::AtomicUsize>),
+    CountSkillContainers {
+        container: notarium_core::model::FolderRef,
+        abilities: Arc<std::sync::atomic::AtomicUsize>,
+        folders: Arc<std::sync::atomic::AtomicUsize>,
+    },
     HiddenFolderOrigin(notarium_core::model::FolderRef),
 }
 
@@ -7888,6 +7892,13 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         source: notarium_core::ports::CatalogDisclosure,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::classes::CanonicalMetadataContent>
     {
+        if let Some(SettlementFault::CountSkillContainers {
+            container, folders, ..
+        }) = &self.settlement
+            && matches!(&source, CatalogDisclosure::Folder(target) if target == container)
+        {
+            folders.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(SettlementFault::HiddenFolderOrigin(folder)) = &self.settlement
             && matches!(&source, CatalogDisclosure::Folder(target) if target == folder)
         {
@@ -7995,8 +8006,8 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         ctx: SpaceContext,
         projects: Vec<FolderId>,
     ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::AbilitySummary>> {
-        if let Some(SettlementFault::CountProjectAbilities(reads)) = &self.settlement {
-            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(SettlementFault::CountSkillContainers { abilities, .. }) = &self.settlement {
+            abilities.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         self.inner.list_project_abilities(ctx, projects)
     }

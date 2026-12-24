@@ -2,7 +2,7 @@ use super::{
     super::{
         EgressTarget, ToolCallContext, command_actor, corpus, decode, invalid, note_tools, session,
     },
-    cursor::NoteContinuation,
+    cursor::{CoverVersion, NoteContinuation},
     predicates::Filters,
     scope::{ReadTarget, targets_with_episode},
 };
@@ -502,7 +502,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             .as_ref()
             .is_none_or(|cursor| cursor.folders.is_some())
         {
-            let after = previous.and_then(|cursor| cursor.folders);
+            let after = previous.as_ref().and_then(|cursor| cursor.folders.clone());
             let request = match &after {
                 Some(cursor) => ChildFoldersRequest::Continue {
                     cursor: cursor.clone(),
@@ -593,6 +593,28 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         if let Some(total) = total {
             output["total"] = json!(total);
         }
+        let page = folder_page(
+            call,
+            &scope,
+            allow_user_doc,
+            &folder,
+            &folder_info,
+            cover,
+            target.project.is_some() && (external || args.project.is_some()),
+        )
+        .await?;
+        let mut resolved_cover = None;
+        if let Some((page, version)) = page {
+            output["folderPage"] = page;
+            resolved_cover = version;
+        }
+        if allow_user_doc
+            && let Some(previous) = &previous
+            && previous.notes.is_none()
+            && previous.cover != resolved_cover
+        {
+            return Err(invalid(ValidationReason::CursorStale));
+        }
         if next_notes.is_some() || next_folders.is_some() {
             let static_fingerprint = note_static_fingerprint(
                 call,
@@ -611,23 +633,11 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     placement,
                     notes: next_notes,
                     folders: next_folders,
+                    cover: resolved_cover,
                     total,
                 },
             )?;
             output["nextCursor"] = json!(token);
-        }
-        let page = folder_page(
-            call,
-            &scope,
-            allow_user_doc,
-            &folder,
-            &folder_info,
-            cover,
-            target.project.is_some() && (external || args.project.is_some()),
-        )
-        .await?;
-        if let Some(page) = page {
-            output["folderPage"] = page;
         }
         Ok(output)
     }
@@ -705,7 +715,7 @@ async fn folder_page(
     folder_info: &Value,
     cover: Option<notarium_core::ports::NoteSnapshot>,
     offer_creation: bool,
-) -> Result<Option<Value>, PortError> {
+) -> Result<Option<(Value, Option<CoverVersion>)>, PortError> {
     if !allow_user_doc {
         return Ok(None);
     }
@@ -753,7 +763,10 @@ async fn folder_page(
                             page["noteId"] = json!(id);
                             page["versionToken"] = json!(metadata.revision());
                             page["title"] = json!(provenance.as_ref().map(|facts| &facts.title));
-                            return Ok(Some(page));
+                            return Ok(Some((
+                                page,
+                                Some((id.clone(), metadata.revision().clone())),
+                            )));
                         }
                         Err(error) if corpus::hidden(&error) => (),
                         Err(error) => return Err(error),
@@ -780,11 +793,11 @@ async fn folder_page(
                 facts
             }
             Ok(_) => return Err(invalid(ValidationReason::SourceMismatch)),
-            Err(error) if corpus::hidden(&error) => return Ok(Some(page)),
+            Err(error) if corpus::hidden(&error) => return Ok(Some((page, None))),
             Err(error) => return Err(error),
         };
         if facts.project.as_ref() != Some(project) {
-            return Ok(Some(page));
+            return Ok(Some((page, None)));
         }
         let resource = ResourceFacts {
             space: facts.space,
@@ -820,17 +833,17 @@ async fn folder_page(
                 .as_str()
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
             let Some(create_path) = corpus::strip_folder_prefix(&folder.path, base_path) else {
-                return Ok(Some(page));
+                return Ok(Some((page, None)));
             };
             if create_path.len() > super::super::schema::MAX_PATH_BYTES {
-                return Ok(Some(page));
+                return Ok(Some((page, None)));
             }
             call.mark_disclosed_write_capability();
             page["createWith"] =
                 json!({ "project": handle, "path": create_path, "folderPage": true });
         }
     }
-    Ok(Some(page))
+    Ok(Some((page, None)))
 }
 
 fn empty(external: bool) -> Value {

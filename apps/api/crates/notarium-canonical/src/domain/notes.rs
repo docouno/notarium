@@ -12,7 +12,7 @@ use notarium_core::{
         BodyIdentity, ContentDigest, HeaderIdentity, LeaseEpoch, LineageEpoch, NoteId, RevisionId,
         SpaceId, SpaceSeq,
     },
-    model::{Lifecycle, NoteRef, PathTarget, SnapshotCut},
+    model::{FolderRef, Lifecycle, NoteRef, PathTarget, SnapshotCut},
     patch::{CarrierEditOrigin, CarrierPatchPlan, HeaderMutation},
     ports::{
         AbilityScope, AcceptBatch, BatchItem, BatchResult, Committed, ConfirmedChatStep,
@@ -20,8 +20,8 @@ use notarium_core::{
         ExternalObservation, ExternalObservationResult, FilenamePin, GetNote, InterceptedMutation,
         InterceptedOutcome, InterceptedPayload, InterceptionResult, Link, LinkBatch, LinkTarget,
         MemorySlotBinding, MemoryTarget, MoveNote, MoveNoteTo, Mutation, NoteCard,
-        NoteMetadataSnapshot, NotePlacement, NoteRevision, NoteSnapshot, ObservedContent,
-        Preconditions, RenameNote, ResolvedMemoryTarget, SpaceContext,
+        NoteMetadataSnapshot, NotePlacement, NotePlacementReplayProof, NoteRevision, NoteSnapshot,
+        ObservedContent, Preconditions, RenameNote, ResolvedMemoryTarget, SpaceContext,
     },
     query::{FieldObservation, FieldValue},
     receipt::{CausalBasis, CommandIdentity, MutationReceiptToken},
@@ -693,25 +693,14 @@ pub(super) async fn replay_note_write_impl(
             destination,
             slug_digest,
         } => {
-            super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
-            super::common::reject_schema_precondition(pre)?;
-            let space = deadline
-                .prepare(&ctx.budget, || {
-                    store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
-                })
-                .await?;
-            space.scope.check(ctx.scope())?;
-            let resolved =
-                super::folder_paths::parse_note_destination(&destination, &space.root_folder_id)?;
-            let identity = move_note_to_identity(
-                &ctx,
-                &request.identity,
-                &note,
+            let proof = NotePlacementReplayProof::Move {
+                note,
+                destination,
                 slug_digest,
-                &resolved,
-                &space.root_folder_id,
-                pre,
-            );
+            };
+            let identity =
+                placement_replay_identity(store, &ctx, deadline, &request.identity, pre, &proof)
+                    .await?;
             let receipt =
                 replay_command::<StoredCommittedNotePlacementV1>(store, &ctx, deadline, &identity)
                     .await?;
@@ -1633,6 +1622,89 @@ async fn placement_facts_tx(
     Ok(ancestry.for_resource(&space.space, class, memory_slot, note))
 }
 
+async fn placement_replay_identity(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    deadline: CommandDeadline,
+    command: &CommandIdentity,
+    pre: &Preconditions,
+    proof: &NotePlacementReplayProof,
+) -> Result<crate::writer::CommandIdentitySpec, PortError> {
+    super::common::validate_confirmable_mutation_identity(ctx, command)?;
+    let destination = match proof {
+        NotePlacementReplayProof::CreateAt(create) => {
+            validate_create_preconditions(pre, create.class)?;
+            &create.destination
+        }
+        NotePlacementReplayProof::Move { destination, .. } => {
+            super::common::reject_schema_precondition(pre)?;
+            destination
+        }
+    };
+    let space = deadline
+        .prepare(&ctx.budget, || {
+            store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
+        })
+        .await?;
+    space.scope.check(ctx.scope())?;
+    let root = &space.root_folder_id;
+    let resolved = super::folder_paths::parse_note_destination(destination, root)?;
+    Ok(match proof {
+        NotePlacementReplayProof::CreateAt(create) => create_note_at_fields_identity(
+            ctx,
+            command,
+            &create.note,
+            &create.slug,
+            create.class,
+            create.folder_page,
+            pre.ability_scope.as_ref(),
+            &resolved,
+            root,
+            create.carrier_digest,
+        ),
+        NotePlacementReplayProof::Move {
+            note, slug_digest, ..
+        } => move_note_to_identity(ctx, command, note, *slug_digest, &resolved, root, pre),
+    })
+}
+
+pub(super) async fn replay_note_placement_parent_impl(
+    store: &CanonicalStore,
+    ctx: SpaceContext,
+    request: Mutation<NotePlacementReplayProof>,
+) -> Result<Option<FolderRef>, PortError> {
+    let deadline = CommandDeadline::start(&ctx.budget, "replay_note_placement_parent");
+    let identity = placement_replay_identity(
+        store,
+        &ctx,
+        deadline,
+        &request.identity,
+        &request.preconditions,
+        &request.input,
+    )
+    .await?;
+    let scope = ctx.scope().clone();
+    let inner = Arc::clone(&store.inner);
+    deadline
+        .prepare(&ctx.budget, || {
+            store.with_read_tx_budget(Some(&ctx.budget), |tx| {
+                Box::pin(async move {
+                    let space = load_space_record(tx, &scope.space_id).await?;
+                    space.scope.check(&scope)?;
+                    inner.check_writer_epoch(&scope.space_id, space.active_epoch)?;
+                    crate::writer::replay::replay_note_placement_parent_tx(
+                        tx,
+                        &scope,
+                        &identity,
+                        &request.input,
+                    )
+                    .await
+                })
+            })
+        })
+        .await
+}
+
 /// Retry an acknowledged destination plan without permitting a fresh write
 /// through the caller's wider, current grants.
 pub(super) async fn replay_create_note_at_impl(
@@ -1641,30 +1713,15 @@ pub(super) async fn replay_create_note_at_impl(
     request: Mutation<notarium_core::ports::CreateNoteAtProof>,
 ) -> Result<Option<Committed<NotePlacement>>, PortError> {
     let deadline = CommandDeadline::start(&ctx.budget, "replay_create_note_at");
-    super::common::validate_confirmable_mutation_identity(&ctx, &request.identity)?;
-    validate_create_preconditions(&request.preconditions, request.input.class)?;
-    let space = deadline
-        .prepare(&ctx.budget, || {
-            store.read_space_fast_or_pool(&ctx.scope().space_id, Some(&ctx.budget))
-        })
-        .await?;
-    space.scope.check(ctx.scope())?;
-    let resolved = super::folder_paths::parse_note_destination(
-        &request.input.destination,
-        &space.root_folder_id,
-    )?;
-    let identity = create_note_at_fields_identity(
+    let identity = placement_replay_identity(
+        store,
         &ctx,
+        deadline,
         &request.identity,
-        &request.input.note,
-        &request.input.slug,
-        request.input.class,
-        request.input.folder_page,
-        request.preconditions.ability_scope.as_ref(),
-        &resolved,
-        &space.root_folder_id,
-        request.input.carrier_digest,
-    );
+        &request.preconditions,
+        &NotePlacementReplayProof::CreateAt(request.input),
+    )
+    .await?;
     let receipt =
         replay_command::<StoredCommittedNotePlacementV1>(store, &ctx, deadline, &identity).await?;
     Ok(receipt.map(|stored| stored.into_committed(true)))

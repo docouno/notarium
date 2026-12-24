@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::super::{
-    ToolCallContext, ToolName, corpus, decode, invalid, note_tools::validate_folder_path, session,
+    ToolCallContext, ToolName, corpus, decode, invalid,
+    note_tools::{finish_commit_receipt_error, validate_folder_path},
+    session,
 };
 
 #[derive(Deserialize)]
@@ -51,6 +53,7 @@ struct FolderRoute {
     revision: RevisionId,
     is_project: bool,
     addressed_project: Option<FolderId>,
+    planned_project: Option<FolderId>,
     space_metadata_probed: bool,
     operation: FolderOperation,
     ancestor_revisions: Vec<(FolderId, RevisionId)>,
@@ -106,10 +109,7 @@ impl FolderRoute {
         scope: &SpaceContext,
         live_project: Option<&FolderId>,
     ) -> Result<(), PortError> {
-        if !self.space_metadata_probed
-            && self.addressed_project.is_some()
-            && live_project != self.addressed_project.as_ref()
-        {
+        if live_project != self.planned_project.as_ref() {
             authorize_space_wide_project_folder_op(call, scope).await?;
             call.record_space_metadata_witness(&scope.scope().space_id)?;
         }
@@ -144,6 +144,7 @@ impl FolderRoute {
             folder: source.reference.folder_id,
             revision: source.revision,
             is_project: source.project_meta.is_some(),
+            planned_project: addressed_project.clone().or(source.project),
             addressed_project,
             space_metadata_probed,
             operation,
@@ -859,13 +860,8 @@ async fn witness_hidden_folder_receipt(
         space_id: space_id.clone(),
         folder_id: folder_id.clone(),
     };
-    match corpus::record_folder_origin(call, &scope, &reference).await {
-        Ok(()) => {
-            return Ok(snapshot_by_id(call, &scope, folder_id)
-                .await
-                .ok()
-                .and_then(|live| live.project));
-        }
+    match corpus::record_folder_origin_info(call, &scope, &reference).await {
+        Ok(origin) => return Ok(origin.and_then(|origin| origin.project)),
         Err(error) if corpus::hidden(&error) => {}
         Err(error) => return Err(error),
     }
@@ -875,8 +871,8 @@ async fn witness_hidden_folder_receipt(
             space_id: space_id.clone(),
             folder_id: project_id,
         };
-        match corpus::record_folder_origin(call, &scope, &project).await {
-            Ok(()) => return Ok(live.project),
+        match corpus::record_folder_origin_info(call, &scope, &project).await {
+            Ok(origin) => return Ok(origin.and_then(|origin| origin.project)),
             Err(error) if corpus::hidden(&error) => {}
             Err(error) => return Err(error),
         }
@@ -887,6 +883,29 @@ async fn witness_hidden_folder_receipt(
         return Ok(live.project);
     }
     Err(DomainError::ResourceNotFound.into())
+}
+
+async fn witness_destination_project(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    route: &FolderRoute,
+    parent: &FolderId,
+    replayed: bool,
+) -> Result<(), PortError> {
+    let project = if replayed {
+        witness_hidden_folder_receipt(call, scope, parent).await?
+    } else {
+        match snapshot_by_id(call, scope, parent).await {
+            Ok(snapshot) => snapshot.project,
+            Err(error) if corpus::hidden(&error) => {
+                witness_hidden_folder_receipt(call, scope, parent).await?
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    route
+        .witness_project_drift(call, scope, project.as_ref())
+        .await
 }
 
 fn include_folder_metadata(
@@ -1101,29 +1120,30 @@ pub(super) async fn handle(
     };
     const LABEL: &str = "notarium.mcp.folder-receipt.v1";
     if let Some((committed, post_scope)) = committed {
-        call.mark_committed();
+        call.mark_write_outcome(committed.replayed);
+        let receipt_error = |error| finish_commit_receipt_error(LABEL, committed.replayed, error);
         route
             .scope
             .check(committed.receipt.scope())
-            .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error.into()))?;
+            .map_err(|error| receipt_error(error.into()))?;
         if committed.value.folder
             != (FolderRef {
                 space_id: route.scope.space_id.clone(),
                 folder_id: folder.clone(),
             })
         {
-            return Err(super::super::note_tools::post_commit_error(
-                LABEL,
-                invalid(ValidationReason::SourceMismatch),
-            ));
+            return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
         }
-        if in_app
-            && (replayed || committed.replayed)
-            && let Some(parent) = dest_parent
-        {
-            witness_hidden_folder_receipt(call, &post_scope, parent)
-                .await
-                .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
+        if in_app && let Some(parent) = dest_parent {
+            witness_destination_project(
+                call,
+                &post_scope,
+                &route,
+                parent,
+                replayed || committed.replayed,
+            )
+            .await
+            .map_err(receipt_error)?;
         }
         let current = snapshot_by_id(call, &post_scope, &folder).await;
         return folder_receipt(
@@ -1135,7 +1155,7 @@ pub(super) async fn handle(
             "applied",
         )
         .await
-        .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err));
+        .map_err(receipt_error);
     }
     let unchanged_settled = call
         .lookup_journal::<bool>("folder-unchanged-settled")
@@ -1218,18 +1238,18 @@ pub(super) async fn handle(
     let (_, settled_replayed) = call
         .journal_plan("folder-unchanged-settled", || async { Ok(true) })
         .await?;
-    if settled_replayed {
-        call.mark_replayed();
-    } else {
-        call.mark_committed();
-    }
-    if in_app
-        && (replayed || settled_replayed)
-        && let Some(parent) = dest_parent
-    {
-        witness_hidden_folder_receipt(call, &post_scope, parent)
-            .await
-            .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
+    call.mark_write_outcome(settled_replayed);
+    let receipt_error = |error| finish_commit_receipt_error(LABEL, settled_replayed, error);
+    if in_app && let Some(parent) = dest_parent {
+        witness_destination_project(
+            call,
+            &post_scope,
+            &route,
+            parent,
+            replayed || settled_replayed,
+        )
+        .await
+        .map_err(receipt_error)?;
     }
     folder_receipt(
         call,
@@ -1240,7 +1260,7 @@ pub(super) async fn handle(
         "unchanged",
     )
     .await
-    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))
+    .map_err(receipt_error)
 }
 
 async fn folder_receipt(
@@ -1251,16 +1271,8 @@ async fn folder_receipt(
     revision: &RevisionId,
     outcome: &str,
 ) -> Result<Value, PortError> {
-    let checked_current = current.is_ok();
     let proof = match current {
-        Ok(current) => {
-            if call.is_in_app() {
-                route
-                    .witness_project_drift(call, scope, current.project.as_ref())
-                    .await?;
-            }
-            corpus::folder_metadata_proof(call, scope, &current).await
-        }
+        Ok(current) => corpus::folder_metadata_proof(call, scope, &current).await,
         Err(error) => Err(error),
     };
     let mut result = json!({
@@ -1270,6 +1282,11 @@ async fn folder_receipt(
     });
     match proof {
         Ok(proof) => {
+            if call.is_in_app() {
+                route
+                    .witness_project_drift(call, scope, proof.project.as_ref())
+                    .await?;
+            }
             if &proof.revision == revision
                 && proof_ancestors_unchanged(&proof, &route.folder, &route.ancestor_revisions)
             {
@@ -1278,11 +1295,9 @@ async fn folder_receipt(
         }
         Err(error) if call.is_in_app() && corpus::hidden(&error) => {
             let live_project = witness_hidden_folder_receipt(call, scope, &route.folder).await?;
-            if !checked_current {
-                route
-                    .witness_project_drift(call, scope, live_project.as_ref())
-                    .await?;
-            }
+            route
+                .witness_project_drift(call, scope, live_project.as_ref())
+                .await?;
             return Ok(json!({"outcome": outcome}));
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) if !call.is_in_app() => {}
@@ -1341,10 +1356,11 @@ async fn replay_folder_unchanged(
         );
     }
     drop(fenced);
+    let receipt_error = |error| finish_commit_receipt_error(LABEL, true, error);
     if in_app && let Some(parent) = move_parent {
-        witness_hidden_folder_receipt(call, &post_scope, parent)
+        witness_destination_project(call, &post_scope, route, parent, true)
             .await
-            .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
+            .map_err(receipt_error)?;
     }
     let current = snapshot_by_id(call, &post_scope, folder).await;
     folder_receipt(
@@ -1356,7 +1372,7 @@ async fn replay_folder_unchanged(
         "unchanged",
     )
     .await
-    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))
+    .map_err(receipt_error)
 }
 
 #[cfg(test)]

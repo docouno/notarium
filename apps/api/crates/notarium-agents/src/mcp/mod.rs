@@ -606,6 +606,7 @@ impl ToolRegistry {
             preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             witnessed_project_skill_containers: Default::default(),
+            witnessed_hidden_folders: Default::default(),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             pending_retrieval: std::sync::Mutex::new(None),
             committed: std::sync::atomic::AtomicBool::new(false),
@@ -770,11 +771,7 @@ impl ToolRegistry {
                 Ok(payload) => payload,
                 Err(error) => {
                     let error = if !tool.read_only_hint() {
-                        note_tools::batch_operational_error(
-                            tool.name(),
-                            error,
-                            call.has_committed(),
-                        )
+                        call.map_write_error(tool.name(), error)
                     } else {
                         error
                     };
@@ -791,7 +788,7 @@ impl ToolRegistry {
         let egress_overflowed = call.egress_overflowed();
         if result.is_ok() && egress_overflowed {
             let err = invalid(ValidationReason::BudgetExceeded);
-            result = Err(if call.has_committed() {
+            result = Err(if call.has_real_commit() {
                 note_tools::post_commit_error("notarium.mcp.egress-overflow.v1", err)
             } else {
                 err
@@ -807,7 +804,7 @@ impl ToolRegistry {
             && let Err(error) = call.check_open_budget()
         {
             let mapped = if !tool.read_only_hint() && call.has_committed() {
-                note_tools::batch_operational_error(tool.name(), error, true)
+                call.map_write_error(tool.name(), error)
             } else {
                 error
             };
@@ -883,7 +880,7 @@ impl ToolRegistry {
                 Ok(Err(error)) => {
                     drop_guard.armed = false;
                     let mapped = if !tool.read_only_hint() && call.has_committed() {
-                        note_tools::batch_operational_error(tool.name(), error, true)
+                        call.map_write_error(tool.name(), error)
                     } else {
                         error
                     };
@@ -898,7 +895,7 @@ impl ToolRegistry {
                         "external agent telemetry completion failed"
                     );
                     let mapped = if !tool.read_only_hint() && call.has_committed() {
-                        note_tools::batch_operational_error(tool.name(), error, true)
+                        call.map_write_error(tool.name(), error)
                     } else {
                         error
                     };
@@ -1075,6 +1072,8 @@ pub(in crate::mcp) fn is_destination_validation_error(error: &PortError) -> bool
     )
 }
 
+type HiddenFolderKey = (SpaceId, Option<FolderId>, FolderId);
+
 struct ToolCallContext<'a> {
     registry: &'a ToolRegistry,
     auth: EngineAuthContext,
@@ -1091,7 +1090,8 @@ struct ToolCallContext<'a> {
     preserve_error_egress: std::sync::atomic::AtomicBool,
     selection_cache: SelectionCache,
     witnessed_project_skill_containers:
-        std::sync::Mutex<std::collections::HashSet<(SpaceId, FolderId)>>,
+        std::sync::Mutex<std::collections::HashMap<(SpaceId, FolderId), bool>>,
+    witnessed_hidden_folders: std::sync::Mutex<std::collections::HashSet<HiddenFolderKey>>,
     tentative_plans: std::sync::Mutex<Vec<CommandKey>>,
     pending_retrieval: std::sync::Mutex<Option<notarium_core::ports::AgentRetrieval>>,
     committed: std::sync::atomic::AtomicBool,
@@ -1219,6 +1219,14 @@ impl<'a> ToolCallContext<'a> {
             .take()
     }
 
+    pub(super) fn mark_write_outcome(&self, replayed: bool) {
+        if replayed {
+            self.mark_replayed();
+        } else {
+            self.mark_committed();
+        }
+    }
+
     pub(super) fn mark_committed(&self) {
         self.committed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1232,13 +1240,17 @@ impl<'a> ToolCallContext<'a> {
             .clear();
     }
 
-    pub(super) fn mark_batch_item_committed(&self, key: &CommandKey) {
-        self.committed
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.selection_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+    pub(super) fn mark_batch_item_outcome(&self, key: &CommandKey, replayed: bool) {
+        if replayed {
+            self.mark_replayed();
+        } else {
+            self.committed
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.selection_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
         self.tentative_plans
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1262,6 +1274,17 @@ impl<'a> ToolCallContext<'a> {
     pub(super) fn has_real_commit(&self) -> bool {
         self.committed.load(std::sync::atomic::Ordering::Acquire)
     }
+
+    fn map_write_error(&self, label: &str, error: PortError) -> PortError {
+        // Only a new effect can turn a rate limit into an uncertain commit.
+        let committed = if matches!(error, PortError::Domain(_)) {
+            self.has_real_commit()
+        } else {
+            self.has_committed()
+        };
+        note_tools::batch_operational_error(label, error, committed)
+    }
+
     fn journal_actor(&self) -> &str {
         if self.confirmed_proposal {
             self.auth.principal().as_str()
@@ -1331,6 +1354,7 @@ impl<'a> ToolCallContext<'a> {
             preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             witnessed_project_skill_containers: Default::default(),
+            witnessed_hidden_folders: Default::default(),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             pending_retrieval: std::sync::Mutex::new(None),
             committed: std::sync::atomic::AtomicBool::new(false),
@@ -1369,6 +1393,7 @@ impl<'a> ToolCallContext<'a> {
             preserve_error_egress: std::sync::atomic::AtomicBool::new(false),
             selection_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             witnessed_project_skill_containers: Default::default(),
+            witnessed_hidden_folders: Default::default(),
             tentative_plans: std::sync::Mutex::new(Vec::new()),
             pending_retrieval: std::sync::Mutex::new(None),
             committed: std::sync::atomic::AtomicBool::new(false),
@@ -1949,6 +1974,14 @@ impl<'a> ToolCallContext<'a> {
     pub(super) fn rollback_egress(&self, checkpoint: BranchEgressScope) {
         let mut guard = self.egress.lock().unwrap_or_else(|err| err.into_inner());
         *guard = checkpoint;
+        self.witnessed_project_skill_containers
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
+        self.witnessed_hidden_folders
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
     }
 
     fn take_egress_since(&self, checkpoint: BranchEgressScope) -> BranchEgressScope {

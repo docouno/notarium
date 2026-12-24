@@ -23,7 +23,10 @@ use notarium_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::super::{ToolCallContext, ToolName, corpus, decode, derive_digest, invalid};
+use super::super::{
+    ToolCallContext, ToolName, corpus, decode, derive_digest, invalid,
+    note_tools::finish_commit_receipt_error,
+};
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -796,15 +799,13 @@ async fn render(
     committed: Committed<NoteRevision>,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.link-receipt.v1";
+    let receipt_error = |error| finish_commit_receipt_error(LABEL, committed.replayed, error);
     scope
         .scope()
         .check(committed.receipt.scope())
-        .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error.into()))?;
+        .map_err(|error| receipt_error(error.into()))?;
     if committed.value.note != plan.source {
-        return Err(super::super::note_tools::post_commit_error(
-            LABEL,
-            invalid(ValidationReason::SourceMismatch),
-        ));
+        return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
     }
     let exact_rev = committed.value.revision.clone();
     if matches!(
@@ -834,10 +835,10 @@ async fn render(
                     &committed,
                 )
                 .await
-                .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
+                .map_err(receipt_error)?;
                 return Ok(json!({"ok": true}));
             }
-            return Err(super::super::note_tools::post_commit_error(LABEL, error));
+            return Err(receipt_error(error));
         }
     }
     Ok(json!({"ok": true, "noteId": plan.source, "versionToken": exact_rev}))
@@ -853,16 +854,16 @@ async fn render_batch(
     if committed_items.is_empty() {
         return Ok(());
     }
+    let replayed = committed_items.iter().all(|(_, _, item)| item.replayed);
+    let receipt_error = |error| finish_commit_receipt_error(LABEL, replayed, error);
     for (_, prepared, committed) in &committed_items {
+        let receipt_error = |error| finish_commit_receipt_error(LABEL, committed.replayed, error);
         scope
             .scope()
             .check(committed.receipt.scope())
-            .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error.into()))?;
+            .map_err(|error| receipt_error(error.into()))?;
         if committed.value.note != prepared.plan.source {
-            return Err(super::super::note_tools::post_commit_error(
-                LABEL,
-                invalid(ValidationReason::SourceMismatch),
-            ));
+            return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
         }
     }
     if matches!(
@@ -873,7 +874,7 @@ async fn render_batch(
         let mut target_receipts: BTreeMap<NoteId, ReceiptSet> = BTreeMap::new();
         for (_, prepared, committed) in &committed_items {
             let receipts = ReceiptSet::new([committed.receipt.clone()]).map_err(|error| {
-                super::super::note_tools::post_commit_error(LABEL, error.into())
+                finish_commit_receipt_error(LABEL, committed.replayed, error.into())
             })?;
             requests.push(GetNote {
                 note: prepared.plan.source.clone(),
@@ -884,9 +885,7 @@ async fn render_batch(
                 target_receipts.entry(note.clone()).or_insert(receipts);
             }
         }
-        let batch_scope = call
-            .refresh_space(scope)
-            .map_err(|error| super::super::note_tools::post_commit_error(LABEL, error))?;
+        let batch_scope = call.refresh_space(scope).map_err(receipt_error)?;
         let mut witnessed_targets: std::collections::BTreeSet<NoteId> =
             std::collections::BTreeSet::new();
         if !target_receipts.is_empty() {
@@ -907,10 +906,7 @@ async fn render_batch(
             {
                 Ok(target_metas) => {
                     if target_metas.len() != target_ids.len() {
-                        return Err(super::super::note_tools::post_commit_error(
-                            LABEL,
-                            invalid(ValidationReason::SourceMismatch),
-                        ));
+                        return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
                     }
                     for (target_id, maybe_meta) in target_ids.into_iter().zip(target_metas) {
                         let Some(current) = maybe_meta else {
@@ -933,9 +929,7 @@ async fn render_batch(
                                 );
                             }
                             Err(error) => {
-                                return Err(super::super::note_tools::post_commit_error(
-                                    LABEL, error,
-                                ));
+                                return Err(receipt_error(error));
                             }
                         }
                     }
@@ -947,7 +941,7 @@ async fn render_batch(
                     );
                 }
                 Err(error) => {
-                    return Err(super::super::note_tools::post_commit_error(LABEL, error));
+                    return Err(receipt_error(error));
                 }
             }
         }
@@ -959,14 +953,13 @@ async fn render_batch(
         {
             Ok(metas) => {
                 if metas.len() != committed_items.len() {
-                    return Err(super::super::note_tools::post_commit_error(
-                        LABEL,
-                        invalid(ValidationReason::SourceMismatch),
-                    ));
+                    return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
                 }
                 for ((index, prepared, committed), maybe_meta) in
                     committed_items.into_iter().zip(metas)
                 {
+                    let receipt_error =
+                        |error| finish_commit_receipt_error(LABEL, committed.replayed, error);
                     let exact_rev = committed.value.revision.clone();
                     let target_ok = match &prepared.plan.target {
                         Target::Stable { note, .. } => witnessed_targets.contains(note),
@@ -992,9 +985,7 @@ async fn render_batch(
                             }
                             Err(error) if corpus::hidden(&error) => {}
                             Err(error) => {
-                                return Err(super::super::note_tools::post_commit_error(
-                                    LABEL, error,
-                                ));
+                                return Err(receipt_error(error));
                             }
                         }
                     }
@@ -1005,12 +996,14 @@ async fn render_batch(
                         &committed,
                     )
                     .await
-                    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
+                    .map_err(receipt_error)?;
                     results[index] = Some(json!({"index": index, "ok": true}));
                 }
             }
             Err(error) if corpus::hidden(&error) => {
                 for (index, prepared, committed) in committed_items {
+                    let receipt_error =
+                        |error| finish_commit_receipt_error(LABEL, committed.replayed, error);
                     super::super::note_tools::witness_hidden_note_receipt(
                         call,
                         scope,
@@ -1018,12 +1011,12 @@ async fn render_batch(
                         &committed,
                     )
                     .await
-                    .map_err(|err| super::super::note_tools::post_commit_error(LABEL, err))?;
+                    .map_err(receipt_error)?;
                     results[index] = Some(json!({"index": index, "ok": true}));
                 }
             }
             Err(error) => {
-                return Err(super::super::note_tools::post_commit_error(LABEL, error));
+                return Err(receipt_error(error));
             }
         }
     } else {
@@ -1082,7 +1075,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             return Err(error);
         }
     };
-    call.mark_committed();
+    call.mark_write_outcome(committed.replayed);
     render(call, &post_scope, &plan, committed).await
 }
 
@@ -1162,7 +1155,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     while let Some((_, batch)) = batches.pop_first() {
         let batch_error = |error| {
             if call.has_committed() {
-                super::super::note_tools::post_commit_error(LABEL, error)
+                finish_commit_receipt_error(LABEL, !call.has_real_commit(), error)
             } else {
                 super::super::note_tools::batch_operational_error(LABEL, error, false)
             }
@@ -1233,7 +1226,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     .await
                 {
                     Ok(Some(committed)) => {
-                        call.mark_batch_item_committed(&route_key);
+                        call.mark_batch_item_outcome(&route_key, committed.replayed);
                         Ok(committed)
                     }
                     Ok(None) => Err(DomainError::ResourceNotFound),
@@ -1259,7 +1252,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             let route_key =
                                 call.command_key(&format!("link-route-{}", batch[pos].ordinal), 0);
                             match outcome {
-                                Ok(_) => call.mark_batch_item_committed(&route_key),
+                                Ok(item) => call.mark_batch_item_outcome(&route_key, item.replayed),
                                 Err(error)
                                     if crate::mcp::should_abort_tentative_plans(
                                         &PortError::Domain(error.clone()),
@@ -1305,7 +1298,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             settled.merge_from(&prepared.egress);
             match outcome {
                 Ok(committed) => {
-                    call.mark_batch_item_committed(&route_key);
+                    call.mark_batch_item_outcome(&route_key, committed.replayed);
                     committed_items.push((index, prepared, committed));
                 }
                 Err(error) => {

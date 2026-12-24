@@ -924,6 +924,7 @@ fn preview_note_route() -> NoteRoute {
             incarnation: HistoryIncarnation::from_bytes([2; 16]),
         },
         note: NoteId::from_bytes([3; 16]),
+        class: DocClass::UserDoc,
         revision: RevisionId::from_bytes([4; 16]),
         project: None,
     }
@@ -1923,6 +1924,7 @@ async fn observe_note_for_proposal(
     let route = NoteRoute {
         scope: scope.scope().clone(),
         note: note.clone(),
+        class: current_meta.class(),
         revision,
         project: project.map(|p| p.folder_id),
     };
@@ -2165,9 +2167,15 @@ pub(in crate::mcp) async fn apply_proposal(
                         CausalBasis::Await(Default::default()),
                     )
                     .await?;
-                    owner.mark_committed();
-                    return receipt_result(owner, post_scope, &route.note, committed, "edited")
-                        .await;
+                    return receipt_result(
+                        owner,
+                        post_scope,
+                        &route.note,
+                        committed.replayed,
+                        committed,
+                        "edited",
+                    )
+                    .await;
                 }
             }
             let before = snapshot(
@@ -2229,8 +2237,16 @@ pub(in crate::mcp) async fn apply_proposal(
                     },
                 )
                 .await?;
-            owner.mark_committed();
-            receipt_result(owner, post_scope, &route.note, result, "edited").await
+            owner.mark_write_outcome(result.replayed);
+            receipt_result(
+                owner,
+                post_scope,
+                &route.note,
+                result.replayed,
+                result,
+                "edited",
+            )
+            .await
         }
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
@@ -2263,11 +2279,16 @@ pub(in crate::mcp) async fn apply_proposal(
                     },
                 )
                 .await?;
-            owner.mark_committed();
-            receipt_result(owner, post_scope, &route.note, result, "trashed")
+            owner.mark_write_outcome(result.replayed);
+            let replayed = result.replayed;
+            receipt_result(owner, post_scope, &route.note, replayed, result, "trashed")
                 .await
                 .map_err(|error| {
-                    super::post_commit_error("notarium.mcp.confirmed-delete-note.v1", error)
+                    super::finish_commit_receipt_error(
+                        "notarium.mcp.confirmed-delete-note.v1",
+                        replayed,
+                        error,
+                    )
                 })
         }
         PreparedNoteAction::Move {
@@ -2305,15 +2326,16 @@ pub(in crate::mcp) async fn apply_proposal(
                     },
                 )
                 .await?;
-            owner.mark_committed();
+            owner.mark_write_outcome(result.replayed);
             let result = notarium_core::ports::Committed {
                 value: result.value.note_revision(),
                 receipt: result.receipt,
                 replayed: result.replayed,
             };
-            receipt_result(owner, post_scope, &route.note, result, "moved")
+            let replayed = result.replayed;
+            receipt_result(owner, post_scope, &route.note, replayed, result, "moved")
                 .await
-                .map_err(|error| super::post_commit_error(LABEL, error))
+                .map_err(|error| super::finish_commit_receipt_error(LABEL, replayed, error))
         }
         PreparedNoteAction::Rename { route, slug, title } => {
             let (scope, identity) = step(&route.scope, "rename_note", 0)?;
@@ -2348,11 +2370,16 @@ pub(in crate::mcp) async fn apply_proposal(
                     },
                 )
                 .await?;
-            owner.mark_committed();
-            receipt_result(owner, post_scope, &route.note, result, "renamed")
+            owner.mark_write_outcome(result.replayed);
+            let replayed = result.replayed;
+            receipt_result(owner, post_scope, &route.note, replayed, result, "renamed")
                 .await
                 .map_err(|error| {
-                    super::post_commit_error("notarium.mcp.confirmed-rename-note.v1", error)
+                    super::finish_commit_receipt_error(
+                        "notarium.mcp.confirmed-rename-note.v1",
+                        replayed,
+                        error,
+                    )
                 })
         }
     }

@@ -5,7 +5,7 @@ use notarium_core::{
     classes::DocClass,
     error::PortError,
     ids::{AgentRunId, ChatThreadId, ContentDigest, FolderId, JobId, NoteId},
-    model::{HistoryScope, NoteRef},
+    model::{FolderRef, HistoryScope, NoteRef},
     ports::{AbilityScope, AuthorityGuard, LinkTarget, ResolvedMemoryTarget},
 };
 
@@ -802,7 +802,8 @@ impl CommandIdentitySpec {
                 }
                 _ => continue,
             };
-            authorize_destination_tx(tx, &srec, auth, Some(parent), class, slot.as_ref()).await?;
+            authorize_destination_tx(tx, &srec, auth, Some(parent), class, slot.as_ref(), false)
+                .await?;
         }
         Ok(())
     }
@@ -844,6 +845,61 @@ async fn authorize_folder_tx(
     Ok(())
 }
 
+/// Placement commands store the exact parent in the sanitized receipt. This
+/// lookup cannot deliver the note or admit a write through a locked folder.
+pub(crate) async fn replay_note_placement_parent_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    identity: &CommandIdentitySpec,
+    proof: &notarium_core::ports::NotePlacementReplayProof,
+) -> Result<Option<FolderRef>, PortError> {
+    use notarium_core::ports::NotePlacementReplayProof;
+
+    if let Some(guard) = identity.canonical_effect() {
+        guard.check()?;
+    }
+    let Some((srec, status, _, blob)) =
+        super::lookup_matching_command_receipt_tx(tx, scope, identity, false).await?
+    else {
+        return Ok(None);
+    };
+    if status != "completed" {
+        return Ok(None);
+    }
+    let auth = identity
+        .authority_auth()
+        .ok_or(DomainError::ResourceNotFound)?;
+    let stored: crate::domain::common::StoredCommittedNotePlacementV1 =
+        crate::codec::decode_msgpack_bounded(&blob, 16 * 1024)?;
+    scope.check(stored.receipt.scope())?;
+    let (note, class, slot) = match proof {
+        NotePlacementReplayProof::CreateAt(create) => (&create.note, create.class, None),
+        NotePlacementReplayProof::Move { note, .. } => {
+            let head = load_note_head_row_opt_tx(tx, &srec.space.id, note)
+                .await?
+                .ok_or(DomainError::ResourceNotFound)?;
+            (note, head.doc_class, head.memory_slot)
+        }
+    };
+    if note != &stored.value.note {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    // A receipt cannot reveal a placement after purge or loss of note access.
+    let source = ReplayResource::Read(note.clone());
+    authorize_resource(tx, &srec, auth, &source, None)
+        .await?
+        .discard();
+    let parent = stored.value.parent;
+    authorize_destination_tx(tx, &srec, auth, Some(&parent), class, slot.as_ref(), true).await?;
+    if let Some(guard) = identity.canonical_effect() {
+        guard.check()?;
+    }
+    Ok(Some(FolderRef {
+        space_id: srec.space.id,
+        folder_id: parent,
+    }))
+}
+
 async fn authorize_destination_tx(
     tx: &mut BackendConn<'_>,
     srec: &SpaceRecord,
@@ -851,6 +907,7 @@ async fn authorize_destination_tx(
     parent: Option<&FolderId>,
     class: DocClass,
     memory_slot: Option<&notarium_core::ports::MemorySlotBinding>,
+    witness_only: bool,
 ) -> Result<
     (
         notarium_core::auth::ResourceFacts,
@@ -858,7 +915,7 @@ async fn authorize_destination_tx(
     ),
     PortError,
 > {
-    let (facts, ancestry) = build_resource_facts_tx(
+    let (mut facts, ancestry) = build_resource_facts_tx(
         tx,
         &srec.space,
         parent.unwrap_or(&srec.root_folder_id),
@@ -870,6 +927,10 @@ async fn authorize_destination_tx(
     .await?;
     if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
         return Err(DomainError::ResourceNotFound.into());
+    }
+    if witness_only {
+        auth.can_view_folder(&srec.space, ancestry.project.as_ref())?;
+        facts.folder_write_locked = false;
     }
     auth.authorize_direct_write(&facts, &facts)?;
     Ok((facts, ancestry))
@@ -1025,7 +1086,16 @@ async fn authorize_resource(
         auth.authorize_direct_write(&orig_facts, &orig_facts)?;
     }
     if let Some((parent, class)) = destination(target, Some(head.doc_class)) {
-        authorize_destination_tx(tx, srec, auth, parent, class, head.memory_slot.as_ref()).await?;
+        authorize_destination_tx(
+            tx,
+            srec,
+            auth,
+            parent,
+            class,
+            head.memory_slot.as_ref(),
+            false,
+        )
+        .await?;
     }
     Ok(taint)
 }

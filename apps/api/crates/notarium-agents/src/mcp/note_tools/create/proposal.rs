@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    BatchInput, CreateInput, PreparedDraft, ProjectRoute, ToolCallContext, batch_operational_error,
-    decode, invalid, project_placement, receipt_result, resolve_draft_targets,
+    BatchInput, CreateInput, PreparedDraft, ProjectRoute, ToolCallContext, decode, invalid,
+    project_placement, receipt_result, resolve_draft_targets,
 };
 use crate::mcp::{
     ToolName, corpus,
@@ -405,17 +405,26 @@ async fn apply_one(
             )
             .await?;
         }
+    } else {
+        owner.mark_committed();
     }
-    owner.mark_committed();
     let parent = committed.value.parent.clone();
     let committed = notarium_core::ports::Committed {
         value: committed.value.note_revision(),
         receipt: committed.receipt,
         replayed: committed.replayed,
     };
-    let mut result = receipt_result(owner, check_scope, &draft.note, committed, "created")
-        .await
-        .map_err(|error| super::super::post_commit_error(LABEL, error))?;
+    let replayed = committed.replayed;
+    let mut result = receipt_result(
+        owner,
+        check_scope,
+        &draft.note,
+        replayed,
+        committed,
+        "created",
+    )
+    .await
+    .map_err(|error| super::super::finish_commit_receipt_error(LABEL, replayed, error))?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(draft.body_bytes);
         result["bodyHash"] = json!(draft.body_hash);
@@ -460,7 +469,7 @@ pub(in crate::mcp::note_tools) async fn apply(
                 value["ok"] = json!(true);
                 results.push(value);
             }
-            Err(error) => match batch_operational_error(LABEL, error, owner.has_committed()) {
+            Err(error) => match owner.map_write_error(LABEL, error) {
                 PortError::Domain(domain)
                     if !matches!(
                         domain,

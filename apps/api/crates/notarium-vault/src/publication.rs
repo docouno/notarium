@@ -182,7 +182,11 @@ pub(crate) fn is_empty_preparation(
     let Action::Publish(action) = &intent.action else {
         return Ok(false);
     };
-    if action.expected.is_some() || action.abandoned || intent.disposing {
+    if action.expected.is_some()
+        || (action.staged.is_some() && action.retire.is_some())
+        || action.abandoned
+        || intent.disposing
+    {
         return Ok(false);
     }
     let stage = slot(intent)?;

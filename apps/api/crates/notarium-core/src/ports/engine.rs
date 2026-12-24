@@ -126,6 +126,13 @@ pub trait NoteWritePort: Send + Sync {
         ctx: SpaceContext,
         request: Mutation<CreateNoteAtProof>,
     ) -> PortFuture<'_, Option<Committed<NotePlacement>>>;
+    /// Look up the committed destination without applying a mutation. Verify
+    /// write authority even when the destination folder is now write-locked.
+    fn replay_note_placement_parent(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<NotePlacementReplayProof>,
+    ) -> PortFuture<'_, Option<FolderRef>>;
     fn replay_note_write(
         &self,
         ctx: SpaceContext,

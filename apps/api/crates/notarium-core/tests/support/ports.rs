@@ -64,6 +64,11 @@ impl NoteWritePort for RejectingPorts {
         ctx: SpaceContext,
         request: Mutation<CreateNoteAtProof>,
     ) -> PortFuture<'_, Option<Committed<NotePlacement>>>;
+    fn replay_note_placement_parent(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<NotePlacementReplayProof>,
+    ) -> PortFuture<'_, Option<FolderRef>>;
     fn replay_note_write(
         &self,
         ctx: SpaceContext,

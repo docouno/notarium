@@ -5339,32 +5339,186 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn confirmed_move_keeps_its_retirement_witness_when_the_old_slot_is_too_long() {
-        let env = TestEnv::open().await;
+    async fn record_confirmed_move(
+        env: &TestEnv,
+        worker: &mut Worker<'_>,
+        old: &Path,
+    ) -> (VaultObservation, FileStamp, Intent) {
         let note = env.create("short", 61, "# Original\n").await;
-        let mut worker = env.open_worker().await;
         worker.materialize(&note).await.unwrap();
-        let old = unsafe_withdrawal_path(&worker);
-        let target = Path::new("short.md");
-        fs::copy(env.root.join(target), env.root.join(&old)).unwrap();
-        let stamp = worker.read_disk(&old).unwrap().unwrap().stamp;
+        fs::copy(env.root.join("short.md"), env.root.join(old)).unwrap();
+        let stamp = worker.read_disk(old).unwrap().unwrap().stamp;
         let observation = worker.known["short.md"].clone();
-
         let intent = record_installation(
-            &mut worker,
+            worker,
             &observation,
             PublishPurpose::Note,
             None,
-            Some((old.clone(), stamp.clone())),
+            Some((old.to_owned(), stamp.clone())),
         );
+        (observation, stamp, intent)
+    }
 
-        assert!(worker.recover_confirmed(&intent).await.unwrap());
-        assert_retained_publication(&worker, &intent, &old);
+    fn assert_retained_move(
+        worker: &Worker<'_>,
+        intent: &Intent,
+        old: &Path,
+        stamp: &FileStamp,
+        target: Option<&VaultObservation>,
+    ) {
+        assert_retained_publication(worker, intent, old);
+        assert_eq!(worker.journal.intent(intent.id), Some(intent));
+        assert!(worker.vault.matches_stamp(old, Some(stamp)).unwrap());
+        let installed = worker
+            .vault
+            .read(&intent.target, publication::MAX_NOTE_BYTES)
+            .unwrap()
+            .map(|file| crate::paths::file_stamp(&file.stamp));
         assert_eq!(
-            worker.displaced_owners(&stamp).await.unwrap(),
-            Some(BTreeSet::from([note]))
+            installed.as_ref(),
+            target.map(|observation| &observation.file)
         );
+        assert!(worker.journal.captures().is_empty());
+        assert!(
+            worker
+                .collect_conflicts()
+                .iter()
+                .all(|issue| issue.reason != ConflictReason::CaptureUnverified)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirmed_move_keeps_its_retirement_witness_when_the_old_slot_is_too_long() {
+        for deleted in [false, true] {
+            let env = TestEnv::open().await;
+            let mut worker = env.open_worker().await;
+            let old = unsafe_withdrawal_path(&worker);
+            let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+            assert!(worker.recover_confirmed(&intent).await.unwrap());
+            assert_retained_move(&worker, &intent, &old, &stamp, Some(&observation));
+            assert_eq!(
+                worker.displaced_owners(&stamp).await.unwrap(),
+                Some(BTreeSet::from([observation.note.clone()]))
+            );
+
+            if deleted {
+                fs::remove_file(env.root.join(&intent.target)).unwrap();
+                assert!(
+                    !publication::is_empty_preparation(worker.vault, &worker.journal, &intent)
+                        .unwrap()
+                );
+            }
+            delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Purge).await;
+            let handoffs =
+                HandoffTracker::load(&env.store, &worker.config.context, &worker.binding)
+                    .await
+                    .unwrap();
+            assert_eq!(handoffs.len(), 1);
+            assert!(handoffs[0].new_note.is_none());
+            assert_eq!(handoffs[0].observation, observation);
+            let target = (!deleted).then_some(&observation);
+            for _ in 0..2 {
+                worker.recover_publications(&handoffs).await.unwrap();
+                assert_retained_move(&worker, &intent, &old, &stamp, target);
+                worker.apply_handoffs(&handoffs, None).await.unwrap();
+                assert_retained_move(&worker, &intent, &old, &stamp, target);
+                assert!(worker.has_unresolved_purge_work(&handoffs[0]));
+                assert_eq!(worker.displaced_owners(&stamp).await.unwrap(), None);
+            }
+            drop(worker);
+            env.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trash_keeps_the_installed_move_and_binding_when_the_old_slot_is_too_long() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let old = unsafe_withdrawal_path(&worker);
+        let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, &old).await;
+        assert!(worker.recover_confirmed(&intent).await.unwrap());
+        delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Trash).await;
+        let ctx = test_context(&env.scope);
+        for target in [Some(&observation), None] {
+            if target.is_none() {
+                fs::remove_file(env.root.join(&intent.target)).unwrap();
+            }
+            worker.materialize(&observation.note).await.unwrap();
+            assert_retained_move(&worker, &intent, &old, &stamp, target);
+            for _ in 0..2 {
+                worker.recover_publications(&[]).await.unwrap();
+                assert_retained_move(&worker, &intent, &old, &stamp, target);
+            }
+            assert_eq!(
+                env.store
+                    .vault_observation_for(&ctx, &worker.binding, &observation.note)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&observation)
+            );
+        }
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trash_before_replay_retires_a_confirmed_move_only_after_its_slot_clears() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let old = Path::new("old.md");
+        let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, old).await;
+        let slot = env.root.join(publication::slot(&intent).unwrap());
+        fs::rename(env.root.join(&intent.target), &slot).unwrap();
+        delete_for_recovery(&env, observation.note.clone(), DeleteDisposition::Trash).await;
+
+        worker.materialize(&observation.note).await.unwrap();
+        assert!(slot.exists());
+        assert!(worker.vault.matches_stamp(old, Some(&stamp)).unwrap());
+        assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+        assert_eq!(worker.known["short.md"], observation);
+
+        fs::remove_file(slot).unwrap();
+        worker.materialize(&observation.note).await.unwrap();
+        assert!(!env.root.join(old).exists());
+        assert!(!worker.known.contains_key("short.md"));
+        assert!(worker.journal.intents().next().is_none());
+        assert!(worker.journal.captures().is_empty());
+        drop(worker);
+        env.runtime.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purge_handoff_confirms_a_deleted_move_and_retires_its_accessible_source() {
+        let env = TestEnv::open().await;
+        let mut worker = env.open_worker().await;
+        let old = Path::new("old.md");
+        let (observation, stamp, intent) = record_confirmed_move(&env, &mut worker, old).await;
+        let slot = publication::slot(&intent).unwrap();
+        fs::rename(env.root.join(&intent.target), env.root.join(&slot)).unwrap();
+        delete_for_recovery(&env, observation.note, DeleteDisposition::Purge).await;
+        let handoffs = HandoffTracker::load(&env.store, &worker.config.context, &worker.binding)
+            .await
+            .unwrap();
+
+        // A confirmed destination can reappear in its own slot. It must not
+        // be discarded as an unapplied stage together with the source proof.
+        assert_eq!(
+            publication::stage_status(worker.vault, &intent).unwrap(),
+            publication::StageStatus::Unapplied
+        );
+        worker.recover_publications(&handoffs).await.unwrap();
+        assert!(env.root.join(&slot).exists());
+        assert!(worker.vault.matches_stamp(old, Some(&stamp)).unwrap());
+        assert_eq!(worker.journal.intent(intent.id), Some(&intent));
+        assert!(worker.journal.captures().is_empty());
+        fs::remove_file(env.root.join(slot)).unwrap();
+        worker.recover_publications(&handoffs).await.unwrap();
+        assert!(!env.root.join(old).exists());
+        assert!(!worker.journal.blocks_input(old));
+        assert!(worker.journal.intents().next().is_none());
+        assert!(worker.journal.captures().is_empty());
+        assert!(!worker.has_unresolved_purge_work(&handoffs[0]));
         drop(worker);
         env.runtime.shutdown().await.unwrap();
     }

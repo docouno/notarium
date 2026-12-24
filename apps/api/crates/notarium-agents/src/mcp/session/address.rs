@@ -219,7 +219,7 @@ pub(in super::super) async fn space_by_slug(
 }
 
 pub(in super::super) enum DirectWriteKind {
-    SpaceOnly,
+    Memory { conditional: bool },
     FolderMutation,
     Class(DocClass),
 }
@@ -230,27 +230,37 @@ pub(in super::super) async fn resolve_project_for_direct_write(
     kind: DirectWriteKind,
 ) -> Result<(SpaceContext, ProjectInfo), PortError> {
     let (space, slug) = project_handle(handle)?;
-    let scope = if let Some(pin) = call.auth.pinned_write_space() {
-        // Check the Space ID before resolving the slug. A direct writer only
-        // needs its pinned catalog entry, regardless of other readable Spaces.
-        let entry = readable_space(call, pin).await?;
-        call.confined_space(resolve_space_slug(space, [(entry.slug, entry.history)])?)
-            .await?
-    } else {
-        space_by_slug(call, space).await?
+    let authorize = |scope: &SpaceContext| -> Result<(), PortError> {
+        let space_id = &scope.scope().space_id;
+        match kind {
+            DirectWriteKind::Memory { conditional } => {
+                scope
+                    .auth()
+                    .authorize_memory_write_static(space_id, conditional)?;
+                call.authorize_space_write(scope)?;
+            }
+            DirectWriteKind::FolderMutation => {
+                scope.auth().folder_mutation_class(space_id)?;
+            }
+            DirectWriteKind::Class(class) => {
+                scope
+                    .auth()
+                    .authorize_direct_class_write_static(space_id, class, false)?;
+            }
+        }
+        Ok(())
     };
-    let space_id = &scope.scope().space_id;
-    match kind {
-        DirectWriteKind::SpaceOnly => call.authorize_space_write(&scope)?,
-        DirectWriteKind::FolderMutation => {
-            scope.auth().folder_mutation_class(space_id)?;
-        }
-        DirectWriteKind::Class(class) => {
-            scope
-                .auth()
-                .authorize_direct_class_write_static(space_id, class, false)?;
-        }
-    }
+    let scope = if let Some(pin) = call.auth.pinned_write_space() {
+        let entry = readable_space(call, pin).await?;
+        let scope = call.confined_space(entry.history.clone()).await?;
+        authorize(&scope)?;
+        resolve_space_slug(space, [(entry.slug, entry.history)])?;
+        scope
+    } else {
+        let scope = space_by_slug(call, space).await?;
+        authorize(&scope)?;
+        scope
+    };
     let project = resolve_project_in(call, &scope, slug).await?;
     let mut scope = call.confine_scope(scope).await?;
     // The writer must keep the history that resolved this address.

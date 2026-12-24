@@ -3356,6 +3356,23 @@ impl EngineAuthContext {
         self.authorize_memory_class_access(grant, conditional)
     }
 
+    /// Admit a direct memory append before resolving a project or user slot.
+    pub fn authorize_memory_write_static(
+        &self,
+        space_id: &SpaceId,
+        conditional: bool,
+    ) -> DomainResult<()> {
+        if self.is_instance_space(space_id) {
+            return Err(DomainError::ResourceNotFound);
+        }
+        self.authorize_space_write_static(space_id)?;
+        let grant = self
+            .spaces
+            .get(space_id)
+            .ok_or(DomainError::ResourceNotFound)?;
+        self.authorize_memory_class_access(grant, conditional)
+    }
+
     fn authorize_memory_class_access(
         &self,
         grant: &SpaceGrant,

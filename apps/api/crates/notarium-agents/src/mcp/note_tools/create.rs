@@ -219,10 +219,6 @@ async fn project_placement(
     let read_scope = call.confined_space(project.scope.clone()).await?;
     if provider_ctx.is_none() {
         call.authorize_space_write(&read_scope)?;
-    } else {
-        read_scope
-            .auth()
-            .authorize_space_write_static(&project.scope.space_id)?;
     }
     read_scope.auth().authorize_direct_class_write_static(
         &project.scope.space_id,
@@ -895,12 +891,24 @@ async fn execute(
             suffix: suffix.clone(),
         }
     };
+    let proof = || Mutation {
+        identity: prepared.command.clone(),
+        preconditions: Preconditions::default(),
+        input: notarium_core::ports::CreateNoteAtProof {
+            note: prepared.note.clone(),
+            destination: destination.clone(),
+            slug: prepared.slug.clone(),
+            class: DocClass::UserDoc,
+            carrier_digest: notarium_syntax::content_digest(&prepared.carrier),
+            folder_page: prepared.folder_page,
+        },
+    };
     let write = Mutation {
         identity: prepared.command.clone(),
         preconditions: Preconditions::default(),
         input: notarium_core::ports::CreateNoteAt {
             note: prepared.note.clone(),
-            destination,
+            destination: destination.clone(),
             slug: prepared.slug.clone(),
             class: DocClass::UserDoc,
             carrier: prepared.carrier.clone(),
@@ -924,21 +932,9 @@ async fn execute(
         replay_scope = call.refresh_space(&placement.read_scope)?;
         let writer = call.corpus_writer(replay_scope.clone()).await?;
         replay_scope = call.post_write_scope(&writer)?;
-        let proof = Mutation {
-            identity: write.identity.clone(),
-            preconditions: write.preconditions.clone(),
-            input: notarium_core::ports::CreateNoteAtProof {
-                note: write.input.note.clone(),
-                destination: write.input.destination.clone(),
-                slug: write.input.slug.clone(),
-                class: write.input.class,
-                carrier_digest: notarium_syntax::content_digest(&write.input.carrier),
-                folder_page: write.input.folder_page,
-            },
-        };
         call.registry
             .engine
-            .replay_create_note_at(writer, proof)
+            .replay_create_note_at(writer, proof())
             .await?
     } else {
         None
@@ -992,10 +988,11 @@ async fn execute(
                                 .await?;
                             corpus::witness_nearest_live_folder_readonly(
                                 call,
+                                &post_scope,
                                 &origin_scope,
-                                Some(project_id),
+                                &project_id,
                                 &suffix,
-                                DocClass::UserDoc,
+                                proof(),
                             )
                             .await?;
                         }
@@ -1034,8 +1031,9 @@ async fn execute(
             )
             .await?;
         }
+    } else {
+        call.mark_committed();
     }
-    call.mark_committed();
     let parent = committed.value.parent.clone();
     let committed = Committed {
         value: committed.value.note_revision(),
@@ -1054,7 +1052,15 @@ async fn result(
 ) -> Result<Value, PortError> {
     let note = &prepared.note;
     post_scope.budget = call.budget();
-    let mut result = receipt_result(call, post_scope, note, committed, "created").await?;
+    let mut result = receipt_result(
+        call,
+        post_scope,
+        note,
+        committed.replayed,
+        committed,
+        "created",
+    )
+    .await?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(prepared.draft.body.len());
         result["bodyHash"] = json!(notarium_syntax::content_digest(&prepared.draft.body));
@@ -1146,24 +1152,20 @@ async fn create_draft(
             return Err(error);
         }
     };
-    let post_commit_integrity = |reason: &str| {
-        PortError::Unavailable(
-            OperationalFailure::new(
-                derive_digest("notarium.mcp.create-notes-batch.v1", &[reason.as_bytes()]),
-                CommitEffect::Unknown,
-                RetryAdvice::RetrySameCommand,
-                true,
-            )
-            .expect("same-command retry has durable identity"),
+    let receipt_error = |error| {
+        super::finish_commit_receipt_error(
+            "notarium.mcp.create-notes-batch.v1",
+            committed.replayed,
+            error,
         )
     };
     placement
         .write_scope
         .scope()
         .check(committed.receipt.scope())
-        .map_err(|_| post_commit_integrity("receipt_scope_mismatch"))?;
+        .map_err(|error| receipt_error(error.into()))?;
     if committed.value.note != prepared.note {
-        return Err(post_commit_integrity("receipt_note_mismatch"));
+        return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
     }
     Ok(CreatedDraft {
         prepared,
@@ -1224,7 +1226,7 @@ async fn resolve_batch_links(
     let resolved = link_lines(&draft.links, &bindings)?;
     let resolved = notarium_syntax::lines::convert_lf(&resolved, header.eol);
     if resolved == block.slice(&draft.prepared.carrier)? {
-        call.mark_batch_item_committed(&bindings_key);
+        call.mark_batch_item_outcome(&bindings_key, draft.committed.replayed);
         return Ok(None);
     }
     let mut identity = command.clone();
@@ -1301,7 +1303,7 @@ async fn resolve_batch_links(
     .await;
     match edited {
         Ok((committed, post_scope)) => {
-            call.mark_batch_item_committed(&bindings_key);
+            call.mark_batch_item_outcome(&bindings_key, committed.replayed);
             Ok(Some((committed, post_scope)))
         }
         Err(error) => {
@@ -1413,7 +1415,7 @@ pub(super) async fn create_many(
                 {
                     call.rollback_egress(item_checkpoint);
                     return Err(if call.has_committed() {
-                        post_commit_error(LABEL, error)
+                        super::finish_commit_receipt_error(LABEL, !call.has_real_commit(), error)
                     } else {
                         error
                     });
@@ -1447,7 +1449,11 @@ pub(super) async fn create_many(
                     {
                         call.rollback_egress(link_checkpoint);
                         return Err(if call.has_committed() {
-                            post_commit_error(LABEL, error)
+                            super::finish_commit_receipt_error(
+                                LABEL,
+                                !call.has_real_commit(),
+                                error,
+                            )
                         } else {
                             error
                         });
@@ -1466,7 +1472,11 @@ pub(super) async fn create_many(
                                         .map_err(PortError::from)
                                 })
                                 .map_err(|err| {
-                                    post_commit_error(LABEL, call.collapse_hidden(err))
+                                    super::finish_commit_receipt_error(
+                                        LABEL,
+                                        draft.committed.replayed,
+                                        call.collapse_hidden(err),
+                                    )
                                 })?;
                             (draft.committed, post_scope, Some(domain.code()))
                         }
@@ -1605,6 +1615,10 @@ mod tests {
             PortError::Unavailable(f)
                 if f.effect() == CommitEffect::Unknown && f.retry() == RetryAdvice::RetrySameCommand
         ));
+        assert_eq!(
+            super::super::finish_commit_receipt_error(label, true, rate_limited.clone()),
+            rate_limited
+        );
         assert!(matches!(
             post_commit_error(label, rate_limited),
             PortError::Unavailable(f)

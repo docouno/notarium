@@ -249,7 +249,7 @@ pub struct CreateNoteAt {
     pub carrier: String,
     pub folder_page: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateNoteAtProof {
     pub note: NoteId,
     pub destination: NoteDestination,
@@ -257,6 +257,15 @@ pub struct CreateNoteAtProof {
     pub class: DocClass,
     pub carrier_digest: ContentDigest,
     pub folder_page: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotePlacementReplayProof {
+    CreateAt(CreateNoteAtProof),
+    Move {
+        note: NoteId,
+        destination: NoteDestination,
+        slug_digest: ContentDigest,
+    },
 }
 #[derive(Clone, Debug)]
 pub enum NoteWriteProof {

@@ -613,7 +613,6 @@ pub(super) async fn confirm(
     {
         owner.abort_tentative_plans().await;
     }
-    let committed = owner.has_committed();
     let map_release_error = |error: PortError| match error {
         PortError::Domain(
             DomainError::AuthenticationFailed
@@ -622,7 +621,7 @@ pub(super) async fn confirm(
             | DomainError::SpaceReadOnly
             | DomainError::AbilityWriteForbidden,
         ) => error,
-        other => note_tools::batch_operational_error(tool.name(), other, committed),
+        other => owner.map_write_error(tool.name(), other),
     };
     match outcome {
         Ok(result) => {
@@ -636,7 +635,7 @@ pub(super) async fn confirm(
             })
         }
         Err(error) => {
-            let mapped = note_tools::batch_operational_error(tool.name(), error, committed);
+            let mapped = owner.map_write_error(tool.name(), error);
             if super::should_revalidate_external_error(&mapped) {
                 verify_live_proposal_human(registry, &owner, &target_spaces, is_memory)
                     .await
@@ -1329,14 +1328,17 @@ async fn commit_memory(
     let mutation = input.into_mutation(current.resolved, identity, mode)?;
     let scope = owner.fence_confirmed_effect(scope).await?;
     let committed = owner.registry.engine.append_memory(scope, mutation).await?;
-    owner.mark_committed();
+    owner.mark_write_outcome(committed.replayed);
     const LABEL: &str = "notarium.mcp.confirmed-memory-receipt.v1";
     plan.scope
         .check(committed.receipt.scope())
-        .map_err(|error| super::note_tools::post_commit_error(LABEL, error.into()))?;
+        .map_err(|error| {
+            super::note_tools::finish_commit_receipt_error(LABEL, committed.replayed, error.into())
+        })?;
     if committed.value.revision.note != plan.note {
-        return Err(super::note_tools::post_commit_error(
+        return Err(super::note_tools::finish_commit_receipt_error(
             LABEL,
+            committed.replayed,
             invalid(ValidationReason::SourceMismatch),
         ));
     }

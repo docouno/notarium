@@ -1,9 +1,6 @@
-use notarium_core::{
-    error::{CommitEffect, OperationalFailure, RetryAdvice},
-    ports::ChatProposalWitness,
-};
+use notarium_core::ports::ChatProposalWitness;
 
-use crate::mcp::{EgressTarget, derive_digest};
+use crate::mcp::EgressTarget;
 
 use super::*;
 
@@ -422,23 +419,19 @@ pub(in crate::mcp) async fn apply_links(
                 mutation.preconditions.revision = Some(revision);
                 call.registry.engine.link(pinned, mutation).await?
             };
-            call.mark_committed();
+            call.mark_write_outcome(persisted.replayed);
             if persisted.value.note != plan.source || persisted.receipt.scope() != &plan.scope {
-                return Err(PortError::Unavailable(
-                    OperationalFailure::new(
-                        derive_digest("notarium.confirmed-link-receipt.v1", &[b"source_mismatch"]),
-                        CommitEffect::Unknown,
-                        RetryAdvice::RetrySameCommand,
-                        true,
-                    )
-                    .expect("same-command retry has durable identity"),
+                return Err(finish_commit_receipt_error(
+                    "notarium.confirmed-link-receipt.v1",
+                    persisted.replayed,
+                    invalid(ValidationReason::SourceMismatch),
                 ));
             }
-            Ok::<_, PortError>(persisted.value.revision)
+            Ok::<_, PortError>((persisted.value.revision, persisted.replayed))
         }
         .await;
         match attempt {
-            Ok(revision) => {
+            Ok((revision, replayed)) => {
                 // Revalidate live human authority on the Space, source, and target
                 // after reading the newly committed revision so a revoked member
                 // never receives newly-read metadata while preserving the receipt.
@@ -450,8 +443,9 @@ pub(in crate::mcp) async fn apply_links(
                         | DomainError::SpaceReadOnly
                         | DomainError::AbilityWriteForbidden,
                     ) => error,
-                    other => super::super::super::note_tools::post_commit_error(
+                    other => finish_commit_receipt_error(
                         "notarium.confirmed-link-receipt.v1",
+                        replayed,
                         other,
                     ),
                 };
@@ -480,24 +474,18 @@ pub(in crate::mcp) async fn apply_links(
                 output.push(result);
                 applied.insert(source, revision);
             }
-            Err(error) => {
-                match super::super::super::note_tools::batch_operational_error(
-                    "notarium.confirmed-link-receipt.v1",
-                    error,
-                    !applied.is_empty(),
-                ) {
-                    PortError::Domain(domain)
-                        if !single
-                            && !matches!(
-                                domain,
-                                DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                            ) =>
-                    {
-                        output.push(json!({"index": index, "ok": false, "error": domain.code()}));
-                    }
-                    other => return Err(other),
+            Err(error) => match call.map_write_error("notarium.confirmed-link-receipt.v1", error) {
+                PortError::Domain(domain)
+                    if !single
+                        && !matches!(
+                            domain,
+                            DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
+                        ) =>
+                {
+                    output.push(json!({"index": index, "ok": false, "error": domain.code()}));
                 }
-            }
+                other => return Err(other),
+            },
         }
     }
     Ok(json!({"results": output}))

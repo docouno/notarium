@@ -75,19 +75,34 @@ impl Worker<'_> {
         );
     }
 
-    // A failed withdrawal leaves the installed stage at the target. Neither
-    // disk admission nor a later Trash event may treat it as an editor save.
-    fn note_stage<'a>(&'a self, note: &NoteId, path: &'a Path) -> Option<&'a FileStamp> {
-        self.journal.intents_at(path).find_map(|intent| {
+    // Keep an installed stage until both names of a move can be withdrawn.
+    fn note_stage_blocked(
+        &mut self,
+        note: &NoteId,
+        path: &Path,
+        installed: impl Fn(&FileStamp) -> bool,
+    ) -> Result<bool, VaultError> {
+        let Some(retire) = self.journal.intents_at(path).find_map(|intent| {
             if let Action::Publish(action) = &intent.action
                 && action.purpose == PublishPurpose::Note
                 && !action.abandoned
                 && &action.desired.note == note
+                && action.staged.as_ref().is_some_and(&installed)
             {
-                return action.staged.as_ref();
+                return Some(&action.retire);
             }
             None
-        })
+        }) else {
+            return Ok(false);
+        };
+        let retire = retire.as_ref().map(|(path, _)| path.clone());
+        if !self.publication_path_allowed(path)? {
+            return Ok(true);
+        }
+        if let Some(source) = retire {
+            return Ok(!self.publication_path_allowed(&source)?);
+        }
+        Ok(false)
     }
 
     // A save, move or deletion can invalidate the source of a replacement
@@ -121,9 +136,7 @@ impl Worker<'_> {
             .collect();
         if !pending.is_empty()
             && let Some(stamp) = stamp
-            && let Some(stage) = self.note_stage(id, source)
-            && same_file_content(stage, stamp)
-            && !self.publication_path_allowed(source)?
+            && self.note_stage_blocked(id, source, |stage| same_file_content(stage, stamp))?
         {
             return Ok(false);
         }
@@ -216,9 +229,26 @@ impl Worker<'_> {
             self.clear_move_claims(id)?;
             if let Some(old) = &previous {
                 let path = Path::new(&old.path.relative);
-                if let Some(stage) = self.note_stage(id, path)
-                    && matches!(self.vault.matches_stamp(path, Some(stage)), Ok(true))
-                    && !self.publication_path_allowed(path)?
+                let vault = self.vault;
+                if self.note_stage_blocked(id, path, |stage| {
+                    matches!(vault.matches_stamp(path, Some(stage)), Ok(true))
+                })? {
+                    return Ok(());
+                }
+                // Trash can precede replay. Use the last confirmation before
+                // dropping the binding, even if the destination has vanished.
+                let moved = self
+                    .journal
+                    .intents_at(path)
+                    .find(|intent| {
+                        matches!(&intent.action, Action::Publish(action)
+                            if action.purpose == PublishPurpose::Note && !action.abandoned
+                                && action.retire.is_some() && action.desired.note == *id)
+                    })
+                    .cloned();
+                if let Some(intent) = moved
+                    && self.recover_observed_installation(&intent, old, None)?
+                    && self.journal.intent(intent.id).is_some()
                 {
                     return Ok(());
                 }
@@ -830,6 +860,15 @@ impl Worker<'_> {
             .store
             .vault_observation_for(ctx, &self.binding, &note)
             .await?;
+        // An independent withdrawal of the installed name would strand the
+        // move. Keep its parent responsible for the original name and owner.
+        if let Action::Publish(action) = &intent.action
+            && let Some((path, _)) = &action.retire
+            && !self.publication_path_allowed(path)?
+        {
+            self.finish_publication_inner(intent, captured, owner_override, clear_quarantine)?;
+            return Ok(false);
+        }
         let Some(withdrawal) = self.plan_withdrawal_as(&intent.target, &stamp, withdrawal_owner)?
         else {
             return Ok(false);
@@ -1055,21 +1094,6 @@ impl Worker<'_> {
         }
     }
 
-    async fn conversion_owner_for(
-        &self,
-        note: &NoteId,
-    ) -> Result<Option<CaptureOwner>, VaultError> {
-        Ok(self
-            .store
-            .vault_handoff_for(&self.config.context, &self.binding, note)
-            .await?
-            .and_then(|handoff| {
-                handoff
-                    .new_note
-                    .map(|next| CaptureOwner::conversion(Some(handoff.old_note), next.note))
-            }))
-    }
-
     async fn abandon_intent(&mut self, intent: &mut Intent) -> Result<Abandon, VaultError> {
         if !matches!(&intent.action, Action::Publish(_)) {
             return Ok(Abandon::Active(None));
@@ -1077,14 +1101,35 @@ impl Worker<'_> {
         if !self.recover_stage_if_missing(intent)? {
             return Ok(Abandon::ConflictRecorded);
         }
-        let owner = match &intent.action {
-            Action::Publish(action)
-                if action.purpose == PublishPurpose::Note && action.staged.is_some() =>
+        let mut owner = None;
+        if let Action::Publish(action) = &intent.action
+            && action.purpose == PublishPurpose::Note
+            && action.staged.is_some()
+            && let Some(handoff) = self
+                .store
+                .vault_handoff_for(&self.config.context, &self.binding, &action.desired.note)
+                .await?
+        {
+            owner = handoff
+                .new_note
+                .map(|next| CaptureOwner::conversion(Some(handoff.old_note), next.note));
+            if !action.abandoned
+                && action.retire.is_some()
+                && self.recover_observed_installation(
+                    intent,
+                    &handoff.observation,
+                    owner.clone(),
+                )?
             {
-                self.conversion_owner_for(&action.desired.note).await?
+                // Purge or conversion transferred the installation proof to the
+                // handoff. A missing destination cannot turn it back into a preparation.
+                return Ok(if self.journal.intent(intent.id).is_some() {
+                    Abandon::ConflictRecorded
+                } else {
+                    Abandon::Done
+                });
             }
-            _ => None,
-        };
+        }
         self.abandon_preparation_checked(intent, owner)
     }
 
@@ -2115,7 +2160,10 @@ impl Worker<'_> {
     fn withdraw_handoff(&mut self, path: &Path, handoff: &VaultHandoff) -> Result<(), VaultError> {
         match self.read_retired_file(path) {
             Ok(Some(file)) if same_file(&handoff.observation.file, &file.stamp) => {
-                if !self.withdraw(path, &file.stamp, &handoff.old_note)? {
+                let blocked = self.note_stage_blocked(&handoff.old_note, path, |stage| {
+                    same_file_content(stage, &file.stamp)
+                })?;
+                if blocked || !self.withdraw(path, &file.stamp, &handoff.old_note)? {
                     self.inventory_incomplete = true;
                 }
             }
@@ -2628,19 +2676,37 @@ impl Worker<'_> {
         let Action::Publish(action) = &intent.action else {
             return Ok(false);
         };
+        if action.staged.is_none() {
+            return Ok(false);
+        }
+        let Some(installed) = self
+            .store
+            .vault_observation_for(&self.config.context, &self.binding, &action.desired.note)
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.recover_observed_installation(intent, &installed, None)
+    }
+
+    fn recover_observed_installation(
+        &mut self,
+        intent: &Intent,
+        installed: &VaultObservation,
+        owner_override: Option<CaptureOwner>,
+    ) -> Result<bool, VaultError> {
+        let Action::Publish(action) = &intent.action else {
+            return Ok(false);
+        };
         let desired = &action.desired;
         let Some(stage) = &action.staged else {
             return Ok(false);
         };
-        let installed = self
-            .store
-            .vault_observation_for(&self.config.context, &self.binding, &desired.note)
-            .await?;
-        if !installed.is_some_and(|old| {
-            old.revision == desired.revision
-                && intent.target == Path::new(&old.path.relative)
-                && same_file(&old.file, stage)
-        }) {
+        if installed.note != desired.note
+            || installed.revision != desired.revision
+            || intent.target != Path::new(&installed.path.relative)
+            || !same_file(&installed.file, stage)
+        {
             return Ok(false);
         }
         let Some(slot) = self.replay_slot_or_conflict(intent)? else {
@@ -2670,7 +2736,12 @@ impl Worker<'_> {
                     self.vault.check_stamp(&intent.target, Some(stage)),
                     Ok(crate::filesystem::StampMatch::Matched)
                 );
-                self.finish_publication_inner(intent.clone(), captured, None, clear_quarantine)?;
+                self.finish_publication_inner(
+                    intent.clone(),
+                    captured,
+                    owner_override,
+                    clear_quarantine,
+                )?;
             }
             Ok(Placement::Conflict(path)) => {
                 self.conflict(&intent.target, ConflictReason::ChangedWhilePublishing, path)?

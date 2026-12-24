@@ -4108,6 +4108,7 @@ pub(crate) struct StoredReceiptRow {
     pub pending_taint: notarium_core::auth::PendingTaint,
 }
 
+type MatchedReceiptRow = (SpaceRecord, String, Option<String>, Vec<u8>);
 type RawReceiptRow = (Vec<u8>, String, Option<String>, Vec<u8>, i64);
 
 pub(crate) async fn lookup_command_receipt_tx(
@@ -4132,12 +4133,12 @@ pub(crate) async fn lookup_command_receipt_tx(
     Ok(receipt)
 }
 
-async fn lookup_active_command_receipt_tx(
+async fn lookup_matching_command_receipt_tx(
     tx: &mut BackendConn<'_>,
     scope: &HistoryScope,
     idemp: &CommandIdentitySpec,
     committing: bool,
-) -> Result<Option<StoredReceiptRow>, PortError> {
+) -> Result<Option<MatchedReceiptRow>, PortError> {
     let srec = idemp.authorize_pre_lookup_tx(tx, scope, committing).await?;
     let raw: Option<RawReceiptRow> = match tx {
         BackendConn::Sqlite(conn) => {
@@ -4200,6 +4201,20 @@ async fn lookup_active_command_receipt_tx(
         idemp.authorize_replay_mismatch_tx(tx, &srec).await?;
         return Err(DomainError::IdempotencyKeyReused.into());
     }
+    Ok(Some((srec, status, resp_payload_id, sanitized_blob)))
+}
+
+async fn lookup_active_command_receipt_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    idemp: &CommandIdentitySpec,
+    committing: bool,
+) -> Result<Option<StoredReceiptRow>, PortError> {
+    let Some((srec, status, resp_payload_id, sanitized_blob)) =
+        lookup_matching_command_receipt_tx(tx, scope, idemp, committing).await?
+    else {
+        return Ok(None);
+    };
     let mut pending_taint = idemp.authorize_replay_match_tx(tx, &srec).await?;
     let require_detail = idemp.require_receipt_detail;
     let effective_blob = if let Some(pid) = resp_payload_id {

@@ -530,7 +530,7 @@ async fn with_journaled_view_schema<T>(
                 let snapshot = match (loaded, replay_operational_label) {
                     (Ok(snapshot), _) => snapshot,
                     (Err(error), Some(label)) => {
-                        return Err(super::batch_operational_error(label, error, true));
+                        return Err(super::finish_commit_receipt_error(label, true, error));
                     }
                     (Err(error), None) => return Err(error),
                 };
@@ -697,8 +697,16 @@ pub(super) async fn edit_note(
             }
         };
         if let Some(committed) = replayed {
-            call.mark_committed();
-            return receipt_result(call, post_scope, &route.note, committed, "edited").await;
+            call.mark_write_outcome(committed.replayed);
+            return receipt_result(
+                call,
+                post_scope,
+                &route.note,
+                committed.replayed,
+                committed,
+                "edited",
+            )
+            .await;
         }
     }
     let (scope, plan, expected_schema_revision) = if !trashed_replay && let Some(fresh) = fresh_edit
@@ -776,8 +784,16 @@ pub(super) async fn edit_note(
             return Err(error);
         }
     };
-    call.mark_committed();
-    receipt_result(call, post_scope, &route.note, committed, "edited").await
+    call.mark_write_outcome(committed.replayed);
+    receipt_result(
+        call,
+        post_scope,
+        &route.note,
+        committed.replayed,
+        committed,
+        "edited",
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -797,6 +813,7 @@ mod tests {
                 incarnation: HistoryIncarnation::from_bytes([2; 16]),
             },
             note: NoteId::from_bytes([3; 16]),
+            class: DocClass::UserDoc,
             revision: RevisionId::from_bytes([4; 16]),
             project: None,
         }

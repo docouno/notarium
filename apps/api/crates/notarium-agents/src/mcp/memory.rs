@@ -79,6 +79,10 @@ impl MemoryArgs {
                 MemoryTarget::Project { folder } => {
                     let scope = expected.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                     let confined = call.confined_space(scope.clone()).await?;
+                    confined.auth().authorize_memory_write_static(
+                        &confined.scope().space_id,
+                        self.has_version_token(),
+                    )?;
                     call.authorize_space_write(&confined)?;
                     // The catalog checks that this exact folder is a live
                     // project as part of the authorized slot lookup.
@@ -296,6 +300,9 @@ pub(super) async fn admit_user_boundary(
     let scope = call.confined_space(space.history).await?;
     // Proposals check write authority on the detached human account.
     if matches!(access, UserMemoryAccess::Direct) {
+        scope
+            .auth()
+            .authorize_memory_write_static(&scope.scope().space_id, has_version_token)?;
         call.authorize_space_write(&scope)?;
     }
     corpus::admit_space_root_boundary(
@@ -324,7 +331,9 @@ pub(super) async fn handle(
                     let (scope, project) = session::resolve_project_for_direct_write(
                         call,
                         handle,
-                        session::DirectWriteKind::SpaceOnly,
+                        session::DirectWriteKind::Memory {
+                            conditional: args.has_version_token(),
+                        },
                     )
                     .await?;
                     (
@@ -396,17 +405,16 @@ pub(super) async fn handle(
             return Err(error);
         }
     };
-    call.mark_committed();
+    call.mark_write_outcome(committed.replayed);
     const LABEL: &str = "notarium.mcp.memory-receipt.v1";
+    let receipt_error =
+        |error| super::note_tools::finish_commit_receipt_error(LABEL, committed.replayed, error);
     route
         .scope
         .check(committed.receipt.scope())
-        .map_err(|error| super::note_tools::post_commit_error(LABEL, error.into()))?;
+        .map_err(|error| receipt_error(error.into()))?;
     if committed.value.revision.note != note.note_id {
-        return Err(super::note_tools::post_commit_error(
-            LABEL,
-            invalid(ValidationReason::SourceMismatch),
-        ));
+        return Err(receipt_error(invalid(ValidationReason::SourceMismatch)));
     }
     if let (EgressTarget::InAppProvider { .. }, Some(mut provider_scope)) =
         (&call.target, post_scope)
@@ -418,13 +426,13 @@ pub(super) async fn handle(
             if corpus::hidden(&error) {
                 witness_memory_target_origin(call, &provider_scope, &route.target)
                     .await
-                    .map_err(|err| super::note_tools::post_commit_error(LABEL, err))?;
+                    .map_err(receipt_error)?;
                 return Ok(json!({
                     "outcome": "recorded",
                     "summaryUpdated": committed.value.summary_updated,
                 }));
             }
-            return Err(super::note_tools::post_commit_error(LABEL, error));
+            return Err(receipt_error(error));
         }
     }
     let result = committed.value;

@@ -329,7 +329,7 @@ async fn exercise(pg: bool) {
     case.mark(&peer, "peer").await;
     Box::pin(trashed_link_targets(&case, &project, &peer)).await;
     Box::pin(moved_destinations(&case, &root, &project, &peer)).await;
-    Box::pin(locked_create_replay(&case, &project)).await;
+    Box::pin(locked_create_replay(&case, &project, &peer)).await;
     Box::pin(fresh_note_destination(&case, &project)).await;
     Box::pin(fresh_folder_destinations(&case, &root)).await;
     Box::pin(nested_prefix_probe(&case, &project, &peer)).await;
@@ -343,7 +343,11 @@ async fn exercise(pg: bool) {
     Box::pin(full_memory(&case, &project, &nested)).await;
     Box::pin(blind_memory(&case, &root, &project, &nested)).await;
     Box::pin(shared_root_delete(&case)).await;
-    Box::pin(trashed_skill_link(&case, &project)).await;
+    Box::pin(folder_only_cover_cursor(&case)).await;
+    // Keep this project independent of the ability used in the collision cases.
+    let skills = case.folder("skill-links").await;
+    case.mark(&skills, "skill-links").await;
+    Box::pin(trashed_skill_link(&case, &skills)).await;
     Box::pin(revoked_receipts(&case, &project)).await;
     drop(case);
     fixture.close().await;
@@ -416,7 +420,27 @@ async fn delete_receipts(case: &Case<'_>, root: &FolderRef) {
     assert!(has_folder(&replay.egress, &project, &project));
     assert!(!has_folder(&replay.egress, &folder, &project));
     assert!(replay.egress.space_metadata.is_empty());
+    case.folder("receipts/source").await;
+    case.folder("receipts/target").await;
+    let move_folder = || {
+        registry.call_tool_with_egress_for_test(
+            case.ctx(176, Some(&project)),
+            "move_folder",
+            json!({
+                "project": format!("{}/receipts", case.slug),
+                "folder": "source",
+                "toFolder": "target",
+            }),
+        )
+    };
+    move_folder().await.unwrap();
     case.trash(&project).await;
+    for result in [move_folder().await, delete(4, &id, Some(&project)).await] {
+        let (error, _) = *result
+            .err()
+            .expect("a trashed project has no visible pinned container");
+        assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
+    }
     let replay = delete(4, &id, None).await.unwrap();
     assert!(replay.egress.space_metadata.contains(&root.space_id));
     assert!(replay.egress.notes.is_empty() && replay.egress.folders.is_empty());
@@ -866,6 +890,31 @@ async fn root_folder_writes(case: &Case<'_>, root: &FolderRef) {
 
 async fn moved_destinations(case: &Case<'_>, root: &FolderRef, work: &FolderRef, peer: &FolderRef) {
     let registry = &case.local.registry;
+    // A root destination has no parent ID in the historical note snapshot.
+    let traveller = NoteId::from_bytes([199; 16]);
+    case.note(work, traveller.clone(), "via-root", DocClass::UserDoc)
+        .await;
+    let to_root = || {
+        registry.call_tool_with_egress_for_test(
+            case.ctx(199, None),
+            "move_note",
+            json!({"ref":traveller,"toFolder":""}),
+        )
+    };
+    to_root().await.unwrap();
+    call(
+        case.fixture,
+        &case.fixture.human,
+        200,
+        "move_note",
+        json!({"ref":traveller,"toFolder":"work"}),
+    )
+    .await
+    .unwrap();
+    let returned = to_root().await.unwrap();
+    assert!(has_folder(&returned.egress, root, root));
+    assert!(returned.egress.space_metadata.contains(&root.space_id));
+
     let dest = case.folder("work/dest").await;
     let id = NoteId::from_bytes([144; 16]);
     case.note(work, id.clone(), "traveller", DocClass::UserDoc)
@@ -943,11 +992,15 @@ async fn moved_destinations(case: &Case<'_>, root: &FolderRef, work: &FolderRef,
         assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
     }
 
-    case.fixture
-        .canonical
-        .set_folder_write_lock(case.scope.clone(), dest.folder_id.clone(), true)
-        .await
-        .unwrap();
+    let shadow = case.folder("work/dest").await;
+    assert_ne!(shadow, dest);
+    for folder in [&shadow, &dest] {
+        case.fixture
+            .canonical
+            .set_folder_write_lock(case.scope.clone(), folder.folder_id.clone(), true)
+            .await
+            .unwrap();
+    }
     let (error, egress) = *move_note(None)
         .await
         .err()
@@ -956,15 +1009,42 @@ async fn moved_destinations(case: &Case<'_>, root: &FolderRef, work: &FolderRef,
     assert!(has_folder(&egress, &dest, peer));
     assert!(egress.space_metadata.contains(&work.space_id));
     assert!(egress.space_projects.contains(&work.space_id));
+    assert!(!has_folder(&egress, &shadow, work));
+    assert!(egress.folder_buckets.is_empty());
     verify_narrowing(case, 151, work, egress, false).await;
+    for folder in [&shadow, &dest] {
+        case.fixture
+            .canonical
+            .set_folder_write_lock(case.scope.clone(), folder.folder_id.clone(), false)
+            .await
+            .unwrap();
+    }
+
+    let ancestor = case.folder("peer/locked-ancestor").await;
+    case.relocate(&dest, &ancestor).await;
+    case.trash(&dest).await;
     case.fixture
         .canonical
-        .set_folder_write_lock(case.scope.clone(), dest.folder_id, false)
+        .set_folder_write_lock(case.scope.clone(), ancestor.folder_id.clone(), true)
+        .await
+        .unwrap();
+    let (error, egress) = *move_note(None)
+        .await
+        .err()
+        .expect("locked ancestor of a trashed destination");
+    assert_eq!(error, PortError::Domain(DomainError::SpaceReadOnly));
+    assert!(has_folder(&egress, &ancestor, peer));
+    assert!(egress.space_metadata.contains(&work.space_id));
+    assert!(egress.space_projects.contains(&work.space_id));
+    assert!(egress.folder_buckets.is_empty());
+    case.fixture
+        .canonical
+        .set_folder_write_lock(case.scope.clone(), ancestor.folder_id, false)
         .await
         .unwrap();
 }
 
-async fn locked_create_replay(case: &Case<'_>, work: &FolderRef) {
+async fn locked_create_replay(case: &Case<'_>, work: &FolderRef, peer: &FolderRef) {
     let store = &case.fixture.canonical;
     let sub = case.folder("work/locked-sub").await;
     let handle = format!("{}/work", case.slug);
@@ -1010,17 +1090,22 @@ async fn locked_create_replay(case: &Case<'_>, work: &FolderRef) {
         .set_folder_write_lock(case.scope.clone(), sub.folder_id.clone(), true)
         .await
         .unwrap();
+    let shadow = case.folder("work/locked-sub").await;
+    assert_ne!(shadow, sub);
     for (pin, check_tag) in [(None, 174), (Some(work), 175)] {
         let (error, egress) = *create(pin).await.err().expect("renamed locked destination");
         assert_eq!(error, PortError::Domain(DomainError::SpaceReadOnly));
         assert!(has_folder(&egress, &sub, work));
+        assert!(!has_folder(&egress, &shadow, work));
         assert!(egress.folder_buckets.is_empty());
         verify_narrowing(case, check_tag, work, egress, true).await;
     }
+    let (_, egress) = *create(Some(work)).await.err().unwrap();
     store
-        .set_folder_write_lock(case.scope.clone(), sub.folder_id, false)
+        .set_folder_write_lock(case.scope.clone(), sub.folder_id.clone(), false)
         .await
         .unwrap();
+    verify_narrowing_with_move(case, 177, work, egress, false, Some((&sub, peer))).await;
 }
 
 async fn fresh_note_destination(case: &Case<'_>, work: &FolderRef) {
@@ -1170,6 +1255,30 @@ async fn nested_writes(case: &Case<'_>, project: &FolderRef) {
         .unwrap();
     assert_eq!(moved.structured_content["outcome"], "moved");
     assert!(moved.egress.space_metadata.contains(&project.space_id));
+    let auth = case.scope.auth();
+    let mut grants = auth.spaces().clone();
+    let grant = grants.get_mut(&project.space_id).unwrap();
+    grant.read_classes = [DocClass::Skill, DocClass::AgentMemory].into();
+    grant.write_classes = [DocClass::AgentMemory].into();
+    let no_docs = auth
+        .for_agent_run(
+            AgentRunId::from_bytes([124; 16]),
+            project.space_id.clone(),
+            ChatAudience::Personal,
+            grants,
+        )
+        .unwrap();
+    let (error, egress) = *registry
+        .call_tool_with_egress_for_test(
+            invocation(&case.local, no_docs, 124, None),
+            "move_note",
+            args.clone(),
+        )
+        .await
+        .err()
+        .expect("class admission precedes the saved Space probe");
+    assert_eq!(error, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(egress.is_empty());
     let (error, _) = *registry
         .call_tool_with_egress_for_test(case.ctx(124, Some(project)), "move_note", args)
         .await
@@ -1299,6 +1408,49 @@ async fn viewer_memory(case: &Case<'_>, peer: &FolderRef) {
         .call_tool_with_egress_for_test(case.ctx(160, None), "remember_about_project", args.clone())
         .await
         .unwrap();
+    let auth = case.scope.auth();
+    let mut grants = auth.spaces().clone();
+    let grant = grants.get_mut(&peer.space_id).unwrap();
+    grant.role = SpaceRole::Editor;
+    grant.write_classes = [DocClass::UserDoc].into();
+    for (tag, project, pin) in [
+        (178, "work", None),
+        (179, "missing", None),
+        (160, "work", Some(peer)),
+    ] {
+        let editor = auth
+            .for_agent_run(
+                AgentRunId::from_bytes([tag; 16]),
+                peer.space_id.clone(),
+                ChatAudience::Personal,
+                grants.clone(),
+            )
+            .unwrap();
+        let mut request = args.clone();
+        request["project"] = json!(format!("{}/{project}", case.slug));
+        let (error, egress) = *registry
+            .call_tool_with_egress_for_test(
+                invocation(&case.local, editor, tag, pin),
+                "remember_about_project",
+                request,
+            )
+            .await
+            .err()
+            .expect("memory write admission precedes project resolution");
+        assert_eq!(error, PortError::Domain(DomainError::SpaceReadOnly));
+        assert!(egress.is_empty());
+    }
+    for (tag, slug) in [(180, case.slug.as_str()), (181, "wrong-space")] {
+        let mut request = args.clone();
+        request["project"] = json!(format!("{slug}/work"));
+        let (error, egress) = *registry
+            .call_tool_with_egress_for_test(case.viewer(tag), "remember_about_project", request)
+            .await
+            .err()
+            .expect("demotion precedes pinned Space slug matching");
+        assert_eq!(error, PortError::Domain(DomainError::SpaceReadOnly));
+        assert!(egress.is_empty());
+    }
     let (error, egress) = *registry
         .call_tool_with_egress_for_test(
             invocation(&case.local, case.viewer_auth(160), 160, Some(peer)),
@@ -1842,9 +1994,79 @@ async fn blind_memory(case: &Case<'_>, root: &FolderRef, project: &FolderRef, ot
     assert!(matches!(error, PortError::Unavailable(_)), "{error:?}");
 }
 
+async fn folder_only_cover_cursor(case: &Case<'_>) {
+    let fixture = case.fixture;
+    let folder = case.folder("directory").await;
+    case.mark(&folder, "directory").await;
+    case.folder("directory/first").await;
+    case.folder("directory/second").await;
+    let handle = format!("{}/directory", case.slug);
+    let cover = call(
+        fixture,
+        &fixture.human,
+        182,
+        "create_note",
+        json!({"project":handle,"body":"# A\n","folderPage":true}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    let id = NoteId::parse(cover["noteId"].as_str().unwrap()).unwrap();
+    fixture.projections.install(engine::ProjectionFixture {
+        view_owner: notarium_core::model::NoteRef {
+            space_id: folder.space_id.clone(),
+            note_id: id.clone(),
+        },
+        notes: vec![id.clone()],
+    });
+    let mut args = json!({"project":handle, "limit":1});
+    let first = call(fixture, &fixture.human, 183, "list_notes", args.clone())
+        .await
+        .unwrap()
+        .structured_content;
+    assert_eq!(first["total"], 0);
+    assert_eq!(first["items"], json!([]));
+    assert_eq!(first["folders"].as_array().unwrap().len(), 1);
+    assert_eq!(first["folderPage"]["title"], "A");
+    args["cursor"] = json!(first["nextCursor"].as_str().unwrap());
+    let regular = NoteId::from_bytes([184; 16]);
+    case.note(&folder, regular.clone(), "regular", DocClass::UserDoc)
+        .await;
+    fixture.projections.include_notes([regular]);
+    call(
+        fixture,
+        &fixture.human,
+        185,
+        "edit_note",
+        json!({"ref":id,"fields":{"title":"B"},"versionToken":cover["versionToken"]}),
+    )
+    .await
+    .unwrap();
+    let error = call(fixture, &fixture.human, 186, "list_notes", args)
+        .await
+        .err()
+        .expect("folder-only continuation must keep the original cover");
+    assert_eq!(
+        error,
+        PortError::Domain(DomainError::validation(ValidationReason::CursorStale))
+    );
+    let current = call(
+        fixture,
+        &fixture.human,
+        187,
+        "list_notes",
+        json!({"project":handle,"limit":1}),
+    )
+    .await
+    .unwrap()
+    .structured_content;
+    assert_eq!(current["total"], 1);
+    assert_eq!(current["folderPage"]["title"], "B");
+}
+
 async fn trashed_skill_link(case: &Case<'_>, work: &FolderRef) {
     let owner = &case.fixture.human;
-    let handle = format!("{}/work", case.slug);
+    let handle = format!("{}/skill-links", case.slug);
     let mut skills = Vec::new();
     for tag in 162..=167 {
         let skill = call(
@@ -1864,6 +2086,23 @@ async fn trashed_skill_link(case: &Case<'_>, work: &FolderRef) {
     }
     // Leave one active skill in the project to witness all five trashed links.
     let targets = &skills[..5];
+    let skill = case
+        .fixture
+        .canonical
+        .get_note_metadata(
+            case.scope.clone(),
+            GetNote {
+                note: NoteId::parse(targets[0]["noteId"].as_str().unwrap()).unwrap(),
+                revision: None,
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    let container = FolderRef {
+        space_id: work.space_id.clone(),
+        folder_id: skill.parent.unwrap(),
+    };
     let links: Vec<_> = targets
         .iter()
         .map(|skill| json!({"relation":"references","to":skill["noteId"]}))
@@ -1877,6 +2116,32 @@ async fn trashed_skill_link(case: &Case<'_>, work: &FolderRef) {
         )
     };
     create().await.unwrap();
+    let mut batch = Vec::new();
+    for (tag, skill) in (192..).zip(targets) {
+        let source = NoteId::from_bytes([tag; 16]);
+        case.note(
+            work,
+            source.clone(),
+            &format!("skill-source-{tag}"),
+            DocClass::UserDoc,
+        )
+        .await;
+        batch.push(json!({"from":source,"relation":"references","to":skill["noteId"]}));
+    }
+    let batch = json!({"links":batch});
+    let initial = case
+        .local
+        .registry
+        .call_tool_with_egress_for_test(case.ctx(197, Some(work)), "link_many", batch.clone())
+        .await
+        .unwrap();
+    assert!(
+        initial.structured_content["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["ok"] == true)
+    );
     for (tag, skill) in (168..).zip(targets) {
         call(
             case.fixture,
@@ -1891,9 +2156,14 @@ async fn trashed_skill_link(case: &Case<'_>, work: &FolderRef) {
     let replay = create().await.unwrap();
     assert!(replay.egress.skill_spaces.contains(&work.space_id));
     let reads = Arc::new(AtomicUsize::new(0));
+    let folders = Arc::new(AtomicUsize::new(0));
     let registry = case.registry_with_fault(
         &case.local,
-        SettlementFault::CountProjectAbilities(reads.clone()),
+        SettlementFault::CountSkillContainers {
+            container,
+            abilities: reads.clone(),
+            folders: folders.clone(),
+        },
     );
     for expected in 1..=2 {
         let pinned = registry
@@ -1917,6 +2187,37 @@ async fn trashed_skill_link(case: &Case<'_>, work: &FolderRef) {
                 .any(|w| w.matches_project(work))
         );
         assert_eq!(reads.load(Ordering::SeqCst), expected);
+        assert_eq!(folders.load(Ordering::SeqCst), expected);
+    }
+
+    for active in [true, false] {
+        if !active {
+            call(
+                case.fixture,
+                owner,
+                198,
+                "delete_ability",
+                json!({"ref":skills[5]["ref"]}),
+            )
+            .await
+            .unwrap();
+        }
+        reads.store(0, Ordering::SeqCst);
+        folders.store(0, Ordering::SeqCst);
+        let replay = registry
+            .call_tool_with_egress_for_test(case.ctx(197, Some(work)), "link_many", batch.clone())
+            .await
+            .unwrap();
+        let results = replay.structured_content["results"].as_array().unwrap();
+        assert_eq!(results.len(), targets.len());
+        for item in results {
+            assert_eq!(item["ok"], active);
+            if !active {
+                assert_eq!(item["error"], DomainError::ResourceNotFound.code());
+            }
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(folders.load(Ordering::SeqCst), usize::from(active));
     }
 
     let mut attachment = personal_attachment(case, &case.local).await;
@@ -2052,6 +2353,17 @@ async fn verify_narrowing(
     egress: BranchEgressScope,
     allowed: bool,
 ) {
+    verify_narrowing_with_move(case, tag, pin, egress, allowed, None).await;
+}
+
+async fn verify_narrowing_with_move(
+    case: &Case<'_>,
+    tag: u8,
+    pin: &FolderRef,
+    egress: BranchEgressScope,
+    allowed: bool,
+    move_before_pin: Option<(&FolderRef, &FolderRef)>,
+) {
     let store = &case.fixture.canonical;
     let thread = case.binding(tag, Some(pin)).await.thread;
     let auth = case.run(tag);
@@ -2102,6 +2414,9 @@ async fn verify_narrowing(
             .await;
         if permit {
             result.unwrap().close().await.unwrap();
+            if let Some((folder, parent)) = move_before_pin {
+                case.relocate(folder, parent).await;
+            }
         } else {
             assert!(matches!(
                 result,

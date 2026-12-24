@@ -1,7 +1,7 @@
 use super::super::pagination::ContinuationStore;
 use notarium_core::{
     error::PortError,
-    ids::{ContentDigest, PrincipalId},
+    ids::{ContentDigest, NoteId, PrincipalId, RevisionId},
     model::{FolderRef, HistoryScope},
     ports::ChildFoldersCursor,
     query::KeysetCursor,
@@ -25,6 +25,8 @@ impl Default for NoteCursors {
     }
 }
 
+pub(super) type CoverVersion = (NoteId, RevisionId);
+
 #[derive(Clone)]
 pub(super) struct NoteContinuation {
     pub folder: FolderRef,
@@ -35,6 +37,7 @@ pub(super) struct NoteContinuation {
     pub notes: Option<KeysetCursor>,
     pub folders: Option<ChildFoldersCursor>,
     pub total: Option<u64>,
+    pub cover: Option<CoverVersion>,
 }
 
 impl NoteCursors {
@@ -96,6 +99,7 @@ mod tests {
                         cut_seq: SpaceSeq::new(1).unwrap(),
                     }),
                     total: None,
+                    cover: Some((NoteId::from_bytes([6; 16]), RevisionId::from_bytes([7; 16]))),
                 },
             )
             .unwrap();
@@ -106,6 +110,10 @@ mod tests {
         for _ in 0..2 {
             let cursor = cursors.open(&principal, &token).unwrap();
             assert_eq!(cursor.folder, folder);
+            assert_eq!(
+                cursor.cover,
+                Some((NoteId::from_bytes([6; 16]), RevisionId::from_bytes([7; 16])))
+            );
             assert_eq!(
                 cursor.folders.as_ref().map(|cursor| &cursor.after),
                 Some(&child)
@@ -135,6 +143,7 @@ mod tests {
                         notes: None,
                         folders: None,
                         total: None,
+                        cover: None,
                     },
                 )
                 .unwrap();

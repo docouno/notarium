@@ -69,6 +69,13 @@ impl NoteWritePort for CanonicalStore {
     ) -> PortFuture<'_, Option<Committed<NotePlacement>>> {
         Box::pin(notes::replay_create_note_at_impl(self, ctx, request))
     }
+    fn replay_note_placement_parent(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<notarium_core::ports::NotePlacementReplayProof>,
+    ) -> PortFuture<'_, Option<FolderRef>> {
+        Box::pin(notes::replay_note_placement_parent_impl(self, ctx, request))
+    }
     fn replay_note_write(
         &self,
         ctx: SpaceContext,

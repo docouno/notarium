@@ -733,8 +733,23 @@ pub(super) async fn record_folder_origin(
     scope: &SpaceContext,
     folder: &FolderRef,
 ) -> Result<(), PortError> {
+    record_folder_origin_info(call, scope, folder)
+        .await
+        .map(|_| ())
+}
+
+pub(super) struct FolderOrigin {
+    pub project: Option<FolderId>,
+    pub ancestor_folders: Vec<FolderId>,
+}
+
+pub(super) async fn record_folder_origin_info(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderRef,
+) -> Result<Option<FolderOrigin>, PortError> {
     if !call.is_in_app() {
-        return Ok(());
+        return Ok(None);
     }
     let scope = call.confine_scope(scope.clone()).await?;
     let proof = call
@@ -785,7 +800,10 @@ pub(super) async fn record_folder_origin(
     } else {
         return Err(DomainError::ResourceNotFound.into());
     }
-    Ok(())
+    Ok(Some(FolderOrigin {
+        project: project.clone(),
+        ancestor_folders: ancestor_folders.clone(),
+    }))
 }
 
 pub(super) async fn note_document(
@@ -863,6 +881,7 @@ pub(super) async fn search_part_with_selection(
 }
 
 pub(super) struct FolderMetadataProof {
+    pub project: Option<FolderId>,
     pub(super) card: Value,
     pub(super) revision: notarium_core::ids::RevisionId,
     pub(super) ancestor_folders: Vec<FolderId>,
@@ -899,6 +918,7 @@ pub(super) async fn folder_metadata_proof(
         reference,
         history,
         revision,
+        project,
         ancestor_folders,
         ancestor_revisions,
         ..
@@ -909,6 +929,7 @@ pub(super) async fn folder_metadata_proof(
     if reference != &folder.reference || history != scope.scope() {
         return Err(DomainError::ResourceNotFound.into());
     }
+    let project = project.clone();
     let revision = revision.clone();
     let ancestor_folders = ancestor_folders.clone();
     let ancestor_revisions = ancestor_revisions.clone();
@@ -921,6 +942,7 @@ pub(super) async fn folder_metadata_proof(
     Ok(FolderMetadataProof {
         card,
         revision,
+        project,
         ancestor_folders,
         ancestor_revisions,
         visible_project_pin,
@@ -1276,46 +1298,87 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
     post_scope: &SpaceContext,
     base: Option<FolderId>,
     suffix: &str,
+    replayed_parent: Option<FolderRef>,
+    expected_project: Option<&FolderId>,
 ) -> Result<(), PortError> {
     if !call.is_in_app() {
         return Ok(());
     }
+    let space_id = &post_scope.scope().space_id;
+    let can_wide = post_scope.auth().can_access_space_wide(space_id);
+    let witness_space = || {
+        call.record_space_metadata_witness(space_id)?;
+        call.record_space_projects_witness(space_id)
+    };
+    let check_project = |origin: FolderOrigin| {
+        if can_wide && origin.project.as_ref() != expected_project {
+            witness_space()?;
+        }
+        Ok(())
+    };
+    if let Some(parent) = replayed_parent {
+        match record_folder_origin_info(call, post_scope, &parent).await {
+            Ok(Some(origin)) => return check_project(origin),
+            Ok(None) => return Err(DomainError::ResourceNotFound.into()),
+            Err(error) if hidden(&error) => {}
+            Err(error) => return Err(error),
+        }
+        let trashed = call
+            .registry
+            .catalog
+            .trashed_folder_ancestry(metadata_account(call, post_scope), parent.clone())
+            .await
+            .map_err(|error| call.collapse_hidden(error))?;
+        if trashed.reference != parent || trashed.ancestors.first() != Some(&parent.folder_id) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        for folder_id in trashed.ancestors.into_iter().skip(1) {
+            let ancestor = FolderRef {
+                space_id: space_id.clone(),
+                folder_id,
+            };
+            match record_folder_origin_info(call, post_scope, &ancestor).await {
+                Ok(Some(origin)) => return check_project(origin),
+                Ok(None) => return Err(DomainError::ResourceNotFound.into()),
+                Err(error) if hidden(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !can_wide {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        admit_space_root_boundary(call, post_scope, None).await?;
+        return witness_space();
+    }
+
+    // Only an uncommitted command can still be resolved by its requested path.
     let (anchor, _) = resolve_nearest_live_folder(call, post_scope, base.clone(), suffix)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
     let anchor = load_active_folder(call, post_scope, &anchor.reference)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    if anchor.write_locked {
-        return record_folder_origin(call, post_scope, &anchor.reference).await;
-    }
-
-    // The original locked destination may have been renamed or moved away from
-    // its saved path. Follow historical folder aliases before falling back to
-    // the unlocked ancestor and Space-level witnesses.
-    let space_id = &post_scope.scope().space_id;
-    let can_wide = post_scope.auth().can_access_space_wide(space_id);
-    if !suffix.is_empty()
+    let mut locked = anchor.write_locked.then_some(anchor.reference.clone());
+    if locked.is_none()
+        && !suffix.is_empty()
         && let Some(aliased) = lookup_folder_path(call, post_scope, base, suffix)
             .await
             .map_err(|err| call.collapse_hidden(err))?
         && aliased.reference != anchor.reference
     {
-        let aliased = load_active_folder(call, post_scope, &aliased.reference)
+        let alias = load_active_folder(call, post_scope, &aliased.reference)
             .await
             .map_err(|err| call.collapse_hidden(err))?;
-        if aliased.write_locked {
-            record_folder_origin(call, post_scope, &aliased.reference).await?;
-            if can_wide && aliased.project != anchor.project {
-                call.record_space_metadata_witness(space_id)?;
-                call.record_space_projects_witness(space_id)?;
-            }
-            return Ok(());
-        }
+        locked = alias.write_locked.then_some(alias.reference);
+    }
+    if let Some(folder) = locked {
+        let origin = record_folder_origin_info(call, post_scope, &folder)
+            .await?
+            .ok_or(DomainError::ResourceNotFound)?;
+        return check_project(origin);
     }
     if can_wide {
-        call.record_space_metadata_witness(space_id)?;
-        call.record_space_projects_witness(space_id)?;
+        witness_space()?;
     }
     record_folder_origin(call, post_scope, &anchor.reference).await
 }
@@ -1323,13 +1386,11 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
 pub(super) async fn witness_nearest_live_folder_readonly(
     call: &ToolCallContext<'_>,
     post_scope: &SpaceContext,
-    base: Option<FolderId>,
+    origin_scope: &SpaceContext,
+    project: &FolderId,
     suffix: &str,
-    class: DocClass,
+    proof: notarium_core::ports::Mutation<notarium_core::ports::CreateNoteAtProof>,
 ) -> Result<(), PortError> {
-    if !call.is_in_app() {
-        return Ok(());
-    }
     let space = call
         .registry
         .catalog
@@ -1338,10 +1399,32 @@ pub(super) async fn witness_nearest_live_folder_readonly(
         .map_err(|err| call.collapse_hidden(err))?;
     if post_scope
         .auth()
-        .authorize_direct_class_write(&space.space, class, false)
+        .authorize_direct_class_write(&space.space, proof.input.class, false)
         .is_ok()
     {
-        witness_destination_readonly_on_writable_space(call, post_scope, base, suffix).await?;
+        // The read-only lookup still checks write grants. Preflight would drop them.
+        let replayed_parent = call
+            .registry
+            .engine
+            .replay_note_placement_parent(
+                call.refresh_space(post_scope)?.with_staged_taint(),
+                notarium_core::ports::Mutation {
+                    identity: proof.identity,
+                    preconditions: proof.preconditions,
+                    input: notarium_core::ports::NotePlacementReplayProof::CreateAt(proof.input),
+                },
+            )
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
+        witness_destination_readonly_on_writable_space(
+            call,
+            origin_scope,
+            Some(project.clone()),
+            suffix,
+            replayed_parent,
+            Some(project),
+        )
+        .await?;
     }
     Ok(())
 }

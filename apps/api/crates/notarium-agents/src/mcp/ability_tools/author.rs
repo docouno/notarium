@@ -524,8 +524,9 @@ pub(super) async fn create(
             )
             .await?;
         }
+    } else {
+        call.mark_committed();
     }
-    call.mark_committed();
 
     let note_ref = notarium_core::model::NoteRef {
         space_id: space_ctx.scope().space_id.clone(),
@@ -1202,8 +1203,8 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
             )
             .await?
         };
-    let version_token = if let Some(revision) = committed {
-        revision
+    let (version_token, replayed) = if let Some(revision) = committed {
+        (revision, true)
     } else {
         let write_ctx = writer(call, space_ctx.scope()).await?;
         let plan = build_edit_plan(
@@ -1213,7 +1214,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
             saved.resolved_skills.as_deref(),
             validated_inst,
         )?;
-        if saved.rename_file
+        let result = if saved.rename_file
             && let Some(rename_slug) = validated_name.clone()
         {
             call.registry
@@ -1232,8 +1233,6 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                     },
                 )
                 .await?
-                .value
-                .revision
         } else {
             call.registry
                 .engine
@@ -1249,18 +1248,19 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                     },
                 )
                 .await?
-                .value
-                .revision
-        }
+        };
+        call.mark_write_outcome(result.replayed);
+        (result.value.revision, result.replayed)
     };
-    call.mark_committed();
 
     let muted = call
         .registry
         .control
         .ability_mute_filter(call.account())
         .await
-        .map_err(|err| super::super::note_tools::post_commit_error(EDIT_ABILITY_LABEL, err))?
+        .map_err(|err| {
+            super::super::note_tools::finish_commit_receipt_error(EDIT_ABILITY_LABEL, replayed, err)
+        })?
         .is_muted(&AbilityRef {
             identity: saved.identity.clone(),
             scope: saved.version.scope.clone(),
@@ -1354,7 +1354,7 @@ pub(super) async fn delete(
             },
         )
         .await?;
-    call.mark_committed();
+    call.mark_write_outcome(committed.replayed);
 
     Ok(json!({
         "ref": identity.mute_key(),
