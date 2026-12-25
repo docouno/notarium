@@ -496,36 +496,19 @@ async fn plan_view_edit_for_direct_edit(
             // error keeps its witness only while consent and placement remain
             // live; a trashed replay with no view-schema journal could not have
             // committed and collapses with rollback.
-            if call.is_in_app() {
-                if trashed_replay {
-                    if !call.has_real_commit() {
-                        call.rollback_egress(pre_commit.clone());
-                    }
-                    return Err(DomainError::ResourceNotFound.into());
+            if call.is_in_app() && trashed_replay {
+                if !call.has_real_commit() {
+                    call.rollback_egress(pre_commit.clone());
                 }
-                let delta = call.egress_delta_since(pre_commit);
-                match Box::pin(call.egress_delta_live_allowed_fresh(
-                    &delta,
-                    Some((scope.scope(), Some(route.class), Some(required_project))),
-                ))
-                .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        if !call.has_real_commit() {
-                            call.rollback_egress(pre_commit.clone());
-                        }
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    Err(err) => {
-                        if !call.has_real_commit() {
-                            call.rollback_egress(pre_commit.clone());
-                        }
-                        return Err(call.collapse_hidden(err));
-                    }
-                }
+                return Err(DomainError::ResourceNotFound.into());
             }
-            Err(error)
+            Err(call
+                .settle_pre_commit_error_delta(
+                    pre_commit.clone(),
+                    Some((scope.scope(), Some(route.class), Some(required_project))),
+                    error,
+                )
+                .await)
         }
     }
 }
@@ -820,9 +803,14 @@ pub(super) async fn edit_note(
                 committed,
                 "edited",
                 space_metadata_probed,
+                &pre_commit,
             )
             .await
-            .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err));
+            .inspect_err(|_| {
+                if !call.has_real_commit() {
+                    call.rollback_egress(pre_commit);
+                }
+            });
         }
     }
     let (scope, plan, expected_schema_revision) = if !trashed_replay && let Some(fresh) = fresh_edit
@@ -978,9 +966,14 @@ pub(super) async fn edit_note(
         committed,
         "edited",
         space_metadata_probed,
+        &pre_commit,
     )
     .await
-    .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
+    .inspect_err(|_| {
+        if !call.has_real_commit() {
+            call.rollback_egress(pre_commit);
+        }
+    })
 }
 
 async fn settle_edit_commit_error(
@@ -1071,7 +1064,7 @@ async fn preserve_edit_body_witness_on_error(
     .await
     .map_err(|err| call.collapse_hidden(err))?;
     let mut confined = call
-        .confine_post_write_scope(post_scope.clone())
+        .confine_post_write_scope(confined)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
     if !scope_allowed(&confined) {
@@ -1099,7 +1092,7 @@ async fn preserve_edit_body_witness_on_error(
             .await
             .map_err(|err| call.collapse_hidden(err))?;
             confined = call
-                .reconfine_post_write_keeping_caches(post_scope.clone())
+                .reconfine_post_write_keeping_caches(confined)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
             if !scope_allowed(&confined) {

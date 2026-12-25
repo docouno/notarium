@@ -200,7 +200,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
     .await;
     if let Err(error) = outcome {
         let mut extra_foreign = std::collections::BTreeMap::new();
-        if !body_recorded {
+        if !body_recorded && ctx.auth().can_access_space_wide(&ctx.scope().space_id) {
             extra_foreign.insert(
                 ctx.scope().space_id.clone(),
                 if located.facts.class == notarium_core::classes::DocClass::Skill {

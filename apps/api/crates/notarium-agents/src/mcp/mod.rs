@@ -372,7 +372,7 @@ impl ToolRegistry {
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, PortError> {
-        Box::pin(self.call(ctx, name, args, None))
+        box_future(|| self.call(ctx, name, args, None))
             .await
             .map_err(|failure| failure.error)
     }
@@ -384,7 +384,7 @@ impl ToolRegistry {
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, Box<(PortError, BranchEgressScope)>> {
-        Box::pin(self.call(ctx, name, args, None))
+        box_future(|| self.call(ctx, name, args, None))
             .await
             .map_err(|failure| Box::new((failure.error, failure.egress)))
     }
@@ -395,7 +395,7 @@ impl ToolRegistry {
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, Box<ToolCallFailure>> {
-        Box::pin(self.call(ctx, name, args, None)).await
+        box_future(|| self.call(ctx, name, args, None)).await
     }
 
     /// A trusted Personal chat supervisor supplies the current branch and owner.
@@ -407,7 +407,7 @@ impl ToolRegistry {
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, PortError> {
-        Box::pin(self.call(ctx, name, args, Some(binding)))
+        box_future(|| self.call(ctx, name, args, Some(binding)))
             .await
             .map_err(|failure| failure.error)
     }
@@ -420,7 +420,7 @@ impl ToolRegistry {
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, Box<(PortError, BranchEgressScope)>> {
-        Box::pin(self.call(ctx, name, args, Some(binding)))
+        box_future(|| self.call(ctx, name, args, Some(binding)))
             .await
             .map_err(|failure| Box::new((failure.error, failure.egress)))
     }
@@ -432,7 +432,7 @@ impl ToolRegistry {
         name: &str,
         args: Value,
     ) -> Result<McpToolResult, Box<ToolCallFailure>> {
-        Box::pin(self.call(ctx, name, args, Some(binding))).await
+        box_future(|| self.call(ctx, name, args, Some(binding))).await
     }
 
     /// Apply an exact canonical proposal after an explicit interactive action.
@@ -441,7 +441,7 @@ impl ToolRegistry {
         account: AccountContext,
         request: ConfirmProposedDiff,
     ) -> Result<ConfirmedDiffOutcome, PortError> {
-        proposals::confirm(self, account, request).await
+        box_future(|| proposals::confirm(self, account, request)).await
     }
 
     /// Read the exact reviewable change using current interactive authority.
@@ -685,31 +685,23 @@ impl ToolRegistry {
             armed: true,
         };
 
-        #[inline(never)]
-        fn box_tool<'a, T, Fut>(
-            make: impl FnOnce() -> Fut,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
-        where
-            Fut: std::future::Future<Output = T> + Send + 'a,
-        {
-            Box::pin(make())
-        }
-
+        let caller_was_tainted = caller_taint.is_tainted();
         let mut result = async {
             if let Some(binding) = &personal
                 && let proposals::ProposalDecision::Proposal {
                     prebound_exceeded,
-                    trigger_foreign_space,
-                } = Box::pin(proposals::needs_proposal(&call, binding, &args)).await?
+                    trigger_foreign_spaces,
+                } = box_future(|| proposals::needs_proposal(&call, binding, &args)).await?
             {
-                let draft = box_tool(|| {
+                let draft = box_future(|| {
                     proposals::prepare(
                         &mut call,
                         binding,
                         &ctx.request_key,
                         args,
                         prebound_exceeded,
-                        trigger_foreign_space,
+                        caller_was_tainted,
+                        trigger_foreign_spaces,
                     )
                 })
                 .await?;
@@ -729,7 +721,7 @@ impl ToolRegistry {
             let mut display = None;
             let payload_result: Result<Value, PortError> = match tool {
                 ToolName::Whoami | ToolName::GetMyProjects | ToolName::StartSession => {
-                    box_tool(|| session::handle(&mut call, tool, args)).await
+                    box_future(|| session::handle(&mut call, tool, args)).await
                 }
                 ToolName::ListAbilities
                 | ToolName::GetAbility
@@ -738,12 +730,12 @@ impl ToolRegistry {
                 | ToolName::CreateAbility
                 | ToolName::EditAbility
                 | ToolName::DeleteAbility => {
-                    box_tool(|| ability_tools::handle(&mut call, tool, args)).await
+                    box_future(|| ability_tools::handle(&mut call, tool, args)).await
                 }
                 ToolName::RememberAboutUser | ToolName::RememberAboutProject => {
-                    box_tool(|| memory::handle(&mut call, tool, args)).await
+                    box_future(|| memory::handle(&mut call, tool, args)).await
                 }
-                ToolName::GetNote => match box_tool(|| get_note::get(&mut call, args)).await {
+                ToolName::GetNote => match box_future(|| get_note::get(&mut call, args)).await {
                     Ok(note) => {
                         display = Some(note.display);
                         Ok(note.structured)
@@ -751,7 +743,7 @@ impl ToolRegistry {
                     Err(error) => Err(error),
                 },
                 ToolName::ListNotes | ToolName::Search | ToolName::Recall => {
-                    box_tool(|| read_tools::handle(&mut call, tool, args)).await
+                    box_future(|| read_tools::handle(&mut call, tool, args)).await
                 }
                 ToolName::CreateNote
                 | ToolName::CreateNotes
@@ -759,13 +751,15 @@ impl ToolRegistry {
                 | ToolName::DeleteNote
                 | ToolName::MoveNote
                 | ToolName::RenameNote => {
-                    box_tool(|| note_tools::handle(&mut call, tool, args)).await
+                    box_future(|| note_tools::handle(&mut call, tool, args)).await
                 }
                 ToolName::MoveFolder
                 | ToolName::RenameFolder
                 | ToolName::RenameProject
                 | ToolName::Link
-                | ToolName::LinkMany => box_tool(|| organize::handle(&mut call, tool, args)).await,
+                | ToolName::LinkMany => {
+                    box_future(|| organize::handle(&mut call, tool, args)).await
+                }
             };
             let payload = match payload_result {
                 Ok(payload) => payload,
@@ -822,7 +816,7 @@ impl ToolRegistry {
         if matches!(call.target, EgressTarget::ExternalMcp)
             && (result.is_ok() || result.as_ref().is_err_and(should_revalidate_external_error))
         {
-            let ext = box_tool(|| {
+            let ext = box_future(|| {
                 let (outcome, failure) = match &result {
                     Ok(_) => (AgentOutcome::Succeeded, None),
                     Err(error) => classify_failure(error),
@@ -885,7 +879,7 @@ impl ToolRegistry {
                         error
                     };
                     if should_abort_tentative_plans(&mapped) {
-                        box_tool(|| call.abort_tentative_plans()).await;
+                        box_future(|| call.abort_tentative_plans()).await;
                     }
                     result = Err(mapped);
                 }
@@ -900,7 +894,7 @@ impl ToolRegistry {
                         error
                     };
                     if should_abort_tentative_plans(&mapped) {
-                        box_tool(|| call.abort_tentative_plans()).await;
+                        box_future(|| call.abort_tentative_plans()).await;
                     }
                     result = Err(mapped);
                 }
@@ -909,7 +903,7 @@ impl ToolRegistry {
         if needs_audit {
             if result.is_ok()
                 && let Some(retrieval) = call.take_pending_retrieval()
-                && let Err(error) = box_tool(|| {
+                && let Err(error) = box_future(|| {
                     self.telemetry
                         .record_agent_retrieval(call.account(), retrieval)
                 })
@@ -929,7 +923,7 @@ impl ToolRegistry {
             let output_bytes = result
                 .as_ref()
                 .map_or(0, |result| result.content[0].text.len() as u64);
-            let telemetry = box_tool(|| {
+            let telemetry = box_future(|| {
                 self.telemetry.finish_agent_call(
                     MaintenanceContext {
                         authority: ServiceAuthority::admit(ServicePurpose::Telemetry),
@@ -954,19 +948,38 @@ impl ToolRegistry {
                 tracing::warn!(code = error.code(), "agent telemetry completion failed");
             }
         }
-        if result.is_ok() {
-            caller_taint.merge(call.auth.taint());
+        let merge_settled_taint = |final_egress: &BranchEgressScope| {
+            if !call.is_in_app() {
+                caller_taint.merge(call.auth.taint());
+                return;
+            }
+            let non_external =
+                call.auth.taint().bits() & !notarium_core::auth::TAINT_EXTERNAL_SPACE;
+            if non_external != 0 {
+                caller_taint.mark_bits(non_external);
+            }
+            let has_surviving_foreign = final_egress.spaces().iter().any(|space| {
+                call.auth
+                    .pinned_write_space()
+                    .is_some_and(|pin| space != pin && !call.auth.is_instance_space(space))
+            });
+            if has_surviving_foreign || (egress_overflowed && call.auth.taint().has_external_read())
+            {
+                caller_taint.mark_external_read();
+            }
+        };
+        if let Ok(ref output) = result {
+            merge_settled_taint(&output.egress);
             let _ = call.take_egress();
         }
         result.map_err(|error| {
             let commit_error = notarium_core::auth::PendingTaint::commits_on_error(&error)
                 || call.preserves_error_egress()
                 || egress_overflowed;
-            if commit_error {
-                caller_taint.merge(call.auth.taint());
-            }
             let egress = if commit_error {
-                call.take_egress()
+                let taken = call.take_egress();
+                merge_settled_taint(&taken);
+                taken
             } else {
                 let _ = call.take_egress();
                 BranchEgressScope::default()
@@ -2117,7 +2130,7 @@ impl<'a> ToolCallContext<'a> {
     async fn verify_egress_batch_fresh(
         &self,
         deltas: &[&BranchEgressScope],
-        foreign_spaces: &[(SpaceId, ForeignSpaceWitnessKind)],
+        foreign_spaces: &[SpaceId],
         required_scope: Option<(
             &HistoryScope,
             Option<notarium_core::classes::DocClass>,
@@ -2154,7 +2167,7 @@ impl<'a> ToolCallContext<'a> {
                     .insert(w.reference.folder_id.clone());
             }
         }
-        for (space_id, _) in foreign_spaces {
+        for space_id in foreign_spaces {
             spaces.insert(space_id.clone());
         }
         if let Some((history, _, _)) = required_scope {
@@ -2453,6 +2466,9 @@ impl<'a> ToolCallContext<'a> {
                 Ok(true) => {}
                 Ok(false) => {
                     self.rollback_egress(checkpoint);
+                    if matches!(error, PortError::Domain(DomainError::AuthenticationFailed)) {
+                        return error;
+                    }
                     return DomainError::ResourceNotFound.into();
                 }
                 Err(err) => {
@@ -2494,6 +2510,9 @@ impl<'a> ToolCallContext<'a> {
                     Ok(true) => {}
                     Ok(false) => {
                         self.rollback_egress(checkpoint);
+                        if matches!(error, PortError::Domain(DomainError::AuthenticationFailed)) {
+                            return error;
+                        }
                         return DomainError::ResourceNotFound.into();
                     }
                     Err(check_err) => {
@@ -2550,11 +2569,10 @@ impl<'a> ToolCallContext<'a> {
         error: PortError,
     ) -> Result<PortError, PortError> {
         box_future(|| async move {
-            if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                self.rollback_egress(call_checkpoint);
-                return Ok(error);
-            }
             if !self.is_in_app() {
+                if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                    self.rollback_egress(call_checkpoint);
+                }
                 return Ok(error);
             }
             let hidden_error = !preserve_system_class_forbidden && corpus::provider_hidden(&error);
@@ -2567,6 +2585,10 @@ impl<'a> ToolCallContext<'a> {
             };
             if self.has_real_commit() {
                 return Ok(finalize_error(error));
+            }
+            if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                self.rollback_egress(call_checkpoint);
+                return Ok(error);
             }
             let is_keeper = matches!(self.auth.kind(), PrincipalKind::Keeper(_));
             extra_foreign.retain(|id, _| !is_keeper && self.auth.pinned_write_space() != Some(id));
@@ -2592,10 +2614,7 @@ impl<'a> ToolCallContext<'a> {
             if !settled_delta.is_empty() {
                 deltas.push(&settled_delta);
             }
-            let foreign_checks: Vec<(SpaceId, ForeignSpaceWitnessKind)> = all_foreign
-                .iter()
-                .map(|(id, kind)| (id.clone(), *kind))
-                .collect();
+            let foreign_checks: Vec<SpaceId> = all_foreign.keys().cloned().collect();
             let check_known_scope = !hidden_error && known_scope.is_some();
             if deltas.is_empty() && foreign_checks.is_empty() && !check_known_scope {
                 return Ok(finalize_error(error));
@@ -2666,6 +2685,9 @@ impl<'a> ToolCallContext<'a> {
                 || (!hidden_error && !extra_foreign_ok)
             {
                 self.rollback_egress(call_checkpoint);
+                if matches!(error, PortError::Domain(DomainError::AuthenticationFailed)) {
+                    return Ok(error);
+                }
                 let fallback: Vec<(&SpaceId, ForeignSpaceWitnessKind)> =
                     all_foreign.iter().map(|(id, kind)| (id, *kind)).collect();
                 emit_foreign(&cut, &fallback)?;
@@ -2692,12 +2714,12 @@ impl<'a> ToolCallContext<'a> {
 
     /// Unified post-loop batch proposal egress settlement shared by
     /// `create/proposal.rs` and `links/proposal.rs`: verifies the ready delta,
-    /// all rejected-item deltas, and all foreign Spaces (including optional
-    /// `required_foreign` such as `trigger_foreign_space` and `rollback_foreign`
-    /// such as `observed_non_primary_spaces`) in one `verify_egress_batch_fresh`
-    /// cut, returning indices of rejected items whose error codes must be
-    /// collapsed to `ResourceNotFound` plus any live foreign error witnesses
-    /// emitted on success.
+    /// all rejected-item deltas, and all foreign Spaces (including
+    /// `required_foreign` such as `trigger_foreign_spaces` and
+    /// `rollback_foreign` such as `observed_non_primary_spaces`) in one
+    /// `verify_egress_batch_fresh` cut, returning indices of rejected items
+    /// whose error codes must be collapsed to `ResourceNotFound` plus any live
+    /// foreign error witnesses emitted on success.
     pub(super) async fn settle_batch_proposal_egress(
         &self,
         batch_checkpoint: BranchEgressScope,
@@ -2708,7 +2730,7 @@ impl<'a> ToolCallContext<'a> {
         )>,
         rejected_deltas: Vec<RejectedProposalDelta>,
         rollback_foreign: std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>,
-        required_foreign: Option<(SpaceId, ForeignSpaceWitnessKind)>,
+        mut required_foreign: std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>,
     ) -> Result<
         (
             Vec<usize>,
@@ -2724,7 +2746,7 @@ impl<'a> ToolCallContext<'a> {
             let overflowed = self.egress_overflowed();
             let ready_delta = self.egress_delta_since(&batch_checkpoint);
             let ready_foreign = self.foreign_error_spaces(&ready_delta);
-            let required_foreign = required_foreign.filter(|(id, _)| {
+            required_foreign.retain(|id, _| {
                 !is_keeper
                     && self.auth.pinned_write_space() != Some(id)
                     && !rollback_foreign.contains_key(id)
@@ -2733,27 +2755,27 @@ impl<'a> ToolCallContext<'a> {
             if !ready_delta.is_empty() {
                 deltas.push(&ready_delta);
             }
-            let mut foreign_checks: Vec<(SpaceId, ForeignSpaceWitnessKind)> = Vec::new();
-            let mut push_foreign = |id: &SpaceId, kind: ForeignSpaceWitnessKind| {
+            let mut foreign_checks: Vec<SpaceId> = Vec::new();
+            let mut push_foreign = |id: &SpaceId| {
                 if !is_keeper && self.auth.pinned_write_space() != Some(id) {
-                    foreign_checks.push((id.clone(), kind));
+                    foreign_checks.push(id.clone());
                 }
             };
-            for (id, kind) in &rollback_foreign {
-                push_foreign(id, *kind);
+            for id in rollback_foreign.keys() {
+                push_foreign(id);
             }
-            if let Some((id, kind)) = &required_foreign {
-                push_foreign(id, *kind);
+            for id in required_foreign.keys() {
+                push_foreign(id);
             }
-            for (id, kind) in &ready_foreign {
-                push_foreign(id, *kind);
+            for id in ready_foreign.keys() {
+                push_foreign(id);
             }
             for rejected in &rejected_deltas {
                 if !rejected.delta.is_empty() {
                     deltas.push(&rejected.delta);
                 }
-                for (id, kind) in &rejected.foreign {
-                    push_foreign(id, *kind);
+                for id in rejected.foreign.keys() {
+                    push_foreign(id);
                 }
             }
             if deltas.is_empty() && foreign_checks.is_empty() && required_scope.is_none() {
@@ -2773,13 +2795,13 @@ impl<'a> ToolCallContext<'a> {
                 }
             };
             let required_foreign_ok = required_foreign
-                .as_ref()
-                .is_none_or(|(id, kind)| cut.foreign_allowed(self, id, *kind));
+                .iter()
+                .all(|(id, kind)| cut.foreign_allowed(self, id, *kind));
             if !cut.delta_allowed(self, &ready_delta, required_scope) || !required_foreign_ok {
                 self.rollback_egress(batch_checkpoint);
                 if !overflowed {
                     let mut all_foreign = rollback_foreign;
-                    if let Some((id, kind)) = required_foreign {
+                    for (id, kind) in required_foreign {
                         all_foreign
                             .entry(id)
                             .and_modify(|cur| *cur = (*cur).max(kind))
@@ -2818,9 +2840,7 @@ impl<'a> ToolCallContext<'a> {
                     .and_modify(|cur| *cur = (*cur).max(kind))
                     .or_insert(kind);
             };
-            if let Some((id, kind)) = required_foreign
-                && cut.foreign_allowed(self, &id, kind)
-            {
+            for (id, kind) in required_foreign {
                 if !overflowed {
                     self.witness_foreign_space_error(&id, kind)?;
                 }
@@ -2833,12 +2853,13 @@ impl<'a> ToolCallContext<'a> {
                 foreign,
             } in rejected_deltas
             {
+                let delta_spaces = delta.spaces();
                 let delta_ok = delta.is_empty() || cut.delta_allowed(self, &delta, required_scope);
                 let required_item_foreign_ok = foreign.iter().all(|(id, kind)| {
                     if is_keeper || self.auth.pinned_write_space() == Some(id) {
                         return true;
                     }
-                    if !delta.is_empty()
+                    if delta_spaces.contains(id)
                         && (*kind != ForeignSpaceWitnessKind::Skill
                             || delta.skill_spaces.contains(id))
                     {
@@ -2847,13 +2868,14 @@ impl<'a> ToolCallContext<'a> {
                     cut.foreign_allowed(self, id, *kind)
                 });
                 if delta_ok && required_item_foreign_ok {
+                    let skill_spaces = delta.skill_spaces.clone();
                     if !delta.is_empty() {
-                        self.merge_egress(delta.clone())?;
+                        self.merge_egress(delta)?;
                     }
                     for (id, kind) in foreign {
-                        let needs_emit = delta.is_empty()
+                        let needs_emit = !delta_spaces.contains(&id)
                             || (kind == ForeignSpaceWitnessKind::Skill
-                                && !delta.skill_spaces.contains(&id));
+                                && !skill_spaces.contains(&id));
                         if needs_emit
                             && !is_keeper
                             && self.auth.pinned_write_space() != Some(&id)
@@ -2886,11 +2908,11 @@ impl<'a> ToolCallContext<'a> {
     }
 
     /// Unified fatal/post-loop error settlement for batch proposal planners:
-    /// verifies live consent/freshness on `batch_checkpoint..now` via
-    /// `settle_pre_commit_error_delta` and preserves still-live foreign-Space
-    /// fallback witnesses (including `Skill` upgrades from rolled-back deltas,
-    /// `preserved_foreign`, and prior rejected items) while honoring
-    /// non-committing errors and `egress_overflowed`.
+    /// verifies live consent/freshness on `batch_checkpoint..now`,
+    /// `required_scope`, and all observed foreign Spaces in a single
+    /// `verify_egress_batch_fresh` cut, preserving still-live foreign-Space
+    /// fallback witnesses while honoring non-committing errors,
+    /// `AuthenticationFailed`, and `egress_overflowed`.
     pub(super) async fn settle_proposal_fatal_error(
         &self,
         batch_checkpoint: BranchEgressScope,
@@ -2900,7 +2922,7 @@ impl<'a> ToolCallContext<'a> {
             Option<RequiredProjectScope<'_>>,
         )>,
         rejected_deltas: &[RejectedProposalDelta],
-        preserved_foreign: std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>,
+        mut preserved_foreign: std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>,
         error: PortError,
     ) -> PortError {
         box_future(|| async move {
@@ -2908,18 +2930,24 @@ impl<'a> ToolCallContext<'a> {
                 self.rollback_egress(batch_checkpoint);
                 return error;
             }
-            if !self.is_in_app() {
+            if !self.is_in_app() || self.has_real_commit() {
                 return error;
             }
             let is_keeper = matches!(self.auth.kind(), PrincipalKind::Keeper(_));
             let overflowed = self.egress_overflowed();
-            let mut all_foreign =
-                self.foreign_error_spaces(&self.egress_delta_since(&batch_checkpoint));
-            for (id, kind) in preserved_foreign {
+            let hidden_error = corpus::provider_hidden(&error);
+            let is_auth_failed =
+                matches!(error, PortError::Domain(DomainError::AuthenticationFailed));
+            let batch_delta = self.egress_delta_since(&batch_checkpoint);
+            let batch_delta_spaces = batch_delta.spaces();
+            preserved_foreign
+                .retain(|id, _| !is_keeper && self.auth.pinned_write_space() != Some(id));
+            let mut all_foreign = self.foreign_error_spaces(&batch_delta);
+            for (id, kind) in &preserved_foreign {
                 all_foreign
-                    .entry(id)
-                    .and_modify(|cur| *cur = (*cur).max(kind))
-                    .or_insert(kind);
+                    .entry(id.clone())
+                    .and_modify(|cur| *cur = (*cur).max(*kind))
+                    .or_insert(*kind);
             }
             for rejected in rejected_deltas {
                 for (id, kind) in &rejected.foreign {
@@ -2930,30 +2958,26 @@ impl<'a> ToolCallContext<'a> {
                 }
             }
             all_foreign.retain(|id, _| !is_keeper && self.auth.pinned_write_space() != Some(id));
-            let settled = self
-                .settle_pre_commit_error_delta(batch_checkpoint.clone(), required_scope, error)
-                .await;
-            if !notarium_core::auth::PendingTaint::commits_on_error(&settled) {
-                return settled;
+            let deltas: Vec<&BranchEgressScope> = if batch_delta.is_empty() {
+                Vec::new()
+            } else {
+                vec![&batch_delta]
+            };
+            let foreign_checks: Vec<SpaceId> = all_foreign.keys().cloned().collect();
+            let check_required = !hidden_error && required_scope.is_some();
+            if deltas.is_empty() && foreign_checks.is_empty() && !check_required {
+                return if hidden_error {
+                    self.collapse_hidden(error)
+                } else {
+                    error
+                };
             }
-            if all_foreign.is_empty() || overflowed {
-                return settled;
-            }
-            let surviving = self.egress_delta_since(&batch_checkpoint);
-            let surviving_spaces = surviving.spaces();
-            let fallback_foreign: Vec<(SpaceId, ForeignSpaceWitnessKind)> = all_foreign
-                .into_iter()
-                .filter(|(id, kind)| {
-                    !surviving_spaces.contains(id)
-                        || (*kind == ForeignSpaceWitnessKind::Skill
-                            && !surviving.skill_spaces.contains(id))
-                })
-                .collect();
-            if fallback_foreign.is_empty() {
-                return settled;
-            }
-            let cut = match Box::pin(self.verify_egress_batch_fresh(&[], &fallback_foreign, None))
-                .await
+            let cut = match Box::pin(self.verify_egress_batch_fresh(
+                &deltas,
+                &foreign_checks,
+                required_scope,
+            ))
+            .await
             {
                 Ok(cut) => cut,
                 Err(check_err) => {
@@ -2961,14 +2985,67 @@ impl<'a> ToolCallContext<'a> {
                     return self.collapse_hidden(check_err);
                 }
             };
-            for (id, kind) in fallback_foreign {
-                if cut.foreign_allowed(self, &id, kind)
-                    && let Err(err) = self.witness_foreign_space_error(&id, kind)
+            let delta_ok = if batch_delta.is_empty() && !check_required {
+                true
+            } else {
+                cut.delta_allowed(self, &batch_delta, required_scope)
+            };
+            let required_foreign_ok = preserved_foreign.iter().all(|(id, kind)| {
+                if batch_delta_spaces.contains(id)
+                    && (*kind != ForeignSpaceWitnessKind::Skill
+                        || batch_delta.skill_spaces.contains(id))
                 {
-                    return err;
+                    return true;
+                }
+                cut.foreign_allowed(self, id, *kind)
+            });
+            let rejected_skill_ok = rejected_deltas.iter().all(|rejected| {
+                rejected.foreign.iter().all(|(id, kind)| {
+                    if is_keeper || self.auth.pinned_write_space() == Some(id) {
+                        return true;
+                    }
+                    if *kind != ForeignSpaceWitnessKind::Skill
+                        || batch_delta.skill_spaces.contains(id)
+                    {
+                        return true;
+                    }
+                    cut.foreign_allowed(self, id, *kind)
+                })
+            });
+            if !delta_ok || (!hidden_error && (!required_foreign_ok || !rejected_skill_ok)) {
+                self.rollback_egress(batch_checkpoint);
+                if is_auth_failed {
+                    return error;
+                }
+                if !overflowed {
+                    for (id, kind) in all_foreign {
+                        if cut.foreign_allowed(self, &id, kind)
+                            && let Err(err) = self.witness_foreign_space_error(&id, kind)
+                        {
+                            return err;
+                        }
+                    }
+                }
+                return DomainError::ResourceNotFound.into();
+            }
+            if !overflowed && !is_auth_failed {
+                for (id, kind) in all_foreign {
+                    let needs_emit = !batch_delta_spaces.contains(&id)
+                        || (kind == ForeignSpaceWitnessKind::Skill
+                            && !batch_delta.skill_spaces.contains(&id));
+                    if needs_emit
+                        && cut.foreign_allowed(self, &id, kind)
+                        && let Err(err) = self.witness_foreign_space_error(&id, kind)
+                    {
+                        return err;
+                    }
                 }
             }
-            settled
+            if hidden_error {
+                self.collapse_hidden(error)
+            } else {
+                error
+            }
         })
         .await
     }

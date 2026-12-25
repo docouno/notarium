@@ -555,7 +555,7 @@ async fn map_folder_error(
         Ok::<_, PortError>(pair)
     };
     // Keep the witness future out of each folder planning and write branch.
-    let witness = Box::pin(async {
+    let witness = super::super::box_future(|| async {
         match &error {
             PortError::Domain(DomainError::AbilityWriteForbidden) => {
                 let (scope, project) = confined().await?;
@@ -632,9 +632,6 @@ async fn map_folder_error(
                     witness_space_wide_folder_projects(call, &scope).await?;
                 }
             }
-            _ if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
-                let _ = confined().await?;
-            }
             _ => {}
         }
         if notarium_core::auth::PendingTaint::commits_on_error(&error) {
@@ -665,7 +662,7 @@ async fn authorize_space_wide_project_folder_op(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
 ) -> Result<(), PortError> {
-    if !call.auth.can_access_space_wide(&scope.scope().space_id) {
+    if !scope.auth().can_access_space_wide(&scope.scope().space_id) {
         return Err(DomainError::ResourceNotFound.into());
     }
     if matches!(
@@ -1125,31 +1122,14 @@ async fn witness_hidden_folder_receipt(
     folder_id: &FolderId,
 ) -> Result<(Option<FolderId>, SpaceContext), PortError> {
     let cp = call.egress_checkpoint();
-    let scope = call.confine_post_write_scope(scope.clone()).await?;
-    let space_id = scope.scope().space_id.clone();
-    let reference = FolderRef {
-        space_id: space_id.clone(),
-        folder_id: folder_id.clone(),
-    };
-    match corpus::record_folder_origin_info(call, &scope, &reference).await {
-        Ok(origin) => {
-            let post = call.confine_post_write_scope(scope).await?;
-            if !crate::mcp::egress_allowed_under_scope(&post, &call.egress_delta_since(&cp)) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            return Ok((origin.and_then(|origin| origin.project), post));
-        }
-        Err(error) if corpus::hidden(&error) => {}
-        Err(error) => return Err(error),
-    }
-    let live = admit_trashed_replay_folder(call, &scope, folder_id).await?;
-    let mut scope = call.confine_post_write_scope(scope).await?;
-    if let Some(project_id) = live.project.clone() {
-        let project = FolderRef {
+    let outcome: Result<(Option<FolderId>, SpaceContext), PortError> = async {
+        let scope = call.confine_post_write_scope(scope.clone()).await?;
+        let space_id = scope.scope().space_id.clone();
+        let reference = FolderRef {
             space_id: space_id.clone(),
-            folder_id: project_id,
+            folder_id: folder_id.clone(),
         };
-        match corpus::record_folder_origin_info(call, &scope, &project).await {
+        match corpus::record_folder_origin_info(call, &scope, &reference).await {
             Ok(origin) => {
                 let post = call.confine_post_write_scope(scope).await?;
                 if !crate::mcp::egress_allowed_under_scope(&post, &call.egress_delta_since(&cp)) {
@@ -1157,21 +1137,46 @@ async fn witness_hidden_folder_receipt(
                 }
                 return Ok((origin.and_then(|origin| origin.project), post));
             }
-            Err(error) if corpus::hidden(&error) => {
-                scope = call.confine_post_write_scope(scope).await?;
-            }
+            Err(error) if corpus::hidden(&error) => {}
             Err(error) => return Err(error),
         }
-    }
-    if scope.auth().can_access_space_wide(&space_id) {
-        corpus::admit_space_root_boundary(call, &scope, None).await?;
-        call.record_space_metadata_witness(&space_id)?;
-        if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(&cp)) {
-            return Err(DomainError::ResourceNotFound.into());
+        let live = admit_trashed_replay_folder(call, &scope, folder_id).await?;
+        let mut scope = call.confine_post_write_scope(scope).await?;
+        if let Some(project_id) = live.project.clone() {
+            let project = FolderRef {
+                space_id: space_id.clone(),
+                folder_id: project_id,
+            };
+            match corpus::record_folder_origin_info(call, &scope, &project).await {
+                Ok(origin) => {
+                    let post = call.confine_post_write_scope(scope).await?;
+                    if !crate::mcp::egress_allowed_under_scope(&post, &call.egress_delta_since(&cp))
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    return Ok((origin.and_then(|origin| origin.project), post));
+                }
+                Err(error) if corpus::hidden(&error) => {
+                    scope = call.confine_post_write_scope(scope).await?;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        return Ok((live.project, scope));
+        if scope.auth().can_access_space_wide(&space_id) {
+            corpus::admit_space_root_boundary(call, &scope, None).await?;
+            call.record_space_metadata_witness(&space_id)?;
+            if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(&cp)) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            return Ok((live.project, scope));
+        }
+        Err(DomainError::ResourceNotFound.into())
     }
-    Err(DomainError::ResourceNotFound.into())
+    .await;
+    if outcome.is_err() {
+        call.restore_egress(cp);
+    }
+    outcome
 }
 
 async fn witness_destination_project(
@@ -1185,12 +1190,7 @@ async fn witness_destination_project(
         witness_hidden_folder_receipt(call, scope, parent).await?
     } else {
         match snapshot_by_id(call, scope, parent).await {
-            Ok(snapshot) => {
-                let post = route
-                    .confine_post_write(call, scope.clone(), call.tool)
-                    .await?;
-                (snapshot.project, post)
-            }
+            Ok(snapshot) => (snapshot.project, scope.clone()),
             Err(error) if corpus::hidden(&error) => {
                 witness_hidden_folder_receipt(call, scope, parent).await?
             }
@@ -1251,7 +1251,7 @@ pub(super) async fn handle(
     let parsed = parse_args(name, args)?;
     let (mut route, replayed) = match call
         .journal_plan("folder-route", || {
-            Box::pin(plan(call, &parsed, &pre_commit))
+            super::super::box_future(|| plan(call, &parsed, &pre_commit))
         })
         .await
     {
@@ -1284,9 +1284,12 @@ pub(super) async fn handle(
         }
     };
     let space_id = &scope.scope().space_id;
+    let mut static_space_readonly = false;
     let pre_write: Result<Option<FolderId>, PortError> = super::super::box_future(|| async {
+        static_space_readonly = true;
         call.authorize_space_write(&scope)?;
         scope.auth().folder_mutation_class(space_id)?;
+        static_space_readonly = false;
         if call.is_in_app()
             && !scope
                 .auth()
@@ -1380,19 +1383,19 @@ pub(super) async fn handle(
             } else {
                 super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
             };
-            let required_class = if matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
-                && call.egress_delta_since(&pre_commit).is_empty()
+            let required_scope = if static_space_readonly
+                && matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
             {
-                None
+                (&route.scope, None, None)
             } else {
-                Some(route.mutation_class)
+                (
+                    &route.scope,
+                    Some(route.mutation_class),
+                    Some(required_project),
+                )
             };
             return Err(call
-                .settle_pre_commit_error_delta(
-                    pre_commit.clone(),
-                    Some((&route.scope, required_class, Some(required_project))),
-                    err,
-                )
+                .settle_pre_commit_error_delta(pre_commit.clone(), Some(required_scope), err)
                 .await);
         }
     };
@@ -1524,7 +1527,9 @@ pub(super) async fn handle(
         let map_err = |call: &ToolCallContext<'_>, error| {
             let mapped =
                 finish_commit_receipt_error(LABEL, committed.replayed, call.collapse_hidden(error));
-            call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
+            if !call.has_real_commit() {
+                call.rollback_egress(pre_commit.clone());
+            }
             mapped
         };
         route
@@ -1570,10 +1575,30 @@ pub(super) async fn handle(
         .await
         .map_err(|err| map_err(call, err));
     }
-    let unchanged_settled = call
+    let unchanged_required_project = if route.requires_space_wide_post_write(name) {
+        super::super::RequiredProjectScope::SpaceWide
+    } else {
+        super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
+    };
+    let unchanged_settled = match call
         .lookup_journal::<bool>("folder-unchanged-settled")
-        .await?
-        .unwrap_or(false);
+        .await
+    {
+        Ok(value) => value.unwrap_or(false),
+        Err(err) => {
+            return Err(call
+                .settle_pre_commit_error_delta(
+                    pre_commit.clone(),
+                    Some((
+                        &route.scope,
+                        Some(route.mutation_class),
+                        Some(unchanged_required_project),
+                    )),
+                    err,
+                )
+                .await);
+        }
+    };
     if unchanged_settled {
         call.mark_replayed();
         return replay_folder_unchanged(
@@ -1641,21 +1666,41 @@ pub(super) async fn handle(
                         | DomainError::PathConflict { .. }
                         | DomainError::ValidationFailed { .. }
                 )
-            ) && call
-                .lookup_journal::<bool>("folder-unchanged-settled")
-                .await?
-                .unwrap_or(false)
-            {
-                call.mark_replayed();
-                return replay_folder_unchanged(
-                    call,
-                    &post_scope,
-                    &mut route,
-                    dest_parent.as_ref(),
-                    in_app,
-                    &pre_commit,
-                )
-                .await;
+            ) {
+                let settled_before = match call
+                    .lookup_journal::<bool>("folder-unchanged-settled")
+                    .await
+                {
+                    Ok(value) => value.unwrap_or(false),
+                    Err(err) => {
+                        let req_project = if route.requires_space_wide_post_write(name) {
+                            super::super::RequiredProjectScope::SpaceWide
+                        } else {
+                            super::super::RequiredProjectScope::from_option(
+                                route.addressed_project.as_ref(),
+                            )
+                        };
+                        return Err(call
+                            .settle_pre_commit_error_delta(
+                                pre_commit.clone(),
+                                Some((&route.scope, Some(route.mutation_class), Some(req_project))),
+                                err,
+                            )
+                            .await);
+                    }
+                };
+                if settled_before {
+                    call.mark_replayed();
+                    return replay_folder_unchanged(
+                        call,
+                        &post_scope,
+                        &mut route,
+                        dest_parent.as_ref(),
+                        in_app,
+                        &pre_commit,
+                    )
+                    .await;
+                }
             }
             return Err(map_folder_error(
                 call,
@@ -1668,9 +1713,26 @@ pub(super) async fn handle(
             .await);
         }
     };
-    let (_, settled_replayed) = call
+    let (_, settled_replayed) = match call
         .journal_plan("folder-unchanged-settled", || async { Ok(true) })
-        .await?;
+        .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            let req_project = if route.requires_space_wide_post_write(name) {
+                super::super::RequiredProjectScope::SpaceWide
+            } else {
+                super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
+            };
+            return Err(call
+                .settle_pre_commit_error_delta(
+                    pre_commit.clone(),
+                    Some((&route.scope, Some(route.mutation_class), Some(req_project))),
+                    err,
+                )
+                .await);
+        }
+    };
     call.mark_write_outcome(settled_replayed);
     let map_err = |call: &ToolCallContext<'_>, error| {
         let mapped =

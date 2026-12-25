@@ -500,6 +500,12 @@ impl AbilityErrorWitnesses {
             return Ok(error);
         }
         let is_keeper = matches!(call.auth.kind(), PrincipalKind::Keeper(_));
+        let is_incarnation_mismatch = matches!(
+            &error,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+        );
+        let force_commit = force_commit && is_incarnation_mismatch;
         let extra_foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind> =
             self.skill_spaces
                 .iter()
@@ -508,31 +514,81 @@ impl AbilityErrorWitnesses {
                 .collect();
         if force_commit {
             let overflowed = call.egress_overflowed();
-            call.rollback_egress(checkpoint);
+            let (settled_delta, mut delta_foreign) =
+                call.take_settled_rejected_egress_since(checkpoint.clone());
+            delta_foreign.retain(|id, _| !is_keeper && call.auth.pinned_write_space() != Some(id));
             if extra_foreign.is_empty() {
+                call.rollback_egress(checkpoint);
                 return Ok(DomainError::ResourceNotFound.into());
             }
-            let checks: Vec<_> = extra_foreign
-                .iter()
-                .map(|(id, kind)| (id.clone(), *kind))
-                .collect();
-            let cut = match Box::pin(call.verify_egress_batch_fresh(&[], &checks, None)).await {
-                Ok(cut) => cut,
-                Err(check_err) => return Ok(call.collapse_hidden(check_err)),
+            let mut all_foreign = extra_foreign.clone();
+            for (id, kind) in &delta_foreign {
+                all_foreign
+                    .entry(id.clone())
+                    .and_modify(|cur| *cur = (*cur).max(*kind))
+                    .or_insert(*kind);
+            }
+            let deltas: Vec<&_> = if settled_delta.is_empty() {
+                Vec::new()
+            } else {
+                vec![&settled_delta]
             };
+            let checks: Vec<SpaceId> = all_foreign.keys().cloned().collect();
+            let cut = match Box::pin(call.verify_egress_batch_fresh(&deltas, &checks, None)).await {
+                Ok(cut) => cut,
+                Err(check_err) => {
+                    call.rollback_egress(checkpoint);
+                    return Ok(call.collapse_hidden(check_err));
+                }
+            };
+            let settled_ok =
+                settled_delta.is_empty() || cut.delta_allowed(call, &settled_delta, None);
+            let stripped_skill_foreign: Vec<(&SpaceId, super::ForeignSpaceWitnessKind)> =
+                delta_foreign
+                    .iter()
+                    .filter(|(id, kind)| {
+                        **kind == super::ForeignSpaceWitnessKind::Skill
+                            && !settled_delta.skill_spaces.contains(*id)
+                    })
+                    .map(|(id, kind)| (id, *kind))
+                    .collect();
+            let stripped_skill_ok = stripped_skill_foreign
+                .iter()
+                .all(|(id, kind)| cut.foreign_allowed(call, id, *kind));
             let all_live = extra_foreign
                 .iter()
                 .all(|(id, kind)| cut.foreign_allowed(call, id, *kind));
+            if settled_ok && stripped_skill_ok && all_live {
+                if !settled_delta.is_empty() {
+                    call.merge_egress(settled_delta)?;
+                }
+                if !overflowed {
+                    let mut live_on_ok: std::collections::BTreeMap<
+                        &SpaceId,
+                        super::ForeignSpaceWitnessKind,
+                    > = extra_foreign.iter().map(|(id, kind)| (id, *kind)).collect();
+                    for (id, kind) in stripped_skill_foreign {
+                        live_on_ok
+                            .entry(id)
+                            .and_modify(|cur| *cur = (*cur).max(kind))
+                            .or_insert(kind);
+                    }
+                    for (id, kind) in live_on_ok {
+                        if cut.foreign_allowed(call, id, kind) {
+                            call.witness_foreign_space_error(id, kind)?;
+                        }
+                    }
+                }
+                call.preserve_egress_on_transient_error();
+                return Ok(error);
+            }
+            call.rollback_egress(checkpoint);
             if !overflowed {
-                for (id, kind) in &extra_foreign {
+                for (id, kind) in &all_foreign {
                     if cut.foreign_allowed(call, id, *kind) {
                         call.witness_foreign_space_error(id, *kind)?;
                     }
                 }
-            }
-            if all_live {
-                call.preserve_egress_on_transient_error();
-                return Ok(error);
             }
             return Ok(DomainError::ResourceNotFound.into());
         }
@@ -1391,13 +1447,33 @@ async fn list_with_project(
     let cursor_after = match continuation {
         Some(saved) => {
             if let Err(err) = verify_bound_ability_scopes(&saved.scopes, &bound_scopes) {
+                if !external
+                    && saved
+                        .scopes
+                        .iter()
+                        .any(|prev| bound_scopes.iter().all(|cur| cur.space_id != prev.space_id))
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                let is_keeper = matches!(call.auth.kind(), PrincipalKind::Keeper(_));
+                let is_incarnation_mismatch = matches!(
+                    &err,
+                    PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                        if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+                );
                 for s in &bound_scopes {
                     let prev_scope = saved.scopes.iter().find(|prev| prev.space_id == s.space_id);
                     let incarnation_changed =
                         prev_scope.is_some_and(|prev| prev.incarnation != s.incarnation);
+                    let can_emit_foreign =
+                        !is_keeper && call.auth.pinned_write_space() != Some(&s.space_id);
                     if is_foreign_non_instance(call, &s.space_id) && incarnation_changed {
-                        err_witnesses.skill_spaces.insert(s.space_id.clone());
-                        foreign_cursor_incarnation = true;
+                        if can_emit_foreign {
+                            err_witnesses.skill_spaces.insert(s.space_id.clone());
+                            if is_incarnation_mismatch {
+                                foreign_cursor_incarnation = true;
+                            }
+                        }
                     } else if !external
                         && call.auth.is_instance_space(&s.space_id)
                         && prev_scope.is_none_or(|prev| prev.incarnation != s.incarnation)
@@ -1408,6 +1484,8 @@ async fn list_with_project(
                             Some(&mut err_witnesses),
                         )
                         .await?
+                        && can_emit_foreign
+                        && is_incarnation_mismatch
                     {
                         foreign_cursor_incarnation = true;
                     }

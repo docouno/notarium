@@ -17,10 +17,11 @@ use serde_json::Value;
 
 async fn catalog_note(
     call: &ToolCallContext<'_>,
-    space: &SpaceId,
+    scope: &SpaceContext,
     id: &NoteId,
 ) -> Result<CatalogNote, PortError> {
-    if !call.auth.spaces().contains_key(space) {
+    let space = &scope.scope().space_id;
+    if !scope.auth().spaces().contains_key(space) {
         return Err(DomainError::ResourceNotFound.into());
     }
     let reference = NoteRef {
@@ -30,7 +31,7 @@ async fn catalog_note(
     let note = call
         .registry
         .catalog
-        .note(call.account(), reference.clone())
+        .note(metadata_account(call, scope), reference.clone())
         .await
         .map_err(|err| call.collapse_hidden(err))?;
     if note.reference != reference || note.facts.space.id != *space {
@@ -39,7 +40,8 @@ async fn catalog_note(
     if note.lifecycle != Lifecycle::Active || note.facts.class == DocClass::EncryptedNote {
         return Err(DomainError::ResourceNotFound.into());
     }
-    call.auth
+    scope
+        .auth()
         .can_view_resource(&note.facts)
         .map_err(|err| call.collapse_hidden(err.into()))?;
     Ok(note)
@@ -60,7 +62,7 @@ pub(super) async fn note_in_space_preflight(
     scope: &SpaceContext,
     id: &NoteId,
 ) -> Result<CatalogNote, PortError> {
-    let note = catalog_note(call, &scope.scope().space_id, id).await?;
+    let note = catalog_note(call, scope, id).await?;
     admit_provider_note_read(call, scope, &note).await?;
     Ok(note)
 }
@@ -169,7 +171,8 @@ pub(super) async fn admit_provider_note_read(
     if note.reference.space_id != scope.scope().space_id {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
-    call.auth
+    scope
+        .auth()
         .can_view_resource(&note.facts)
         .map_err(|err| call.collapse_hidden(err.into()))?;
     if !call.is_in_app() {

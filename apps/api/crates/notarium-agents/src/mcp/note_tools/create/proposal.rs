@@ -416,7 +416,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
             Some(required_scope),
             invalid_deltas,
             std::collections::BTreeMap::new(),
-            None,
+            std::collections::BTreeMap::new(),
         )
         .await?;
     for index in collapse_indices {
@@ -519,6 +519,7 @@ async fn apply_one(
         class: DocClass::UserDoc,
         project: Some(project.reference.folder_id.clone()),
     };
+    let cp = owner.egress_checkpoint();
     let mut result = receipt_result(
         owner,
         check_scope,
@@ -526,6 +527,7 @@ async fn apply_one(
         committed,
         "created",
         false,
+        &cp,
     )
     .await?;
     if result.get("noteId").is_some() {

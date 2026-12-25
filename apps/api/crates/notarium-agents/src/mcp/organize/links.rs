@@ -1221,7 +1221,7 @@ async fn render(
 }
 
 async fn render_batch(
-    call: &mut ToolCallContext<'_>,
+    call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     committed_items: Vec<(usize, Prepared, Committed<NoteRevision>)>,
     results: &mut [Option<Value>],
@@ -2092,6 +2092,16 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }
             return Err(abort(error, &[]));
         }
+        let had_committed_in_space = !committed_items.is_empty();
+        any_succeeded |= had_committed_in_space;
+        Box::pin(render_batch(
+            call,
+            &post_scope,
+            committed_items,
+            &mut results,
+            &plan_checkpoint,
+        ))
+        .await?;
         if !failed_witnesses.is_empty() {
             let failed_confined = match call.confine_post_write_scope(post_scope.clone()).await {
                 Ok(confined) => Some(confined),
@@ -2265,6 +2275,12 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
                 let Some(mut post_confined) = post_confined else {
                     any_failed_confined_none = true;
+                    if had_committed_in_space {
+                        if !call.has_real_commit() {
+                            call.rollback_egress(plan_checkpoint);
+                        }
+                        return Err(batch_error(call, DomainError::ResourceNotFound.into()));
+                    }
                     for (index, _, _) in active_failed {
                         results[index] = Some(json!({
                             "index": index,
@@ -2272,18 +2288,11 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             "error": DomainError::ResourceNotFound.code(),
                         }));
                     }
-                    any_succeeded |= !committed_items.is_empty();
-                    Box::pin(render_batch(
-                        call,
-                        &post_scope,
-                        committed_items,
-                        &mut results,
-                        &plan_checkpoint,
-                    ))
-                    .await?;
                     continue;
                 };
-                let mut survived_egress = BranchEgressScope::default();
+                let mut accepted_failed: Vec<(usize, LinkPlan, BranchEgressScope)> =
+                    Vec::with_capacity(active_failed.len());
+                let mut any_mid_loop_async = false;
                 for (index, mut prepared, error) in active_failed {
                     let item_cp = call.egress_checkpoint();
                     let hidden_err = corpus::provider_hidden(&PortError::Domain(error.clone()));
@@ -2366,13 +2375,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                 .await
                                                 {
                                                     Ok((_, next_confined)) => {
+                                                        any_mid_loop_async = true;
                                                         post_confined = next_confined;
                                                         plan_allowed_post_write(
                                                             &post_confined,
                                                             &prepared.plan,
                                                         )
                                                     }
-                                                    Err(e) if corpus::hidden(&e) => false,
+                                                    Err(e) if corpus::hidden(&e) => {
+                                                        any_mid_loop_async = true;
+                                                        false
+                                                    }
                                                     Err(e) => return Err(abort(e, &[])),
                                                 },
                                                 Err(e) if corpus::hidden(&e) => false,
@@ -2494,6 +2507,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                         .await
                                         {
                                             Ok((container_project, next_confined)) => {
+                                                any_mid_loop_async = true;
                                                 post_confined = next_confined;
                                                 if !plan_allowed_post_write(
                                                     &post_confined,
@@ -2513,7 +2527,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                     true
                                                 }
                                             }
-                                            Err(err) if corpus::hidden(&err) => false,
+                                            Err(err) if corpus::hidden(&err) => {
+                                                any_mid_loop_async = true;
+                                                false
+                                            }
                                             Err(err) => return Err(abort(err, &[])),
                                         }
                                     }
@@ -2534,7 +2551,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             &call.egress_delta_since(&item_cp),
                         )
                     {
-                        survived_egress.merge_from(&prepared.egress);
+                        let mut item_egress = call.take_egress_since(item_cp);
+                        item_egress.merge_from(&prepared.egress);
+                        accepted_failed.push((index, prepared.plan, item_egress));
                     } else {
                         call.restore_egress(item_cp);
                         results[index] = Some(json!({
@@ -2544,10 +2563,70 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         }));
                     }
                 }
-                call.merge_egress(survived_egress)
-                    .map_err(|err| batch_error(call, err))?;
+                let final_post_confined = if any_mid_loop_async {
+                    match call
+                        .reconfine_post_write_keeping_caches(post_confined)
+                        .await
+                    {
+                        Ok(final_scope) => Some(final_scope),
+                        Err(err) if corpus::hidden(&err) => None,
+                        Err(err) => return Err(abort(err, &[])),
+                    }
+                } else {
+                    Some(post_confined)
+                };
+                if let Some(final_scope) = final_post_confined {
+                    if had_committed_in_space
+                        && !crate::mcp::egress_allowed_for_space(
+                            &final_scope,
+                            &call.egress_delta_since(&plan_checkpoint),
+                        )
+                    {
+                        if !call.has_real_commit() {
+                            call.rollback_egress(plan_checkpoint);
+                        }
+                        return Err(batch_error(call, DomainError::ResourceNotFound.into()));
+                    }
+                    let mut survived_egress = BranchEgressScope::default();
+                    for (index, plan, item_egress) in accepted_failed {
+                        if plan_allowed_post_write(&final_scope, &plan)
+                            && crate::mcp::egress_allowed_under_scope(&final_scope, &item_egress)
+                        {
+                            survived_egress.merge_from(&item_egress);
+                        } else {
+                            results[index] = Some(json!({
+                                "index": index,
+                                "ok": false,
+                                "error": DomainError::ResourceNotFound.code(),
+                            }));
+                        }
+                    }
+                    call.merge_egress(survived_egress)
+                        .map_err(|err| batch_error(call, err))?;
+                } else {
+                    any_failed_confined_none = true;
+                    if had_committed_in_space {
+                        if !call.has_real_commit() {
+                            call.rollback_egress(plan_checkpoint);
+                        }
+                        return Err(batch_error(call, DomainError::ResourceNotFound.into()));
+                    }
+                    for (index, _, _) in accepted_failed {
+                        results[index] = Some(json!({
+                            "index": index,
+                            "ok": false,
+                            "error": DomainError::ResourceNotFound.code(),
+                        }));
+                    }
+                }
             } else {
                 any_failed_confined_none = true;
+                if had_committed_in_space {
+                    if !call.has_real_commit() {
+                        call.rollback_egress(plan_checkpoint);
+                    }
+                    return Err(batch_error(call, DomainError::ResourceNotFound.into()));
+                }
                 for (index, _, _) in failed_witnesses {
                     results[index] = Some(json!({
                         "index": index,
@@ -2557,18 +2636,13 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         }
-        any_succeeded |= !committed_items.is_empty();
-        Box::pin(render_batch(
-            call,
-            &post_scope,
-            committed_items,
-            &mut results,
-            &plan_checkpoint,
-        ))
-        .await?;
     }
     if call.is_in_app() && !planning_failed.is_empty() {
-        let deltas: Vec<&BranchEgressScope> = planning_failed.iter().map(|(_, d)| d).collect();
+        let existing_delta = call.egress_delta_since(&plan_checkpoint);
+        let mut deltas: Vec<&BranchEgressScope> = planning_failed.iter().map(|(_, d)| d).collect();
+        if !existing_delta.is_empty() {
+            deltas.push(&existing_delta);
+        }
         let cut = Box::pin(call.verify_egress_batch_fresh(&deltas, &[], None))
             .await
             .map_err(|err| {
@@ -2577,6 +2651,16 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
                 batch_error(call, err)
             })?;
+        if !existing_delta.is_empty() && !cut.delta_allowed(call, &existing_delta, None) {
+            if !call.has_real_commit() {
+                call.rollback_egress(plan_checkpoint);
+            }
+            return Err(if call.has_committed() {
+                batch_error(call, DomainError::ResourceNotFound.into())
+            } else {
+                DomainError::ResourceNotFound.into()
+            });
+        }
         if cut.has_hidden_space() {
             any_failed_confined_none = true;
         }

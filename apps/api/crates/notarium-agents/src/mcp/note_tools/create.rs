@@ -220,8 +220,8 @@ async fn placement(
         Some(DocClass::UserDoc),
         Some(required_project),
     );
-    if replayed && project.space_metadata_probed {
-        let replayed_probe: Result<(), PortError> = async {
+    if replayed {
+        let static_check: Result<(), PortError> = async {
             let read_scope = call.confined_space(project.scope.clone()).await?;
             call.authorize_space_write(&read_scope)?;
             read_scope.auth().authorize_direct_class_write_static(
@@ -229,13 +229,22 @@ async fn placement(
                 DocClass::UserDoc,
                 false,
             )?;
-            corpus::witness_space_metadata(call, &read_scope)?;
+            if project.space_metadata_probed {
+                corpus::witness_space_metadata(call, &read_scope)?;
+            }
             Ok(())
         }
         .await;
-        if let Err(err) = replayed_probe {
+        if let Err(err) = static_check {
+            let scope_check = if matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
+                && call.egress_delta_since(pre_commit).is_empty()
+            {
+                (&project.scope, None, None)
+            } else {
+                required_scope
+            };
             return Err(call
-                .settle_pre_commit_error_delta(pre_commit.clone(), Some(required_scope), err)
+                .settle_pre_commit_error_delta(pre_commit.clone(), Some(scope_check), err)
                 .await);
         }
     }
@@ -1283,7 +1292,7 @@ async fn execute(
                                 Err(err) if corpus::hidden(&err) => None,
                                 Err(err) => return Err(err),
                             };
-                            let (post_scope, _) = confined().await?;
+                            let (post_scope, wide_scope) = confined().await?;
                             let note_caused_readonly = match observed {
                                 Some(observed) => {
                                     if super::can_write_note_class(&post_scope, &observed.metadata)
@@ -1313,7 +1322,7 @@ async fn execute(
                                 corpus::witness_nearest_live_folder_readonly(
                                     call,
                                     &post_scope,
-                                    &placement.read_scope,
+                                    &wide_scope,
                                     &project_id,
                                     &suffix,
                                     proof(),
@@ -1351,7 +1360,9 @@ async fn execute(
                                 corpus::witness_folder_project_change(call, &origin_scope)?;
                             }
                         }
-                        _ if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
+                        _ if is_batch_item
+                            && notarium_core::auth::PendingTaint::commits_on_error(&error) =>
+                        {
                             let _ = confined().await?;
                         }
                         _ => {}
@@ -1379,12 +1390,8 @@ async fn execute(
                                     }
                                     Err(err) => return Err(err),
                                 };
-                            wide_scope = call
-                                .confine_post_write_scope(
-                                    call.refresh_space(&placement.read_scope)?,
-                                )
-                                .await
-                                .map_err(|err| call.collapse_hidden(err))?;
+                            let (_, refreshed) = confined().await?;
+                            wide_scope = refreshed;
                             if !has_user_doc_read_class(&wide_scope)
                                 || !crate::mcp::egress_allowed_under_scope(&wide_scope, &pre_delta)
                                 || !pre_delta.folders.iter().all(|w| {
@@ -1408,14 +1415,28 @@ async fn execute(
                             corpus::witness_folder_project_change(call, &wide_scope)
                                 .map_err(|err| call.collapse_hidden(err))?;
                         }
+                        if !has_user_doc_read_class(&wide_scope)
+                            || !link_targets_allowed(&wide_scope, &link_target_scopes)
+                            || (space_metadata_probed
+                                && !wide_scope
+                                    .auth()
+                                    .can_access_space_wide(&wide_scope.scope().space_id))
+                            || !wide_scope
+                                .auth()
+                                .can_access_project(&wide_scope.scope().space_id, &project_id)
+                            || !crate::mcp::egress_allowed_under_scope(
+                                &wide_scope,
+                                &call.egress_delta_since(pre_write),
+                            )
+                        {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
                     }
                     Ok(())
                 })
                 .await;
                 if let Err(err) = witness_result {
-                    if !call.has_real_commit() {
-                        call.rollback_egress(pre_write.clone());
-                    }
+                    call.rollback_egress(pre_write.clone());
                     return Err(err);
                 }
                 return Err(error);
@@ -1662,7 +1683,9 @@ async fn result(
         {
             fresh_scope
         } else {
-            call.confine_post_write_scope(freshest_wide)
+            // `read_confined_note_receipt` already refreshed `selection_cache`
+            // post-read; confine the unpinned `freshest_wide` against that cut.
+            call.confine_scope(call.refresh_space(&freshest_wide).map_err(receipt_error)?)
                 .await
                 .map_err(receipt_error)?
         };
@@ -2114,9 +2137,25 @@ async fn render_created_batch(
             }
         }
         let batch_unpinned = items
-            .first()
+            .last()
             .map(|(_, draft, _)| draft.post_scope.clone())
             .unwrap_or_else(|| placement.read_scope.clone());
+        let all_post_scopes_allowed = items.iter().all(|(_, draft, _)| {
+            has_user_doc_read_class(&draft.post_scope)
+                && draft
+                    .post_scope
+                    .auth()
+                    .can_access_project(&draft.post_scope.scope().space_id, expected_project)
+                && (!draft.space_metadata_probed
+                    || draft
+                        .post_scope
+                        .auth()
+                        .can_access_space_wide(&draft.post_scope.scope().space_id))
+                && link_targets_allowed(&draft.post_scope, &draft.link_target_scopes)
+        });
+        if !all_post_scopes_allowed {
+            return Err(receipt_error(DomainError::ResourceNotFound.into()));
+        }
         let (_, live_read) = confine_create_post_write(
             call,
             placement,
@@ -2345,7 +2384,11 @@ pub(super) async fn create_many(
                 if call.egress_overflowed()
                     || !notarium_core::auth::PendingTaint::commits_on_error(&error)
                 {
-                    call.rollback_egress(item_checkpoint);
+                    if !call.has_real_commit() {
+                        call.rollback_egress(pre_commit);
+                    } else {
+                        call.rollback_egress(item_checkpoint);
+                    }
                     return Err(if call.has_committed() {
                         super::finish_commit_receipt_error(
                             LABEL,
@@ -2368,7 +2411,22 @@ pub(super) async fn create_many(
                         }
                         created.push(Err(domain))
                     }
-                    other => return Err(other),
+                    other => {
+                        if !call.has_real_commit() {
+                            call.rollback_egress(pre_commit);
+                        } else {
+                            call.rollback_egress(item_checkpoint);
+                        }
+                        return Err(if call.has_committed() {
+                            super::finish_commit_receipt_error(
+                                LABEL,
+                                !call.has_real_commit(),
+                                call.collapse_hidden(other),
+                            )
+                        } else {
+                            other
+                        });
+                    }
                 }
             }
         }
@@ -2396,7 +2454,11 @@ pub(super) async fn create_many(
                 if call.egress_overflowed()
                     || !notarium_core::auth::PendingTaint::commits_on_error(&error)
                 {
-                    call.rollback_egress(link_checkpoint);
+                    if !call.has_real_commit() {
+                        call.rollback_egress(pre_commit);
+                    } else {
+                        call.rollback_egress(link_checkpoint);
+                    }
                     return Err(if call.has_committed() {
                         super::finish_commit_receipt_error(
                             LABEL,
@@ -2412,7 +2474,22 @@ pub(super) async fn create_many(
                     PortError::Domain(domain) if domain != DomainError::AuthenticationFailed => {
                         Some(call.batch_domain_error_code(&domain))
                     }
-                    other => return Err(other),
+                    other => {
+                        if !call.has_real_commit() {
+                            call.rollback_egress(pre_commit);
+                        } else {
+                            call.rollback_egress(link_checkpoint);
+                        }
+                        return Err(if call.has_committed() {
+                            super::finish_commit_receipt_error(
+                                LABEL,
+                                !call.has_real_commit(),
+                                call.collapse_hidden(other),
+                            )
+                        } else {
+                            other
+                        });
+                    }
                 }
             }
         };
@@ -2492,23 +2569,25 @@ pub(super) async fn create_many(
             Some(DocClass::UserDoc),
             Some(crate::mcp::RequiredProjectScope::Project(project_id)),
         );
-        let deltas: Vec<&notarium_core::ports::BranchEgressScope> = failed_items
+        let pre_delta = call.egress_delta_since(&pre_commit);
+        let mut deltas: Vec<&notarium_core::ports::BranchEgressScope> = failed_items
             .iter()
             .filter(|item| !item.egress.is_empty())
             .map(|item| &item.egress)
             .collect();
+        if !pre_delta.is_empty() {
+            deltas.push(&pre_delta);
+        }
         let cut = Box::pin(call.verify_egress_batch_fresh(&deltas, &[], Some(base_required)))
             .await
             .map_err(settle_err)?;
-        if !any_succeeded
-            && !call.has_real_commit()
-            && cut.space_live(space_id).is_none_or(|scope| {
+        if !cut.delta_allowed(call, &pre_delta, Some(base_required))
+            || cut.space_live(space_id).is_none_or(|scope| {
                 !has_user_doc_read_class(scope)
                     || !scope.auth().can_access_project(space_id, project_id)
             })
         {
-            call.rollback_egress(pre_commit);
-            return Err(DomainError::ResourceNotFound.into());
+            return Err(settle_err(DomainError::ResourceNotFound.into()));
         }
         for item in failed_items {
             let allowed =

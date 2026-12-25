@@ -113,7 +113,10 @@ pub(in crate::mcp) async fn plan_links(
     name: ToolName,
     args: Value,
     note_scope: Option<notarium_core::model::HistoryScope>,
-    trigger_foreign_space: Option<&SpaceId>,
+    trigger_foreign_spaces: &std::collections::BTreeMap<
+        SpaceId,
+        super::super::super::ForeignSpaceWitnessKind,
+    >,
 ) -> Result<
     (
         Vec<ProposalLink>,
@@ -310,16 +313,13 @@ pub(in crate::mcp) async fn plan_links(
             .await;
         return Err(settled);
     }
-    let required_foreign = trigger_foreign_space
-        .cloned()
-        .map(|id| (id, super::super::super::ForeignSpaceWitnessKind::Metadata));
     let (collapse_indices, live_foreign) = provider
         .settle_batch_proposal_egress(
             batch_checkpoint,
             None,
             rejected_deltas,
             observed_non_primary_spaces.clone(),
-            required_foreign,
+            trigger_foreign_spaces.clone(),
         )
         .await?;
     for (id, kind) in live_foreign {

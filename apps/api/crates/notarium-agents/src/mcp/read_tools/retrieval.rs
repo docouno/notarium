@@ -175,6 +175,7 @@ pub(super) async fn retrieve(
     let mut own_degradation = BTreeSet::new();
     let mut foreign_degradation = BTreeSet::new();
     let mut any_vector_ran = false;
+    let mut observed_scope: Option<notarium_core::model::HistoryScope> = None;
     let mut observed_foreign_space: Option<notarium_core::ids::SpaceId> = None;
     let mut observed_foreign_skill_space = false;
     let err_checkpoint = call.egress_checkpoint();
@@ -210,7 +211,10 @@ pub(super) async fn retrieve(
                         }
                     }
                     if run_query {
-                        if foreign_space && targeted_project {
+                        if foreign_space
+                            && targeted_project
+                            && scope.auth().can_access_space_wide(&scope.scope().space_id)
+                        {
                             // Targeting a consented foreign project observes that Space even
                             // when class intersection leaves no searchable classes or zero hits.
                             call.auth.taint().mark_external_read();
@@ -231,6 +235,7 @@ pub(super) async fn retrieve(
                 Some(call.confined_space(target.scope.clone()).await?)
             };
             if let Some(mut scope) = maybe_scope {
+                observed_scope = Some(scope.scope().clone());
                 // Scope remote query intent ids to this tool invocation so multi-step
                 // chat/keeper runs sharing one run RequestId can issue repeated search
                 // or recall calls without colliding on provider_call_log intent keys.
@@ -253,148 +258,170 @@ pub(super) async fn retrieve(
                     effective_classes.remove(&DocClass::Profile);
                 }
                 if run_query && !effective_classes.is_empty() {
-                    if foreign_space && effective_classes.contains(&DocClass::Skill) {
-                        // Searching/recalling Skill documents in a consented foreign Space
-                        // observes foreign Skill presence/absence even on zero hits.
-                        observed_foreign_skill_space = true;
-                        call.witness_foreign_space_error(
-                            &scope.scope().space_id,
-                            super::super::ForeignSpaceWitnessKind::Skill,
-                        )?;
-                    }
-                    let query = SearchQuery {
-                        text: args.query.clone(),
-                        filter: unrestricted(),
-                        classes: effective_classes.clone(),
-                        top_k,
-                        model: None,
-                        causal: target.causal(),
-                        include_chats: false,
-                        // The root also shares storage with Space abilities and memory.
-                        // An implicit project pin already excludes them by authority.
-                        exclude_space_service: target.selected_root,
-                        folder: effective_project
-                            .as_ref()
-                            .map(|project| project.folder_id.clone()),
-                    };
-                    let recipient = Recipient {
-                        call,
-                        scope: &scope,
-                        classes: &effective_classes,
-                        project: effective_project.as_ref(),
-                        source_classes,
-                        source_project,
-                        max_note_tokens: recall.then_some(budget),
-                    };
-                    let result = if recall {
-                        call.registry
-                            .engine
-                            .recall_for(
-                                scope.clone(),
-                                RecallQuery {
-                                    query,
-                                    graph_depth: args.depth.unwrap_or(1),
-                                    token_budget: budget,
-                                    max_per_source,
-                                },
-                                Some(&recipient),
+                    if foreign_space
+                        && scope.auth().can_access_space_wide(&scope.scope().space_id)
+                        && effective_classes.contains(&DocClass::Skill)
+                    {
+                        // Re-verify live Skill consent after any async folder-origin read
+                        // so a 0-hit result never emits a stale `skill_spaces` witness.
+                        if call
+                            .witness_foreign_space_error_if_live(
+                                &scope.scope().space_id,
+                                super::super::ForeignSpaceWitnessKind::Skill,
                             )
-                            .await
-                    } else {
-                        let recipient = recipient
-                            .filters_notes()
-                            .then_some(&recipient as &dyn SearchRecipient);
-                        call.registry
-                            .engine
-                            .search_for(scope.clone(), query, recipient)
-                            .await
-                    }?;
-                    target.scope.check(&result.cut.scope)?;
-                    if result.hits.len() > usize::from(top_k.get()) {
-                        return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    truncated |= result.truncated;
-                    if let Some(reason) = result.degraded {
-                        if foreign_space {
-                            foreign_degradation.insert(degraded(reason));
-                        } else {
-                            own_degradation.insert(degraded(reason));
-                        }
-                    } else if call.registry.vector_search && !args.query.trim().is_empty() {
-                        any_vector_ran = true;
-                    }
-                    const MAX_IN_APP_CANDIDATES: usize = 4096;
-                    const MAX_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
-                    let hit_byte_size = |hit: &notarium_core::ports::SearchHit| -> usize {
-                        hit.card
-                            .title
-                            .len()
-                            .saturating_add(hit.card.path.len())
-                            .saturating_add(
-                                hit.chunks
-                                    .iter()
-                                    .map(|chunk| chunk.text().len())
-                                    .sum::<usize>(),
-                            )
-                    };
-                    for mut hit in result.hits {
-                        let metadata = hit.card.document.provenance();
-                        if metadata.reference().space_id != target.scope.space_id
-                            || !hit.score.is_finite()
+                            .await?
                         {
-                            return Err(invalid(ValidationReason::SourceMismatch));
-                        }
-                        if !matches_target(
-                            metadata,
-                            &effective_classes,
-                            effective_project.as_ref(),
-                            scope.auth(),
-                        ) {
-                            continue;
-                        }
-                        if recall {
-                            let note_id = &metadata.reference().note_id;
-                            let eligible = if hit.chunks.is_empty() {
-                                title_only_framing_tokens(note_id) <= budget
-                            } else {
-                                let first_charge = framing_tokens(note_id, true);
-                                let tail_charge = framing_tokens(note_id, false);
-                                let any_first = hit.chunks.iter().any(|chunk| {
-                                    let tokens = chunk.part().tokens();
-                                    tokens <= source_budget
-                                        && tokens.saturating_add(first_charge) <= budget
-                                });
-                                if any_first {
-                                    let before_len = hit.chunks.len();
-                                    hit.chunks.retain(|chunk| {
-                                        let tokens = chunk.part().tokens();
-                                        tokens <= source_budget
-                                            && tokens.saturating_add(tail_charge) <= budget
-                                    });
-                                    if hit.chunks.len() < before_len {
-                                        truncated = true;
-                                    }
-                                }
-                                any_first
-                            };
-                            if !eligible {
-                                truncated = true;
-                                continue;
+                            observed_foreign_skill_space = true;
+                        } else {
+                            effective_classes.remove(&DocClass::Skill);
+                            if effective_classes.is_empty()
+                                && !call
+                                    .egress_delta_live_allowed_fresh(
+                                        &call.egress_delta_since(&err_checkpoint),
+                                        None,
+                                    )
+                                    .await?
+                            {
+                                call.rollback_egress(err_checkpoint.clone());
+                                return Err(DomainError::ResourceNotFound.into());
                             }
                         }
-                        let hit_bytes = hit_byte_size(&hit);
-                        candidate_bytes = candidate_bytes.saturating_add(hit_bytes);
-                        if (!external && candidates.len() >= MAX_IN_APP_CANDIDATES)
-                            || candidate_bytes > MAX_CANDIDATE_BYTES
-                        {
-                            return Err(invalid(ValidationReason::BudgetExceeded));
-                        }
-                        candidates.push(hit);
                     }
-                    if external && candidates.len() > MAX_CANDIDATES {
-                        candidates.sort_by(rank);
-                        candidates.truncate(MAX_CANDIDATES);
-                        truncated = true;
+                    if !effective_classes.is_empty() {
+                        let query = SearchQuery {
+                            text: args.query.clone(),
+                            filter: unrestricted(),
+                            classes: effective_classes.clone(),
+                            top_k,
+                            model: None,
+                            causal: target.causal(),
+                            include_chats: false,
+                            // The root also shares storage with Space abilities and memory.
+                            // An implicit project pin already excludes them by authority.
+                            exclude_space_service: target.selected_root,
+                            folder: effective_project
+                                .as_ref()
+                                .map(|project| project.folder_id.clone()),
+                        };
+                        let recipient = Recipient {
+                            call,
+                            scope: &scope,
+                            classes: &effective_classes,
+                            project: effective_project.as_ref(),
+                            source_classes,
+                            source_project,
+                            max_note_tokens: recall.then_some(budget),
+                        };
+                        let result = if recall {
+                            call.registry
+                                .engine
+                                .recall_for(
+                                    scope.clone(),
+                                    RecallQuery {
+                                        query,
+                                        graph_depth: args.depth.unwrap_or(1),
+                                        token_budget: budget,
+                                        max_per_source,
+                                    },
+                                    Some(&recipient),
+                                )
+                                .await
+                        } else {
+                            let recipient = recipient
+                                .filters_notes()
+                                .then_some(&recipient as &dyn SearchRecipient);
+                            call.registry
+                                .engine
+                                .search_for(scope.clone(), query, recipient)
+                                .await
+                        }?;
+                        target.scope.check(&result.cut.scope)?;
+                        if result.hits.len() > usize::from(top_k.get()) {
+                            return Err(invalid(ValidationReason::InvalidState));
+                        }
+                        truncated |= result.truncated;
+                        if let Some(reason) = result.degraded {
+                            if foreign_space {
+                                foreign_degradation.insert(degraded(reason));
+                            } else {
+                                own_degradation.insert(degraded(reason));
+                            }
+                        } else if call.registry.vector_search && !args.query.trim().is_empty() {
+                            any_vector_ran = true;
+                        }
+                        const MAX_IN_APP_CANDIDATES: usize = 4096;
+                        const MAX_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
+                        let hit_byte_size = |hit: &notarium_core::ports::SearchHit| -> usize {
+                            hit.card
+                                .title
+                                .len()
+                                .saturating_add(hit.card.path.len())
+                                .saturating_add(
+                                    hit.chunks
+                                        .iter()
+                                        .map(|chunk| chunk.text().len())
+                                        .sum::<usize>(),
+                                )
+                        };
+                        for mut hit in result.hits {
+                            let metadata = hit.card.document.provenance();
+                            if metadata.reference().space_id != target.scope.space_id
+                                || !hit.score.is_finite()
+                            {
+                                return Err(invalid(ValidationReason::SourceMismatch));
+                            }
+                            if !matches_target(
+                                metadata,
+                                &effective_classes,
+                                effective_project.as_ref(),
+                                scope.auth(),
+                            ) {
+                                continue;
+                            }
+                            if recall {
+                                let note_id = &metadata.reference().note_id;
+                                let eligible = if hit.chunks.is_empty() {
+                                    title_only_framing_tokens(note_id) <= budget
+                                } else {
+                                    let first_charge = framing_tokens(note_id, true);
+                                    let tail_charge = framing_tokens(note_id, false);
+                                    let any_first = hit.chunks.iter().any(|chunk| {
+                                        let tokens = chunk.part().tokens();
+                                        tokens <= source_budget
+                                            && tokens.saturating_add(first_charge) <= budget
+                                    });
+                                    if any_first {
+                                        let before_len = hit.chunks.len();
+                                        hit.chunks.retain(|chunk| {
+                                            let tokens = chunk.part().tokens();
+                                            tokens <= source_budget
+                                                && tokens.saturating_add(tail_charge) <= budget
+                                        });
+                                        if hit.chunks.len() < before_len {
+                                            truncated = true;
+                                        }
+                                    }
+                                    any_first
+                                };
+                                if !eligible {
+                                    truncated = true;
+                                    continue;
+                                }
+                            }
+                            let hit_bytes = hit_byte_size(&hit);
+                            candidate_bytes = candidate_bytes.saturating_add(hit_bytes);
+                            if (!external && candidates.len() >= MAX_IN_APP_CANDIDATES)
+                                || candidate_bytes > MAX_CANDIDATE_BYTES
+                            {
+                                return Err(invalid(ValidationReason::BudgetExceeded));
+                            }
+                            candidates.push(hit);
+                        }
+                        if external && candidates.len() > MAX_CANDIDATES {
+                            candidates.sort_by(rank);
+                            candidates.truncate(MAX_CANDIDATES);
+                            truncated = true;
+                        }
                     }
                 }
             }
@@ -747,7 +774,7 @@ pub(super) async fn retrieve(
             .settle_rejected_error_egress(
                 err_checkpoint.clone(),
                 err_checkpoint,
-                None,
+                observed_scope.as_ref(),
                 extra_foreign,
                 err,
             )

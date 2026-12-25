@@ -217,6 +217,7 @@ pub(super) async fn witness_unavailable_episode_project(
     {
         return Ok(());
     }
+    call.invalidate_provider_selection(space_id);
     let scope = match space(call, space_id).await {
         Ok(scope) => scope,
         Err(err) if corpus::hidden(&err) => return Ok(()),
@@ -228,8 +229,8 @@ pub(super) async fn witness_unavailable_episode_project(
         Err(err) if corpus::hidden(&err) => return Ok(()),
         Err(err) => return Err(err),
     };
-    let project_pinned_grant = call
-        .auth
+    let project_pinned_grant = scope
+        .auth()
         .spaces()
         .get(space_id)
         .is_none_or(|grant| grant.project_root.is_some());
@@ -240,7 +241,7 @@ pub(super) async fn witness_unavailable_episode_project(
                 .policy
                 .allowed_classes
                 .contains(&notarium_core::classes::DocClass::Skill)
-            || call.auth.spaces().get(space_id).is_none_or(|grant| {
+            || scope.auth().spaces().get(space_id).is_none_or(|grant| {
                 !grant
                     .read_classes
                     .contains(&notarium_core::classes::DocClass::Skill)

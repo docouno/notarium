@@ -2231,8 +2231,11 @@ pub(in crate::mcp) async fn apply_proposal(
                     .map_err(|err| {
                         super::finish_commit_receipt_error(LABEL, !owner.has_real_commit(), err)
                     })?;
-                    return receipt_result(owner, post_scope, &route, committed, "edited", false)
-                        .await;
+                    let cp = owner.egress_checkpoint();
+                    return receipt_result(
+                        owner, post_scope, &route, committed, "edited", false, &cp,
+                    )
+                    .await;
                 }
             }
             let before = snapshot(
@@ -2295,7 +2298,8 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            receipt_result(owner, post_scope, &route, result, "edited", false).await
+            let cp = owner.egress_checkpoint();
+            receipt_result(owner, post_scope, &route, result, "edited", false, &cp).await
         }
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
@@ -2329,7 +2333,8 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            receipt_result(owner, post_scope, &route, result, "trashed", false).await
+            let cp = owner.egress_checkpoint();
+            receipt_result(owner, post_scope, &route, result, "trashed", false, &cp).await
         }
         PreparedNoteAction::Move {
             route,
@@ -2371,7 +2376,8 @@ pub(in crate::mcp) async fn apply_proposal(
                 receipt: result.receipt,
                 replayed: result.replayed,
             };
-            receipt_result(owner, post_scope, &route, result, "moved", false).await
+            let cp = owner.egress_checkpoint();
+            receipt_result(owner, post_scope, &route, result, "moved", false, &cp).await
         }
         PreparedNoteAction::Rename { route, slug, title } => {
             let (scope, identity) = step(&route.scope, "rename_note", 0)?;
@@ -2407,7 +2413,8 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            receipt_result(owner, post_scope, &route, result, "renamed", false).await
+            let cp = owner.egress_checkpoint();
+            receipt_result(owner, post_scope, &route, result, "renamed", false, &cp).await
         }
     }
 }

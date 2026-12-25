@@ -1041,13 +1041,16 @@ async fn route_inner(
     {
         return Err(invalid(ValidationReason::SourceMismatch));
     }
+    let mut static_space_readonly = false;
     let trashed_replay = async {
         let mut trashed_replay = false;
         if call.is_in_app() {
             call.invalidate_provider_selection(&saved.route.scope.space_id);
         }
         let scope = call.confined_space(saved.route.scope.clone()).await?;
+        static_space_readonly = true;
         call.authorize_space_write(&scope)?;
+        static_space_readonly = false;
         if call.is_in_app() && !route_allowed_in_scope(&scope, &saved.route) {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -1210,16 +1213,19 @@ async fn route_inner(
             } else {
                 super::RequiredProjectScope::from_option(saved.route.project.as_ref())
             };
-            return Err(call
-                .settle_pre_commit_error_delta(
-                    route_checkpoint,
-                    Some((
-                        &saved.route.scope,
-                        Some(saved.route.class),
-                        Some(required_project),
-                    )),
-                    err,
+            let required_scope = if static_space_readonly
+                && matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
+            {
+                (&saved.route.scope, None, None)
+            } else {
+                (
+                    &saved.route.scope,
+                    Some(saved.route.class),
+                    Some(required_project),
                 )
+            };
+            return Err(call
+                .settle_pre_commit_error_delta(route_checkpoint, Some(required_scope), err)
                 .await);
         }
     };
@@ -1345,14 +1351,7 @@ fn preconditions(route: &NoteRoute) -> Preconditions {
 
 async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
-    let (route, space_metadata_probed) = match route_for_delete(call, &input.note).await {
-        Ok(ok) => ok,
-        Err(err) => {
-            return Err(call
-                .settle_pre_commit_error_delta(pre_commit, None, err)
-                .await);
-        }
-    };
+    let (route, space_metadata_probed) = route_for_delete(call, &input.note).await?;
     let required_project = if space_metadata_probed {
         super::RequiredProjectScope::SpaceWide
     } else {
@@ -1419,9 +1418,14 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
         committed,
         "trashed",
         space_metadata_probed,
+        &pre_commit,
     )
     .await
-    .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
+    .inspect_err(|_| {
+        if !call.has_real_commit() {
+            call.rollback_egress(pre_commit);
+        }
+    })
 }
 
 /// Validate each component before resolving a folder or creating a missing suffix.
@@ -1606,7 +1610,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         route_replayed,
         trashed_replay,
         ..
-    } = match route_inner(
+    } = route_inner(
         call,
         &input.target.note,
         None,
@@ -1614,15 +1618,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
             destination: &folder,
         },
     )
-    .await
-    {
-        Ok(ok) => ok,
-        Err(err) => {
-            return Err(call
-                .settle_pre_commit_error_delta(pre_commit, None, err)
-                .await);
-        }
-    };
+    .await?;
     let DirectNoteRoute {
         route,
         proof:
@@ -1864,7 +1860,9 @@ async fn move_receipt(
     call.mark_write_outcome(replayed);
     let receipt_error = |err| {
         let mapped = finish_commit_receipt_error(LABEL, replayed, call.collapse_hidden(err));
-        call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
+        if !call.has_real_commit() {
+            call.rollback_egress(pre_commit.clone());
+        }
         mapped
     };
     let (result, post_scope) = read_note_receipt(
@@ -1874,6 +1872,7 @@ async fn move_receipt(
         &committed,
         "moved",
         space_metadata_probed,
+        &pre_commit,
     )
     .await
     .map_err(receipt_error)?;
@@ -1885,6 +1884,8 @@ async fn move_receipt(
             &committed,
             base_is_none,
             replayed || route_replayed,
+            space_metadata_probed,
+            &pre_commit,
         )
         .await
         .map_err(receipt_error)?;
@@ -1892,6 +1893,7 @@ async fn move_receipt(
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn witness_move_destination(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -1899,8 +1901,9 @@ async fn witness_move_destination(
     committed: &Committed<NoteRevision>,
     base_is_none: bool,
     witness_dest_origin: bool,
+    space_metadata_probed: bool,
+    pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<(), PortError> {
-    let cp = call.egress_checkpoint();
     // The note and its original destination can move independently.
     let observed = metadata_snapshot(
         call,
@@ -1911,10 +1914,14 @@ async fn witness_move_destination(
     )
     .await?;
     let mut scope = call.confine_post_write_scope(scope.clone()).await?;
-    if !route_allowed_in_scope(&scope, route) {
+    let space_id = scope.scope().space_id.clone();
+    let scope_allowed = |s: &SpaceContext| {
+        route_allowed_in_scope(s, route)
+            && (!space_metadata_probed || s.auth().can_access_space_wide(&space_id))
+    };
+    if !scope_allowed(&scope) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let space_id = scope.scope().space_id.clone();
     if let Some(live) =
         corpus::lookup_folder_path(call, &scope, observed.parent.clone(), "").await?
     {
@@ -1937,7 +1944,7 @@ async fn witness_move_destination(
             }
         };
         scope = call.confine_post_write_scope(scope).await?;
-        if !route_allowed_in_scope(&scope, route) {
+        if !scope_allowed(&scope) {
             return Err(DomainError::ResourceNotFound.into());
         }
         if origin.project != route.project
@@ -1952,7 +1959,7 @@ async fn witness_move_destination(
         {
             corpus::witness_space_metadata(call, &scope)?;
         }
-        if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(&cp)) {
+        if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(pre_commit)) {
             return Err(DomainError::ResourceNotFound.into());
         }
         return Ok(());
@@ -1971,7 +1978,7 @@ async fn witness_move_destination(
             return Err(invalid(ValidationReason::SourceMismatch));
         }
         scope = call.confine_post_write_scope(scope).await?;
-        if !route_allowed_in_scope(&scope, route) {
+        if !scope_allowed(&scope) {
             return Err(DomainError::ResourceNotFound.into());
         }
         let needs_space_meta = base_is_none
@@ -1990,7 +1997,7 @@ async fn witness_move_destination(
                 match corpus::record_folder_origin_info(call, &scope, &project).await {
                     Ok(Some(origin)) => {
                         scope = call.confine_post_write_scope(scope).await?;
-                        if !route_allowed_in_scope(&scope, route) {
+                        if !scope_allowed(&scope) {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         origin.project
@@ -2001,14 +2008,14 @@ async fn witness_move_destination(
                             && scope.auth().can_access_space_wide(&space_id) =>
                     {
                         scope = call.confine_post_write_scope(scope).await?;
-                        if !route_allowed_in_scope(&scope, route) {
+                        if !scope_allowed(&scope) {
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         corpus::admit_space_root_boundary(call, &scope, None).await?;
                         corpus::witness_space_metadata(call, &scope)?;
                         if !crate::mcp::egress_allowed_under_scope(
                             &scope,
-                            &call.egress_delta_since(&cp),
+                            &call.egress_delta_since(pre_commit),
                         ) {
                             return Err(DomainError::ResourceNotFound.into());
                         }
@@ -2022,15 +2029,21 @@ async fn witness_move_destination(
             if needs_space_meta || live_project != route.project {
                 corpus::witness_space_metadata(call, &scope)?;
             }
-            if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(&cp)) {
+            if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(pre_commit))
+            {
                 return Err(DomainError::ResourceNotFound.into());
             }
             return Ok(());
         }
+    } else {
+        scope = call.confine_post_write_scope(scope).await?;
+        if !scope_allowed(&scope) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
     }
     corpus::admit_space_root_boundary(call, &scope, None).await?;
     corpus::witness_space_metadata(call, &scope)?;
-    if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(&cp)) {
+    if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(pre_commit)) {
         return Err(DomainError::ResourceNotFound.into());
     }
     Ok(())
@@ -2096,14 +2109,7 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
     let pre_commit = call.egress_checkpoint();
     let title = validated_title(&input.title)?;
     let (route, folder_page, space_metadata_probed) =
-        match route_for_rename(call, &input.target.note, &title).await {
-            Ok(ok) => ok,
-            Err(err) => {
-                return Err(call
-                    .settle_pre_commit_error_delta(pre_commit, None, err)
-                    .await);
-            }
-        };
+        route_for_rename(call, &input.target.note, &title).await?;
     let required_project = if space_metadata_probed {
         super::RequiredProjectScope::SpaceWide
     } else {
@@ -2186,9 +2192,14 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
         committed,
         "renamed",
         space_metadata_probed,
+        &pre_commit,
     )
     .await
-    .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
+    .inspect_err(|_| {
+        if !call.has_real_commit() {
+            call.rollback_egress(pre_commit);
+        }
+    })
 }
 
 pub(super) async fn witness_hidden_note_receipt(
@@ -2454,7 +2465,12 @@ pub(super) async fn witness_hidden_note_container(
             let refreshed = call
                 .reconfine_post_write_keeping_caches(scope.clone())
                 .await?;
-            if !crate::mcp::egress_allowed_under_scope(&refreshed, &call.egress_delta_since(&cp)) {
+            if metadata.can_view(refreshed.auth()).is_err()
+                || !crate::mcp::egress_allowed_under_scope(
+                    &refreshed,
+                    &call.egress_delta_since(&cp),
+                )
+            {
                 return Err(DomainError::ResourceNotFound.into());
             }
             refreshed
@@ -2494,6 +2510,7 @@ async fn receipt_result(
     committed: Committed<NoteRevision>,
     outcome: &'static str,
     witness_space_metadata: bool,
+    pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<Value, PortError> {
     read_note_receipt(
         call,
@@ -2502,6 +2519,7 @@ async fn receipt_result(
         &committed,
         outcome,
         witness_space_metadata,
+        pre_commit,
     )
     .await
     .map(|(value, _)| value)
@@ -2635,9 +2653,9 @@ async fn read_note_receipt(
     committed: &Committed<NoteRevision>,
     outcome: &'static str,
     witness_space_metadata: bool,
+    pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<(Value, SpaceContext), PortError> {
     const LABEL: &str = "notarium.mcp.note-receipt.v1";
-    let receipt_cp = call.egress_checkpoint();
     check_note_receipt(
         LABEL,
         scope.scope(),
@@ -2652,13 +2670,18 @@ async fn read_note_receipt(
     let (value, project, confined) =
         read_confined_note_receipt(call, &confined, None, &route.note, committed, outcome).await?;
     if call.is_in_app() {
-        if !route_allowed_in_scope(&confined, route) {
+        if !route_allowed_in_scope(&confined, route)
+            || (witness_space_metadata
+                && !confined
+                    .auth()
+                    .can_access_space_wide(&confined.scope().space_id))
+        {
             return Err(DomainError::ResourceNotFound.into());
         }
         if project != route.project && (outcome == "moved" || route.project.is_some()) {
             corpus::witness_space_metadata(call, &confined)?;
         }
-        if !crate::mcp::egress_allowed_under_scope(&confined, &call.egress_delta_since(&receipt_cp))
+        if !crate::mcp::egress_allowed_under_scope(&confined, &call.egress_delta_since(pre_commit))
         {
             return Err(DomainError::ResourceNotFound.into());
         }

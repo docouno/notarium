@@ -312,28 +312,45 @@ pub(super) async fn witness_memory_readonly(
     if !witness_call.is_in_app() {
         return Ok(());
     }
+    let cp = witness_call.egress_checkpoint();
     let required_read = conditional.then_some(DocClass::AgentMemory);
-    let fresh_scope =
-        admit_memory_target_boundary(witness_call, witness_scope, target, required_read).await?;
-    let space = witness_call
-        .registry
-        .catalog
-        .space(witness_call.budget(), fresh_scope.scope().space_id.clone())
-        .await
-        .map_err(|err| witness_call.collapse_hidden(err))?;
-    let can_write_memory_space = write_scope
-        .auth()
-        .authorize_space_write(&space.space)
-        .is_ok()
-        && write_scope
+    let outcome: Result<(), PortError> = async {
+        let fresh_scope =
+            admit_memory_target_boundary(witness_call, witness_scope, target, required_read)
+                .await?;
+        let space = witness_call
+            .registry
+            .catalog
+            .space(witness_call.budget(), fresh_scope.scope().space_id.clone())
+            .await
+            .map_err(|err| witness_call.collapse_hidden(err))?;
+        let can_write_memory_space = write_scope
             .auth()
-            .spaces()
-            .get(&space.space.id)
-            .is_some_and(|grant| grant.write_classes.contains(&DocClass::AgentMemory));
-    if !can_write_memory_space {
-        return Ok(());
+            .authorize_space_write(&space.space)
+            .is_ok()
+            && write_scope
+                .auth()
+                .spaces()
+                .get(&space.space.id)
+                .is_some_and(|grant| grant.write_classes.contains(&DocClass::AgentMemory));
+        if can_write_memory_space {
+            record_memory_target_origin(witness_call, &fresh_scope, target).await?;
+        }
+        let post_scope =
+            admit_memory_target_boundary(witness_call, &fresh_scope, target, required_read).await?;
+        if !crate::mcp::egress_allowed_under_scope(
+            &post_scope,
+            &witness_call.egress_delta_since(&cp),
+        ) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        Ok(())
     }
-    record_memory_target_origin(witness_call, &fresh_scope, target).await
+    .await;
+    if outcome.is_err() && !witness_call.has_real_commit() {
+        witness_call.rollback_egress(cp);
+    }
+    outcome
 }
 
 pub(super) enum UserMemoryAccess {
@@ -360,6 +377,9 @@ pub(super) async fn admit_user_boundary(
         return Err(DomainError::ResourceNotFound.into());
     }
     let scope = call.confined_space(space.history).await?;
+    if !scope.auth().can_access_space_wide(&scope.scope().space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     // Proposals check write authority on the detached human account.
     if matches!(access, UserMemoryAccess::Direct) {
         scope
@@ -472,12 +492,12 @@ pub(super) async fn handle(
                 let scope_check = if matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
                     && call.egress_delta_since(&pre_commit).is_empty()
                 {
-                    None
+                    (&route.scope, None, None)
                 } else {
-                    Some(required_scope)
+                    required_scope
                 };
                 return Err(call
-                    .settle_pre_commit_error_delta(pre_commit, scope_check, err)
+                    .settle_pre_commit_error_delta(pre_commit, Some(scope_check), err)
                     .await);
             }
         }
@@ -585,15 +605,6 @@ pub(super) async fn handle(
                                     .await?;
                             }
                         }
-                        _ if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
-                            let _ = confine_memory_error_scope(
-                                call,
-                                &provider_scope,
-                                &route.target,
-                                conditional,
-                            )
-                            .await?;
-                        }
                         _ => {}
                     }
                     if notarium_core::auth::PendingTaint::commits_on_error(&error) {
@@ -656,25 +667,14 @@ pub(super) async fn handle(
                 witness_memory_target_origin(call, &confined, &route.target, None)
                     .await
                     .map_err(receipt_error)?;
-                let post_confined = call
-                    .confine_post_write_scope(provider_scope)
-                    .await
-                    .map_err(receipt_error)?;
-                let space_id = &post_confined.scope().space_id;
-                let target_allowed = match &route.target {
-                    MemoryTarget::User { .. } => {
-                        post_confined.auth().can_access_space_wide(space_id)
-                    }
-                    MemoryTarget::Project { folder } => post_confined
-                        .auth()
-                        .can_access_project(space_id, &folder.folder_id),
-                };
-                if !target_allowed
-                    || !crate::mcp::egress_allowed_under_scope(
-                        &post_confined,
-                        &call.egress_delta_since(&pre_commit),
-                    )
-                {
+                let post_confined =
+                    confine_memory_error_scope(call, &provider_scope, &route.target, false)
+                        .await
+                        .map_err(receipt_error)?;
+                if !crate::mcp::egress_allowed_under_scope(
+                    &post_confined,
+                    &call.egress_delta_since(&pre_commit),
+                ) {
                     return Err(receipt_error(DomainError::ResourceNotFound.into()));
                 }
                 return Ok(json!({

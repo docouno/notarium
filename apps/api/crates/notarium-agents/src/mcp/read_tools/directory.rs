@@ -175,9 +175,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
     let scope = if !external {
         let Some(narrowed) = call.try_narrowed_space(target.scope.clone()).await? else {
             if previous.is_some() {
-                if foreign_space && targeted_project {
-                    call.auth.taint().mark_external_read();
-                }
                 return Err(invalid(ValidationReason::CursorStale));
             }
             return Ok(empty(external));
@@ -193,9 +190,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 .is_some_and(|existing| existing != required)
         {
             if previous.is_some() {
-                if foreign_space && targeted_project {
-                    call.auth.taint().mark_external_read();
-                }
                 return Err(invalid(ValidationReason::CursorStale));
             }
             return Ok(empty(external));
@@ -931,7 +925,11 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                             }
                             Err(err) => return Err(call.collapse_hidden(err)),
                         };
-                    live_scope = call.reconfine_post_write_keeping_caches(live_scope).await?;
+                    if current.can_view(live_scope.auth()).is_err()
+                        || cover.can_view(live_scope.auth()).is_err()
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
                     if cover.path_requires_space_wide(scope.auth())
                         || cover.path_requires_space_wide(live_scope.auth())
                         || current.path_requires_space_wide(live_scope.auth())
@@ -981,15 +979,12 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
         if (rollback_hidden_error && corpus::hidden(&error)) || corpus::provider_hidden(&error) {
             call.rollback_egress(err_checkpoint);
             if foreign_space && !external {
-                call.invalidate_provider_selection(&scope.scope().space_id);
-                match corpus::admit_space_root_boundary(call, &scope, None).await {
-                    Ok(()) => call.witness_foreign_space_error(
+                let _ = call
+                    .witness_foreign_space_error_if_live(
                         &scope.scope().space_id,
                         super::super::ForeignSpaceWitnessKind::Metadata,
-                    )?,
-                    Err(err) if corpus::hidden(&err) => {}
-                    Err(err) => return Err(err),
-                }
+                    )
+                    .await?;
             }
             return Err(call.collapse_hidden(error));
         }
@@ -1015,7 +1010,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             return Err(DomainError::ResourceNotFound.into());
         }
         let mut extra_foreign = std::collections::BTreeMap::new();
-        if foreign_space {
+        if foreign_space && scope.auth().can_access_space_wide(&scope.scope().space_id) {
             extra_foreign.insert(
                 scope.scope().space_id.clone(),
                 super::super::ForeignSpaceWitnessKind::Metadata,

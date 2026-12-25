@@ -7861,6 +7861,8 @@ pub(super) enum SettlementFault {
     },
     HiddenFolderOrigin(notarium_core::model::FolderRef),
     LocateNoteTransient(NoteId),
+    LocateNoteAuthFailed(NoteId),
+    FolderDisclosureTransient(notarium_core::model::FolderRef),
 }
 
 struct HookedCatalog {
@@ -7908,6 +7910,21 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
             && matches!(&source, CatalogDisclosure::Folder(target) if target == folder)
         {
             return Box::pin(async { Err(DomainError::ResourceNotFound.into()) });
+        }
+        if let Some(SettlementFault::FolderDisclosureTransient(folder)) = &self.settlement
+            && matches!(&source, CatalogDisclosure::Folder(target) if target == folder)
+        {
+            return Box::pin(async {
+                Err(PortError::Unavailable(
+                    notarium_core::error::OperationalFailure::new(
+                        ContentDigest::from_bytes([0xE8; 32]),
+                        notarium_core::error::CommitEffect::NotCommitted,
+                        notarium_core::error::RetryAdvice::After(Duration::from_millis(5)),
+                        true,
+                    )
+                    .unwrap(),
+                ))
+            });
         }
         if let Some(ref hide_space) = self.hide_folder_space
             && let notarium_core::ports::CatalogDisclosure::Folder(ref f) = source
@@ -8075,6 +8092,11 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         ctx: AccountContext,
         note: NoteId,
     ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::CatalogNote>> {
+        if let Some(SettlementFault::LocateNoteAuthFailed(ref target)) = self.settlement
+            && target == &note
+        {
+            return Box::pin(async { Err(DomainError::AuthenticationFailed.into()) });
+        }
         if self.fail_locate_note_transient.as_ref() == Some(&note) {
             return Box::pin(async {
                 Err(PortError::Unavailable(
