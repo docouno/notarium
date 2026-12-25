@@ -1,3 +1,4 @@
+import ruChat from './locales/ru/chat.json' with { type: 'json' };
 import ruAgents from './locales/ru/agents.json' with { type: 'json' };
 import ruAuth from './locales/ru/auth.json' with { type: 'json' };
 import ruCommon from './locales/ru/common.json' with { type: 'json' };
@@ -15,6 +16,7 @@ import ruViews from './locales/ru/views.json' with { type: 'json' };
 import { flattenCatalogTree, type FlatCatalog } from './catalog.js';
 
 export const RAW_RU_CATALOG = {
+  chat: ruChat,
   agents: ruAgents,
   auth: ruAuth,
   common: ruCommon,

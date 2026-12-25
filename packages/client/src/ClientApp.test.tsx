@@ -1057,3 +1057,61 @@ it('handles global e, Preview Escape, and Preview Mod+S despite closed Unica dia
   fireEvent.keyDown(window, { key: 'e', code: 'KeyE' });
   expect(screen.queryByTestId('note-editor-surface')).toBeNull();
 });
+
+it('keeps a conversation and its draft when moving to the note inspector and back', async () => {
+  const port = createMockDataPort();
+  renderApp(['/s/engineering/chats/review'], { dataPort: port });
+  const draft = await screen.findByRole('textbox', { name: 'Message' });
+  fireEvent.change(draft, { target: { value: 'Keep my draft' } });
+  fireEvent.click(screen.getByTestId('chat-dock'));
+  await screen.findByTestId('chat-expand');
+  expect(screen.getByTestId('note-reader')).toBeDefined();
+  expect(await screen.findByDisplayValue('Keep my draft')).toBeDefined();
+  fireEvent.click(screen.getByRole('button', { name: 'Apply edit' }));
+  expect(port.getNote('n-backup-restore')?.markdown).toContain('Record the retention period');
+  fireEvent.click(screen.getByTestId('chat-expand'));
+  expect(await screen.findByDisplayValue('Keep my draft')).toBeDefined();
+  expect(screen.getByText('Edit applied')).toBeDefined();
+});
+
+it('separates the evidence for an edit from approval of a future review', async () => {
+  renderApp(['/s/engineering/chats/review'], { dataPort: createMockDataPort() });
+  const evidence = await screen.findByRole('button', { name: 'Checked the list' });
+  expect(evidence.getAttribute('aria-expanded')).toBe('false');
+  expect(screen.queryByRole('button', { name: 'Start review' })).toBeNull();
+  fireEvent.click(evidence);
+  expect(evidence.getAttribute('aria-expanded')).toBe('true');
+  expect(await screen.findByText('Checked all three items')).toBeDefined();
+  fireEvent.click(screen.getByTestId('chat-dock'));
+  expect(
+    (await screen.findByRole('button', { name: 'Checked the list' })).getAttribute('aria-expanded'),
+  ).toBe('true');
+});
+
+it('keeps the stopped state visible when the reader folds a running plan', async () => {
+  renderApp(['/s/engineering/chats/plan'], { dataPort: createMockDataPort() });
+  fireEvent.click(await screen.findByRole('button', { name: 'Start review' }));
+  const plan = screen.getByRole('button', { name: /Plan.*0.*3/ });
+  fireEvent.click(plan);
+  fireEvent.click(screen.getByRole('button', { name: 'Stop response' }));
+  expect(plan.getAttribute('aria-expanded')).toBe('false');
+  expect(screen.getByText('Stopped', { selector: '.chat-plan-current span' })).toBeDefined();
+  expect(screen.getByRole('button', { name: 'Run again' })).toBeDefined();
+});
+
+it('keeps the proposed plan pending while answering a separate question', async () => {
+  renderApp(['/s/engineering/chats/plan'], { dataPort: createMockDataPort() });
+  const draft = await screen.findByRole('textbox', { name: 'Message' });
+  vi.useFakeTimers();
+  try {
+    fireEvent.change(draft, { target: { value: 'Summarize this note first' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    act(() => {
+      vi.advanceTimersByTime(2400);
+    });
+    expect(screen.getByRole('button', { name: /Plan.*0.*3/ })).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Stop response' })).toBeDefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});

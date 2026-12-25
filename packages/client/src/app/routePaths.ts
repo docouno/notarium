@@ -60,6 +60,10 @@ export function dashboardRoute(space: string, view: DashboardView): string {
   return `${spaceRoute(space)}/dashboard/${view}`;
 }
 
+export function chatsRoute(space: string, thread?: string): string {
+  return `${spaceRoute(space)}/chats${thread ? '/' + encodeURIComponent(thread) : ''}`;
+}
+
 export function feedRoute(space: string): string {
   return `${spaceRoute(space)}/feed`;
 }
@@ -208,6 +212,7 @@ export type AgentsSubRoute =
   | { readonly section: 'activity'; readonly sessionId?: string };
 
 export type ParsedAppRoute =
+  | { readonly kind: 'chats'; readonly space: string; readonly thread: string }
   | { readonly kind: 'home'; readonly space: string }
   | { readonly kind: 'dashboard'; readonly space: string; readonly view: DashboardView }
   | { readonly kind: 'feed'; readonly space: string }
@@ -300,6 +305,9 @@ export function parseAppPath(pathname: string): ParsedAppRoute {
         return { kind: 'dashboard', space, view: 'health' };
       }
       return { kind: 'home', space };
+    }
+    if (rest[0] === 'chats') {
+      return { kind: 'chats', space, thread: safeDecodeURIComponent(rest[1] ?? '') };
     }
     if (rest[0] === 'feed') {
       return { kind: 'feed', space };

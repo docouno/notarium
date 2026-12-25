@@ -1,3 +1,4 @@
+import enChat from './locales/en/chat.json' with { type: 'json' };
 import enAgents from './locales/en/agents.json' with { type: 'json' };
 import enAuth from './locales/en/auth.json' with { type: 'json' };
 import enCommon from './locales/en/common.json' with { type: 'json' };
@@ -15,6 +16,7 @@ import enViews from './locales/en/views.json' with { type: 'json' };
 import type { AppLocale } from './locales.js';
 
 export const RAW_EN_CATALOG = {
+  chat: enChat,
   agents: enAgents,
   auth: enAuth,
   common: enCommon,

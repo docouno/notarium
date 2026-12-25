@@ -8,7 +8,7 @@ import {
   type ReactElement,
   type SVGProps,
 } from 'react';
-import { Link, Outlet, useBlocker, useLocation } from 'react-router';
+import { Link, Outlet, useBlocker, useLocation, useSearchParams } from 'react-router';
 import {
   AppShell,
   AppShellHeader,
@@ -43,6 +43,7 @@ import {
   Copy,
   Eye,
   KeyRound,
+  MessagesSquare,
   MoreVertical,
   Pencil,
   Pin,
@@ -67,6 +68,14 @@ import type { NoteDocument, SpaceSummary } from '../data/types.js';
 import { AgentsStateProvider } from '../features/agents/AgentsStateProvider.js';
 import { useNoteEditor } from '../features/editor/noteEditorContext.js';
 import { NoteEditorProvider } from '../features/editor/NoteEditorProvider.js';
+import { ChatProvider } from '../features/chat/ChatProvider.js';
+import { readChatSource, useChat } from '../features/chat/chatState.js';
+import {
+  ChatInspector,
+  ChatNavigation,
+  ChatHeader,
+  ChatBreadcrumb,
+} from '../features/chat/ChatNavigation.js';
 import { FeedProvider } from '../features/feed/feedState.js';
 import { NoteInspector } from '../features/reader/NoteInspector.js';
 import { useNoteView } from '../features/reader/noteViewContext.js';
@@ -305,6 +314,31 @@ function WorkspaceStage({
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
   const [compactPanel, setCompactPanel] = useState<AppShellPanel | null>(null);
 
+  const [query, setQuery] = useSearchParams();
+  const chatOpen = parsed.kind === 'note' && query.has('chat') && !selectedRevision;
+  const { thread } = useChat();
+  const location = useLocation();
+  const chatKey = chatOpen ? location.key : null;
+  useEffect(() => {
+    if (!chatOpen || location.state !== readChatSource || !location.hash) {
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'center' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [chatOpen, location]);
+  const [openedChat, setOpenedChat] = useState<string | null>(null);
+  if (chatKey !== openedChat) {
+    setOpenedChat(chatKey);
+    if (chatKey) {
+      setInspectorCollapsed(false);
+      // A source link reveals the document. An explicit dock action opens its chat.
+      setCompactPanel(location.state === readChatSource ? null : 'inspector');
+    } else if (compactPanel === 'inspector') {
+      setCompactPanel(null);
+    }
+  }
   const navPanel = useAdaptivePanelSize({
     id: 'notarium:navigation',
     defaultSize: 248,
@@ -421,6 +455,9 @@ function WorkspaceStage({
           <AgentsBreadcrumb parsed={parsed} />
         </Suspense>
       );
+    }
+    if (parsed.kind === 'chats') {
+      return <ChatBreadcrumb />;
     }
     const spaceHref = spaceRoute(activeSpace.slug);
     if (parsed.kind === 'home') {
@@ -629,6 +666,9 @@ function WorkspaceStage({
         </div>
       );
     }
+    if (parsed.kind === 'chats') {
+      return <ChatHeader />;
+    }
     if (parsed.kind === 'settings' || parsed.kind === 'management') {
       return null;
     }
@@ -649,12 +689,35 @@ function WorkspaceStage({
       if (resolvedNote.deleted || selectedRevision) {
         return null;
       }
+      const chatLabel = t(chatOpen ? 'chat.details' : 'chat.ask');
       const favLabel = noteFavorited
         ? t('shell.header.removeFavorite')
         : t('shell.header.addFavorite');
 
       return (
         <div className={styles.headerActions}>
+          {!isWorkspaceViewNote && (
+            <Tooltip label={chatLabel}>
+              <IconButton
+                size="s"
+                icon={MessagesSquare}
+                variant="ghost"
+                tone={chatOpen ? 'accent' : 'neutral'}
+                aria-label={chatLabel}
+                pressed={chatOpen}
+                data-testid="note-chat"
+                onClick={() => {
+                  const next = new URLSearchParams(query);
+                  if (chatOpen) {
+                    next.delete('chat');
+                  } else {
+                    next.set('chat', thread.id);
+                  }
+                  setQuery(next);
+                }}
+              />
+            </Tooltip>
+          )}
           <Tooltip label={favLabel}>
             <IconButton
               size="s"
@@ -714,6 +777,11 @@ function WorkspaceStage({
     );
   }, [
     activeSpace.slug,
+    chatOpen,
+    isWorkspaceViewNote,
+    query,
+    setQuery,
+    thread.id,
     editorCanSave,
     editorDirty,
     editorDraft,
@@ -746,6 +814,9 @@ function WorkspaceStage({
         </Suspense>
       );
     }
+    if (parsed.kind === 'chats') {
+      return <ChatNavigation onNavigateComplete={onNavigateComplete} />;
+    }
     return <ExplorerAside onNavigateComplete={onNavigateComplete} />;
   }, [isAgentsOrMemory, onNavigateComplete, parsed.kind]);
 
@@ -772,10 +843,21 @@ function WorkspaceStage({
       );
     }
     if (isLiveNoteRoute && resolvedNote && !isWorkspaceViewNote) {
+      if (chatOpen) {
+        return <ChatInspector />;
+      }
       return <NoteInspector noteId={resolvedNote.id} />;
     }
     return undefined;
-  }, [editorDraft, isFeedRoute, isLiveNoteRoute, isWorkspaceViewNote, parsed, resolvedNote]);
+  }, [
+    chatOpen,
+    editorDraft,
+    isFeedRoute,
+    isLiveNoteRoute,
+    isWorkspaceViewNote,
+    parsed,
+    resolvedNote,
+  ]);
 
   const stageSubbar = useMemo(() => {
     if (isLiveNoteRoute && resolvedNote && selectedRevision) {
@@ -812,9 +894,15 @@ function WorkspaceStage({
         inspectorMaxWidth={480}
         onInspectorWidthChange={inspectorPanel.onResize}
         onInspectorResizeEnd={inspectorPanel.onResizeEnd}
-        floatingHeader
+        floatingHeader={parsed.kind !== 'chats'}
         compactPanel={compactPanel === 'inspector' && !inspectorAside ? null : compactPanel}
-        onCompactPanelChange={setCompactPanel}
+        onCompactPanelChange={(panel) => {
+          setCompactPanel(panel);
+          if (panel === 'inspector' && chatOpen && location.state === readChatSource) {
+            // Back from the next source should return to the reopened conversation.
+            setQuery(query, { replace: true, state: null });
+          }
+        }}
         navigation={navigationAside}
         inspector={inspectorAside}
         header={
@@ -1082,30 +1170,32 @@ function WorkspaceShellInner({ platform }: { readonly platform: string }): React
   return (
     <WorkspaceContext value={workspaceValue}>
       <SpotlightProvider space={activeSpace.slug} dataVersion={dataVersion}>
-        <AgentsStateProvider>
-          <FeedProvider enabled={isFeedRoute}>
-            <NoteViewProvider noteId={activeNoteId}>
-              <NoteEditorBridge pathname={location.pathname} noteId={activeNoteId}>
-                <WorkspaceStage
-                  activeSpace={activeSpace}
-                  parsed={parsed}
-                  resolvedNote={resolvedNote}
-                  noteFavorited={noteFavorited}
-                  pathname={location.pathname}
-                  navRevision={navRevision}
-                  onNavigateComplete={handleNavigateComplete}
-                />
-                {isAgentsOrMemory ? (
-                  <Suspense fallback={null}>
-                    <AbilityModals />
-                  </Suspense>
-                ) : (
-                  <></>
-                )}
-              </NoteEditorBridge>
-            </NoteViewProvider>
-          </FeedProvider>
-        </AgentsStateProvider>
+        <ChatProvider>
+          <AgentsStateProvider>
+            <FeedProvider enabled={isFeedRoute}>
+              <NoteViewProvider noteId={activeNoteId}>
+                <NoteEditorBridge pathname={location.pathname} noteId={activeNoteId}>
+                  <WorkspaceStage
+                    activeSpace={activeSpace}
+                    parsed={parsed}
+                    resolvedNote={resolvedNote}
+                    noteFavorited={noteFavorited}
+                    pathname={location.pathname}
+                    navRevision={navRevision}
+                    onNavigateComplete={handleNavigateComplete}
+                  />
+                  {isAgentsOrMemory ? (
+                    <Suspense fallback={null}>
+                      <AbilityModals />
+                    </Suspense>
+                  ) : (
+                    <></>
+                  )}
+                </NoteEditorBridge>
+              </NoteViewProvider>
+            </FeedProvider>
+          </AgentsStateProvider>
+        </ChatProvider>
       </SpotlightProvider>
     </WorkspaceContext>
   );

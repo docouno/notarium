@@ -16,6 +16,7 @@ import {
 } from '@docouno/unica';
 import {
   Bot,
+  MessagesSquare,
   Layers,
   LayoutGrid,
   Network,
@@ -27,6 +28,7 @@ import {
 } from 'lucide-react';
 import {
   agentsRoute,
+  chatsRoute,
   favoritesRoute,
   feedRoute,
   graphRoute,
@@ -60,6 +62,10 @@ export function WorkspaceLeftRail(): ReactElement {
   const { t } = useI18n();
   const location = useLocation();
   const parsed = parseAppPath(location.pathname);
+  const thread =
+    parsed.kind === 'note'
+      ? (new URLSearchParams(location.search).get('chat') ?? undefined)
+      : undefined;
 
   const profile = useMemo(() => {
     void dataVersion;
@@ -189,6 +195,16 @@ export function WorkspaceLeftRail(): ReactElement {
             data-testid="rail-favorites"
           >
             <Link to={favoritesRoute(space)} />
+          </AppShellRailItem>
+          <AppShellRailItem
+            asChild
+            mode={mode}
+            leading={<Icon usage="slot" size="m" icon={MessagesSquare} />}
+            label={t('chat.section')}
+            active={parsed.kind === 'chats'}
+            data-testid="rail-chats"
+          >
+            <Link to={chatsRoute(space, thread)} />
           </AppShellRailItem>
           <AppShellRailItem
             asChild

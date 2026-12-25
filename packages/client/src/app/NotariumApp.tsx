@@ -35,6 +35,9 @@ import {
 } from './routePaths.js';
 import { NotariumThemeProvider } from './ThemeContext.js';
 
+const ChatPage = lazy(() =>
+  import('../features/chat/Conversation.js').then((m) => ({ default: m.ChatPage })),
+);
 const FeedPage = lazy(() =>
   import('../features/feed/FeedPage.js').then((m) => ({ default: m.FeedPage })),
 );
@@ -162,6 +165,14 @@ function createAppRoutes(defaultSpace: string, platform: string): RouteObject[] 
             { path: 'dashboard/projects', element: <ProjectsSurface /> },
             { path: 'dashboard/health', element: <HealthSurface /> },
           ],
+        },
+        {
+          path: `${SPACE_PREFIX}/:space/chats/:thread?`,
+          element: (
+            <LazyRoute>
+              <ChatPage />
+            </LazyRoute>
+          ),
         },
         {
           path: `${SPACE_PREFIX}/:space/feed`,
