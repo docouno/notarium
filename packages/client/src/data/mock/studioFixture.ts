@@ -86,6 +86,7 @@ export const FIXTURE_FOLDERS: Record<string, readonly FolderEntry[]> = {
       noteCount: 5,
     },
     {
+      id: 'fld-storage',
       path: 'architecture/storage',
       name: 'storage',
       parentPath: 'architecture',
@@ -111,6 +112,7 @@ export const FIXTURE_FOLDERS: Record<string, readonly FolderEntry[]> = {
       noteCount: 4,
     },
     {
+      id: 'fld-incidents',
       path: 'incidents',
       name: 'incidents',
       parentPath: '',
@@ -118,6 +120,7 @@ export const FIXTURE_FOLDERS: Record<string, readonly FolderEntry[]> = {
       noteCount: 2,
     },
     {
+      id: 'fld-notes',
       path: 'notes',
       name: 'notes',
       parentPath: '',
@@ -127,6 +130,7 @@ export const FIXTURE_FOLDERS: Record<string, readonly FolderEntry[]> = {
   ],
   personal: [
     {
+      id: 'fld-journal',
       path: 'journal',
       name: 'journal',
       parentPath: '',

@@ -1,7 +1,8 @@
-import { ActivityRow } from './ActivityRow.js';
 import { useRef, useMemo, useState, type ReactElement } from 'react';
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from 'react-router';
 import {
+  CollapsibleRow,
+  DisclosureList,
   StatusDot,
   ActiveFilterBar,
   Badge,
@@ -138,8 +139,9 @@ function SessionEpisodeRow({
       )
     : session.updatedAt;
   return (
-    <ActivityRow
-      session
+    <CollapsibleRow
+      lazyMount
+      data-session="true"
       data-testid={`activity-session-${session.id}`}
       media={
         <StatusDot
@@ -168,7 +170,11 @@ function SessionEpisodeRow({
           </Badge>
         ) : undefined
       }
-      meta={<bdi dir="auto">{formatTimeAgo(recent, bcp47, t, nowMs)}</bdi>}
+      meta={
+        <bdi className={styles.time} dir="auto">
+          {formatTimeAgo(recent, bcp47, t, nowMs)}
+        </bdi>
+      }
       actions={
         <Menu>
           <MenuTrigger asChild>
@@ -199,7 +205,7 @@ function SessionEpisodeRow({
       }
     >
       {events.length ? (
-        <ul className={styles.branch} role="list" aria-label={session.name}>
+        <DisclosureList aria-label={session.name}>
           {events.map((ev) => (
             <ActivityEventRow
               key={ev.id}
@@ -208,13 +214,13 @@ function SessionEpisodeRow({
               parentAgent={session.agentName}
             />
           ))}
-        </ul>
+        </DisclosureList>
       ) : (
         <Text as="p" size="body-xs" color="muted">
           {t('agents.activity.emptyTitle')}
         </Text>
       )}
-    </ActivityRow>
+    </CollapsibleRow>
   );
 }
 
@@ -509,11 +515,7 @@ export function ActivityPage(): ReactElement {
           </Empty>
         ) : group === 'session' ? (
           <div className={styles.sessionList} data-testid="activity-sessions-list">
-            <ul
-              aria-label={t('agents.activity.groupSession')}
-              className={styles.records}
-              role="list"
-            >
+            <DisclosureList branches alignActions aria-label={t('agents.activity.groupSession')}>
               {visibleSessions.map(({ session, events, allSessionEvents }) => (
                 <SessionEpisodeRow
                   key={session.id}
@@ -530,14 +532,12 @@ export function ActivityPage(): ReactElement {
                   onRequestDelete={setDeleteTarget}
                 />
               ))}
-            </ul>
+            </DisclosureList>
           </div>
         ) : (
-          <ul
+          <DisclosureList
             key={group}
             aria-label={group === 'outside' ? outsideLabel : t('agents.activity.groupNone')}
-            className={styles.records}
-            role="list"
             data-testid={
               group === 'outside' ? 'activity-outside-timeline' : 'activity-flat-timeline'
             }
@@ -550,7 +550,7 @@ export function ActivityPage(): ReactElement {
                 sessionName={ev.sessionId ? sessionMap.get(ev.sessionId) : undefined}
               />
             ))}
-          </ul>
+          </DisclosureList>
         )}
       </div>
 
@@ -734,7 +734,7 @@ function SessionDetail({ sessionId }: { sessionId: string }): ReactElement {
             <EmptyDescription>{t('agents.activity.emptyBody')}</EmptyDescription>
           </Empty>
         ) : (
-          <ul aria-label={t('agents.activity.title')} className={styles.records} role="list">
+          <DisclosureList aria-label={t('agents.activity.title')}>
             {events.map((ev) => (
               <ActivityEventRow
                 key={ev.id}
@@ -743,7 +743,7 @@ function SessionDetail({ sessionId }: { sessionId: string }): ReactElement {
                 parentAgent={session.agentName}
               />
             ))}
-          </ul>
+          </DisclosureList>
         )}
       </div>
     </AgentsLayout>

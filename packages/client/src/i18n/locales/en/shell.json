@@ -76,6 +76,7 @@
     "newNote": "New note",
     "newNoteEditorToastTitle": "Note editor arrives in slice 4",
     "newNoteEditorToastBody": "Local fixture workspace is read-only during layout iteration.",
+    "moved": "Moved {{title}} to {{folder}}",
     "treeAria": "{{space}} {{scope}}",
     "emptyFavoritesTitle": "No favorite notes",
     "emptyFavoritesBody": "Star a note in the reader header to keep it pinned here.",

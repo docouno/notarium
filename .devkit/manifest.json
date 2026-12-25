@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "version": "0.5.1",
   "releaseIdentity": "870146c4055749dd0e4555e49605c3dcd697444f481ef197ff043796c33df74c",
-  "generation": "5c1ed814-9582-40c7-af21-d0d5bb1b6c8e",
+  "generation": "4a5e312c-802c-4d40-af02-a49b05bafe73",
   "packageMode": "registry",
   "managed": {
     ".devkit/compose.apps.yaml": {

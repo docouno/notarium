@@ -15,7 +15,6 @@ import {
   List,
   ListItem,
   ListItemContent,
-  ListItemDescription,
   ListItemMedia,
   ListItemMeta,
   ListItemTitle,
@@ -63,10 +62,10 @@ export function FolderChildrenSummary({
             <EmptyDescription>{t('reader.folder.emptyBody')}</EmptyDescription>
           </Empty>
         ) : (
-          <List aria-label={t('reader.folder.contentsAria')} markers={false} dividers size="m">
+          <List aria-label={t('reader.folder.contentsAria')} markers={false} size="m">
             {folders.map((folder) => (
               <ListItem key={`folder:${folder.path}`}>
-                <ListItemContent asChild>
+                <ListItemContent asChild disclosure={false}>
                   <Link
                     to={folderPageHref(space, folder)}
                     data-testid="folder-summary-folder"
@@ -98,17 +97,18 @@ export function FolderChildrenSummary({
 
             {notes.map((note) => (
               <ListItem key={`note:${note.id}`}>
-                <ListItemContent asChild>
+                <ListItemContent asChild disclosure={false}>
                   <Link
                     to={noteRoute(note.id, effectiveSlug(note.slug, note.title))}
                     data-testid="folder-summary-note"
                     data-id={note.id}
                   >
-                    <ListItemMedia>
-                      <Icon icon={FileText} usage="slot" size="s" color="muted" />
-                    </ListItemMedia>
+                    {folders.length > 0 && (
+                      <ListItemMedia>
+                        <Icon icon={FileText} usage="slot" size="s" color="muted" />
+                      </ListItemMedia>
+                    )}
                     <ListItemTitle>{note.title}</ListItemTitle>
-                    <ListItemDescription>{note.excerpt}</ListItemDescription>
                     <ListItemMeta>
                       <Text as="span" size="caption-l" color="muted" tabularNums>
                         {formatTimeAgo(note.modifiedAt, bcp47, t, port.nowMs())}

@@ -9,6 +9,8 @@ export interface WorkspaceContextValue {
   readonly spaces: readonly SpaceSummary[];
   readonly explorerScope: ExplorerScope;
   readonly setExplorerScope: (scope: ExplorerScope) => void;
+  readonly expandedFolders: readonly string[];
+  readonly setExpandedFolders: (keys: readonly string[]) => void;
   readonly dataVersion: number;
   readonly platform: string;
 }

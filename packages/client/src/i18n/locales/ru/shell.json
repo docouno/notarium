@@ -78,6 +78,7 @@
     "newNote": "Новая заметка",
     "newNoteEditorToastTitle": "Редактор заметок появится в срезе 4",
     "newNoteEditorToastBody": "Локальный стенд на фикстурах работает в режиме чтения.",
+    "moved": "Заметка «{{title}}» перемещена в «{{folder}}»",
     "treeAria": "{{space}} — {{scope}}",
     "emptyFavoritesTitle": "Нет избранных заметок",
     "emptyFavoritesBody": "Отметьте заметку звёздочкой в шапке чтения, чтобы закрепить её здесь.",

@@ -37,12 +37,12 @@ import {
   Select,
   Text,
   Tooltip,
+  VisuallyHidden,
   useToast,
 } from '@docouno/unica';
+import { useListDrag, type ListMove } from '@docouno/unica/dnd';
 import { AllocationBar, Meter } from '@docouno/unica/viz';
 import {
-  ArrowDown,
-  ArrowUp,
   Brain,
   ExternalLink,
   Eye,
@@ -66,6 +66,7 @@ import { useDataPort } from '../../data/ports.js';
 import type {
   AgentMemoryNote,
   ContextEntry,
+  ContextSetItem,
   ContextLayerSnapshot,
   ContextScopeSnapshot,
 } from '../../data/types.js';
@@ -124,26 +125,24 @@ function TokenMeter({
 
 function ContextEntryRow({
   entry,
-  index,
-  total,
+  dragId,
   budget,
   layerId,
   editable,
   activeSpace,
-  onMove,
+  onMoveNote,
   onUnpin,
   onOpenAddNotes,
   onRemoveFromSet,
   onRequestDeleteSet,
 }: {
   readonly entry: ContextEntry;
-  readonly index: number;
-  readonly total: number;
+  readonly dragId: string | undefined;
   readonly budget: number;
   readonly layerId: 'role' | 'project' | 'personal';
   readonly editable: boolean;
   readonly activeSpace: string;
-  readonly onMove: (from: number, to: number) => void;
+  readonly onMoveNote: (setId: string, move: ListMove, title: string) => void;
   readonly onUnpin: () => void;
   readonly onOpenAddNotes: (setId: string, setName: string) => void;
   readonly onRemoveFromSet: (setId: string, noteId: string) => void;
@@ -158,6 +157,7 @@ function ContextEntryRow({
     const hasSignals = pin.isFolderPage || pin.space !== activeSpace || pin.trimmed;
     return (
       <CollapsibleRow
+        dragId={dragId}
         data-trimmed={pin.trimmed ? 'true' : undefined}
         data-testid={`context-pin-${pin.noteId}`}
         label={pin.title}
@@ -197,7 +197,7 @@ function ContextEntryRow({
                 size="s"
                 variant="ghost"
                 icon={MoreVertical}
-                aria-label={pin.title}
+                aria-label={t('agents.context.entryActions', { title: pin.title })}
                 data-testid={`context-pin-menu-${pin.noteId}`}
               />
             </MenuTrigger>
@@ -210,25 +210,6 @@ function ContextEntryRow({
               >
                 {t('agents.context.openNote')}
               </MenuItem>
-              {editable && total > 1 && (
-                <>
-                  <MenuSeparator />
-                  <MenuItem
-                    icon={ArrowUp}
-                    disabled={index === 0}
-                    onClick={() => onMove(index, index - 1)}
-                  >
-                    {t('agents.context.moveUpAria')}
-                  </MenuItem>
-                  <MenuItem
-                    icon={ArrowDown}
-                    disabled={index === total - 1}
-                    onClick={() => onMove(index, index + 1)}
-                  >
-                    {t('agents.context.moveDownAria')}
-                  </MenuItem>
-                </>
-              )}
               {editable && (
                 <>
                   <MenuSeparator />
@@ -263,6 +244,7 @@ function ContextEntryRow({
   const { set } = entry;
   return (
     <CollapsibleRow
+      dragId={dragId}
       data-trimmed={set.trimmed ? 'true' : undefined}
       data-testid={`context-set-${set.id}`}
       media={<Icon icon={Layers} size="s" color="muted" usage="slot" />}
@@ -303,7 +285,7 @@ function ContextEntryRow({
                 size="s"
                 variant="ghost"
                 icon={MoreVertical}
-                aria-label={set.name}
+                aria-label={t('agents.context.entryActions', { title: set.name })}
                 data-testid={`context-set-menu-${set.id}`}
               />
             </MenuTrigger>
@@ -311,25 +293,6 @@ function ContextEntryRow({
               <MenuItem icon={Plus} onClick={() => onOpenAddNotes(set.id, set.name)}>
                 {t('agents.context.addNotesToSet')}
               </MenuItem>
-              {total > 1 && (
-                <>
-                  <MenuSeparator />
-                  <MenuItem
-                    icon={ArrowUp}
-                    disabled={index === 0}
-                    onClick={() => onMove(index, index - 1)}
-                  >
-                    {t('agents.context.moveUpAria')}
-                  </MenuItem>
-                  <MenuItem
-                    icon={ArrowDown}
-                    disabled={index === total - 1}
-                    onClick={() => onMove(index, index + 1)}
-                  >
-                    {t('agents.context.moveDownAria')}
-                  </MenuItem>
-                </>
-              )}
               <MenuSeparator />
               <MenuItem icon={PinOff} onClick={onUnpin}>
                 {t('agents.context.unpin')}
@@ -347,44 +310,12 @@ function ContextEntryRow({
       }
     >
       {set.items.length > 0 ? (
-        <DisclosureList aria-label={set.name}>
-          {set.items.map((item) => (
-            <ListRecord
-              key={item.noteId}
-              label={
-                item.available ? (
-                  <InlineLink asChild size="inherit" tone="inherit" underline="hover">
-                    <Link to={noteRoute(item.noteId, effectiveSlug(item.slug, item.title))}>
-                      {item.title}
-                    </Link>
-                  </InlineLink>
-                ) : (
-                  <Text as="span" size="caption-l" color="subtle">
-                    {item.title}
-                  </Text>
-                )
-              }
-              meta={
-                item.available
-                  ? t('agents.context.tokensShort', { tokens: item.tokens })
-                  : undefined
-              }
-              actions={
-                editable ? (
-                  <Tooltip label={t('agents.context.removeFromSet')}>
-                    <IconButton
-                      size="s"
-                      variant="ghost"
-                      icon={PinOff}
-                      aria-label={t('agents.context.removeFromSet')}
-                      onClick={() => onRemoveFromSet(set.id, item.noteId)}
-                    />
-                  </Tooltip>
-                ) : undefined
-              }
-            />
-          ))}
-        </DisclosureList>
+        <ContextSetNotes
+          set={set}
+          editable={editable}
+          onMove={(move, title) => onMoveNote(set.id, move, title)}
+          onRemove={onRemoveFromSet}
+        />
       ) : (
         <div className={styles.entryBody}>
           <Text as="p" size="caption-l" color="subtle" className={styles.entryExcerpt}>
@@ -393,6 +324,82 @@ function ContextEntryRow({
         </div>
       )}
     </CollapsibleRow>
+  );
+}
+
+function ContextSetNotes({
+  set,
+  editable,
+  onMove,
+  onRemove,
+}: {
+  readonly set: ContextSetItem;
+  readonly editable: boolean;
+  readonly onMove: (move: ListMove, title: string) => void;
+  readonly onRemove: (setId: string, noteId: string) => void;
+}): ReactElement {
+  const { t } = useI18n();
+  const navigate = useNavigate();
+  const movable = editable && set.items.length > 1;
+  const items = set.items.map((item) => ({ id: item.noteId, label: item.title }));
+  const { ref: orderRef } = useListDrag({
+    items,
+    disabled: !movable,
+    onMove: (move) => {
+      const note = items.find((item) => item.id === move.id);
+      if (note) {
+        onMove(move, note.label);
+      }
+    },
+  });
+  return (
+    <DisclosureList ref={orderRef} alignActions aria-label={set.name}>
+      {set.items.map((item) => {
+        const href = item.available
+          ? noteRoute(item.noteId, effectiveSlug(item.slug, item.title))
+          : undefined;
+        return (
+          <ListRecord
+            key={item.noteId}
+            dragId={movable ? item.noteId : undefined}
+            label={item.title}
+            href={href}
+            onClick={(event) => {
+              if (
+                href &&
+                event.target instanceof Element &&
+                event.target.closest('a') &&
+                !event.defaultPrevented &&
+                !event.metaKey &&
+                !event.ctrlKey &&
+                !event.shiftKey &&
+                !event.altKey &&
+                event.button === 0
+              ) {
+                event.preventDefault();
+                Promise.resolve(navigate(href)).catch(() => undefined);
+              }
+            }}
+            meta={
+              item.available ? t('agents.context.tokensShort', { tokens: item.tokens }) : undefined
+            }
+            actions={
+              editable ? (
+                <Tooltip label={t('agents.context.removeFromSet')}>
+                  <IconButton
+                    size="s"
+                    variant="ghost"
+                    icon={PinOff}
+                    aria-label={t('agents.context.removeFromSet')}
+                    onClick={() => onRemove(set.id, item.noteId)}
+                  />
+                </Tooltip>
+              ) : undefined
+            }
+          />
+        );
+      })}
+    </DisclosureList>
   );
 }
 
@@ -685,6 +692,34 @@ function ContextLayer({
   const toast = useToast();
   const { t, bcp47 } = useI18n();
   const layerKey = layerKeyFor(layer, scope);
+  const [receipt, setReceipt] = useState('');
+  const movable = layer.editable && layer.entries.length > 1;
+  const items = layer.entries.map((entry) =>
+    entry.kind === 'pin'
+      ? { id: entry.pin.id, label: entry.pin.title }
+      : { id: entry.set.id, label: entry.set.name },
+  );
+  function reorder(move: ListMove, title: string, setId?: string): void {
+    if (!layer.editable) {
+      return;
+    }
+    const moved = port.reorderContextEntry(layerKey, move.id, move.beforeId, setId);
+    setReceipt(
+      moved
+        ? t('agents.context.reordered', { title, ...moved })
+        : t('agents.context.reorderFailed', { title }),
+    );
+  }
+  const { ref: orderRef } = useListDrag({
+    items,
+    disabled: !movable,
+    onMove: (move) => {
+      const item = items.find((entry) => entry.id === move.id);
+      if (item) {
+        reorder(move, item.label);
+      }
+    },
+  });
   const pinsTitle =
     layer.id === 'role'
       ? t('agents.context.rolePins')
@@ -748,6 +783,7 @@ function ContextLayer({
           </Text>
         )}
 
+        <VisuallyHidden role="status">{receipt}</VisuallyHidden>
         {layer.entries.length === 0 ? (
           <Empty size="s" data-testid={`context-pins-empty-${layer.id}`}>
             <EmptyMedia icon={Pin} color="muted" />
@@ -770,18 +806,17 @@ function ContextLayer({
             )}
           </Empty>
         ) : (
-          <DisclosureList branches aria-label={pinsTitle} alignActions>
+          <DisclosureList ref={orderRef} branches aria-label={pinsTitle} alignActions>
             {layer.entries.map((entry, idx) => (
               <ContextEntryRow
                 key={entry.kind === 'pin' ? entry.pin.id : entry.set.id}
                 entry={entry}
-                index={idx}
-                total={layer.entries.length}
+                dragId={movable ? items[idx]!.id : undefined}
                 budget={budget}
                 layerId={layer.id}
                 editable={layer.editable}
                 activeSpace={space}
-                onMove={(from, to) => port.reorderContextEntry(layerKey, from, to)}
+                onMoveNote={(setId, move, title) => reorder(move, title, setId)}
                 onUnpin={() => {
                   const id = entry.kind === 'pin' ? entry.pin.id : entry.set.id;
                   port.unpinFromContext(layerKey, entry.kind, id);

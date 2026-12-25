@@ -9,7 +9,7 @@ export interface SpaceSummary {
 }
 
 export interface FolderEntry {
-  readonly id?: string;
+  readonly id: string;
   readonly path: string;
   readonly name: string;
   readonly parentPath: string;

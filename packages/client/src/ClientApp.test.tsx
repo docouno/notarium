@@ -258,6 +258,30 @@ it('switches interface language live between English and lazy-loaded Russian inc
   expect(document.documentElement.lang).toBe('en');
 });
 
+it('keeps visited folders open and respects explicit collapses during navigation', () => {
+  renderApp(['/n/n-canon-cas/canonical-storage-and-zstd-cas-layout']);
+  const folder = (name: string) =>
+    screen.getByRole('treeitem', { name: new RegExp('^' + name + ',') });
+  const expanded = (name: string) => folder(name).getAttribute('aria-expanded');
+  expect(expanded('storage')).toBe('true');
+  fireEvent.click(folder('notes'));
+  expect(expanded('notes')).toBe('true');
+  expect(expanded('storage')).toBe('true');
+  fireEvent.click(folder('architecture'));
+  expect(expanded('notes')).toBe('true');
+  expect(expanded('storage')).toBe('true');
+  fireEvent.keyDown(folder('notes'), { key: 'ArrowLeft' });
+  fireEvent.click(folder('decisions'));
+  expect(expanded('notes')).toBe('false');
+  expect(expanded('storage')).toBe('true');
+  fireEvent.click(screen.getByTestId('explorer-collapse-all'));
+  expect(expanded('architecture')).toBe('false');
+  fireEvent.click(folder('notes'));
+  expect(expanded('notes')).toBe('true');
+  expect(expanded('architecture')).toBe('false');
+  expect(expanded('decisions')).toBe('false');
+});
+
 it('navigates to dedicated Favorites route with exclusive rail highlight and favorites-only aside', () => {
   renderApp(['/s/engineering']);
 
@@ -568,6 +592,57 @@ it('renders Agents Abilities library, Explorer datasets, unhealthy attachment wa
   expect(screen.getByText('Updated storage invariants role description.')).toBeDefined();
 });
 
+it('changes pin and nested note priorities independently and retains the expanded set', async () => {
+  const port = createMockDataPort();
+  renderApp(['/agents/context/core-architecture?role=role-storage-architect'], { dataPort: port });
+  const group = await screen.findByTestId('context-set-cset-storage-invariants');
+  const title = within(group).getByRole('button', { name: 'Storage invariants', expanded: false });
+  fireEvent.click(title);
+  const links = () => within(group).getAllByRole('link');
+  const project = () =>
+    port
+      .getContextScope('engineering', 'core-architecture', 'role-storage-architect')
+      .layers.find((layer) => layer.id === 'project')!.entries;
+  const [first, second, third] = links();
+  function move(control: HTMLElement, direction: string, commit = true): void {
+    act(() => control.focus());
+    fireEvent.keyDown(control, { key: ' ', ctrlKey: true });
+    fireEvent.keyDown(control, { key: direction });
+    fireEvent.keyDown(control, { key: commit ? 'Enter' : 'Escape' });
+  }
+  move(first!, 'ArrowDown', false);
+  expect(links()).toEqual([first, second, third]);
+  move(first!, 'ArrowDown');
+  expect(links()).toEqual([second, first, third]);
+  expect(document.activeElement).toBe(first);
+  const receipt = within(screen.getByTestId('context-layer-project'));
+  expect(receipt.getByText(/to position 2 of 3$/)).toBeDefined();
+  move(first!, 'ArrowDown');
+  expect(links()).toEqual([second, third, first]);
+  expect(receipt.getByText(/to position 3 of 3$/)).toBeDefined();
+  move(first!, 'ArrowUp');
+  expect(project()[3]?.kind).toBe('set');
+  act(() => {
+    port.trashNote('n-canon-cas');
+  });
+  expect(project()[2]?.kind).toBe('set');
+  move(title, 'ArrowUp');
+  expect(project()[1]?.kind).toBe('set');
+  expect(receipt.getByText('Moved Storage invariants to position 2 of 3')).toBeDefined();
+  expect(title.getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement).toBe(title);
+  expect(links()).toEqual([second, first, third]);
+  expect(
+    port.reorderContextEntry(
+      'project:core-architecture',
+      'n-adr-rustls',
+      'stale',
+      'cset-storage-invariants',
+    ),
+  ).toBeNull();
+  expect(links()).toEqual([second, first, third]);
+});
+
 it('shows the full context, filters by layer and opens Activity with Sessions & Diagnostics', async () => {
   renderApp(['/agents/context/core-architecture?role=role-storage-architect']);
 
@@ -606,6 +681,10 @@ it('shows the full context, filters by layer and opens Activity with Sessions & 
 
   // Navigate to Activity -> flat timeline, Sessions grouping, Diagnostics tab, and episode detail.
   fireEvent.click(screen.getByTestId('agents-pill-activity'));
+  // Let React commit the lazy route before querying the new page in jsdom.
+  await act(async () => {
+    await vi.dynamicImportSettled();
+  });
   expect(await screen.findByTestId('activity-page')).toBeDefined();
   expect(screen.getByTestId('activity-flat-timeline')).toBeDefined();
   const activityAside = within(await screen.findByTestId('activity-aside'));
@@ -619,8 +698,16 @@ it('shows the full context, filters by layer and opens Activity with Sessions & 
     .getAllByRole('button', { expanded: false })
     .find((button) => !button.hasAttribute('aria-haspopup'));
   expect(firstSession).toBeDefined();
+  expect(screen.queryByTestId('activity-event-evt-01')).toBeNull();
   fireEvent.click(firstSession!);
   expect(firstSession!.getAttribute('aria-expanded')).toBe('true');
+  const event = within(screen.getByTestId('activity-event-evt-01')).getByRole('button');
+  fireEvent.click(event);
+  expect(event.getAttribute('aria-expanded')).toBe('true');
+  fireEvent.click(firstSession!);
+  fireEvent.click(firstSession!);
+  expect(event.getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByTestId('activity-event-evt-01').contains(event)).toBe(true);
   fireEvent.click(screen.getByRole('radio', { name: 'No session' }));
   expect(screen.getByTestId('activity-outside-timeline')).toBeDefined();
   expect(screen.queryByTestId('activity-sessions-list')).toBeNull();
@@ -722,6 +809,72 @@ it('renders standalone Auth screens with validation, empty-hash expired handling
   expect(await screen.findByTestId('auth-access-lost')).toBeDefined();
 });
 
+it('moves a folder with its cover, children and project while rejecting cycles', () => {
+  const port = createMockDataPort();
+  const updates = vi.fn();
+  const unsubscribe = port.subscribe(updates);
+  expect(port.moveFolder('engineering', 'fld-arch', 'fld-storage')).toBeNull();
+  expect(port.moveFolder('engineering', 'fld-arch', 'fld-arch')).toBeNull();
+  expect(port.moveFolder('engineering', 'fld-arch', 'fld-read')).toBeNull();
+  expect(port.moveFolder('engineering', 'fld-arch', null)).toBeNull();
+  expect(updates).not.toHaveBeenCalled();
+  expect(port.moveFolder('engineering', 'fld-arch', 'fld-notes')?.path).toBe('notes/architecture');
+  expect(updates).toHaveBeenCalledTimes(1);
+  expect(port.getFolderById('fld-storage')?.folder.parentPath).toBe('notes/architecture');
+  expect(port.getNote('n-canon-cas')?.filePath).toBe(
+    'notes/architecture/storage/canonical-storage-and-zstd-cas-layout.md',
+  );
+  expect(port.getNote('n-arch-index')?.filePath).toBe('notes/architecture/index.md');
+  expect(
+    port.getDashboard('engineering')?.projects.find((p) => p.slug === 'core-architecture')?.path,
+  ).toBe('notes/architecture');
+  expect(port.moveFolder('engineering', 'fld-arch', null)?.path).toBe('architecture');
+  expect(port.getNote('n-canon-cas')?.folderPath).toBe('architecture/storage');
+  unsubscribe();
+});
+
+it('keeps focus and selection when moving a folder immediately after opening it', () => {
+  const dataPort = createMockDataPort();
+  renderApp(['/n/n-canon-cas/canonical-storage-and-zstd-cas-layout'], { dataPort });
+  const tree = screen.getByRole('tree', { name: 'Engineering Files' });
+  const storage = () => within(tree).getByRole('treeitem', { name: /^storage,/ });
+  const source = storage();
+  act(() => {
+    source.focus();
+    fireEvent.click(source);
+    fireEvent.keyDown(source, { key: ' ', ctrlKey: true });
+    // The top level sits above the first folder.
+    fireEvent.keyDown(source, { key: 'ArrowUp' });
+    fireEvent.keyDown(source, { key: 'ArrowUp' });
+    fireEvent.keyDown(source, { key: 'Enter' });
+  });
+  expect(dataPort.getNote('n-canon-cas')?.folderPath).toBe('storage');
+  expect(storage().getAttribute('aria-selected')).toBe('true');
+  expect(storage().getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement).toBe(storage());
+});
+
+it('lets the explorer move a note out of a nested folder without changing its identity', () => {
+  const dataPort = createMockDataPort();
+  renderApp(['/n/n-canon-cas/canonical-storage-and-zstd-cas-layout'], { dataPort });
+  const tree = screen.getByRole('tree', { name: 'Engineering Files' });
+  const row = within(tree).getByRole('treeitem', { name: 'Canonical storage and Zstd CAS layout' });
+  act(() => row.focus());
+  fireEvent.keyDown(row, { key: ' ', ctrlKey: true });
+  // The previous two visible entries are storage and its parent architecture.
+  fireEvent.keyDown(row, { key: 'ArrowUp' });
+  fireEvent.keyDown(row, { key: 'ArrowUp' });
+  fireEvent.keyDown(row, { key: 'Enter' });
+  expect(dataPort.getNote('n-canon-cas')?.filePath).toBe(
+    'architecture/canonical-storage-and-zstd-cas-layout.md',
+  );
+  expect(
+    within(tree)
+      .getByRole('treeitem', { name: 'Canonical storage and Zstd CAS layout' })
+      .getAttribute('aria-selected'),
+  ).toBe('true');
+});
+
 it('renders Declarative Views (nota) in full-width workspace mode with live card move, Trash modal, and inline mode', () => {
   const { unmount } = renderApp(['/n/n-release-checklist/v1-0-release-readiness-checklist']);
 
@@ -731,10 +884,12 @@ it('renders Declarative Views (nota) in full-width workspace mode with live card
   expect(screen.getByTestId('nota-board-view')).toBeDefined();
   expect(screen.getByTestId('nota-board-col-accepted')).toBeDefined();
 
-  // Move a card via keyboard-accessible menu and verify column updates.
-  const firstCardMenu = screen.getByTestId('nota-card-menu-n-canon-cas');
-  fireEvent.click(firstCardMenu);
-  fireEvent.click(screen.getByTestId('nota-move-n-canon-cas-to-draft'));
+  // The title link opens the note on Enter and picks it up on Space.
+  const link = within(screen.getByTestId('nota-board-card-n-canon-cas')).getByRole('link');
+  act(() => link.focus());
+  for (const key of [' ', 'ArrowLeft', 'ArrowLeft', 'Enter']) {
+    fireEvent.keyDown(link, { key });
+  }
   expect(
     within(screen.getByTestId('nota-board-col-draft')).getByTestId('nota-board-card-n-canon-cas'),
   ).toBeDefined();
@@ -758,7 +913,7 @@ it('renders Declarative Views (nota) in full-width workspace mode with live card
   expect(screen.getByTestId('nota-table-view')).toBeDefined();
 });
 
-it('focuses the destination when a menu move filters the card out of the board', async () => {
+it('focuses the destination when a keyboard move filters the card out of the board', async () => {
   const dataPort = createMockDataPort();
   const note = dataPort.getNote('n-release-checklist')!;
   dataPort.saveNote({
@@ -771,18 +926,22 @@ it('focuses the destination when a menu move filters the card out of the board',
   });
   renderApp(['/n/n-release-checklist/v1-0-release-readiness-checklist?order=manual'], { dataPort });
   const board = within(screen.getByTestId('nota-board-view'));
-  fireEvent.click(board.getByTestId('nota-card-menu-n-ci-shards'));
-  fireEvent.click(screen.getByTestId('nota-move-n-ci-shards-to-accepted'));
+  const link = within(board.getByTestId('nota-board-card-n-ci-shards')).getByRole('link');
+  act(() => link.focus());
+  for (const key of [' ', 'ArrowRight', 'ArrowRight', 'Enter']) {
+    fireEvent.keyDown(link, { key });
+  }
 
   expect(board.queryByTestId('nota-board-card-n-ci-shards')).toBeNull();
-  await board.findByText(/Moved to Accepted/);
+  const receipt = await board.findByText(/Moved to Accepted/);
+  expect(receipt.getAttribute('role')).toBe('status');
   expect(document.activeElement).toBe(
     within(board.getByTestId('nota-board-col-accepted')).getByRole('heading'),
   );
-  expect(board.getByRole('status').textContent).not.toContain('position');
+  expect(receipt.textContent).not.toContain('position');
 });
 
-it('keeps column controls in the workspace and lets an embedded board scroll directly', () => {
+it('lets the workspace and embedded boards scroll directly', () => {
   const resize = new Set<() => void>();
   class BoardObserver {
     constructor(private readonly callback: ResizeObserverCallback) {}
@@ -817,8 +976,8 @@ it('keeps column controls in the workspace and lets an embedded board scroll dir
 
   const workspace = renderApp(['/n/n-release-checklist/v1-0-release-readiness-checklist']);
   expect(
-    within(overflowBoard().board).getByRole('button', { name: 'Jump to column' }),
-  ).toBeDefined();
+    within(overflowBoard().board).queryByRole('button', { name: 'Jump to column' }),
+  ).toBeNull();
   workspace.unmount();
 
   renderApp(['/n/n-arch-index/architecture']);

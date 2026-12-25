@@ -4,10 +4,10 @@ import {
   createHashRouter,
   createMemoryRouter,
   Navigate,
-  RouterProvider,
   useParams,
   type RouteObject,
 } from 'react-router';
+import { RouterProvider } from 'react-router/dom';
 import type { ThemePreset } from '@docouno/unica';
 import { DataPortProvider } from '../data/DataPortProvider.js';
 import type { WorkspaceDataPort } from '../data/ports.js';

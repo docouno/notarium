@@ -18,16 +18,19 @@ import {
   Tooltip,
   TreeItem,
   TreeView,
+  VisuallyHidden,
 } from '@docouno/unica';
-import { ChevronsDownUp, FileText, Folder, FolderKanban, Kanban, Plus } from 'lucide-react';
+import { useTreeDrag } from '@docouno/unica/dnd';
 import {
-  effectiveSlug,
-  folderCrumbs,
-  folderPageHref,
-  folderRoute,
-  noteRoute,
-  parseAppPath,
-} from '../app/routePaths.js';
+  ChevronsDownUp,
+  FileText,
+  Folder,
+  FolderKanban,
+  FolderOpen,
+  Kanban,
+  Plus,
+} from 'lucide-react';
+import { effectiveSlug, folderRoute, noteRoute, parseAppPath } from '../app/routePaths.js';
 import { useDataPort } from '../data/ports.js';
 import type { FolderEntry, NoteSummary } from '../data/types.js';
 import { useNoteEditor } from '../features/editor/noteEditorContext.js';
@@ -93,8 +96,12 @@ function buildFolderTree(
   }
 
   if (scope === 'projects') {
+    // Keep nested projects reachable exactly once, even below an ordinary folder.
+    function projects(branch: FolderBranch): FolderBranch[] {
+      return branch.folder.isProject ? [branch] : branch.children.flatMap(projects);
+    }
     return {
-      branches: rootBranches.filter((branch) => branch.folder.isProject),
+      branches: rootBranches.flatMap(projects),
       rootNotes: [],
     };
   }
@@ -122,10 +129,11 @@ function renderBranch(branch: FolderBranch, usePrunedCount: boolean): ReactEleme
 
   return (
     <TreeItem
-      key={`folder:${branch.folder.path}`}
-      value={`folder:${branch.folder.path}`}
+      key={`folder:${branch.folder.id}`}
+      value={`folder:${branch.folder.id}`}
       label={branch.folder.name}
       icon={branch.folder.isProject ? FolderKanban : Folder}
+      expandedIcon={FolderOpen}
       count={usePrunedCount ? prunedCount : branch.folder.noteCount || prunedCount}
       branch={branch.children.length === 0 && branch.notes.length === 0}
     >
@@ -147,7 +155,15 @@ export function ExplorerAside({
 }: {
   readonly onNavigateComplete: () => void;
 }): ReactElement {
-  const { space, activeSpace, explorerScope, setExplorerScope, dataVersion } = useWorkspace();
+  const {
+    space,
+    activeSpace,
+    explorerScope,
+    setExplorerScope,
+    dataVersion,
+    expandedFolders,
+    setExpandedFolders,
+  } = useWorkspace();
   const port = useDataPort();
   const navigate = useNavigate();
   const location = useLocation();
@@ -187,55 +203,17 @@ export function ExplorerAside({
         ? parsed.path
         : null;
 
-  const defaultExpanded = useMemo(() => {
-    const set = new Set<string>(
-      (tree?.folders ?? [])
-        .filter((folder) => !folder.parentPath)
-        .slice(0, 4)
-        .map((folder) => `folder:${folder.path}`),
-    );
-    if (activeFolderPath) {
-      for (const crumb of folderCrumbs(activeFolderPath)) {
-        set.add(`folder:${crumb.path}`);
-      }
-    }
-    return [...set];
-  }, [activeFolderPath, tree]);
-
-  const [expandedBySpace, setExpandedBySpace] = useState<Record<string, readonly string[]>>({});
-
+  const folderByKey = useMemo(
+    () => new Map((tree?.folders ?? []).map((folder) => ['folder:' + folder.id, folder])),
+    [tree],
+  );
+  const selectedFolder = activeFolderPath && folderByPath.get(activeFolderPath);
   const selectedTreeValue =
-    parsed.kind === 'note'
-      ? activeNote?.isFolderPage && activeNote.folderPath
-        ? `folder:${activeNote.folderPath}`
-        : `note:${parsed.id}`
-      : parsed.kind === 'files' && parsed.path
-        ? `folder:${parsed.path}`
+    parsed.kind === 'note' && !activeNote?.isFolderPage
+      ? 'note:' + parsed.id
+      : selectedFolder
+        ? 'folder:' + selectedFolder.id
         : null;
-
-  const revealKey = `${space}:${location.pathname}`;
-  const [lastRevealKey, setLastRevealKey] = useState<string>(revealKey);
-
-  const currentExpanded = expandedBySpace[space] ?? defaultExpanded;
-  if (revealKey !== lastRevealKey) {
-    setLastRevealKey(revealKey);
-    if (activeFolderPath) {
-      const ancestorKeys = folderCrumbs(activeFolderPath).map((crumb) => `folder:${crumb.path}`);
-      const missing = ancestorKeys.filter((key) => !currentExpanded.includes(key));
-      if (missing.length > 0) {
-        setExpandedBySpace((prev) => ({
-          ...prev,
-          [space]: [...(prev[space] ?? defaultExpanded), ...missing],
-        }));
-      }
-    }
-  }
-
-  const expandedValues = expandedBySpace[space] ?? defaultExpanded;
-
-  const setExpanded = (next: readonly string[]): void => {
-    setExpandedBySpace((current) => ({ ...current, [space]: next }));
-  };
 
   const isFavoritesRoute = parsed.kind === 'favorites';
   const effectiveTreeScope: ExplorerScope | 'favorites' = isFavoritesRoute
@@ -248,26 +226,94 @@ export function ExplorerAside({
   );
 
   const projectFolders = useMemo(
-    () => (tree?.folders ?? []).filter((folder) => folder.isProject && !folder.parentPath),
+    () => (tree?.folders ?? []).filter((folder) => folder.isProject),
     [tree],
   );
 
-  function handleActivate(value: string): void {
-    if (value.startsWith('folder:')) {
-      const folderPath = value.slice('folder:'.length);
-      const folder = folderByPath.get(folderPath);
-      const href = folder ? folderPageHref(space, folder) : folderRoute(space, folderPath);
-      Promise.resolve(navigate(href)).catch(() => undefined);
+  const [receipt, setReceipt] = useState('');
+  const drag = useTreeDrag({
+    disabled: effectiveTreeScope !== 'files',
+    canMove: ({ id, parentId }) => {
+      const folder = folderByKey.get(id);
+      if (!folder) {
+        return true;
+      }
+      const parent = parentId ? folderByKey.get(parentId) : null;
+      return !folderByPath.has(parent ? parent.path + '/' + folder.name : folder.name);
+    },
+    onMove: ({ id, parentId }) => {
+      const parent = parentId ? folderByKey.get(parentId) : null;
+      if (parentId && !parent) {
+        return;
+      }
+      const path = parent?.path ?? '';
+      const folder = folderByKey.get(id);
+      if (folder) {
+        const moved = port.moveFolder(space, folder.id, parent?.id ?? null);
+        if (!moved) {
+          return;
+        }
+        if (
+          parsed.kind === 'files' &&
+          (parsed.path === folder.path || parsed.path.startsWith(folder.path + '/'))
+        ) {
+          const pathname = folderRoute(space, moved.path + parsed.path.slice(folder.path.length));
+          Promise.resolve(
+            navigate(
+              { pathname, search: location.search, hash: location.hash },
+              { replace: true, flushSync: true },
+            ),
+          ).catch(() => undefined);
+        }
+        setReceipt(
+          t('shell.explorer.moved', { title: folder.name, folder: path || activeSpace.name }),
+        );
+      } else {
+        const note = port.moveNoteToFolder(id.slice('note:'.length), path);
+        if (note) {
+          setReceipt(
+            t('shell.explorer.moved', { title: note.title, folder: path || activeSpace.name }),
+          );
+        }
+      }
+    },
+  });
+
+  function openPath(href: string, flushSync = false): void {
+    // AppShell closes the narrow panel when the new path commits. Triggering
+    // it early can close a panel the user has already opened again.
+    if (location.pathname === href) {
       onNavigateComplete();
+    }
+    Promise.resolve(navigate(href, { flushSync })).catch(() => undefined);
+  }
+
+  // The explorer already has the folder. Resolve it before navigating so
+  // a durable-link redirect cannot dismiss a newly reopened panel.
+  function openFolder(path: string): void {
+    const coverId = folderByPath.get(path)?.pageNoteId;
+    const cover = coverId ? port.getNote(coverId) : null;
+    if (cover && !cover.deleted) {
+      openPath(noteRoute(cover.id, effectiveSlug(cover.slug, cover.title)));
+    } else {
+      // A move immediately after opening a path must see that path to rebase it.
+      openPath(folderRoute(space, path), true);
+    }
+  }
+
+  function handleActivate(value: string): void {
+    const folder = folderByKey.get(value);
+    if (folder) {
+      if (value === selectedTreeValue && !expandedFolders.includes(value)) {
+        setExpandedFolders([...expandedFolders, value]);
+      }
+      openFolder(folder.path);
       return;
     }
     if (value.startsWith('note:')) {
       const id = value.slice('note:'.length);
       const note = noteById.get(id);
-      Promise.resolve(
-        navigate(noteRoute(id, note ? effectiveSlug(note.slug, note.title) : undefined)),
-      ).catch(() => undefined);
-      onNavigateComplete();
+      openPath(noteRoute(id, note ? effectiveSlug(note.slug, note.title) : undefined));
     }
   }
 
@@ -314,15 +360,7 @@ export function ExplorerAside({
             <MenuGroup>
               <MenuLabel>{t('shell.explorer.scopeProjects')}</MenuLabel>
               {projectFolders.map((project) => (
-                <MenuItem
-                  key={project.path}
-                  onClick={() => {
-                    Promise.resolve(navigate(folderRoute(space, project.path))).catch(
-                      () => undefined,
-                    );
-                    onNavigateComplete();
-                  }}
-                >
+                <MenuItem key={project.path} onClick={() => openFolder(project.path)}>
                   {project.name}
                 </MenuItem>
               ))}
@@ -341,8 +379,8 @@ export function ExplorerAside({
           variant="ghost"
           icon={ChevronsDownUp}
           aria-label={t('shell.explorer.collapseAll')}
-          disabled={expandedValues.length === 0}
-          onClick={() => setExpanded([])}
+          disabled={expandedFolders.length === 0}
+          onClick={() => setExpandedFolders([])}
           data-testid="explorer-collapse-all"
         />
       </Tooltip>
@@ -368,6 +406,7 @@ export function ExplorerAside({
   return (
     <AppShellAside floatingHeader title={spaceSwitcher}>
       <TreeView
+        drag={drag}
         truncate
         label={scopeHeading}
         aria-label={t('shell.explorer.treeAria', {
@@ -376,8 +415,8 @@ export function ExplorerAside({
         })}
         actions={sectionActions}
         value={selectedTreeValue}
-        expandedValues={expandedValues}
-        onExpandedValuesChange={setExpanded}
+        expandedValues={expandedFolders}
+        onExpandedValuesChange={setExpandedFolders}
         onActivate={handleActivate}
         emptyContent={
           <div className={styles.emptyTree}>
@@ -406,6 +445,7 @@ export function ExplorerAside({
           />
         ))}
       </TreeView>
+      <VisuallyHidden role="status">{receipt}</VisuallyHidden>
     </AppShellAside>
   );
 }

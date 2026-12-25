@@ -938,6 +938,53 @@ function NoteEditorBridge({
   );
 }
 
+// Keep the user's open folders when the navigation panel is replaced or closed.
+// A new destination can reveal its own path without closing sibling branches.
+function useExplorerExpansion(space: string, pathname: string, folderPath: string | undefined) {
+  const port = useDataPort();
+  const [bySpace, setBySpace] = useState<ReadonlyMap<string, readonly string[]>>(() => new Map());
+  const [previous, setPrevious] = useState<{
+    space: string;
+    pathname: string;
+    folderPath: string | undefined;
+  }>();
+  let expanded = bySpace.get(space);
+  if (
+    !expanded ||
+    previous?.space !== space ||
+    previous.pathname !== pathname ||
+    previous.folderPath !== folderPath
+  ) {
+    setPrevious({ space, pathname, folderPath });
+    const folders = port.getSpaceTree(space)?.folders ?? [];
+    const keys = new Set(
+      expanded ??
+        folders
+          .filter((folder) => !folder.parentPath)
+          .slice(0, 4)
+          .map((folder) => 'folder:' + folder.id),
+    );
+    if (folderPath) {
+      for (const folder of folders) {
+        if (folder.path === folderPath || folderPath.startsWith(folder.path + '/')) {
+          keys.add('folder:' + folder.id);
+        }
+      }
+    }
+    if (!expanded || keys.size !== expanded.length) {
+      expanded = [...keys];
+      setBySpace(new Map(bySpace).set(space, expanded));
+    }
+  }
+  const setExpanded = useCallback(
+    (keys: readonly string[]) => {
+      setBySpace((current) => new Map(current).set(space, keys));
+    },
+    [space],
+  );
+  return [expanded, setExpanded] as const;
+}
+
 function WorkspaceShellInner({ platform }: { readonly platform: string }): ReactElement {
   const port = useDataPort();
   const location = useLocation();
@@ -1002,6 +1049,13 @@ function WorkspaceShellInner({ platform }: { readonly platform: string }): React
   const activeNoteId =
     parsed.kind === 'note' && resolvedNote && !resolvedNote.deleted ? resolvedNote.id : null;
 
+  const [expandedFolders, setExpandedFolders] = useExplorerExpansion(
+    activeSpace.slug,
+    location.pathname,
+    parsed.kind === 'files'
+      ? parsed.path
+      : (resolvedNote?.folderPath ?? resolvedFolder?.folder.path),
+  );
   const workspaceValue = useMemo<WorkspaceContextValue>(
     () => ({
       space: activeSpace.slug,
@@ -1009,10 +1063,20 @@ function WorkspaceShellInner({ platform }: { readonly platform: string }): React
       spaces,
       explorerScope,
       setExplorerScope,
+      expandedFolders,
+      setExpandedFolders,
       dataVersion,
       platform,
     }),
-    [activeSpace, dataVersion, explorerScope, platform, spaces],
+    [
+      activeSpace,
+      dataVersion,
+      explorerScope,
+      expandedFolders,
+      setExpandedFolders,
+      platform,
+      spaces,
+    ],
   );
 
   return (

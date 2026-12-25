@@ -75,12 +75,7 @@ export function HealthSurface(): ReactElement {
             </CardAction>
           </CardHeader>
           <CardBody>
-            <List
-              aria-label={t('dashboard.health.brokenListAria')}
-              markers={false}
-              dividers
-              size="m"
-            >
+            <List aria-label={t('dashboard.health.brokenListAria')} markers={false} size="m">
               {ghosts.map((ghost) => {
                 const firstSource = ghost.sources[0];
                 const badge = (
@@ -91,7 +86,7 @@ export function HealthSurface(): ReactElement {
                 return (
                   <ListItem key={ghost.id}>
                     {firstSource ? (
-                      <ListItemContent asChild>
+                      <ListItemContent asChild disclosure={false}>
                         <Link to={noteRoute(firstSource.id)}>
                           <ListItemTitle>{ghost.target}</ListItemTitle>
                           <ListItemDescription>
@@ -129,15 +124,10 @@ export function HealthSurface(): ReactElement {
             </CardAction>
           </CardHeader>
           <CardBody>
-            <List
-              aria-label={t('dashboard.health.staleListAria')}
-              markers={false}
-              dividers
-              size="m"
-            >
+            <List aria-label={t('dashboard.health.staleListAria')} markers={false} size="m">
               {staleAliases.map((edge) => (
                 <ListItem key={edge.id}>
-                  <ListItemContent asChild>
+                  <ListItemContent asChild disclosure={false}>
                     <Link to={noteRoute(edge.sourceId)}>
                       <ListItemTitle>
                         {edge.sourceTitle}{' '}
@@ -182,15 +172,10 @@ export function HealthSurface(): ReactElement {
             </CardAction>
           </CardHeader>
           <CardBody>
-            <List
-              aria-label={t('dashboard.health.orphansListAria')}
-              markers={false}
-              dividers
-              size="m"
-            >
+            <List aria-label={t('dashboard.health.orphansListAria')} markers={false} size="m">
               {orphans.map((note) => (
                 <ListItem key={note.id}>
-                  <ListItemContent asChild>
+                  <ListItemContent asChild disclosure={false}>
                     <Link to={noteRoute(note.id, effectiveSlug(note.slug, note.title))}>
                       <ListItemTitle>{note.title}</ListItemTitle>
                       {note.folderPath && (

@@ -16,12 +16,11 @@ import {
   ListItem,
   ListItemContent,
   ListItemDescription,
-  ListItemMedia,
   ListItemMeta,
   ListItemTitle,
   Text,
 } from '@docouno/unica';
-import { FolderKanban, Folders } from 'lucide-react';
+import { Folders } from 'lucide-react';
 import { folderRoute } from '../../app/routePaths.js';
 import { useDataPort } from '../../data/ports.js';
 import { formatExactDateTime, formatTimeAgo, useI18n } from '../../i18n/index.js';
@@ -59,14 +58,11 @@ export function ProjectsSurface(): ReactElement {
               <EmptyDescription>{t('dashboard.projects.emptyBody')}</EmptyDescription>
             </Empty>
           ) : (
-            <List aria-label={t('dashboard.projects.listAria')} markers={false} dividers size="m">
+            <List aria-label={t('dashboard.projects.listAria')} markers={false} size="m">
               {projects.map((project) => (
                 <ListItem key={project.id}>
-                  <ListItemContent asChild>
+                  <ListItemContent asChild disclosure={false}>
                     <Link to={folderRoute(space, project.path)} data-testid="project-row">
-                      <ListItemMedia>
-                        <Icon icon={FolderKanban} usage="slot" size="m" color="muted" />
-                      </ListItemMedia>
                       <ListItemTitle>{project.displayName}</ListItemTitle>
                       <ListItemDescription>
                         {t('dashboard.projects.rowMeta', {

@@ -69,6 +69,7 @@ export interface WorkspaceDataPort {
   getNoteRevisionDetail(noteId: string, revisionId: string): NoteRevisionDetail | null;
   restoreNoteRevision(noteId: string, revisionId: string): NoteDocument | null;
   getNoteLocalGraph(noteId: string, depth: 1 | 2): LocalGraphSlice | null;
+  moveNoteToFolder(noteId: string, folderPath: string): NoteDocument | null;
   updateNoteField(noteId: string, key: string, value: string | null): NoteDocument | null;
   updateNoteTags(noteId: string, tags: readonly string[]): NoteDocument | null;
   toggleNoteAgentPin(noteId: string): boolean;
@@ -88,6 +89,7 @@ export interface WorkspaceDataPort {
 
   // Files Feed & Folder Page
   getFolderById(id: string): { readonly space: string; readonly folder: FolderEntry } | null;
+  moveFolder(space: string, id: string, parentId: string | null): FolderEntry | null;
   getFolderChildren(space: string, folderPath: string): FolderChildrenResult;
   saveFolderPage(
     space: string,
@@ -159,7 +161,12 @@ export interface WorkspaceDataPort {
   addNotesToContextSet(layerKey: string, setId: string, noteIds: readonly string[]): boolean;
   removeNoteFromContextSet(layerKey: string, setId: string, noteId: string): boolean;
   deleteContextSet(layerKey: string, setId: string): boolean;
-  reorderContextEntry(layerKey: string, fromIndex: number, toIndex: number): boolean;
+  reorderContextEntry(
+    layerKey: string,
+    id: string,
+    beforeId: string | null,
+    setId?: string,
+  ): { readonly position: number; readonly total: number } | null;
 
   listMemoryNotes(space?: string): readonly AgentMemoryNote[];
   getMemoryNote(id: string): AgentMemoryNote | null;

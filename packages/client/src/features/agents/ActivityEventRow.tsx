@@ -1,9 +1,10 @@
-import { ActivityRow } from './ActivityRow.js';
 import styles from './Activity.module.css';
 import { CodeBlockFrame } from '../../markdown/MarkdownBody.js';
 import {
   Badge,
   Code,
+  CollapsibleRow,
+  ListRecord,
   Icon,
   Link as InlineLink,
   List,
@@ -38,7 +39,7 @@ export function ActivityEventRow({
 
   const source = !showSessionLink ? null : event.sessionId ? (
     <InlineLink asChild tone="inherit">
-      <Link className={styles.sessionLink} to={activityEpisodeRoute(event.sessionId)}>
+      <Link to={activityEpisodeRoute(event.sessionId)}>
         <bdi>{sessionName ?? event.sessionId}</bdi>
       </Link>
     </InlineLink>
@@ -61,7 +62,11 @@ export function ActivityEventRow({
   ) : undefined;
   const row = {
     'data-testid': `activity-event-${event.id}`,
-    meta: <bdi dir="auto">{formatTimeAgo(event.timestamp, bcp47, t, port.nowMs())}</bdi>,
+    meta: (
+      <bdi className={styles.time} dir="auto">
+        {formatTimeAgo(event.timestamp, bcp47, t, port.nowMs())}
+      </bdi>
+    ),
     supporting,
     signal: failure,
   };
@@ -99,7 +104,8 @@ export function ActivityEventRow({
       [t('agents.activity.traceResult'), event.resultJson],
     ] as const;
     return (
-      <ActivityRow
+      <CollapsibleRow
+        lazyMount
         {...row}
         data-error={error ? 'true' : undefined}
         label={title(action, event.target)}
@@ -132,7 +138,7 @@ export function ActivityEventRow({
             </Text>
           )}
         </div>
-      </ActivityRow>
+      </CollapsibleRow>
     );
   }
   if (event.kind === 'audit') {
@@ -167,10 +173,10 @@ export function ActivityEventRow({
         </Badge>
       ));
     if (!hits?.length && !event.errorMessage) {
-      return <ActivityRow {...row} media={media} label={label} signal={signal} />;
+      return <ListRecord {...row} media={media} label={label} signal={signal} />;
     }
     return (
-      <ActivityRow {...row} label={label} signal={signal}>
+      <CollapsibleRow lazyMount {...row} label={label} signal={signal}>
         {event.errorMessage && (
           <Text as="p" size="body-xs">
             {event.errorMessage}
@@ -204,7 +210,7 @@ export function ActivityEventRow({
             ))}
           </List>
         )}
-      </ActivityRow>
+      </CollapsibleRow>
     );
   }
   const action =
@@ -223,7 +229,7 @@ export function ActivityEventRow({
       : noteRoute(event.noteId)
     : undefined;
   return (
-    <ActivityRow
+    <ListRecord
       {...row}
       media={<Icon icon={event.isMemory ? Brain : FileEdit} size="s" color="muted" usage="slot" />}
       label={title(action, event.noteTitle ?? event.noteId, href)}

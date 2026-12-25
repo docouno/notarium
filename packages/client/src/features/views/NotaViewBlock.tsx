@@ -295,7 +295,6 @@ export function NotaViewBlock({
     if (spec.type === 'board') {
       return (
         <NotaBoardView
-          presentation={presentation}
           key={`${resetKey}:${index}`}
           notes={corpus}
           groupBy={spec.groupBy ?? 'status'}

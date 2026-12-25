@@ -39,18 +39,6 @@
   flex: 1 1 auto;
 }
 
-.boardNavigation {
-  display: grid;
-  grid-template-columns: minmax(0, 15rem) max-content max-content;
-  justify-content: start;
-  align-items: center;
-  gap: var(--space-4);
-}
-
-.boardNavigation:dir(rtl) > button {
-  transform: scaleX(-1);
-}
-
 .srOnly {
   position: absolute;
   inline-size: 1px;

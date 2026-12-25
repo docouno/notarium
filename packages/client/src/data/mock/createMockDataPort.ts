@@ -255,6 +255,13 @@ export function createMockDataPort(): WorkspaceDataPort {
     };
   }
 
+  function projectRows(space: string): readonly ProjectActivityRow[] {
+    return (projectsBySpace.get(space) ?? []).map((project) => ({
+      ...project,
+      noteCount: countFolderNotes(space, project.path),
+    }));
+  }
+
   function getDashboard(space: string): SpaceDashboardSnapshot | null {
     const meta = getSpace(space);
     const tree = getSpaceTree(space);
@@ -266,7 +273,7 @@ export function createMockDataPort(): WorkspaceDataPort {
       space: meta,
       tree,
       activity,
-      projects: projectsBySpace.get(space) ?? [],
+      projects: projectRows(space),
       health: FIXTURE_HEALTH[space] ?? { space, ghosts: [], staleAliases: [], orphans: [] },
     };
   }
@@ -471,7 +478,7 @@ export function createMockDataPort(): WorkspaceDataPort {
       aliases: aliasesBySpace.get(space) ?? [],
       members: membersBySpace.get(space) ?? [],
       fields: fieldsBySpace.get(space) ?? [],
-      projects: projectsBySpace.get(space) ?? [],
+      projects: projectRows(space),
     };
   }
 
@@ -633,7 +640,6 @@ export function createMockDataPort(): WorkspaceDataPort {
     }
 
     const suffix = String(nextIdCounter++);
-    const folderId = target.id ?? `fld-${suffix}`;
     const pageNoteId = `n-folder-${suffix}`;
     const created: NoteDocument = {
       id: pageNoteId,
@@ -659,7 +665,7 @@ export function createMockDataPort(): WorkspaceDataPort {
       backlinks: [],
     };
     const nextFolders = folders.map((entry, idx) =>
-      idx === targetIndex ? { ...entry, id: folderId, pageNoteId } : entry,
+      idx === targetIndex ? { ...entry, pageNoteId } : entry,
     );
     foldersBySpace.set(space, nextFolders);
     noteMap.set(created.id, created);
@@ -1094,6 +1100,81 @@ export function createMockDataPort(): WorkspaceDataPort {
     };
   }
 
+  function moveFolder(space: string, id: string, parentId: string | null): FolderEntry | null {
+    const folders = foldersBySpace.get(space);
+    const folder = folders?.find((entry) => entry.id === id);
+    const parent = folders?.find((entry) => entry.id === parentId);
+    if (!folders || !folder || (parentId !== null && !parent)) {
+      return null;
+    }
+    const parentPath = parent?.path ?? '';
+    const path = parentPath ? parentPath + '/' + folder.name : folder.name;
+    const contains = (value: string) =>
+      value === folder.path || value.startsWith(folder.path + '/');
+    if (contains(parentPath) || folders.some((entry) => entry.path === path)) {
+      return null;
+    }
+
+    // Rebase the whole branch before publishing a single workspace update.
+    const rebase = (value: string) =>
+      contains(value) ? path + value.slice(folder.path.length) : value;
+    const moved = { ...folder, parentPath, path };
+    foldersBySpace.set(
+      space,
+      folders.map((entry) => {
+        if (entry === folder) {
+          return moved;
+        }
+        return contains(entry.path)
+          ? { ...entry, path: rebase(entry.path), parentPath: rebase(entry.parentPath) }
+          : entry;
+      }),
+    );
+    notesList = notesList.map((note) => {
+      if (note.space !== space || !contains(note.folderPath)) {
+        return note;
+      }
+      const updated = {
+        ...note,
+        folderPath: rebase(note.folderPath),
+        filePath: rebase(note.filePath),
+      };
+      noteMap.set(note.id, updated);
+      return updated;
+    });
+    const projects = projectsBySpace.get(space) ?? [];
+    projectsBySpace.set(
+      space,
+      projects.map((project) => ({ ...project, path: rebase(project.path) })),
+    );
+    notify();
+    return moved;
+  }
+
+  function moveNoteToFolder(noteId: string, folderPath: string): NoteDocument | null {
+    const note = noteMap.get(noteId);
+    if (
+      !note ||
+      note.deleted ||
+      note.isFolderPage ||
+      note.folderPath === folderPath ||
+      (folderPath && !foldersBySpace.get(note.space)?.some((folder) => folder.path === folderPath))
+    ) {
+      return null;
+    }
+    const slug = dedupeSlug(note.space, folderPath, note.slug, note.id);
+    const updated = {
+      ...note,
+      folderPath,
+      slug,
+      filePath: (folderPath ? folderPath + '/' : '') + slug + '.md',
+      modifiedAt: new Date(FIXTURE_NOW_MS + nextIdCounter++ * 1000).toISOString(),
+    };
+    replaceNote(updated);
+    notify();
+    return updated;
+  }
+
   function updateNoteField(noteId: string, key: string, value: string | null): NoteDocument | null {
     const note = noteMap.get(noteId);
     if (!note || note.deleted || !isSafeFieldKey(key)) {
@@ -1176,7 +1257,10 @@ export function createMockDataPort(): WorkspaceDataPort {
     const id = `n-created-${nextIdCounter++}`;
     const nowIso = new Date(FIXTURE_NOW_MS + nextIdCounter * 1000).toISOString();
     const sourceNote = sourceNoteId ? noteMap.get(sourceNoteId) : undefined;
-    const folderPath = sourceNote?.folderPath || 'notes';
+    const folderPath =
+      sourceNote?.folderPath ??
+      foldersBySpace.get(space)?.find((item) => item.name === 'notes')?.path ??
+      '';
     const initialMarkdown = sourceNote
       ? `Created from a link in [[${sourceNote.title}]].\n\n## Overview\n\nDocument the scope, invariants, and verification steps for **${cleanTitle}**.`
       : `## Overview\n\nDocument the scope, invariants, and verification steps for **${cleanTitle}**.`;
@@ -1191,7 +1275,7 @@ export function createMockDataPort(): WorkspaceDataPort {
       title: cleanTitle,
       slug,
       folderPath,
-      filePath: `${folderPath}/${slug}.md`,
+      filePath: folderPath ? `${folderPath}/${slug}.md` : `${slug}.md`,
       noteType: 'note',
       noteClass: 'user',
       tags: sourceNote ? sourceNote.tags.slice(0, 2) : [],
@@ -1674,6 +1758,7 @@ export function createMockDataPort(): WorkspaceDataPort {
       spaces = [...spaces, restored];
       foldersBySpace.set(restored.slug, [
         {
+          id: 'fld-restored-' + restored.slug,
           path: 'notes',
           name: 'notes',
           parentPath: '',
@@ -1912,6 +1997,11 @@ export function createMockDataPort(): WorkspaceDataPort {
     return true;
   }
 
+  function contextNote(id: string): NoteDocument | undefined {
+    const note = noteMap.get(id);
+    return note?.deleted ? undefined : note;
+  }
+
   function materializeLayerEntries(
     layerKey: string,
     remainingBudget: { value: number },
@@ -1927,8 +2017,8 @@ export function createMockDataPort(): WorkspaceDataPort {
 
     for (const ref of rawRefs) {
       if (ref.kind === 'pin') {
-        const note = noteMap.get(ref.noteId);
-        if (!note || note.deleted) {
+        const note = contextNote(ref.noteId);
+        if (!note) {
           continue;
         }
         const tokens = estimateNoteTokens(note);
@@ -1956,8 +2046,8 @@ export function createMockDataPort(): WorkspaceDataPort {
         entries.push({ kind: 'pin', pin });
       } else {
         const items = ref.noteIds.map((nid) => {
-          const note = noteMap.get(nid);
-          if (!note || note.deleted) {
+          const note = contextNote(nid);
+          if (!note) {
             return {
               noteId: nid,
               space: '',
@@ -2217,37 +2307,52 @@ export function createMockDataPort(): WorkspaceDataPort {
     return unpinFromContext(layerKey, 'set', setId);
   }
 
-  function reorderContextEntry(layerKey: string, fromIndex: number, toIndex: number): boolean {
+  function reorderContextEntry(
+    layerKey: string,
+    id: string,
+    beforeId: string | null,
+    setId?: string,
+  ): { readonly position: number; readonly total: number } | null {
     const list = contextLayerStore.get(layerKey);
-    if (!list || fromIndex === toIndex || fromIndex < 0 || toIndex < 0) {
-      return false;
+    if (!list || id === beforeId) {
+      return null;
     }
-    const visibleRawIndices: number[] = [];
-    for (let i = 0; i < list.length; i += 1) {
-      const item = list[i]!;
-      if (item.kind === 'set') {
-        visibleRawIndices.push(i);
-      } else {
-        const note = noteMap.get(item.noteId);
-        if (note && !note.deleted) {
-          visibleRawIndices.push(i);
-        }
-      }
+    const set = setId === undefined ? undefined : list.find((entry) => entry.id === setId);
+    if (setId !== undefined && set?.kind !== 'set') {
+      return null;
     }
-    if (fromIndex >= visibleRawIndices.length || toIndex >= visibleRawIndices.length) {
-      return false;
+    // Removed pins disappear from the layer. Unavailable set members keep their row.
+    const order =
+      set?.kind === 'set'
+        ? [...set.noteIds]
+        : list
+            .filter((entry) => entry.kind === 'set' || contextNote(entry.noteId))
+            .map((entry) => entry.id);
+    const total = order.length;
+    const from = order.indexOf(id);
+    if (from < 0) {
+      return null;
     }
-    const rawFrom = visibleRawIndices[fromIndex]!;
-    const rawTo = visibleRawIndices[toIndex]!;
-    const next = [...list];
-    const [moved] = next.splice(rawFrom, 1);
-    if (!moved) {
-      return false;
+    order.splice(from, 1);
+    const to = beforeId === null ? order.length : order.indexOf(beforeId);
+    if (to < 0 || from === to) {
+      return null;
     }
-    next.splice(rawTo, 0, moved);
-    contextLayerStore.set(layerKey, next);
+    if (set?.kind === 'set') {
+      order.splice(to, 0, id);
+      set.noteIds = order;
+    } else {
+      // Keep hidden pins in storage, using the visible sibling as the insertion anchor.
+      const [moved] = list.splice(
+        list.findIndex((entry) => entry.id === id),
+        1,
+      );
+      const anchor =
+        beforeId === null ? list.length : list.findIndex((entry) => entry.id === beforeId);
+      list.splice(anchor, 0, moved!);
+    }
     notify();
-    return true;
+    return { position: to + 1, total };
   }
 
   function listMemoryNotes(space?: string): readonly AgentMemoryNote[] {
@@ -2392,6 +2497,8 @@ export function createMockDataPort(): WorkspaceDataPort {
     getNoteRevisionDetail,
     restoreNoteRevision,
     getNoteLocalGraph,
+    moveFolder,
+    moveNoteToFolder,
     updateNoteField,
     updateNoteTags,
     toggleNoteAgentPin,

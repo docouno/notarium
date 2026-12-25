@@ -8,17 +8,11 @@
   "emptyRowsBody": "В текущей области нет заметок, подходящих под фильтр этого вида.",
   "unsupportedReader": "Отображение «{{type}}» не установлено.",
   "malformedBlock": "Некорректный блок nota: {{reason}}",
-  "moveCardAria": "Переместить «{{title}}»",
   "orderBack": "Назад",
   "orderLabel": "Порядок карточек",
   "orderManual": "Вручную",
   "orderModified": "По изменению",
-  "positionStart": "В начало",
-  "positionBefore": "Перед «{{title}}»",
-  "positionEnd": "В конец",
   "positionMoved": "«{{title}}» в колонке «{{column}}», позиция {{position}} из {{count}}",
-  "moveToLabel": "Перенести в",
-  "openNote": "Открыть заметку",
   "movedToast": "Перенесено в «{{column}}»",
   "columnNoteCount_one": "{{count}} заметка",
   "columnNoteCount_few": "{{count}} заметки",
@@ -33,6 +27,5 @@
   "rowsSummary_few": "{{count}} заметки",
   "rowsSummary_many": "{{count}} заметок",
   "rowsSummary_other": "{{count}} заметок",
-  "boardSummary": "{{columns}} колонок · {{cards}} заметок",
-  "jumpToColumn": "Перейти к колонке"
+  "boardSummary": "{{columns}} колонок · {{cards}} заметок"
 }
