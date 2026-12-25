@@ -199,29 +199,27 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
     }
     .await;
     if let Err(error) = outcome {
-        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            let rolled_back = call
-                .rollback_revoked_hidden_delta(err_checkpoint.clone(), None, &error)
-                .await?;
-            if !rolled_back {
-                call.settle_rejected_egress(err_checkpoint)?;
-            }
-            if !body_recorded {
-                let _ = call
-                    .witness_foreign_space_error_if_live(
-                        &ctx.scope().space_id,
-                        if located.facts.class == notarium_core::classes::DocClass::Skill {
-                            super::ForeignSpaceWitnessKind::Skill
-                        } else {
-                            super::ForeignSpaceWitnessKind::Metadata
-                        },
-                    )
-                    .await?;
-            }
-        } else {
-            call.rollback_egress(err_checkpoint);
+        let mut extra_foreign = std::collections::BTreeMap::new();
+        if !body_recorded {
+            extra_foreign.insert(
+                ctx.scope().space_id.clone(),
+                if located.facts.class == notarium_core::classes::DocClass::Skill {
+                    super::ForeignSpaceWitnessKind::Skill
+                } else {
+                    super::ForeignSpaceWitnessKind::Metadata
+                },
+            );
         }
-        return Err(call.collapse_hidden(error));
+        let settled = call
+            .settle_rejected_error_egress(
+                err_checkpoint.clone(),
+                err_checkpoint,
+                Some(ctx.scope()),
+                extra_foreign,
+                error,
+            )
+            .await?;
+        return Err(settled);
     }
     outcome
 }

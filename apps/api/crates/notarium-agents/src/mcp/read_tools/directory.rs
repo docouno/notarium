@@ -862,12 +862,71 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 // Discard partial page and pre-page witnesses, then retain only live
                 // witnesses proving why the cursor went stale.
                 call.rollback_egress(err_checkpoint.clone());
-                witness_cursor_error(call).await?;
+                let folder_visible = witness_cursor_error(call).await?;
+                if !folder_visible
+                    && !external
+                    && scope.auth().can_access_space_wide(&scope.scope().space_id)
+                {
+                    call.invalidate_provider_selection(&scope.scope().space_id);
+                    admit_space_root_witness(call, &scope, false).await?;
+                }
                 if !external && let Some(cover) = &stale_cover {
-                    let live_scope = call.confine_scope(scope.clone()).await?;
-                    corpus::note_metadata(call, &live_scope, cover).await?;
+                    let mut live_scope = call.confine_post_write_scope(scope.clone()).await?;
+                    let observed = call
+                        .registry
+                        .engine
+                        .get_note_metadata(
+                            live_scope.with_preflight_taint(),
+                            notarium_core::ports::GetNote {
+                                note: cover.reference().note_id.clone(),
+                                revision: None,
+                                causal: notarium_core::receipt::CausalBasis::Await(
+                                    Default::default(),
+                                ),
+                            },
+                        )
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
+                    live_scope = call.confine_post_write_scope(scope.clone()).await?;
+                    let current = observed.metadata;
+                    if super::super::note_tools::is_note_metadata_hidden(&current, true) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let live_project =
+                        match corpus::note_metadata(call, &live_scope, &current).await {
+                            Ok(()) => current.current_project().map(|p| p.folder_id),
+                            Err(err)
+                                if corpus::hidden(&err)
+                                    && (current.lifecycle()
+                                        == notarium_core::model::Lifecycle::Trashed
+                                        || current.current_lifecycle()
+                                            == notarium_core::model::Lifecycle::Trashed) =>
+                            {
+                                super::super::note_tools::preload_hidden_note_containers(
+                                    call,
+                                    &live_scope,
+                                    std::slice::from_ref(&current),
+                                )
+                                .await
+                                .map_err(|err| call.collapse_hidden(err))?;
+                                live_scope = call
+                                    .reconfine_post_write_keeping_caches(scope.clone())
+                                    .await?;
+                                super::super::note_tools::witness_hidden_note_container(
+                                    call,
+                                    &live_scope,
+                                    &current,
+                                )
+                                .await
+                                .map_err(|err| call.collapse_hidden(err))?
+                            }
+                            Err(err) => return Err(call.collapse_hidden(err)),
+                        };
                     if cover.path_requires_space_wide(scope.auth())
                         || cover.path_requires_space_wide(live_scope.auth())
+                        || current.path_requires_space_wide(live_scope.auth())
+                        || live_project != cover.current_project().map(|p| p.folder_id)
+                        || live_project != folder.project
                     {
                         admit_space_root_witness(call, &live_scope, false).await?;
                     }
@@ -918,12 +977,6 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             }
             return Err(call.collapse_hidden(error));
         }
-        let commit = notarium_core::auth::PendingTaint::commits_on_error(&error);
-        if commit {
-            call.settle_rejected_egress(err_checkpoint)?;
-        } else {
-            call.rollback_egress(err_checkpoint);
-        }
         let foreign_cursor_incarnation = foreign_space
             && has_previous
             && matches!(
@@ -931,16 +984,34 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 PortError::Domain(DomainError::ValidationFailed { diagnostic })
                     if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
             );
-        if foreign_space && (foreign_cursor_incarnation || commit) {
-            if foreign_cursor_incarnation {
-                call.preserve_egress_on_transient_error();
-            }
-            call.witness_foreign_space_error(
-                &scope.scope().space_id,
-                super::super::ForeignSpaceWitnessKind::Metadata,
-            )?;
+        if foreign_cursor_incarnation {
+            call.rollback_egress(err_checkpoint);
+            call.preserve_egress_on_transient_error();
+            let _ = call
+                .witness_foreign_space_error_if_live(
+                    &scope.scope().space_id,
+                    super::super::ForeignSpaceWitnessKind::Metadata,
+                )
+                .await?;
+            return Err(error);
         }
-        return Err(error);
+        let mut extra_foreign = std::collections::BTreeMap::new();
+        if foreign_space {
+            extra_foreign.insert(
+                scope.scope().space_id.clone(),
+                super::super::ForeignSpaceWitnessKind::Metadata,
+            );
+        }
+        let settled = call
+            .settle_rejected_error_egress(
+                err_checkpoint.clone(),
+                err_checkpoint,
+                Some(scope.scope()),
+                extra_foreign,
+                error,
+            )
+            .await?;
+        return Err(settled);
     }
     outcome
 }

@@ -990,10 +990,10 @@ async fn settle_committed_stable_targets(
     target_receipts: BTreeMap<NoteId, ReceiptSet>,
     planned_target_projects: &BTreeMap<NoteId, BTreeSet<Option<FolderId>>>,
     label: &str,
-) -> Result<BTreeSet<NoteId>, PortError> {
+) -> Result<(BTreeSet<NoteId>, SpaceContext), PortError> {
     let mut witnessed_targets = BTreeSet::new();
     if target_receipts.is_empty() {
-        return Ok(witnessed_targets);
+        return Ok((witnessed_targets, confined.clone()));
     }
     let mismatch = || post_commit_error(label, invalid(ValidationReason::SourceMismatch));
     let target_ids: Vec<NoteId> = target_receipts.keys().cloned().collect();
@@ -1016,6 +1016,11 @@ async fn settle_committed_stable_targets(
         Err(error) if corpus::hidden(&error) => return Err(DomainError::ResourceNotFound.into()),
         Err(error) => return Err(error),
     };
+    let mut confined = if call.is_in_app() {
+        call.confine_post_write_scope(confined.clone()).await?
+    } else {
+        confined.clone()
+    };
     let mut hidden_targets = Vec::new();
     let mut target_drifted = false;
     for (target_id, maybe_meta) in target_ids.into_iter().zip(target_metas) {
@@ -1028,7 +1033,7 @@ async fn settle_committed_stable_targets(
         if is_note_metadata_hidden(&current, true) {
             return Err(DomainError::ResourceNotFound.into());
         }
-        match corpus::note_metadata(call, confined, &current).await {
+        match corpus::note_metadata(call, &confined, &current).await {
             Ok(()) => {
                 let live_project = current.current_project().map(|p| p.folder_id);
                 if planned_target_projects
@@ -1047,9 +1052,12 @@ async fn settle_committed_stable_targets(
     }
     if !hidden_targets.is_empty() {
         let metas: Vec<_> = hidden_targets.iter().map(|(_, m)| m.clone()).collect();
-        preload_hidden_note_containers(call, confined, &metas).await?;
+        preload_hidden_note_containers(call, &confined, &metas).await?;
+        if call.is_in_app() {
+            confined = call.reconfine_post_write_keeping_caches(confined).await?;
+        }
         for (target_id, current) in hidden_targets {
-            let live_project = witness_hidden_note_container(call, confined, &current).await?;
+            let live_project = witness_hidden_note_container(call, &confined, &current).await?;
             if planned_target_projects
                 .get(&target_id)
                 .is_some_and(|planned| planned.iter().any(|p| p != &live_project))
@@ -1059,9 +1067,9 @@ async fn settle_committed_stable_targets(
         }
     }
     if target_drifted {
-        corpus::witness_space_metadata(call, confined)?;
+        corpus::witness_space_metadata(call, &confined)?;
     }
-    Ok(witnessed_targets)
+    Ok((witnessed_targets, confined))
 }
 
 async fn render(
@@ -1089,7 +1097,7 @@ async fn render(
     )?;
     let exact_rev = committed.value.revision.clone();
     if call.is_in_app() {
-        let confined = call
+        let mut confined = call
             .confine_post_write_scope(scope.clone())
             .await
             .map_err(receipt_error)?;
@@ -1118,7 +1126,7 @@ async fn render(
                     .insert(project.clone());
                 let strip_set: BTreeSet<NoteId> = [note.clone()].into_iter().collect();
                 call.strip_egress_notes_since(&pre_commit, &strip_set);
-                let witnessed = settle_committed_stable_targets(
+                let (witnessed, refreshed) = settle_committed_stable_targets(
                     call,
                     &confined,
                     target_receipts,
@@ -1127,6 +1135,15 @@ async fn render(
                 )
                 .await
                 .map_err(receipt_error)?;
+                confined = refreshed;
+                if !plan_allowed_post_write(&confined, plan)
+                    || !crate::mcp::egress_allowed_under_scope(
+                        &confined,
+                        &call.egress_delta_since(&pre_commit),
+                    )
+                {
+                    return Err(receipt_error(DomainError::ResourceNotFound.into()));
+                }
                 witnessed.contains(note)
             } else {
                 false
@@ -1214,7 +1231,7 @@ async fn render_batch(
         committed_egress.merge_from(&prepared.egress);
     }
     if call.is_in_app() {
-        let confined = call
+        let mut confined = call
             .confine_post_write_scope(scope.clone())
             .await
             .map_err(receipt_error)?;
@@ -1254,7 +1271,7 @@ async fn render_batch(
                     .insert(project.clone());
             }
         }
-        let witnessed_targets = settle_committed_stable_targets(
+        let (witnessed_targets, refreshed) = settle_committed_stable_targets(
             call,
             &confined,
             target_receipts,
@@ -1263,6 +1280,7 @@ async fn render_batch(
         )
         .await
         .map_err(receipt_error)?;
+        confined = refreshed;
         // Strip pre-write target note witnesses from `committed_egress`: live targets
         // were just re-witnessed above (avoiding stale pre-move `SourceMismatch`), and
         // hidden/trashed targets were just container-witnessed in `settle_committed_stable_targets`.
@@ -1270,6 +1288,13 @@ async fn render_batch(
             committed_egress.notes.retain(|witness| {
                 !planned_target_projects.contains_key(&witness.reference.note_id)
             });
+            if !committed_items
+                .iter()
+                .all(|(_, prepared, _)| plan_allowed_post_write(&confined, &prepared.plan))
+                || !crate::mcp::egress_allowed_under_scope(&confined, &committed_egress)
+            {
+                return Err(receipt_error(DomainError::ResourceNotFound.into()));
+            }
         }
         let metas = match call
             .registry
@@ -1373,6 +1398,10 @@ async fn render_batch(
             preload_hidden_note_containers(call, &confined, &metas)
                 .await
                 .map_err(receipt_error)?;
+            confined = call
+                .reconfine_post_write_keeping_caches(confined)
+                .await
+                .map_err(receipt_error)?;
             for (source_project, current) in hidden_sources {
                 let live_project = witness_hidden_note_container(call, &confined, &current)
                     .await
@@ -1438,8 +1467,9 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
     let (plan, proof, identity, writer, post_scope) = match prepared {
         Ok(tuple) => tuple,
         Err(error) => {
-            call.rollback_uncommitted_hidden(pre_commit, &error);
-            return Err(error);
+            return Err(call
+                .settle_pre_commit_error_delta(pre_commit, None, error)
+                .await);
         }
     };
     let committed = match if let Some(digest) = proof {
@@ -1517,6 +1547,13 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                         .into_iter()
                         .collect();
                     if !note_ids.is_empty() || !folder_ids.is_empty() {
+                        if pre_delta
+                            .notes
+                            .iter()
+                            .any(|w| w.reference.note_id == plan.source)
+                        {
+                            note_ids.insert(plan.source.clone());
+                        }
                         let mut metas = if note_ids.is_empty() {
                             BTreeMap::new()
                         } else {
@@ -1558,9 +1595,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         for w in &pre_delta.notes {
-                            if w.reference.note_id == plan.source
-                                || target_note.as_ref() == Some(&w.reference.note_id)
-                            {
+                            if target_note.as_ref() == Some(&w.reference.note_id) {
                                 continue;
                             }
                             let Some(meta) = metas.get(&w.reference.note_id) else {
@@ -1602,13 +1637,10 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                                         && (live.lifecycle() == Lifecycle::Trashed
                                             || live.current_lifecycle() == Lifecycle::Trashed) =>
                                 {
-                                    preload_hidden_note_containers(
-                                        call,
-                                        &reconfined,
-                                        std::slice::from_ref(&live),
-                                    )
-                                    .await
-                                    .map_err(|err| call.collapse_hidden(err))?;
+                                    let live_project =
+                                        witness_hidden_note_container(call, &reconfined, &live)
+                                            .await
+                                            .map_err(|err| call.collapse_hidden(err))?;
                                     reconfined = call
                                         .confine_post_write_scope(post_scope.clone())
                                         .await
@@ -1616,10 +1648,6 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                                     if !plan_allowed_post_write(&reconfined, &plan) {
                                         return Err(DomainError::ResourceNotFound.into());
                                     }
-                                    let live_project =
-                                        witness_hidden_note_container(call, &reconfined, &live)
-                                            .await
-                                            .map_err(|err| call.collapse_hidden(err))?;
                                     if live_project != *project {
                                         corpus::witness_space_metadata(call, &reconfined)
                                             .map_err(|err| call.collapse_hidden(err))?;
@@ -1643,7 +1671,9 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             }
             .await;
             if let Err(err) = witness {
-                call.rollback_uncommitted_hidden(pre_commit, &err);
+                if !call.has_real_commit() {
+                    call.rollback_egress(pre_commit);
+                }
                 return Err(err);
             }
             return Err(error);
@@ -1826,6 +1856,13 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 post_scope = call
                     .post_write_scope(&writer)
                     .map_err(|err| batch_error(call, err))?;
+                if call.is_in_app()
+                    && (!plan_allowed_post_write(&writer, &prepared.plan)
+                        || !crate::mcp::egress_allowed_under_scope(&writer, &prepared.egress))
+                {
+                    outcomes[pos] = Some(Err(DomainError::ResourceNotFound));
+                    continue;
+                }
                 let replayed = match call
                     .registry
                     .engine
@@ -1875,47 +1912,67 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 post_scope = call
                     .post_write_scope(&writer)
                     .map_err(|err| batch_error(call, err))?;
-                match call
-                    .registry
-                    .engine
-                    .link_many(writer, LinkBatch { items: mutations })
-                    .await
-                {
-                    Ok(response) => {
-                        if response.items.len() != live_positions.len() {
-                            for (&pos, outcome) in live_positions.iter().zip(&response.items) {
-                                let route_key = call
-                                    .command_key(&format!("link-route-{}", batch[pos].ordinal), 0);
-                                match outcome {
-                                    Ok(item) => {
-                                        call.mark_batch_item_outcome(&route_key, item.replayed)
+                if call.is_in_app() {
+                    let mut kept_positions = Vec::with_capacity(live_positions.len());
+                    let mut kept_mutations = Vec::with_capacity(mutations.len());
+                    for (pos, mutation) in live_positions.into_iter().zip(mutations) {
+                        if plan_allowed_post_write(&writer, &batch[pos].plan)
+                            && crate::mcp::egress_allowed_under_scope(&writer, &batch[pos].egress)
+                        {
+                            kept_positions.push(pos);
+                            kept_mutations.push(mutation);
+                        } else {
+                            outcomes[pos] = Some(Err(DomainError::ResourceNotFound));
+                        }
+                    }
+                    live_positions = kept_positions;
+                    mutations = kept_mutations;
+                }
+                if !mutations.is_empty() {
+                    match call
+                        .registry
+                        .engine
+                        .link_many(writer, LinkBatch { items: mutations })
+                        .await
+                    {
+                        Ok(response) => {
+                            if response.items.len() != live_positions.len() {
+                                for (&pos, outcome) in live_positions.iter().zip(&response.items) {
+                                    let route_key = call.command_key(
+                                        &format!("link-route-{}", batch[pos].ordinal),
+                                        0,
+                                    );
+                                    match outcome {
+                                        Ok(item) => {
+                                            call.mark_batch_item_outcome(&route_key, item.replayed)
+                                        }
+                                        Err(error)
+                                            if crate::mcp::should_abort_tentative_plans(
+                                                &PortError::Domain(error.clone()),
+                                            ) =>
+                                        {
+                                            call.abort_tentative_key(route_key).await;
+                                        }
+                                        Err(_) => {}
                                     }
-                                    Err(error)
-                                        if crate::mcp::should_abort_tentative_plans(
-                                            &PortError::Domain(error.clone()),
-                                        ) =>
-                                    {
-                                        call.abort_tentative_key(route_key).await;
-                                    }
-                                    Err(_) => {}
                                 }
+                                return Err(post_commit_error(
+                                    LABEL,
+                                    invalid(ValidationReason::SourceMismatch),
+                                ));
                             }
-                            return Err(post_commit_error(
-                                LABEL,
-                                invalid(ValidationReason::SourceMismatch),
-                            ));
+                            for (pos, item) in live_positions.into_iter().zip(response.items) {
+                                outcomes[pos] = Some(item);
+                            }
                         }
-                        for (pos, item) in live_positions.into_iter().zip(response.items) {
-                            outcomes[pos] = Some(item);
+                        Err(PortError::Domain(error)) if item_error(&error) => {
+                            // Preserve proof replays when only the live mutations failed.
+                            for pos in live_positions {
+                                outcomes[pos] = Some(Err(error.clone()));
+                            }
                         }
+                        Err(error) => return Err(abort(error, &batch)),
                     }
-                    Err(PortError::Domain(error)) if item_error(&error) => {
-                        // Preserve proof replays when only the live mutations failed.
-                        for pos in live_positions {
-                            outcomes[pos] = Some(Err(error.clone()));
-                        }
-                    }
-                    Err(error) => return Err(abort(error, &batch)),
                 }
             }
         }
@@ -2133,12 +2190,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             Err(err) if corpus::hidden(&err) => {}
                             Err(err) => return Err(abort(err, &[])),
                         }
-                        post_confined =
-                            match call.confine_post_write_scope(post_scope.clone()).await {
-                                Ok(reconfined) => Some(reconfined),
-                                Err(err) if corpus::hidden(&err) => None,
-                                Err(err) => return Err(abort(err, &[])),
-                            };
+                        post_confined = match call
+                            .reconfine_post_write_keeping_caches(post_scope.clone())
+                            .await
+                        {
+                            Ok(reconfined) => Some(reconfined),
+                            Err(err) if corpus::hidden(&err) => None,
+                            Err(err) => return Err(abort(err, &[])),
+                        };
                     }
                 }
                 let Some(post_confined) = post_confined else {
@@ -2256,24 +2315,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                     }
                                 }
                                 None => false,
-                            };
-                        } else if !hidden_err {
-                            admitted = match super::super::note_tools::witness_commit_note_error(
-                                call,
-                                &post_scope,
-                                &prepared.plan.source,
-                                prepared.plan.source_class,
-                                prepared.plan.source_project.as_ref(),
-                                &PortError::Domain(error.clone()),
-                                super::super::note_tools::CommitErrorTarget::Note {
-                                    space_metadata_probed: false,
-                                },
-                            )
-                            .await
-                            {
-                                Ok(()) => true,
-                                Err(err) if corpus::hidden(&err) => false,
-                                Err(err) => return Err(abort(err, &[])),
                             };
                         }
                     }
@@ -2452,109 +2493,15 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         .await?;
     }
     if call.is_in_app() && !planning_failed.is_empty() {
-        let mut space_scopes: BTreeMap<SpaceId, Option<SpaceContext>> = BTreeMap::new();
-        let mut space_notes: BTreeMap<SpaceId, BTreeSet<NoteId>> = BTreeMap::new();
-        let mut space_folders: BTreeMap<SpaceId, BTreeSet<FolderId>> = BTreeMap::new();
-        for (_, delta) in &planning_failed {
-            for space_id in delta.spaces() {
-                space_scopes.entry(space_id).or_insert(None);
-            }
-            for witness in &delta.notes {
-                space_notes
-                    .entry(witness.reference.space_id.clone())
-                    .or_default()
-                    .insert(witness.reference.note_id.clone());
-            }
-            for witness in &delta.folders {
-                space_folders
-                    .entry(witness.reference.space_id.clone())
-                    .or_default()
-                    .insert(witness.reference.folder_id.clone());
-            }
-        }
-        let mut live_notes: BTreeMap<(SpaceId, NoteId), (Option<FolderId>, DocClass)> =
-            BTreeMap::new();
-        let mut live_folders: BTreeMap<(SpaceId, FolderId), Option<FolderId>> = BTreeMap::new();
-        for (space_id, slot) in &mut space_scopes {
-            call.invalidate_provider_selection(space_id);
-            let live = match super::super::session::space(call, space_id).await {
-                Ok(scope) => Some(scope),
-                Err(err) if corpus::hidden(&err) => {
-                    any_failed_confined_none = true;
-                    None
-                }
-                Err(err) => return Err(batch_error(call, err)),
-            };
-            if let Some(scope) = live {
-                let mut queried = false;
-                if let Some(note_ids) = space_notes.get(space_id)
-                    && !note_ids.is_empty()
-                {
-                    queried = true;
-                    let ids: Vec<_> = note_ids.iter().cloned().collect();
-                    match call.fetch_live_note_metadata_chunked(&scope, &ids).await {
-                        Ok(metas) => {
-                            for (id, meta) in metas {
-                                if !is_note_metadata_hidden(&meta, false) {
-                                    live_notes.insert(
-                                        (space_id.clone(), id),
-                                        (
-                                            meta.current_project().map(|p| p.folder_id),
-                                            meta.current_class(),
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => return Err(batch_error(call, err)),
-                    }
-                }
-                if let Some(folder_ids) = space_folders.get(space_id)
-                    && !folder_ids.is_empty()
-                {
-                    queried = true;
-                    let fids: Vec<_> = folder_ids.iter().cloned().collect();
-                    match call.fetch_live_folder_projects(&scope, &fids).await {
-                        Ok(folders) => {
-                            for (fid, project) in folders {
-                                live_folders.insert((space_id.clone(), fid), project);
-                            }
-                        }
-                        Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => return Err(batch_error(call, err)),
-                    }
-                }
-                if queried {
-                    *slot = match call.confine_post_write_scope(scope).await {
-                        Ok(reconfined) => Some(reconfined),
-                        Err(err) if corpus::hidden(&err) => {
-                            any_failed_confined_none = true;
-                            None
-                        }
-                        Err(err) => return Err(batch_error(call, err)),
-                    };
-                } else {
-                    *slot = Some(scope);
-                }
-            }
+        let deltas: Vec<&BranchEgressScope> = planning_failed.iter().map(|(_, d)| d).collect();
+        let cut = Box::pin(call.verify_egress_batch_fresh(&deltas, &[], None))
+            .await
+            .map_err(|err| batch_error(call, err))?;
+        if cut.has_hidden_space() {
+            any_failed_confined_none = true;
         }
         for (index, delta) in planning_failed {
-            let spaces_ok = delta.spaces().iter().all(|space_id| {
-                space_scopes
-                    .get(space_id)
-                    .and_then(|opt| opt.as_ref())
-                    .is_some_and(|scope| crate::mcp::egress_allowed_for_space(scope, &delta))
-            });
-            let notes_fresh = delta.notes.iter().all(|w| {
-                live_notes.get(&(w.reference.space_id.clone(), w.reference.note_id.clone()))
-                    == Some(&(w.project.clone(), w.class))
-            });
-            let folders_fresh = delta.folders.iter().all(|w| {
-                live_folders.get(&(w.reference.space_id.clone(), w.reference.folder_id.clone()))
-                    == Some(&w.project)
-            });
-            if spaces_ok && notes_fresh && folders_fresh {
+            if cut.delta_allowed(call, &delta, None) {
                 call.merge_egress(delta)
                     .map_err(|err| batch_error(call, err))?;
             } else {

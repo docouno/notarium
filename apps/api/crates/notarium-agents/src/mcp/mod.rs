@@ -1449,6 +1449,23 @@ impl<'a> ToolCallContext<'a> {
         }
     }
 
+    /// Re-confine a post-write scope against live provider selection while
+    /// preserving per-call read-only witness lookup caches (`hidden_folder_witnesses`
+    /// is keyed by `(space_id, project_pin, folder_id)` and skill caches re-check
+    /// live `provider_selection` + `can_view` on hit).
+    pub(super) async fn reconfine_post_write_keeping_caches(
+        &self,
+        scope: SpaceContext,
+    ) -> Result<SpaceContext, PortError> {
+        self.invalidate_provider_selection(&scope.scope().space_id);
+        let scope = SpaceContext::new(scope.auth().clone(), scope.scope().clone(), self.budget())?;
+        if self.is_in_app() {
+            self.confine_scope(scope).await
+        } else {
+            Ok(scope)
+        }
+    }
+
     async fn corpus_writer(&self, mut scope: SpaceContext) -> Result<SpaceContext, PortError> {
         scope.budget = self.budget();
         if self.is_in_app() {
@@ -2124,11 +2141,13 @@ impl<'a> ToolCallContext<'a> {
             }
             true
         };
-        for space_id in spaces {
+        let multi_space = spaces.len() > 1;
+        let mut resolved_histories = Vec::new();
+        for space_id in &spaces {
             let resolve_live = || async {
-                self.invalidate_provider_selection(&space_id);
+                self.invalidate_provider_selection(space_id);
                 if let Some((history, _, _)) =
-                    required_scope.filter(|(history, _, _)| history.space_id == space_id)
+                    required_scope.filter(|(history, _, _)| &history.space_id == space_id)
                 {
                     let base =
                         SpaceContext::new(self.auth.clone(), history.clone(), self.budget())?;
@@ -2138,7 +2157,7 @@ impl<'a> ToolCallContext<'a> {
                         Err(err) => Err(err),
                     }
                 } else {
-                    match session::space(self, &space_id).await {
+                    match session::space(self, space_id).await {
                         Ok(scope) => Ok(Some(scope)),
                         Err(err) if corpus::hidden(&err) => Ok(None),
                         Err(err) => Err(err),
@@ -2148,14 +2167,17 @@ impl<'a> ToolCallContext<'a> {
             let Some(mut live) = resolve_live().await? else {
                 return Ok(false);
             };
-            if !check_live(&live, &space_id) {
+            if !check_live(&live, space_id) {
                 return Ok(false);
             }
-            if delta.notes.iter().any(|w| w.reference.space_id == space_id)
+            if delta
+                .notes
+                .iter()
+                .any(|w| &w.reference.space_id == space_id)
                 || delta
                     .folders
                     .iter()
-                    .any(|w| w.reference.space_id == space_id)
+                    .any(|w| &w.reference.space_id == space_id)
             {
                 if !Box::pin(self.delta_witnesses_fresh_for_space(&live, delta)).await? {
                     return Ok(false);
@@ -2163,20 +2185,46 @@ impl<'a> ToolCallContext<'a> {
                 let Some(reconfined) = resolve_live().await? else {
                     return Ok(false);
                 };
-                if !check_live(&reconfined, &space_id) {
+                if !check_live(&reconfined, space_id) {
                     return Ok(false);
                 }
                 live = reconfined;
             }
-            if system_ability_primary.as_ref() == Some(&space_id)
+            if multi_space {
+                resolved_histories.push((space_id.clone(), live.scope().clone()));
+            } else if system_ability_primary.as_ref() == Some(space_id)
                 && live.auth().can_view_any_system_ability()
-                && live.auth().spaces().get(&space_id).is_some_and(|grant| {
+                && live.auth().spaces().get(space_id).is_some_and(|grant| {
                     grant
                         .read_classes
                         .contains(&notarium_core::classes::DocClass::Skill)
                 })
             {
                 primary_skill_consent = true;
+            }
+        }
+        if multi_space {
+            for (space_id, history) in resolved_histories {
+                self.invalidate_provider_selection(&space_id);
+                let base = SpaceContext::new(self.auth.clone(), history, self.budget())?;
+                let live = match self.confine_scope(base).await {
+                    Ok(scope) => scope,
+                    Err(err) if corpus::hidden(&err) => return Ok(false),
+                    Err(err) => return Err(err),
+                };
+                if !check_live(&live, &space_id) {
+                    return Ok(false);
+                }
+                if system_ability_primary.as_ref() == Some(&space_id)
+                    && live.auth().can_view_any_system_ability()
+                    && live.auth().spaces().get(&space_id).is_some_and(|grant| {
+                        grant
+                            .read_classes
+                            .contains(&notarium_core::classes::DocClass::Skill)
+                    })
+                {
+                    primary_skill_consent = true;
+                }
             }
         }
         if delta.system_ability && !primary_skill_consent {
@@ -2527,7 +2575,12 @@ impl<'a> ToolCallContext<'a> {
                             writer.auth().can_access_space_wide(space_id)
                         }
                     });
-                    if !class_ok || !project_ok || !allow_live(&writer) {
+                    let delta = self.egress_delta_since(&checkpoint);
+                    if !class_ok
+                        || !project_ok
+                        || !allow_live(&writer)
+                        || !egress_allowed_under_scope(&writer, &delta)
+                    {
                         if !self.has_real_commit() {
                             self.rollback_egress(checkpoint);
                         }
@@ -2566,72 +2619,37 @@ impl<'a> ToolCallContext<'a> {
         if !self.is_in_app() || self.has_real_commit() {
             return error;
         }
+        if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            self.rollback_egress(checkpoint);
+            return error;
+        }
         if corpus::provider_hidden(&error) {
             let collapsed = self.collapse_hidden(error);
             self.rollback_egress(checkpoint);
             return collapsed;
         }
-        if matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
-            let delta = self.egress_delta_since(&checkpoint);
-            if !delta.is_empty() || required_class.is_some() || required_project.is_some() {
-                match self
-                    .egress_delta_live_allowed_with(
-                        &delta,
-                        Some((scope, required_class, required_project)),
-                        allow_live,
-                    )
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.rollback_egress(checkpoint);
-                        return DomainError::ResourceNotFound.into();
-                    }
-                    Err(err) => {
-                        let collapsed = self.collapse_hidden(err);
-                        self.rollback_uncommitted_hidden(checkpoint, &collapsed);
-                        return collapsed;
-                    }
+        let delta = self.egress_delta_since(&checkpoint);
+        if !delta.is_empty() || required_class.is_some() || required_project.is_some() {
+            match self
+                .egress_delta_live_allowed_with(
+                    &delta,
+                    Some((scope, required_class, required_project)),
+                    allow_live,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.rollback_egress(checkpoint);
+                    return DomainError::ResourceNotFound.into();
+                }
+                Err(err) => {
+                    self.rollback_egress(checkpoint);
+                    return self.collapse_hidden(err);
                 }
             }
         }
         error
-    }
-
-    /// Verify that all witnesses accumulated since `checkpoint` remain
-    /// live-consented and fresh on a pre-commit `provider_hidden` error; roll
-    /// back `checkpoint` if consent was revoked/narrowed or witnesses drifted
-    /// while preserving live valid witnesses monotonically. Returns `Ok(true)`
-    /// if `checkpoint` was rolled back, or propagates non-hidden operational /
-    /// cancellation errors after rolling back `checkpoint`.
-    pub(super) async fn rollback_revoked_hidden_delta(
-        &self,
-        checkpoint: BranchEgressScope,
-        required_scope: Option<(
-            &HistoryScope,
-            Option<notarium_core::classes::DocClass>,
-            Option<RequiredProjectScope<'_>>,
-        )>,
-        error: &PortError,
-    ) -> Result<bool, PortError> {
-        if !self.is_in_app() || self.has_real_commit() || !corpus::provider_hidden(error) {
-            return Ok(false);
-        }
-        let delta = self.egress_delta_since(&checkpoint);
-        if delta.is_empty() {
-            return Ok(false);
-        }
-        match Box::pin(self.egress_delta_live_allowed_fresh(&delta, required_scope)).await {
-            Ok(true) => Ok(false),
-            Ok(false) => {
-                self.rollback_egress(checkpoint);
-                Ok(true)
-            }
-            Err(err) => {
-                self.rollback_egress(checkpoint);
-                Err(self.collapse_hidden(err))
-            }
-        }
     }
 
     /// Settle uncommitted pre-commit witnesses accumulated since `checkpoint`
@@ -2656,17 +2674,9 @@ impl<'a> ToolCallContext<'a> {
             self.rollback_egress(checkpoint);
             return error;
         }
-        if corpus::provider_hidden(&error) {
-            return match self
-                .rollback_revoked_hidden_delta(checkpoint, required_scope, &error)
-                .await
-            {
-                Ok(_) => self.collapse_hidden(error),
-                Err(check_err) => check_err,
-            };
-        }
         let delta = self.egress_delta_since(&checkpoint);
-        if !delta.is_empty() {
+        let hidden_error = corpus::provider_hidden(&error);
+        if !delta.is_empty() || (!hidden_error && required_scope.is_some()) {
             match Box::pin(self.egress_delta_live_allowed_fresh(&delta, required_scope)).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -2679,7 +2689,124 @@ impl<'a> ToolCallContext<'a> {
                 }
             }
         }
-        error
+        if hidden_error {
+            self.collapse_hidden(error)
+        } else {
+            error
+        }
+    }
+
+    /// Live-verified error settlement for `InAppProvider` paths (`proposals`,
+    /// `get_note`, `retrieval`, `directory`): verifies both `provider_hidden`
+    /// and non-hidden `commits_on_error` deltas and foreign-Space error
+    /// witnesses in one post-read `EgressBatchCut`, rolling back and collapsing
+    /// non-hidden errors to `ResourceNotFound` when consent was revoked or
+    /// witnesses drifted, while emitting only still-live foreign-Space witnesses.
+    pub(super) async fn settle_rejected_error_egress(
+        &self,
+        call_checkpoint: BranchEgressScope,
+        settle_checkpoint: BranchEgressScope,
+        known_scope: Option<&HistoryScope>,
+        mut extra_foreign: std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>,
+        error: PortError,
+    ) -> Result<PortError, PortError> {
+        if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            self.rollback_egress(call_checkpoint);
+            return Ok(error);
+        }
+        if !self.is_in_app() {
+            self.settle_rejected_egress(settle_checkpoint)?;
+            return Ok(error);
+        }
+        let hidden_error = corpus::provider_hidden(&error);
+        let finalize_error = |err: PortError| {
+            if hidden_error {
+                self.collapse_hidden(err)
+            } else {
+                err
+            }
+        };
+        if self.has_real_commit() {
+            return Ok(finalize_error(error));
+        }
+        let is_keeper = matches!(self.auth.kind(), PrincipalKind::Keeper(_));
+        extra_foreign.retain(|id, _| !is_keeper && self.auth.pinned_write_space() != Some(id));
+        let overflowed = self.egress_overflowed();
+        let (settled_delta, mut delta_foreign) =
+            self.take_settled_rejected_egress_since(settle_checkpoint);
+        delta_foreign.retain(|id, _| !is_keeper && self.auth.pinned_write_space() != Some(id));
+        let pre_delta = self.egress_delta_since(&call_checkpoint);
+        let mut all_foreign = extra_foreign.clone();
+        for (id, kind) in &delta_foreign {
+            all_foreign
+                .entry(id.clone())
+                .and_modify(|cur| *cur = (*cur).max(*kind))
+                .or_insert(*kind);
+        }
+        let mut deltas: Vec<&BranchEgressScope> = Vec::with_capacity(2);
+        if !pre_delta.is_empty() {
+            deltas.push(&pre_delta);
+        }
+        if !settled_delta.is_empty() {
+            deltas.push(&settled_delta);
+        }
+        let foreign_checks: Vec<(SpaceId, ForeignSpaceWitnessKind)> = all_foreign
+            .iter()
+            .map(|(id, kind)| (id.clone(), *kind))
+            .collect();
+        if deltas.is_empty() && foreign_checks.is_empty() {
+            return Ok(finalize_error(error));
+        }
+        let known_required = known_scope
+            .filter(|history| {
+                deltas
+                    .iter()
+                    .any(|delta| delta.spaces().contains(&history.space_id))
+                    || all_foreign.contains_key(&history.space_id)
+            })
+            .map(|history| (history, None, None));
+        let cut = match Box::pin(self.verify_egress_batch_fresh(
+            &deltas,
+            &foreign_checks,
+            known_required,
+        ))
+        .await
+        {
+            Ok(cut) => cut,
+            Err(check_err) => {
+                self.rollback_egress(call_checkpoint);
+                return Ok(self.collapse_hidden(check_err));
+            }
+        };
+        let pre_ok = pre_delta.is_empty() || cut.delta_allowed(self, &pre_delta, None);
+        let settled_ok = settled_delta.is_empty() || cut.delta_allowed(self, &settled_delta, None);
+        let delta_foreign_ok = delta_foreign
+            .iter()
+            .all(|(id, kind)| cut.foreign_allowed(self, id, *kind));
+        let extra_foreign_ok = extra_foreign
+            .iter()
+            .all(|(id, kind)| cut.foreign_allowed(self, id, *kind));
+        let emit_live_foreign = |cut: &EgressBatchCut| -> Result<(), PortError> {
+            if overflowed {
+                return Ok(());
+            }
+            for (id, kind) in &all_foreign {
+                if cut.foreign_allowed(self, id, *kind) {
+                    self.witness_foreign_space_error(id, *kind)?;
+                }
+            }
+            Ok(())
+        };
+        if !pre_ok || !settled_ok || !delta_foreign_ok || (!hidden_error && !extra_foreign_ok) {
+            self.rollback_egress(call_checkpoint);
+            emit_live_foreign(&cut)?;
+            return Ok(DomainError::ResourceNotFound.into());
+        }
+        if !settled_delta.is_empty() {
+            self.merge_egress(settled_delta)?;
+        }
+        emit_live_foreign(&cut)?;
+        Ok(finalize_error(error))
     }
 
     pub(super) fn batch_domain_error_code(&self, error: &DomainError) -> &'static str {
@@ -2699,16 +2826,20 @@ impl<'a> ToolCallContext<'a> {
         space_id: &SpaceId,
         kind: ForeignSpaceWitnessKind,
     ) -> Result<bool, PortError> {
-        if self.is_in_app() {
-            self.invalidate_provider_selection(space_id);
-            let live = match session::space(self, space_id).await {
-                Ok(scope) => scope,
-                Err(err) if corpus::hidden(&err) => return Ok(false),
-                Err(err) => return Err(err),
-            };
-            if !foreign_space_error_allowed(&live, space_id, kind) {
-                return Ok(false);
-            }
+        if !self.is_in_app()
+            || self.auth.pinned_write_space() == Some(space_id)
+            || matches!(self.auth.kind(), PrincipalKind::Keeper(_))
+        {
+            return Ok(true);
+        }
+        self.invalidate_provider_selection(space_id);
+        let live = match session::space(self, space_id).await {
+            Ok(scope) => scope,
+            Err(err) if corpus::hidden(&err) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if !foreign_space_error_allowed(&live, space_id, kind) {
+            return Ok(false);
         }
         self.witness_foreign_space_error(space_id, kind)?;
         Ok(true)
@@ -3235,8 +3366,8 @@ impl EgressBatchCut {
             .is_some_and(|live| foreign_space_error_allowed(live, space_id, kind))
     }
 
-    fn live_space(&self, space_id: &SpaceId) -> Option<&SpaceContext> {
-        self.spaces.get(space_id).and_then(|c| c.live.as_ref())
+    fn has_hidden_space(&self) -> bool {
+        self.spaces.values().any(|c| c.live.is_none())
     }
 }
 

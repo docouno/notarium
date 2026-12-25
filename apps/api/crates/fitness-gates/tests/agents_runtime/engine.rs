@@ -745,11 +745,7 @@ canonical_port!(NoteWritePort;
         Box::pin(async move {
             let rejected = self.1.rejected_note_edit.lock().unwrap().take();
             if let Some(pause) = rejected {
-                if let Some(error) = self.1.fail_next_edit_domain.lock().unwrap().take() {
-                drop(ctx);
-                return Err(error.into());
-            }
-            let cancel = ctx.budget.cancellation.clone();
+                let cancel = ctx.budget.cancellation.clone();
                 drop(ctx);
                 let _ = pause.entered.send(cancel);
                 let _ = pause.release.await;
@@ -779,10 +775,6 @@ canonical_port!(NoteWritePort;
 
     fn append_memory(&self, ctx: SpaceContext, request: Mutation<AppendMemory>) -> PortFuture<'_, Committed<MemoryAppendResult>> {
         Box::pin(async move {
-            if let Some(error) = self.1.fail_next_edit_domain.lock().unwrap().take() {
-                drop(ctx);
-                return Err(error.into());
-            }
             let cancel = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_memory_append, cancel.clone()).await;
             let result = NoteWritePort::append_memory(&self.0, ctx, request).await;

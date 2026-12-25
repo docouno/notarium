@@ -732,29 +732,27 @@ pub(super) async fn retrieve(
     }
     .await;
     if let Err(err) = outcome {
-        if notarium_core::auth::PendingTaint::commits_on_error(&err) {
-            let rolled_back = call
-                .rollback_revoked_hidden_delta(err_checkpoint.clone(), None, &err)
-                .await?;
-            if !rolled_back {
-                call.settle_rejected_egress(err_checkpoint)?;
-            }
-            if let Some(space_id) = observed_foreign_space
-                && !call.egress_overflowed()
-            {
-                let kind = if observed_foreign_skill_space {
-                    super::super::ForeignSpaceWitnessKind::Skill
-                } else {
-                    super::super::ForeignSpaceWitnessKind::Metadata
-                };
-                let _ = call
-                    .witness_foreign_space_error_if_live(&space_id, kind)
-                    .await?;
-            }
-        } else {
-            call.rollback_egress(err_checkpoint);
+        let mut extra_foreign = std::collections::BTreeMap::new();
+        if let Some(space_id) = observed_foreign_space
+            && !call.egress_overflowed()
+        {
+            let kind = if observed_foreign_skill_space {
+                super::super::ForeignSpaceWitnessKind::Skill
+            } else {
+                super::super::ForeignSpaceWitnessKind::Metadata
+            };
+            extra_foreign.insert(space_id, kind);
         }
-        return Err(call.collapse_hidden(err));
+        let settled = call
+            .settle_rejected_error_egress(
+                err_checkpoint.clone(),
+                err_checkpoint,
+                None,
+                extra_foreign,
+                err,
+            )
+            .await?;
+        return Err(settled);
     }
     outcome
 }

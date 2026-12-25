@@ -369,14 +369,7 @@ async fn authorize_folder_direct_write(
     let class = scope
         .auth()
         .folder_mutation_class(&scope.scope().space_id)?;
-    if let Err(error) =
-        corpus::authorize_folder_direct_write(call, scope, &snapshot.reference, class).await
-    {
-        if matches!(error, PortError::Domain(DomainError::AbilityWriteForbidden)) {
-            return Err(witness_ability_write_forbidden(call, scope, &snapshot.reference).await);
-        }
-        return Err(error);
-    }
+    corpus::authorize_active_folder_direct_write(call, scope, &snapshot.reference, class).await?;
     Ok(())
 }
 
@@ -651,7 +644,9 @@ async fn map_folder_error(
         Ok(()) => error,
         Err(err) => {
             let collapsed = call.collapse_hidden(err);
-            call.rollback_uncommitted_hidden(pre_commit.clone(), &collapsed);
+            if !call.has_real_commit() {
+                call.rollback_egress(pre_commit.clone());
+            }
             collapsed
         }
     }
@@ -1225,9 +1220,9 @@ pub(super) async fn handle(
     {
         Ok(planned) => planned,
         Err(err) => {
-            call.rollback_revoked_hidden_delta(pre_commit.clone(), None, &err)
-                .await?;
-            return Err(err);
+            return Err(call
+                .settle_pre_commit_error_delta(pre_commit.clone(), None, err)
+                .await);
         }
     };
     let scope = call

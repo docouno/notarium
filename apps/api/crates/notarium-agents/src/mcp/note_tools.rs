@@ -419,12 +419,22 @@ pub(in crate::mcp) async fn witness_commit_note_error(
             }
             Ok(())
         };
+        let err_cp = call.egress_checkpoint();
         match error {
             PortError::Domain(domain) if requires_note_origin_only(domain) => {
                 let post_scope = confined().await?;
                 let project = corpus::record_note_origin_by_id(call, &post_scope, note)
                     .await
                     .map_err(|err| call.collapse_hidden(err))?;
+                // Re-confine after the async metadata read so consent narrowing
+                // in flight cannot retain a revoked origin witness.
+                let post_scope = confined().await?;
+                if !crate::mcp::egress_allowed_under_scope(
+                    &post_scope,
+                    &call.egress_delta_since(&err_cp),
+                ) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
                 witness_project_drift(&post_scope, project)?;
             }
             error
@@ -435,7 +445,6 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                 let project = corpus::record_note_origin_by_id(call, &post_scope, note)
                     .await
                     .map_err(|err| call.collapse_hidden(err))?;
-                witness_project_drift(&post_scope, project)?;
                 if let Some(dest) = destination {
                     corpus::record_nearest_live_folder_origin(
                         call,
@@ -458,6 +467,14 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                             .await?;
                     }
                 }
+                let post_scope = confined().await?;
+                if !crate::mcp::egress_allowed_under_scope(
+                    &post_scope,
+                    &call.egress_delta_since(&err_cp),
+                ) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                witness_project_drift(&post_scope, project)?;
             }
             PortError::Domain(DomainError::SpaceReadOnly) => {
                 let post_scope = confined().await?;
@@ -1330,7 +1347,9 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
             )
             .await
             {
-                call.rollback_uncommitted_hidden(pre_commit, &err);
+                if !call.has_real_commit() {
+                    call.rollback_egress(pre_commit);
+                }
                 return Err(err);
             }
             return Err(error);
@@ -1651,7 +1670,9 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                 )
                 .await
                 {
-                    call.rollback_uncommitted_hidden(pre_commit, &err);
+                    if !call.has_real_commit() {
+                        call.rollback_egress(pre_commit);
+                    }
                     return Err(err);
                 }
                 return Err(error);
@@ -1717,7 +1738,9 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
             )
             .await
             {
-                call.rollback_uncommitted_hidden(pre_commit, &err);
+                if !call.has_real_commit() {
+                    call.rollback_egress(pre_commit);
+                }
                 return Err(err);
             }
             return Err(error);
@@ -2009,7 +2032,9 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
             )
             .await
             {
-                call.rollback_uncommitted_hidden(pre_commit, &err);
+                if !call.has_real_commit() {
+                    call.rollback_egress(pre_commit);
+                }
                 return Err(err);
             }
             return Err(error);
@@ -2034,7 +2059,7 @@ pub(super) async fn witness_hidden_note_receipt(
     note: &NoteId,
     committed: &Committed<NoteRevision>,
 ) -> Result<Option<FolderId>, PortError> {
-    let scope = call.confined_space(scope.scope().clone()).await?;
+    let scope = call.confine_scope(call.refresh_space(scope)?).await?;
     let observed = metadata_snapshot(
         call,
         &scope,
@@ -2043,6 +2068,7 @@ pub(super) async fn witness_hidden_note_receipt(
         CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
     )
     .await?;
+    let scope = call.confine_post_write_scope(scope).await?;
     witness_hidden_note_container(call, &scope, &observed.metadata).await
 }
 
@@ -2349,6 +2375,7 @@ async fn confine_note_receipt(
 pub(super) async fn read_confined_note_receipt(
     call: &ToolCallContext<'_>,
     confined: &SpaceContext,
+    hidden_fallback: Option<&SpaceContext>,
     note: &NoteId,
     committed: &Committed<NoteRevision>,
     outcome: &'static str,
@@ -2364,7 +2391,8 @@ pub(super) async fn read_confined_note_receipt(
     let mut project = None;
     if call.is_in_app() {
         let hidden = || async {
-            let project = witness_hidden_note_receipt(call, confined, note, committed).await?;
+            let fallback = hidden_fallback.unwrap_or(confined);
+            let project = witness_hidden_note_receipt(call, fallback, note, committed).await?;
             Ok((json!({ "outcome": outcome }), project))
         };
         if outcome == "trashed" {
@@ -2437,7 +2465,7 @@ async fn read_note_receipt(
         return Err(DomainError::ResourceNotFound.into());
     }
     let (value, project) =
-        read_confined_note_receipt(call, &confined, &route.note, committed, outcome).await?;
+        read_confined_note_receipt(call, &confined, None, &route.note, committed, outcome).await?;
     if call.is_in_app()
         && project != route.project
         && (outcome == "moved" || route.project.is_some())

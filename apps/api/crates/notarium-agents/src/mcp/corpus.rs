@@ -768,7 +768,7 @@ pub(super) async fn record_folder_origin_info(
         )
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    admit_folder_origin_proof(call, &scope, folder, proof)
+    admit_folder_origin_proof(call, &scope, folder, proof, true)
         .await
         .map(Some)
 }
@@ -778,6 +778,7 @@ async fn admit_folder_origin_proof(
     scope: &SpaceContext,
     folder: &FolderRef,
     proof: notarium_core::classes::CanonicalMetadataContent,
+    record_egress: bool,
 ) -> Result<FolderOrigin, PortError> {
     let ProviderCurrentContent::Folder {
         reference,
@@ -810,15 +811,20 @@ async fn admit_folder_origin_proof(
             scope.auth(),
         );
         // Origin-only disclosure omits the parent ID carried by a folder card.
-        call.record_egress_with(Some(id), |egress| {
-            egress.insert_folder_witness(notarium_core::ports::FolderEgressWitness {
-                reference: reference.clone(),
-                project: project.clone(),
-            });
-            if wide && !egress.skill_spaces.contains(id) {
-                egress.space_metadata.insert(id.clone());
-            }
-        })?;
+        // Batch preloading validates proofs into the lookup cache without
+        // mutating `call.egress` so rejected items never retain preloaded
+        // witnesses before their own admission checkpoint.
+        if record_egress {
+            call.record_egress_with(Some(id), |egress| {
+                egress.insert_folder_witness(notarium_core::ports::FolderEgressWitness {
+                    reference: reference.clone(),
+                    project: project.clone(),
+                });
+                if wide && !egress.skill_spaces.contains(id) {
+                    egress.space_metadata.insert(id.clone());
+                }
+            })?;
+        }
         return Ok(FolderOrigin {
             project: project.clone(),
             ancestor_folders: ancestor_folders.clone(),
@@ -872,7 +878,7 @@ pub(super) async fn preload_folder_origins(
         let folder = missing
             .take(reference)
             .ok_or_else(|| invalid(ValidationReason::SourceMismatch))?;
-        let witness = match admit_folder_origin_proof(call, scope, &folder, proof).await {
+        let witness = match admit_folder_origin_proof(call, scope, &folder, proof, false).await {
             Ok(origin) => CachedFolderWitness::Visible {
                 project: origin.project,
                 wide: origin.wide,

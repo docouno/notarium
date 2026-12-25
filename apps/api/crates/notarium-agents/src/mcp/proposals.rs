@@ -313,29 +313,17 @@ async fn rollback_proposal_error_egress(
     call: &ToolCallContext<'_>,
     call_checkpoint: notarium_core::ports::BranchEgressScope,
     settle_checkpoint: notarium_core::ports::BranchEgressScope,
-    error: &PortError,
+    error: PortError,
     touched_foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
-) -> Result<(), PortError> {
-    if !notarium_core::auth::PendingTaint::commits_on_error(error) {
-        call.rollback_egress(call_checkpoint);
-        return Ok(());
-    }
-    let hidden_error = corpus::provider_hidden(error);
-    let rolled_back = if hidden_error {
-        call.rollback_revoked_hidden_delta(call_checkpoint, None, error)
-            .await?
-    } else {
-        false
-    };
-    if !rolled_back {
-        call.settle_rejected_egress(settle_checkpoint)?;
-    }
-    for (space_id, kind) in touched_foreign {
-        let _ = call
-            .witness_foreign_space_error_if_live(&space_id, kind)
-            .await?;
-    }
-    Ok(())
+) -> Result<PortError, PortError> {
+    call.settle_rejected_error_egress(
+        call_checkpoint,
+        settle_checkpoint,
+        None,
+        touched_foreign,
+        error,
+    )
+    .await
 }
 
 pub(super) async fn prepare(
@@ -380,15 +368,15 @@ pub(super) async fn prepare(
     {
         Ok(target) => target,
         Err(error) => {
-            rollback_proposal_error_egress(
+            let settled = rollback_proposal_error_egress(
                 call,
                 checkpoint.clone(),
                 checkpoint,
-                &error,
+                error,
                 touched_foreign,
             )
             .await?;
-            return Err(error);
+            return Err(settled);
         }
     };
     let (project, note_scope) = match admitted_target {
@@ -510,14 +498,24 @@ pub(super) async fn prepare(
                     note_tools::PreparedNoteAction::Delete { .. }
                         | note_tools::PreparedNoteAction::Move { .. }
                         | note_tools::PreparedNoteAction::Rename { .. }
-                )
+                ) | ProposedAction::Memory(_)
             )
         {
             let delta = call.egress_delta_since(&checkpoint);
-            if !delta.is_empty() && !call.egress_delta_live_allowed_fresh(&delta, None).await? {
-                call.rollback_egress(checkpoint.clone());
-                plan_checkpoint = checkpoint.clone();
-                return Err(DomainError::ResourceNotFound.into());
+            if !delta.is_empty() {
+                match call.egress_delta_live_allowed_fresh(&delta, None).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        call.rollback_egress(checkpoint.clone());
+                        plan_checkpoint = checkpoint.clone();
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    Err(err) => {
+                        call.rollback_egress(checkpoint.clone());
+                        plan_checkpoint = checkpoint.clone();
+                        return Err(err);
+                    }
+                }
             }
         }
         // Charge the 34-byte difference between `null` (4B) and `"rev_<32>"`
@@ -565,15 +563,15 @@ pub(super) async fn prepare(
                     .and_modify(|cur| *cur = (*cur).max(kind))
                     .or_insert(kind);
             }
-            rollback_proposal_error_egress(
+            let settled = rollback_proposal_error_egress(
                 call,
                 checkpoint,
                 plan_checkpoint,
-                &error,
+                error,
                 touched_foreign,
             )
             .await?;
-            Err(error)
+            Err(settled)
         }
     }
 }

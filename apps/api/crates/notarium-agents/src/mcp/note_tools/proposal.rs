@@ -1872,7 +1872,7 @@ async fn observe_note_for_proposal(
     corpus::admit_provider_note_read(provider, &provider_scope, &catalog)
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
-    let (revision, project, doc_snap, meta_snap) = if read_document {
+    let (provider_scope, revision, project, doc_snap, meta_snap) = if read_document {
         let before = snapshot(
             owner,
             &scope,
@@ -1881,6 +1881,14 @@ async fn observe_note_for_proposal(
             CausalBasis::Await(Default::default()),
         )
         .await?;
+        let provider_scope = if provider.is_in_app() {
+            provider
+                .confine_post_write_scope(provider_scope)
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?
+        } else {
+            provider_scope
+        };
         let metadata = before.document.metadata();
         if metadata.lifecycle() != Lifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
@@ -1889,7 +1897,13 @@ async fn observe_note_for_proposal(
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
         let revision = metadata.revision().clone();
-        (revision, metadata.current_project(), Some(before), None)
+        (
+            provider_scope,
+            revision,
+            metadata.current_project(),
+            Some(before),
+            None,
+        )
     } else {
         let before = metadata_snapshot(
             owner,
@@ -1899,6 +1913,14 @@ async fn observe_note_for_proposal(
             CausalBasis::Await(Default::default()),
         )
         .await?;
+        let provider_scope = if provider.is_in_app() {
+            provider
+                .confine_post_write_scope(provider_scope)
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?
+        } else {
+            provider_scope
+        };
         if before.metadata.lifecycle() != Lifecycle::Active {
             return Err(DomainError::ResourceNotFound.into());
         }
@@ -1907,6 +1929,7 @@ async fn observe_note_for_proposal(
             .map_err(|err| provider.collapse_hidden(err))?;
         let revision = before.metadata.revision().clone();
         (
+            provider_scope,
             revision,
             before.metadata.current_project(),
             None,
