@@ -154,13 +154,17 @@ export function ChatProvider({ children }: { children: ReactNode }): ReactElemen
     Promise.resolve(navigate(chatsRoute(space, next))).catch(() => undefined);
   }
   function send(text: string): void {
-    const document = thread.context[0] ? port.getNote(thread.context[0]) : null;
+    const activeContext = thread.context.filter((id) => {
+      const candidate = port.getNote(id);
+      return Boolean(candidate && candidate.space === space && !candidate.deleted);
+    });
+    const document = activeContext[0] ? port.getNote(activeContext[0]) : null;
     const reply =
       thread.id === 'team'
         ? /@(Archivist|Архивариус)\b/iu.test(text) || text.includes('@Архивариус')
           ? t('chat.teamAnswer')
           : ''
-        : document && document.space === space && !document.deleted
+        : document
           ? document.id === backupId
             ? t('chat.summary')
             : document.excerpt.replace(/\[\[([^\]]+)\]\]/gu, '$1') || document.title
@@ -171,7 +175,7 @@ export function ChatProvider({ children }: { children: ReactNode }): ReactElemen
       id: ++sequence.current,
       text,
       files: thread.files.map((file) => file.name),
-      context: thread.context,
+      context: activeContext,
       source: thread.id === 'team' ? backupId : (document?.id ?? ''),
       reply,
     };

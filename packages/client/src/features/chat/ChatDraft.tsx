@@ -14,6 +14,7 @@ import {
   Tooltip,
 } from '@docouno/unica';
 import { AtSign, FileText, Paperclip, Plus } from 'lucide-react';
+import { parseAppPath } from '../../app/routePaths.js';
 import { useWorkspace } from '../../shell/WorkspaceContext.js';
 import { useDataPort } from '../../data/ports.js';
 import { useI18n } from '../../i18n/index.js';
@@ -46,13 +47,21 @@ export function ChatDraft({ jump }: { jump: ReactNode }): ReactElement {
     .map((id) => port.getNote(id))
     .filter((note) => note && note.space === space && !note.deleted)
     .slice(0, 7);
-  const path = useLocation().pathname;
+  const route = parseAppPath(useLocation().pathname);
   const items = [
-    ...thread.context.map((id) => ({
-      id,
-      label: path === '/n/' + id ? t('chat.currentNote') : (port.getNote(id)?.title ?? id),
-      iconLeft: FileText,
-    })),
+    ...thread.context.flatMap((id) => {
+      const note = port.getNote(id);
+      if (!note || note.space !== space || note.deleted) {
+        return [];
+      }
+      return [
+        {
+          id,
+          label: route.kind === 'note' && route.id === id ? t('chat.currentNote') : note.title,
+          iconLeft: FileText,
+        },
+      ];
+    }),
     ...thread.files.map(({ id, name }) => ({ id, label: name, iconLeft: Paperclip })),
   ].map((item) => ({ ...item, removeLabel: t('chat.remove', { name: item.label }) }));
   function attach(files: readonly File[]): void {

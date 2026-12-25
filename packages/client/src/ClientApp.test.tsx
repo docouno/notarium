@@ -1115,3 +1115,23 @@ it('keeps the proposed plan pending while answering a separate question', async 
     vi.useRealTimers();
   }
 });
+
+it('shows Current note on slugged note routes, drops trashed context chips, and suppresses c on chat pages', async () => {
+  const port = createMockDataPort();
+  renderApp(['/n/n-backup-restore/restore-from-snapshot-backup?chat=review'], { dataPort: port });
+  expect(await screen.findByRole('button', { name: 'Remove Current note' })).toBeDefined();
+
+  fireEvent.click(screen.getByTestId('chat-expand'));
+  expect(
+    await screen.findByRole('button', { name: 'Remove Restore from snapshot backup' }),
+  ).toBeDefined();
+
+  act(() => {
+    port.trashNote('n-backup-restore');
+  });
+  expect(screen.queryByRole('button', { name: 'Remove Restore from snapshot backup' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /Remove n-backup-restore/ })).toBeNull();
+
+  fireEvent.keyDown(window, { key: 'c', code: 'KeyC' });
+  expect(screen.queryByTestId('note-editor-surface')).toBeNull();
+});

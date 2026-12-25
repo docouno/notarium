@@ -289,7 +289,8 @@ function WorkspaceStage({
         parsed.kind !== 'settings' &&
         parsed.kind !== 'management' &&
         parsed.kind !== 'agents' &&
-        parsed.kind !== 'memory'
+        parsed.kind !== 'memory' &&
+        parsed.kind !== 'chats'
       ) {
         event.preventDefault();
         startNewNote({

@@ -13,8 +13,9 @@ account context, schedule claims and content-free telemetry.
 The archive library provides ZIP jobs, paired backup, restore and verification for
 SQLite and PostgreSQL with S3-compatible CAS.
 The hybrid search library provides search and recall. Transport-independent Yrs rooms support live Markdown editing. The agent library shares one MCP tool registry across external clients,
-supervised chat runs and scheduled Keepers. The runnable API and greeting
-screen still serve development examples.
+supervised chat runs and scheduled Keepers. The web and desktop apps render the
+v1 React workspace client backed by offline mock fixtures until live API
+transport wiring lands; the runnable API still serves development examples.
 
 ## Start developing
 
@@ -46,7 +47,7 @@ Electron 45.0.0. Inspect checkout readiness and leases with `make info` (or
 ```sh
 make up app=web
 make info
-# Open the reported web URL and request a starter API greeting.
+# Open the reported web URL to inspect the v1 workspace client.
 make down
 # Release sticky port leases when finished with this checkout:
 make down cleanup=1

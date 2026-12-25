@@ -1,5 +1,5 @@
 import { lazy, Suspense, type ReactElement } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { Link, useLocation, useNavigate } from 'react-router';
 import {
   AppShellAside,
   Breadcrumb,
@@ -28,10 +28,16 @@ export function ChatNavigation({
   const { thread, threads, newThread } = useChat();
   const { space } = useWorkspace();
   const { t } = useI18n();
+  const location = useLocation();
   const navigate = useNavigate();
   function select(id: string): void {
-    Promise.resolve(navigate(chatsRoute(space, id))).catch(() => undefined);
-    onNavigateComplete();
+    const href = chatsRoute(space, id);
+    // AppShell closes the narrow panel when the new path commits. Triggering
+    // it early can close a panel the user has already opened again.
+    if (location.pathname === href) {
+      onNavigateComplete();
+    }
+    Promise.resolve(navigate(href)).catch(() => undefined);
   }
   return (
     <AppShellAside title={<SpaceSwitcher onNavigateComplete={onNavigateComplete} />}>
@@ -43,7 +49,6 @@ export function ChatNavigation({
         iconLeft={SquarePen}
         onClick={() => {
           newThread();
-          onNavigateComplete();
         }}
       >
         {t('chat.new')}

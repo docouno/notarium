@@ -268,11 +268,15 @@ make exec app=api command='cargo build --locked --offline -p notarium-vault --ex
 )
 ```
 
-Enter `Test` and select **Ask API**. The API connection panel should show
-`Hello, Test!` from the local child. Close the window and check that the
-launcher exits successfully. Remove the printed data directory and staged
-copy after inspection. This check covers the packaged client and the fixture
-protocol.
+Confirm that the packaged workspace client loads over `app://local`, close the
+window and check that the launcher exits successfully. Remove the printed data
+directory and staged copy after inspection. On the `#30` workspace branch, the
+renderer runs against offline mock fixtures, so this manual launch covers
+packaged `sidecar_fixture` startup, the readiness handshake, `app://local`
+loading, `desktop:capabilities` IPC and clean shutdown; direct sidecar HTTP and
+WebSocket authentication remain verified by
+`apps/desktop/src/renderer/src/api.test.ts` until live API transport wiring
+lands.
 
 Native data defaults to `$XDG_DATA_HOME/notarium` (or
 `$HOME/.local/share/notarium`) on Linux, `~/Library/Application Support/ai.notarium.desktop`
