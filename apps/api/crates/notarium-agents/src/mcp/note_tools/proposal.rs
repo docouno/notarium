@@ -222,12 +222,21 @@ pub(in crate::mcp) async fn preview_proposal(
         CausalBasis::Await(Default::default()),
     )
     .await?;
+    let scope = if viewer.is_in_app() {
+        viewer
+            .confine_post_write_scope(scope)
+            .await
+            .map_err(|err| viewer.collapse_hidden(err))?
+    } else {
+        scope
+    };
     if before
         .document
         .metadata()
         .current_project()
         .map(|p| p.folder_id)
         != route.project
+        || before.document.metadata().current_class() != route.class
     {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -2199,7 +2208,8 @@ pub(in crate::mcp) async fn apply_proposal(
                     .map_err(|err| {
                         super::finish_commit_receipt_error(LABEL, !owner.has_real_commit(), err)
                     })?;
-                    return receipt_result(owner, post_scope, &route, committed, "edited").await;
+                    return receipt_result(owner, post_scope, &route, committed, "edited", false)
+                        .await;
                 }
             }
             let before = snapshot(
@@ -2262,7 +2272,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            receipt_result(owner, post_scope, &route, result, "edited").await
+            receipt_result(owner, post_scope, &route, result, "edited", false).await
         }
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
@@ -2296,7 +2306,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            receipt_result(owner, post_scope, &route, result, "trashed").await
+            receipt_result(owner, post_scope, &route, result, "trashed", false).await
         }
         PreparedNoteAction::Move {
             route,
@@ -2338,7 +2348,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 receipt: result.receipt,
                 replayed: result.replayed,
             };
-            receipt_result(owner, post_scope, &route, result, "moved").await
+            receipt_result(owner, post_scope, &route, result, "moved", false).await
         }
         PreparedNoteAction::Rename { route, slug, title } => {
             let (scope, identity) = step(&route.scope, "rename_note", 0)?;
@@ -2374,7 +2384,7 @@ pub(in crate::mcp) async fn apply_proposal(
                 )
                 .await?;
             owner.mark_write_outcome(result.replayed);
-            receipt_result(owner, post_scope, &route, result, "renamed").await
+            receipt_result(owner, post_scope, &route, result, "renamed", false).await
         }
     }
 }

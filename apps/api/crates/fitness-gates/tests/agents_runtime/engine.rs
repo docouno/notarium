@@ -91,6 +91,7 @@ pub struct ProjectionFixtures {
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
     before_note_read: Mutex<Option<MutationPause>>,
     before_note_metadata: Mutex<Option<MutationPause>>,
+    before_note_metadata_batch: Mutex<Option<MutationPause>>,
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
     before_note_write: Mutex<Option<MutationPause>>,
@@ -107,6 +108,7 @@ pub struct ProjectionFixtures {
     fail_next_move_note_not_committed: Mutex<bool>,
     fail_nth_link_many_not_committed: Mutex<Option<usize>>,
     pub fail_create_at: Mutex<Option<(NoteId, DomainError)>>,
+    pub fail_next_edit_domain: Mutex<Option<DomainError>>,
     pub fail_next_link_domain: Mutex<Option<DomainError>>,
     pub fail_link_many_item_domain: Mutex<Option<(usize, DomainError)>>,
     lose_chat_append_acks: Mutex<usize>,
@@ -194,6 +196,12 @@ impl ProjectionFixtures {
 
     pub fn pause_note_metadata(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_note_metadata)
+    }
+
+    pub fn pause_note_metadata_batch(
+        &self,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.before_note_metadata_batch)
     }
 
     pub fn pause_note_read(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
@@ -399,11 +407,23 @@ canonical_port!(NoteWritePort;
     replay_create_note_at(Mutation<notarium_core::ports::CreateNoteAtProof>) -> Option<Committed<NotePlacement>>,
     replay_note_placement_parent(Mutation<notarium_core::ports::NotePlacementReplayProof>) -> Option<FolderRef>,
     mint_and_purge(Mutation<MintAndPurge>) -> Committed<MintAndPurgeResult>,
-    rename_note(Mutation<RenameNote>) -> Committed<NoteRevision>,
     mark_project(Mutation<MarkProject>) -> Committed<FolderRevision>,
     set_project_archived(Mutation<SetProjectArchived>) -> Committed<FolderRevision>,
     accept_batch(AcceptBatch) -> BatchResult<NoteRevision>,
     accept_external_observation(Mutation<ExternalObservation>) -> ExternalObservationResult;
+
+    fn rename_note(
+        &self,
+        ctx: SpaceContext,
+        request: Mutation<RenameNote>,
+    ) -> PortFuture<'_, Committed<NoteRevision>> {
+        Box::pin(async move {
+            let cancel = ctx.budget.cancellation.clone();
+            let committed = NoteWritePort::rename_note(&self.0, ctx, request).await?;
+            MutationPause::enter(&self.1.after_note_write, cancel).await;
+            Ok(committed)
+        })
+    }
 
     fn replay_note_write(
         &self,
@@ -725,11 +745,19 @@ canonical_port!(NoteWritePort;
         Box::pin(async move {
             let rejected = self.1.rejected_note_edit.lock().unwrap().take();
             if let Some(pause) = rejected {
-                let cancel = ctx.budget.cancellation.clone();
+                if let Some(error) = self.1.fail_next_edit_domain.lock().unwrap().take() {
+                drop(ctx);
+                return Err(error.into());
+            }
+            let cancel = ctx.budget.cancellation.clone();
                 drop(ctx);
                 let _ = pause.entered.send(cancel);
                 let _ = pause.release.await;
                 return Err(DomainError::SpaceReadOnly.into());
+            }
+            if let Some(error) = self.1.fail_next_edit_domain.lock().unwrap().take() {
+                drop(ctx);
+                return Err(error.into());
             }
             let cancel = ctx.budget.cancellation.clone();
             let committed = NoteWritePort::edit_note(&self.0, ctx, request).await?;
@@ -751,6 +779,10 @@ canonical_port!(NoteWritePort;
 
     fn append_memory(&self, ctx: SpaceContext, request: Mutation<AppendMemory>) -> PortFuture<'_, Committed<MemoryAppendResult>> {
         Box::pin(async move {
+            if let Some(error) = self.1.fail_next_edit_domain.lock().unwrap().take() {
+                drop(ctx);
+                return Err(error.into());
+            }
             let cancel = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_memory_append, cancel.clone()).await;
             let result = NoteWritePort::append_memory(&self.0, ctx, request).await;
@@ -1165,6 +1197,11 @@ impl NoteReadPort for TestEngine {
         requests: Vec<GetNote>,
     ) -> PortFuture<'_, Vec<Option<ClassifiedMetadata>>> {
         Box::pin(async move {
+            MutationPause::enter(
+                &self.1.before_note_metadata_batch,
+                ctx.budget.cancellation.clone(),
+            )
+            .await;
             self.1
                 .note_metadata_batch_calls
                 .fetch_add(1, Ordering::Relaxed);

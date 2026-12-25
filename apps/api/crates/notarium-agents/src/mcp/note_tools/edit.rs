@@ -728,7 +728,13 @@ pub(super) async fn edit_note(
     let pre_commit = call.egress_checkpoint();
     let input: EditInput = decode(arguments)?;
     input.validate()?;
-    let (route, digest, trashed_replay, fresh_edit) = route_for_edit(call, &input).await?;
+    let (route, digest, trashed_replay, fresh_edit, space_metadata_probed) =
+        route_for_edit(call, &input).await?;
+    let required_project = if space_metadata_probed {
+        crate::mcp::RequiredProjectScope::SpaceWide
+    } else {
+        crate::mcp::RequiredProjectScope::from_option(route.project.as_ref())
+    };
     if fresh_edit.is_none()
         && let EditReplaySchema::Ready(schema_revision) =
             lookup_edit_schema_revision(call, input.edits_view().then_some("edit-note-view-schema"))
@@ -743,12 +749,12 @@ pub(super) async fn edit_note(
                 scope.clone(),
                 pre_commit.clone(),
                 Some(route.class),
-                Some(crate::mcp::RequiredProjectScope::from_option(
-                    route.project.as_ref(),
-                )),
+                Some(required_project),
             )
             .await?;
         let post_scope = call.post_write_scope(&writer)?;
+        let had_body_read =
+            call.is_in_app() && !call.egress_delta_since(&pre_commit).notes.is_empty();
         let replayed = match replay_edit(
             call,
             writer,
@@ -769,12 +775,32 @@ pub(super) async fn edit_note(
                     route.class,
                     route.project.as_ref(),
                     &error,
-                    None,
+                    super::CommitErrorTarget::Note {
+                        space_metadata_probed,
+                    },
                 )
                 .await
                 {
                     call.rollback_uncommitted_hidden(pre_commit, &err);
                     return Err(err);
+                }
+                if had_body_read
+                    && notarium_core::auth::PendingTaint::commits_on_error(&error)
+                    && !corpus::provider_hidden(&error)
+                {
+                    let delta = call.egress_delta_since(&pre_commit);
+                    if delta.notes.is_empty()
+                        && delta.folders.is_empty()
+                        && let Err(err) = Box::pin(preserve_edit_body_witness_on_error(
+                            call,
+                            &post_scope,
+                            &route,
+                        ))
+                        .await
+                    {
+                        call.rollback_uncommitted_hidden(pre_commit, &err);
+                        return Err(err);
+                    }
                 }
                 return Err(error);
             }
@@ -782,9 +808,16 @@ pub(super) async fn edit_note(
         if let Some(committed) = replayed {
             call.mark_write_outcome(committed.replayed);
             call.rollback_egress(pre_commit.clone());
-            return receipt_result(call, post_scope, &route, committed, "edited")
-                .await
-                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err));
+            return receipt_result(
+                call,
+                post_scope,
+                &route,
+                committed,
+                "edited",
+                space_metadata_probed,
+            )
+            .await
+            .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err));
         }
     }
     let (scope, plan, expected_schema_revision) = if !trashed_replay && let Some(fresh) = fresh_edit
@@ -825,6 +858,9 @@ pub(super) async fn edit_note(
                 .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
             observed.document.explicit_read(scope.auth())?.to_owned()
         } else {
+            let strip_set: std::collections::BTreeSet<NoteId> =
+                [route.note.clone()].into_iter().collect();
+            call.strip_egress_notes_since(&pre_commit, &strip_set);
             corpus::note_document(call, &scope, &observed.document)
                 .await
                 .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?
@@ -857,9 +893,7 @@ pub(super) async fn edit_note(
             scope.clone(),
             pre_commit.clone(),
             Some(route.class),
-            Some(crate::mcp::RequiredProjectScope::from_option(
-                route.project.as_ref(),
-            )),
+            Some(required_project),
         )
         .await?;
     let post_scope = call.post_write_scope(&writer)?;
@@ -890,7 +924,9 @@ pub(super) async fn edit_note(
                 route.class,
                 route.project.as_ref(),
                 &error,
-                None,
+                super::CommitErrorTarget::Note {
+                    space_metadata_probed,
+                },
             )
             .await
             {
@@ -920,9 +956,16 @@ pub(super) async fn edit_note(
     };
     call.mark_write_outcome(committed.replayed);
     call.rollback_egress(pre_commit.clone());
-    receipt_result(call, post_scope, &route, committed, "edited")
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
+    receipt_result(
+        call,
+        post_scope,
+        &route,
+        committed,
+        "edited",
+        space_metadata_probed,
+    )
+    .await
+    .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
 }
 
 /// Re-witnesses the edited note when `edit_note` already read and branched on
@@ -950,6 +993,13 @@ async fn preserve_edit_body_witness_on_error(
     )
     .await
     .map_err(|err| call.collapse_hidden(err))?;
+    let confined = call
+        .confine_post_write_scope(post_scope.clone())
+        .await
+        .map_err(|err| call.collapse_hidden(err))?;
+    if !super::route_allowed_in_scope(&confined, route) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     if super::is_note_metadata_hidden(&observed.metadata, true) {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -964,6 +1014,13 @@ async fn preserve_edit_body_witness_on_error(
                     || observed.metadata.current_lifecycle()
                         == notarium_core::model::Lifecycle::Trashed) =>
         {
+            super::preload_hidden_note_containers(
+                call,
+                &confined,
+                std::slice::from_ref(&observed.metadata),
+            )
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
             super::witness_hidden_note_container(call, &confined, &observed.metadata)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?

@@ -505,7 +505,14 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             Err(error) if corpus::is_cursor_stale(&error) => {
                 rollback_hidden_error = true;
                 call.rollback_egress(err_checkpoint.clone());
-                witness_cursor_error(call).await?;
+                let folder_visible = witness_cursor_error(call).await?;
+                if !folder_visible
+                    && !external
+                    && scope.auth().can_access_space_wide(&scope.scope().space_id)
+                {
+                    call.invalidate_provider_selection(&scope.scope().space_id);
+                    admit_space_root_witness(call, &scope, false).await?;
+                }
                 return Err(error);
             }
             Err(error) if corpus::hidden(&error) => {

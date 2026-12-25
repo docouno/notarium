@@ -318,19 +318,17 @@ pub(in crate::mcp::note_tools) async fn prepare(
                         DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
                     ) =>
             {
-                let port_err = PortError::Domain(error.clone());
-                let rolled_back = provider
-                    .rollback_revoked_hidden_delta(
-                        item_checkpoint.clone(),
-                        Some(required_scope),
-                        &port_err,
-                    )
-                    .await;
-                if !rolled_back {
-                    provider.settle_rejected_egress(item_checkpoint.clone())?;
-                    let delta = provider.take_egress_since(item_checkpoint);
-                    if provider.is_in_app() && !delta.is_empty() {
+                let (delta, foreign) = provider.take_settled_rejected_egress_since(item_checkpoint);
+                if provider.is_in_app() {
+                    if !delta.is_empty() {
                         invalid_deltas.push((index, delta));
+                    }
+                } else {
+                    if !delta.is_empty() {
+                        provider.merge_egress(delta)?;
+                    }
+                    for (id, kind) in foreign {
+                        provider.witness_foreign_space_error(&id, kind)?;
                     }
                 }
                 let code = provider.batch_domain_error_code(&error);
@@ -339,57 +337,41 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 }
             }
             Err(error) => {
-                if corpus::provider_hidden(&error) {
-                    provider
-                        .rollback_revoked_hidden_delta(
-                            item_checkpoint,
-                            Some(required_scope),
-                            &error,
-                        )
-                        .await;
-                } else if provider.is_in_app() && PendingTaint::commits_on_error(&error) {
-                    let delta = provider.egress_delta_since(&item_checkpoint);
-                    if !delta.is_empty()
-                        && !provider
-                            .egress_delta_live_allowed(&delta, Some(required_scope))
-                            .await
-                            .unwrap_or(false)
-                    {
-                        provider.rollback_egress(item_checkpoint);
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                }
-                return Err(error);
+                return Err(provider
+                    .settle_pre_commit_error_delta(item_checkpoint, Some(required_scope), error)
+                    .await);
             }
         });
     }
     if provider.is_in_app() {
-        if batch {
-            let ready_delta = provider.egress_delta_since(&batch_checkpoint);
-            if !ready_delta.is_empty()
-                && !provider
-                    .egress_delta_live_allowed_fresh(&ready_delta, Some(required_scope))
-                    .await?
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            for (index, delta) in invalid_deltas {
-                if provider
-                    .egress_delta_live_allowed_fresh(&delta, Some(required_scope))
-                    .await?
-                {
-                    provider.merge_egress(delta)?;
-                } else {
-                    steps[index] = CreateStep::Invalid {
-                        code: DomainError::ResourceNotFound.code().to_owned(),
-                    };
-                }
+        let ready_delta = provider.egress_delta_since(&batch_checkpoint);
+        let mut deltas: Vec<&notarium_core::ports::BranchEgressScope> =
+            Vec::with_capacity(invalid_deltas.len() + 1);
+        if !ready_delta.is_empty() {
+            deltas.push(&ready_delta);
+        }
+        for (_, delta) in &invalid_deltas {
+            deltas.push(delta);
+        }
+        let cut = Box::pin(provider.verify_egress_batch_fresh(&deltas, &[], Some(required_scope)))
+            .await?;
+        if !cut.delta_allowed(provider, &ready_delta, Some(required_scope)) {
+            provider.rollback_egress(batch_checkpoint);
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        for (index, delta) in invalid_deltas {
+            if cut.delta_allowed(provider, &delta, Some(required_scope)) {
+                provider.merge_egress(delta)?;
+            } else {
+                steps[index] = CreateStep::Invalid {
+                    code: DomainError::ResourceNotFound.code().to_owned(),
+                };
             }
         }
-        provider_scope = provider
-            .confine_post_write_scope(provider_scope)
-            .await
-            .map_err(|err| provider.collapse_hidden(err))?;
+        provider_scope = cut
+            .live_space(&place.project.scope.space_id)
+            .cloned()
+            .ok_or(DomainError::ResourceNotFound)?;
     }
     corpus::record_folder_origin(provider, &provider_scope, &place.project.reference)
         .await
@@ -524,8 +506,15 @@ async fn apply_one(
         class: DocClass::UserDoc,
         project: Some(project.reference.folder_id.clone()),
     };
-    let mut result =
-        receipt_result(owner, check_scope, &created_route, committed, "created").await?;
+    let mut result = receipt_result(
+        owner,
+        check_scope,
+        &created_route,
+        committed,
+        "created",
+        false,
+    )
+    .await?;
     if result.get("noteId").is_some() {
         result["bodyBytes"] = json!(draft.body_bytes);
         result["bodyHash"] = json!(draft.body_hash);

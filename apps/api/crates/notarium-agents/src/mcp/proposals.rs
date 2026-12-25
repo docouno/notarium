@@ -323,7 +323,7 @@ async fn rollback_proposal_error_egress(
     let hidden_error = corpus::provider_hidden(error);
     let rolled_back = if hidden_error {
         call.rollback_revoked_hidden_delta(call_checkpoint, None, error)
-            .await
+            .await?
     } else {
         false
     };
@@ -332,7 +332,7 @@ async fn rollback_proposal_error_egress(
     }
     for (space_id, kind) in touched_foreign {
         let _ = call
-            .witness_foreign_space_error_if_live(&space_id, kind, hidden_error)
+            .witness_foreign_space_error_if_live(&space_id, kind)
             .await?;
     }
     Ok(())
@@ -462,13 +462,22 @@ pub(super) async fn prepare(
             call.auth.taint().mark_external_read();
         }
         // If `needs_proposal` routed here because of an external Space that
-        // subsequently vanished before `plan_links` ran, preserve that foreign
-        // Space's error witness so the branch cannot drop it silently.
+        // subsequently vanished before `plan_links` ran, re-verify live consent
+        // before preserving that foreign Space's error witness (rolling back
+        // and failing closed if consent was revoked or narrowed).
         if let Some(space_id) = &trigger_foreign_space
             && call.auth.pinned_write_space() != Some(space_id)
             && !extra_foreign_spaces.contains_key(space_id)
+            && !call
+                .witness_foreign_space_error_if_live(
+                    space_id,
+                    super::ForeignSpaceWitnessKind::Metadata,
+                )
+                .await?
         {
-            call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Metadata)?;
+            call.rollback_egress(checkpoint.clone());
+            plan_checkpoint = checkpoint.clone();
+            return Err(DomainError::ResourceNotFound.into());
         }
         // Never emit an untainted Draft (for example after a concurrent primary
         // Space rename between `needs_proposal` and `admit_proposal_targets`):
@@ -494,6 +503,23 @@ pub(super) async fn prepare(
         } else {
             None
         };
+        if call.is_in_app()
+            && matches!(
+                &action,
+                ProposedAction::Notes(
+                    note_tools::PreparedNoteAction::Delete { .. }
+                        | note_tools::PreparedNoteAction::Move { .. }
+                        | note_tools::PreparedNoteAction::Rename { .. }
+                )
+            )
+        {
+            let delta = call.egress_delta_since(&checkpoint);
+            if !delta.is_empty() && !call.egress_delta_live_allowed_fresh(&delta, None).await? {
+                call.rollback_egress(checkpoint.clone());
+                plan_checkpoint = checkpoint.clone();
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        }
         // Charge the 34-byte difference between `null` (4B) and `"rev_<32>"`
         // (38B) when `PreparedMemory.expected_revision` is `None` so envelope
         // sizing never creates an existence oracle on unconsented memory slots.
@@ -1242,7 +1268,6 @@ async fn plan_memory(
         Err(error) => {
             if matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
                 let provider_scope = if let Some(project) = &project {
-                    provider.invalidate_provider_selection(&project.scope.space_id);
                     provider
                         .confined_space(project.scope.clone())
                         .await
@@ -1289,20 +1314,6 @@ async fn plan_memory(
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
     }
-    if let Some(expected) = &input.version_token
-        && current.revision.as_ref() != Some(expected)
-    {
-        if current.revision.is_some() {
-            witness_memory_revision(
-                provider,
-                &provider_scope,
-                &input.target,
-                &current.resolved.note.note_id,
-            )
-            .await?;
-        }
-        return Err(memory_conflict(current.revision));
-    }
     if input.version_token.is_some() && current.revision.is_some() {
         witness_memory_revision(
             provider,
@@ -1338,6 +1349,11 @@ async fn plan_memory(
                 .map_err(|err| provider.collapse_hidden(err))?;
             }
         }
+    }
+    if let Some(expected) = &input.version_token
+        && current.revision.as_ref() != Some(expected)
+    {
+        return Err(memory_conflict(current.revision));
     }
     match &input.target {
         MemoryTarget::Project { folder } => {

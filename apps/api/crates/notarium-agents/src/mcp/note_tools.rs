@@ -174,17 +174,17 @@ async fn observe_note_with_class(
         }
         .into());
     }
-    Ok((
-        NoteRoute {
-            scope: scope.scope().clone(),
-            note: note.clone(),
-            revision,
-            class: current.metadata.current_class(),
-            project: current.metadata.current_project().map(|p| p.folder_id),
-        },
-        scope,
-        current,
-    ))
+    let route = NoteRoute {
+        scope: scope.scope().clone(),
+        note: note.clone(),
+        revision,
+        class: current.metadata.current_class(),
+        project: current.metadata.current_project().map(|p| p.folder_id),
+    };
+    if call.is_in_app() && !route_allowed_in_scope(&scope, &route) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    Ok((route, scope, current))
 }
 
 pub(in crate::mcp) fn authorize_proposal_note_class(class: DocClass) -> Result<(), PortError> {
@@ -348,6 +348,11 @@ pub(in crate::mcp) fn requires_note_origin_only(error: &DomainError) -> bool {
     )
 }
 
+pub(in crate::mcp) enum CommitErrorTarget<'a> {
+    Note { space_metadata_probed: bool },
+    Move(&'a MoveDestination<'a>),
+}
+
 /// Record an exact `InAppProvider` source-note (or locked/conflicting
 /// destination folder) egress witness when a canonical commit or replay fails
 /// with a note/folder-discriminating domain error (`RevisionConflict`,
@@ -364,7 +369,7 @@ pub(in crate::mcp) async fn witness_commit_note_error(
     note_class: DocClass,
     note_project: Option<&FolderId>,
     error: &PortError,
-    destination: Option<&MoveDestination<'_>>,
+    target: CommitErrorTarget<'_>,
 ) -> Result<(), PortError> {
     if !call.is_in_app() {
         return Ok(());
@@ -372,6 +377,12 @@ pub(in crate::mcp) async fn witness_commit_note_error(
     if corpus::provider_hidden(error) {
         return Err(call.collapse_hidden(error.clone()));
     }
+    let (destination, space_metadata_probed) = match target {
+        CommitErrorTarget::Note {
+            space_metadata_probed,
+        } => (None, space_metadata_probed),
+        CommitErrorTarget::Move(dest) => (Some(dest), dest.space_metadata_probed),
+    };
     Box::pin(async move {
         let confined = async || {
             let post_scope = call
@@ -394,7 +405,7 @@ pub(in crate::mcp) async fn witness_commit_note_error(
             if !class_allowed || !project_allowed || !base_allowed {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            if destination.is_some_and(|dest| dest.space_metadata_probed) {
+            if space_metadata_probed {
                 corpus::witness_space_metadata(call, &post_scope)
                     .map_err(|err| call.collapse_hidden(err))?;
             }
@@ -739,6 +750,7 @@ struct RoutedDirectNote {
     route_replayed: bool,
     trashed_replay: bool,
     fresh_data: Option<Box<FreshEditPrecheck>>,
+    space_metadata_probed: bool,
 }
 
 pub(super) async fn route_for_edit(
@@ -750,6 +762,7 @@ pub(super) async fn route_for_edit(
         ContentDigest,
         bool,
         Option<Box<FreshEditPrecheck>>,
+        bool,
     ),
     PortError,
 > {
@@ -757,6 +770,7 @@ pub(super) async fn route_for_edit(
         saved,
         trashed_replay,
         fresh_data,
+        space_metadata_probed,
         ..
     } = route_inner(
         call,
@@ -768,30 +782,38 @@ pub(super) async fn route_for_edit(
     let DirectProof::Edit(digest) = saved.proof else {
         return Err(invalid(ValidationReason::SourceMismatch));
     };
-    Ok((saved.route, digest, trashed_replay, fresh_data))
+    Ok((
+        saved.route,
+        digest,
+        trashed_replay,
+        fresh_data,
+        space_metadata_probed,
+    ))
 }
 
 async fn route_for_rename(
     call: &ToolCallContext<'_>,
     note: &NoteId,
     title: &str,
-) -> Result<(NoteRoute, bool), PortError> {
-    let route = route_inner(call, note, None, RoutePrecheck::Rename { title })
-        .await?
-        .saved;
-    let DirectProof::Rename { folder_page } = route.proof else {
+) -> Result<(NoteRoute, bool, bool), PortError> {
+    let routed = route_inner(call, note, None, RoutePrecheck::Rename { title }).await?;
+    let DirectProof::Rename { folder_page } = routed.saved.proof else {
         return Err(invalid(ValidationReason::SourceMismatch));
     };
-    Ok((route.route, folder_page))
+    Ok((
+        routed.saved.route,
+        folder_page,
+        routed.space_metadata_probed,
+    ))
 }
 
 async fn route_for_delete(
     call: &ToolCallContext<'_>,
     note: &NoteId,
-) -> Result<NoteRoute, PortError> {
+) -> Result<(NoteRoute, bool), PortError> {
     route_inner(call, note, None, RoutePrecheck::None)
         .await
-        .map(|routed| routed.saved.route)
+        .map(|routed| (routed.saved.route, routed.space_metadata_probed))
 }
 
 async fn route_inner(
@@ -1007,7 +1029,7 @@ async fn route_inner(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let space_metadata_probed = matches!(
+        let mut space_metadata_probed = matches!(
             saved.proof,
             DirectProof::Move {
                 space_metadata_probed: true,
@@ -1041,10 +1063,10 @@ async fn route_inner(
             let live_project = match corpus::note_in_space(call, &scope, &saved.route.note).await {
                 Ok(catalog) => {
                     if in_app {
-                        if !replayed
+                        let edit_moved = !replayed
                             && matches!(saved.proof, DirectProof::Edit(_))
-                            && catalog.facts.project != saved.route.project
-                        {
+                            && catalog.facts.project != saved.route.project;
+                        if edit_moved {
                             // Drop stale pre-move body witness before witnessing a
                             // moved note so a SpaceReadOnly/AbilityWriteForbidden error
                             // cannot leave contradictory witnesses across two projects.
@@ -1052,6 +1074,15 @@ async fn route_inner(
                             fresh_data = None;
                         }
                         corpus::admit_note_write(call, &scope, &catalog).await?;
+                        if edit_moved {
+                            // Preserve the plaintext body-read witness at the live
+                            // post-move project so Space-level `SpaceReadOnly` or
+                            // `IdempotencyKeyReused` cannot drop it.
+                            let _ =
+                                corpus::record_note_origin_by_id(call, &scope, &saved.route.note)
+                                    .await
+                                    .map_err(|err| call.collapse_hidden(err))?;
+                        }
                         authorize_note_write_with_witness(
                             &scope,
                             &catalog.facts,
@@ -1114,27 +1145,30 @@ async fn route_inner(
                 && (is_move || saved.route.project.is_some())
             {
                 corpus::witness_space_metadata(call, &scope)?;
+                space_metadata_probed = true;
                 if let DirectProof::Move {
-                    space_metadata_probed,
+                    space_metadata_probed: move_probed,
                     ..
                 } = &mut saved.proof
                 {
-                    *space_metadata_probed = true;
+                    *move_probed = true;
                 }
             }
         }
         if space_metadata_probed {
             corpus::witness_space_metadata(call, &scope)?;
         }
-        Ok::<_, PortError>(trashed_replay)
+        Ok::<_, PortError>((trashed_replay, space_metadata_probed))
     }
     .await
     .inspect_err(|err| call.rollback_uncommitted_hidden(route_checkpoint, err))?;
+    let (trashed_replay, space_metadata_probed) = trashed_replay;
     Ok(RoutedDirectNote {
         saved,
         route_replayed: replayed,
         trashed_replay,
         fresh_data,
+        space_metadata_probed,
     })
 }
 
@@ -1251,7 +1285,7 @@ fn preconditions(route: &NoteRoute) -> Preconditions {
 
 async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
-    let route = route_for_delete(call, &input.note)
+    let (route, space_metadata_probed) = route_for_delete(call, &input.note)
         .await
         .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
     let scope = call
@@ -1266,14 +1300,17 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
             disposition: DeleteDisposition::Trash,
         },
     };
+    let required_project = if space_metadata_probed {
+        super::RequiredProjectScope::SpaceWide
+    } else {
+        super::RequiredProjectScope::from_option(route.project.as_ref())
+    };
     let writer = call
         .settled_corpus_writer(
             scope.clone(),
             pre_commit.clone(),
             Some(route.class),
-            Some(super::RequiredProjectScope::from_option(
-                route.project.as_ref(),
-            )),
+            Some(required_project),
         )
         .await?;
     let post_scope = call.post_write_scope(&writer)?;
@@ -1287,7 +1324,9 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
                 route.class,
                 route.project.as_ref(),
                 &error,
-                None,
+                CommitErrorTarget::Note {
+                    space_metadata_probed,
+                },
             )
             .await
             {
@@ -1298,9 +1337,16 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
         }
     };
     call.mark_write_outcome(committed.replayed);
-    receipt_result(call, post_scope, &route, committed, "trashed")
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
+    receipt_result(
+        call,
+        post_scope,
+        &route,
+        committed,
+        "trashed",
+        space_metadata_probed,
+    )
+    .await
+    .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
 }
 
 /// Validate each component before resolving a folder or creating a missing suffix.
@@ -1601,7 +1647,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                     route.class,
                     route.project.as_ref(),
                     &error,
-                    Some(&dest),
+                    CommitErrorTarget::Move(&dest),
                 )
                 .await
                 {
@@ -1667,7 +1713,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                 route.class,
                 route.project.as_ref(),
                 &error,
-                Some(&dest),
+                CommitErrorTarget::Move(&dest),
             )
             .await
             {
@@ -1901,9 +1947,10 @@ fn generated_slug(title: &str, note: &NoteId) -> String {
 async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
     let title = validated_title(&input.title)?;
-    let (route, folder_page) = route_for_rename(call, &input.target.note, &title)
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let (route, folder_page, space_metadata_probed) =
+        route_for_rename(call, &input.target.note, &title)
+            .await
+            .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
     let scope = call
         .confined_space(route.scope.clone())
         .await
@@ -1915,14 +1962,17 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
     } else {
         generated_slug(&title, &route.note)
     };
+    let required_project = if space_metadata_probed {
+        super::RequiredProjectScope::SpaceWide
+    } else {
+        super::RequiredProjectScope::from_option(route.project.as_ref())
+    };
     let writer = call
         .settled_corpus_writer(
             scope.clone(),
             pre_commit.clone(),
             Some(route.class),
-            Some(super::RequiredProjectScope::from_option(
-                route.project.as_ref(),
-            )),
+            Some(required_project),
         )
         .await?;
     let post_scope = call.post_write_scope(&writer)?;
@@ -1953,7 +2003,9 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
                 route.class,
                 route.project.as_ref(),
                 &error,
-                None,
+                CommitErrorTarget::Note {
+                    space_metadata_probed,
+                },
             )
             .await
             {
@@ -1964,9 +2016,16 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
         }
     };
     call.mark_write_outcome(committed.replayed);
-    receipt_result(call, post_scope, &route, committed, "renamed")
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
+    receipt_result(
+        call,
+        post_scope,
+        &route,
+        committed,
+        "renamed",
+        space_metadata_probed,
+    )
+    .await
+    .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit, err))
 }
 
 pub(super) async fn witness_hidden_note_receipt(
@@ -2103,103 +2162,112 @@ pub(super) async fn witness_hidden_note_container(
     scope: &SpaceContext,
     metadata: &notarium_core::classes::ClassifiedMetadata,
 ) -> Result<Option<FolderId>, PortError> {
-    let parent = metadata.current_visible_parent(scope.auth());
-    let space_id = &scope.scope().space_id;
-    let is_skill =
-        metadata.class() == DocClass::Skill || metadata.current_class() == DocClass::Skill;
-    let selection = call.provider_selection(scope).await?;
-    let project_pin = hidden_note_project_pin(scope, selection.as_ref());
-    if is_skill {
-        if selection
-            .as_ref()
-            .is_none_or(|s| !s.policy.allowed_classes.contains(&DocClass::Skill))
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        if let Some(project_id) = &project_pin {
-            let key = (space_id.clone(), project_id.clone());
-            let cached = call
-                .witnessed_project_skill_containers
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .get(&key)
-                .cloned();
-            match cached {
-                Some(Some(meta)) => {
-                    corpus::note_metadata(call, scope, &meta).await?;
-                }
-                Some(None) => return Err(DomainError::ResourceNotFound.into()),
-                None => {
-                    let abilities = call
-                        .registry
-                        .catalog
-                        .list_project_abilities(
-                            call.refresh_space(scope)?,
-                            vec![project_id.clone()],
-                        )
-                        .await?;
-                    let meta = abilities
-                        .iter()
-                        .filter_map(|item| item.metadata.as_ref())
-                        .find(|meta| {
-                            meta.lifecycle() == Lifecycle::Active
-                                && meta.current_lifecycle() == Lifecycle::Active
-                                && (meta.class() == DocClass::Skill
-                                    || meta.current_class() == DocClass::Skill)
-                        })
-                        .cloned();
-                    if let Some(meta) = &meta {
-                        corpus::note_metadata(call, scope, meta).await?;
-                    }
-                    let found = meta.is_some();
-                    call.witnessed_project_skill_containers
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .insert(key, meta);
-                    if !found {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                }
-            }
-        } else if matches!(
-            call.auth.kind(),
-            notarium_core::auth::PrincipalKind::Keeper(_)
-        ) {
-            return Err(DomainError::ResourceNotFound.into());
-        } else {
-            call.record_skill_space_witness(space_id)?;
-        }
-    }
-    let project = metadata.current_project();
-    if project.is_none() {
-        // Unbound memory remains a Space service even under a marked root.
-        corpus::admit_space_root_boundary(call, scope, None).await?;
-        call.record_space_metadata_witness(space_id)?;
-    }
-    if let Some(folder_id) = parent {
-        let parent = FolderRef {
-            space_id: space_id.clone(),
-            folder_id,
-        };
-        match witness_cached_folder(call, scope, &project_pin, &parent).await {
-            Err(error) if corpus::hidden(&error) => {}
-            result => return result,
-        }
-    }
-    if let Some(project) = project {
-        // Root children omit the parent. Replay can also outlive a folder
-        // or the entire project, so require a currently admissible container.
-        match witness_cached_folder(call, scope, &project_pin, &project).await {
-            Err(error)
-                if corpus::hidden(&error) && scope.auth().can_access_space_wide(space_id) =>
+    metadata.can_view(scope.auth())?;
+    let cp = call.egress_checkpoint();
+    let outcome: Result<Option<FolderId>, PortError> = async {
+        let parent = metadata.current_visible_parent(scope.auth());
+        let space_id = &scope.scope().space_id;
+        let is_skill =
+            metadata.class() == DocClass::Skill || metadata.current_class() == DocClass::Skill;
+        let selection = call.provider_selection(scope).await?;
+        let project_pin = hidden_note_project_pin(scope, selection.as_ref());
+        if is_skill {
+            if selection
+                .as_ref()
+                .is_none_or(|s| !s.policy.allowed_classes.contains(&DocClass::Skill))
             {
-                corpus::admit_space_root_boundary(call, scope, None).await?;
-                call.record_space_metadata_witness(space_id)?;
+                return Err(DomainError::ResourceNotFound.into());
             }
-            result => return result,
+            if let Some(project_id) = &project_pin {
+                let key = (space_id.clone(), project_id.clone());
+                let cached = call
+                    .witnessed_project_skill_containers
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .get(&key)
+                    .cloned();
+                match cached {
+                    Some(Some(meta)) => {
+                        corpus::note_metadata(call, scope, &meta).await?;
+                    }
+                    Some(None) => return Err(DomainError::ResourceNotFound.into()),
+                    None => {
+                        let abilities = call
+                            .registry
+                            .catalog
+                            .list_project_abilities(
+                                call.refresh_space(scope)?,
+                                vec![project_id.clone()],
+                            )
+                            .await?;
+                        let meta = abilities
+                            .iter()
+                            .filter_map(|item| item.metadata.as_ref())
+                            .find(|meta| {
+                                meta.lifecycle() == Lifecycle::Active
+                                    && meta.current_lifecycle() == Lifecycle::Active
+                                    && (meta.class() == DocClass::Skill
+                                        || meta.current_class() == DocClass::Skill)
+                            })
+                            .cloned();
+                        if let Some(meta) = &meta {
+                            corpus::note_metadata(call, scope, meta).await?;
+                        }
+                        let found = meta.is_some();
+                        call.witnessed_project_skill_containers
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .insert(key, meta);
+                        if !found {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                    }
+                }
+            } else if matches!(
+                call.auth.kind(),
+                notarium_core::auth::PrincipalKind::Keeper(_)
+            ) {
+                return Err(DomainError::ResourceNotFound.into());
+            } else {
+                call.record_skill_space_witness(space_id)?;
+            }
         }
+        let project = metadata.current_project();
+        if project.is_none() {
+            // Unbound memory remains a Space service even under a marked root.
+            corpus::admit_space_root_boundary(call, scope, None).await?;
+            call.record_space_metadata_witness(space_id)?;
+        }
+        if let Some(folder_id) = parent {
+            let parent = FolderRef {
+                space_id: space_id.clone(),
+                folder_id,
+            };
+            match witness_cached_folder(call, scope, &project_pin, &parent).await {
+                Err(error) if corpus::hidden(&error) => {}
+                result => return result,
+            }
+        }
+        if let Some(project) = project {
+            // Root children omit the parent. Replay can also outlive a folder
+            // or the entire project, so require a currently admissible container.
+            match witness_cached_folder(call, scope, &project_pin, &project).await {
+                Err(error)
+                    if corpus::hidden(&error) && scope.auth().can_access_space_wide(space_id) =>
+                {
+                    corpus::admit_space_root_boundary(call, scope, None).await?;
+                    call.record_space_metadata_witness(space_id)?;
+                }
+                result => return result,
+            }
+        }
+        Ok(None)
     }
-    Ok(None)
+    .await;
+    if outcome.is_err() {
+        call.restore_egress(cp);
+    }
+    outcome
 }
 
 pub(in crate::mcp) fn finish_commit_receipt_error(
@@ -2225,17 +2293,25 @@ async fn receipt_result(
     route: &NoteRoute,
     committed: Committed<NoteRevision>,
     outcome: &'static str,
+    witness_space_metadata: bool,
 ) -> Result<Value, PortError> {
-    read_note_receipt(call, &scope, route, &committed, outcome, false)
-        .await
-        .map(|(value, _)| value)
-        .map_err(|error| {
-            finish_commit_receipt_error(
-                "notarium.mcp.note-receipt.v1",
-                !call.has_real_commit(),
-                call.collapse_hidden(error),
-            )
-        })
+    read_note_receipt(
+        call,
+        &scope,
+        route,
+        &committed,
+        outcome,
+        witness_space_metadata,
+    )
+    .await
+    .map(|(value, _)| value)
+    .map_err(|error| {
+        finish_commit_receipt_error(
+            "notarium.mcp.note-receipt.v1",
+            !call.has_real_commit(),
+            call.collapse_hidden(error),
+        )
+    })
 }
 
 pub(in crate::mcp) fn check_note_receipt(

@@ -733,7 +733,12 @@ pub(super) async fn retrieve(
     .await;
     if let Err(err) = outcome {
         if notarium_core::auth::PendingTaint::commits_on_error(&err) {
-            call.settle_rejected_egress(err_checkpoint)?;
+            let rolled_back = call
+                .rollback_revoked_hidden_delta(err_checkpoint.clone(), None, &err)
+                .await?;
+            if !rolled_back {
+                call.settle_rejected_egress(err_checkpoint)?;
+            }
             if let Some(space_id) = observed_foreign_space
                 && !call.egress_overflowed()
             {
@@ -742,12 +747,14 @@ pub(super) async fn retrieve(
                 } else {
                     super::super::ForeignSpaceWitnessKind::Metadata
                 };
-                call.witness_foreign_space_error(&space_id, kind)?;
+                let _ = call
+                    .witness_foreign_space_error_if_live(&space_id, kind)
+                    .await?;
             }
         } else {
             call.rollback_egress(err_checkpoint);
         }
-        return Err(err);
+        return Err(call.collapse_hidden(err));
     }
     outcome
 }

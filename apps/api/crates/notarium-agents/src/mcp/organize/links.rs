@@ -1465,6 +1465,18 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 return Err(collapsed);
             }
             let witness: Result<(), PortError> = async {
+                super::super::note_tools::witness_commit_note_error(
+                    call,
+                    &post_scope,
+                    &plan.source,
+                    plan.source_class,
+                    plan.source_project.as_ref(),
+                    &error,
+                    super::super::note_tools::CommitErrorTarget::Note {
+                        space_metadata_probed: false,
+                    },
+                )
+                .await?;
                 if call.is_in_app() && PendingTaint::commits_on_error(&error) {
                     let confined = call
                         .confine_post_write_scope(post_scope.clone())
@@ -1477,78 +1489,147 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                     if !crate::mcp::egress_allowed_under_scope(&confined, &pre_delta) {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    if let Target::Stable { note, project, .. } = &plan.target
-                        && pre_delta
-                            .notes
-                            .iter()
-                            .any(|witness| &witness.reference.note_id == note)
-                    {
-                        let strip_set: BTreeSet<NoteId> = [note.clone()].into_iter().collect();
-                        call.strip_egress_notes_since(&pre_commit, &strip_set);
-                        let mut metas = match fetch_note_metadata_batch(
-                            call,
-                            &confined,
-                            std::slice::from_ref(note),
-                        )
-                        .await
+                    let target_note = match &plan.target {
+                        Target::Stable { note, .. }
+                            if pre_delta
+                                .notes
+                                .iter()
+                                .any(|witness| &witness.reference.note_id == note) =>
                         {
-                            Ok(metas) => metas,
-                            Err(err) if corpus::hidden(&err) => {
-                                return Err(DomainError::ResourceNotFound.into());
+                            Some(note.clone())
+                        }
+                        _ => None,
+                    };
+                    let mut note_ids: BTreeSet<NoteId> = pre_delta
+                        .notes
+                        .iter()
+                        .filter(|w| w.reference.note_id != plan.source)
+                        .map(|w| w.reference.note_id.clone())
+                        .collect();
+                    if let Some(note) = &target_note {
+                        note_ids.insert(note.clone());
+                    }
+                    let folder_ids: Vec<FolderId> = pre_delta
+                        .folders
+                        .iter()
+                        .map(|w| w.reference.folder_id.clone())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    if !note_ids.is_empty() || !folder_ids.is_empty() {
+                        let mut metas = if note_ids.is_empty() {
+                            BTreeMap::new()
+                        } else {
+                            let ids: Vec<_> = note_ids.into_iter().collect();
+                            match call.fetch_live_note_metadata_chunked(&confined, &ids).await {
+                                Ok(metas) => metas,
+                                Err(err) if corpus::hidden(&err) => {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                Err(err) => return Err(err),
                             }
-                            Err(err) => return Err(err),
                         };
-                        let reconfined = call
+                        let live_folders = if folder_ids.is_empty() {
+                            BTreeMap::new()
+                        } else {
+                            match call
+                                .fetch_live_folder_projects(&confined, &folder_ids)
+                                .await
+                            {
+                                Ok(folders) => folders,
+                                Err(err) if corpus::hidden(&err) => {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        };
+                        let mut reconfined = call
                             .confine_post_write_scope(post_scope.clone())
                             .await
                             .map_err(|err| call.collapse_hidden(err))?;
                         if !plan_allowed_post_write(&reconfined, &plan) {
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        let live = metas.remove(note).ok_or(DomainError::ResourceNotFound)?;
-                        if is_note_metadata_hidden(&live, true)
-                            || !reconfined
-                                .auth()
-                                .spaces()
-                                .get(&reconfined.scope().space_id)
-                                .is_some_and(|grant| {
-                                    grant.read_classes.contains(&live.current_class())
-                                })
+                        if !pre_delta
+                            .folders
+                            .iter()
+                            .all(|w| live_folders.get(&w.reference.folder_id) == Some(&w.project))
                         {
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        match corpus::note_metadata(call, &reconfined, &live).await {
-                            Ok(()) => {
-                                if live.current_project().map(|p| p.folder_id) != *project {
-                                    corpus::witness_space_metadata(call, &reconfined)
-                                        .map_err(|err| call.collapse_hidden(err))?;
-                                }
-                            }
-                            Err(err)
-                                if corpus::hidden(&err)
-                                    && (live.lifecycle() == Lifecycle::Trashed
-                                        || live.current_lifecycle() == Lifecycle::Trashed) =>
+                        for w in &pre_delta.notes {
+                            if w.reference.note_id == plan.source
+                                || target_note.as_ref() == Some(&w.reference.note_id)
                             {
-                                preload_hidden_note_containers(
-                                    call,
-                                    &reconfined,
-                                    std::slice::from_ref(&live),
-                                )
-                                .await
-                                .map_err(|err| call.collapse_hidden(err))?;
-                                let live_project =
-                                    witness_hidden_note_container(call, &reconfined, &live)
-                                        .await
-                                        .map_err(|err| call.collapse_hidden(err))?;
-                                if live_project != *project {
-                                    corpus::witness_space_metadata(call, &reconfined)
-                                        .map_err(|err| call.collapse_hidden(err))?;
-                                }
+                                continue;
                             }
-                            Err(err) if corpus::hidden(&err) => {
+                            let Some(meta) = metas.get(&w.reference.note_id) else {
+                                return Err(DomainError::ResourceNotFound.into());
+                            };
+                            if is_note_metadata_hidden(meta, false)
+                                || meta.current_project().map(|p| p.folder_id) != w.project
+                                || meta.current_class() != w.class
+                            {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
-                            Err(err) => return Err(err),
+                        }
+                        if let Target::Stable { note, project, .. } = &plan.target
+                            && target_note.as_ref() == Some(note)
+                        {
+                            let strip_set: BTreeSet<NoteId> = [note.clone()].into_iter().collect();
+                            call.strip_egress_notes_since(&pre_commit, &strip_set);
+                            let live = metas.remove(note).ok_or(DomainError::ResourceNotFound)?;
+                            if is_note_metadata_hidden(&live, true)
+                                || !reconfined
+                                    .auth()
+                                    .spaces()
+                                    .get(&reconfined.scope().space_id)
+                                    .is_some_and(|grant| {
+                                        grant.read_classes.contains(&live.current_class())
+                                    })
+                            {
+                                return Err(DomainError::ResourceNotFound.into());
+                            }
+                            match corpus::note_metadata(call, &reconfined, &live).await {
+                                Ok(()) => {
+                                    if live.current_project().map(|p| p.folder_id) != *project {
+                                        corpus::witness_space_metadata(call, &reconfined)
+                                            .map_err(|err| call.collapse_hidden(err))?;
+                                    }
+                                }
+                                Err(err)
+                                    if corpus::hidden(&err)
+                                        && (live.lifecycle() == Lifecycle::Trashed
+                                            || live.current_lifecycle() == Lifecycle::Trashed) =>
+                                {
+                                    preload_hidden_note_containers(
+                                        call,
+                                        &reconfined,
+                                        std::slice::from_ref(&live),
+                                    )
+                                    .await
+                                    .map_err(|err| call.collapse_hidden(err))?;
+                                    reconfined = call
+                                        .confine_post_write_scope(post_scope.clone())
+                                        .await
+                                        .map_err(|err| call.collapse_hidden(err))?;
+                                    if !plan_allowed_post_write(&reconfined, &plan) {
+                                        return Err(DomainError::ResourceNotFound.into());
+                                    }
+                                    let live_project =
+                                        witness_hidden_note_container(call, &reconfined, &live)
+                                            .await
+                                            .map_err(|err| call.collapse_hidden(err))?;
+                                    if live_project != *project {
+                                        corpus::witness_space_metadata(call, &reconfined)
+                                            .map_err(|err| call.collapse_hidden(err))?;
+                                    }
+                                }
+                                Err(err) if corpus::hidden(&err) => {
+                                    return Err(DomainError::ResourceNotFound.into());
+                                }
+                                Err(err) => return Err(err),
+                            }
                         }
                         if !crate::mcp::egress_allowed_under_scope(
                             &reconfined,
@@ -1558,16 +1639,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                         }
                     }
                 }
-                super::super::note_tools::witness_commit_note_error(
-                    call,
-                    &post_scope,
-                    &plan.source,
-                    plan.source_class,
-                    plan.source_project.as_ref(),
-                    &error,
-                    None,
-                )
-                .await
+                Ok(())
             }
             .await;
             if let Err(err) = witness {
@@ -1586,109 +1658,6 @@ struct Prepared {
     proof: Option<ContentDigest>,
     plan: LinkPlan,
     egress: BranchEgressScope,
-}
-
-async fn fetch_note_metadata_batch(
-    call: &ToolCallContext<'_>,
-    confined: &SpaceContext,
-    ids: &[NoteId],
-) -> Result<BTreeMap<NoteId, notarium_core::classes::ClassifiedMetadata>, PortError> {
-    call.fetch_live_note_metadata_chunked(confined, ids).await
-}
-
-async fn witness_failed_origins(
-    call: &ToolCallContext<'_>,
-    post_confined: &SpaceContext,
-    sources: &BTreeSet<NoteId>,
-    metas: &BTreeMap<NoteId, notarium_core::classes::ClassifiedMetadata>,
-) -> Result<BTreeSet<NoteId>, PortError> {
-    let mut admitted = BTreeSet::new();
-    for source in sources {
-        let Some(current) = metas.get(source) else {
-            continue;
-        };
-        match corpus::note_metadata(call, post_confined, current).await {
-            Ok(()) => {
-                admitted.insert(source.clone());
-            }
-            Err(error) if corpus::hidden(&error) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(admitted)
-}
-
-async fn witness_failed_readonly(
-    call: &ToolCallContext<'_>,
-    post_confined: &SpaceContext,
-    sources: &BTreeSet<NoteId>,
-    metas: &BTreeMap<NoteId, notarium_core::classes::ClassifiedMetadata>,
-) -> Result<BTreeSet<NoteId>, PortError> {
-    let mut admitted = BTreeSet::new();
-    if sources.is_empty() {
-        return Ok(admitted);
-    }
-    let mut hidden_trashed = Vec::new();
-    for source in sources {
-        let Some(current) = metas.get(source) else {
-            continue;
-        };
-        if current
-            .authorize_current_space_write(post_confined.auth())
-            .is_err()
-        {
-            match corpus::admit_note_metadata_write(call, post_confined, current).await {
-                Ok(()) => {
-                    admitted.insert(source.clone());
-                }
-                Err(error) if corpus::hidden(&error) => {}
-                Err(error) => return Err(error),
-            }
-            continue;
-        }
-        match corpus::note_metadata(call, post_confined, current).await {
-            Ok(()) => {
-                admitted.insert(source.clone());
-            }
-            Err(error)
-                if corpus::hidden(&error)
-                    && (current.lifecycle() == Lifecycle::Trashed
-                        || current.current_lifecycle() == Lifecycle::Trashed) =>
-            {
-                match corpus::admit_note_metadata_write(call, post_confined, current).await {
-                    Ok(()) if current.can_view(post_confined.auth()).is_ok() => {
-                        hidden_trashed.push((source.clone(), current.clone()));
-                    }
-                    Ok(()) => {}
-                    Err(err) if corpus::hidden(&err) => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            Err(error) if corpus::hidden(&error) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    if !hidden_trashed.is_empty() {
-        let trashed_metas: Vec<_> = hidden_trashed
-            .iter()
-            .map(|(_, meta)| meta.clone())
-            .collect();
-        match preload_hidden_note_containers(call, post_confined, &trashed_metas).await {
-            Ok(()) => {}
-            Err(error) if corpus::hidden(&error) => {}
-            Err(error) => return Err(error),
-        }
-        for (source, current) in hidden_trashed {
-            match witness_hidden_note_container(call, post_confined, &current).await {
-                Ok(_) => {
-                    admitted.insert(source);
-                }
-                Err(error) if corpus::hidden(&error) => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(admitted)
 }
 
 async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<Value, PortError> {
@@ -1783,6 +1752,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         }
     };
     let mut any_failed_confined_none = false;
+    let mut any_succeeded = false;
     while let Some((_, batch)) = batches.pop_first() {
         let abort = |error: PortError, current: &[Prepared]| {
             if !call.has_real_commit() {
@@ -2044,31 +2014,133 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         Target::Authored { .. } => None,
                     })
                     .collect();
+                let extra_failed_note_ids: BTreeSet<_> = active_failed
+                    .iter()
+                    .flat_map(|(_, prepared, _)| {
+                        prepared
+                            .egress
+                            .notes
+                            .iter()
+                            .filter(|w| w.reference.space_id == confined.scope().space_id)
+                            .map(|w| w.reference.note_id.clone())
+                    })
+                    .collect();
                 let all_failed_ids: Vec<_> = origins
                     .iter()
                     .chain(readonly_sources.iter())
                     .chain(failed_target_ids.iter())
+                    .chain(extra_failed_note_ids.iter())
                     .cloned()
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                // Fetch failed sources and stable targets in one metadata batch,
-                // then re-confine once so consent narrowing mid-read collapses cleanly.
-                let (failed_metas, post_confined) = if all_failed_ids.is_empty() {
-                    (BTreeMap::new(), Some(confined.clone()))
+                let failed_folder_ids: Vec<FolderId> = active_failed
+                    .iter()
+                    .flat_map(|(_, prepared, _)| {
+                        prepared
+                            .egress
+                            .folders
+                            .iter()
+                            .filter(|w| w.reference.space_id == confined.scope().space_id)
+                            .map(|w| w.reference.folder_id.clone())
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                // Fetch all read-only metadata and folder disclosures before
+                // re-confining and before mutating `call.egress`.
+                let failed_metas = if all_failed_ids.is_empty() {
+                    BTreeMap::new()
                 } else {
-                    let metas =
-                        match fetch_note_metadata_batch(call, &confined, &all_failed_ids).await {
-                            Ok(metas) => metas,
-                            Err(err) if corpus::hidden(&err) => BTreeMap::new(),
-                            Err(err) => return Err(abort(err, &[])),
-                        };
-                    match call.confine_post_write_scope(post_scope.clone()).await {
-                        Ok(reconfined) => (metas, Some(reconfined)),
-                        Err(err) if corpus::hidden(&err) => (BTreeMap::new(), None),
+                    match call
+                        .fetch_live_note_metadata_chunked(&confined, &all_failed_ids)
+                        .await
+                    {
+                        Ok(metas) => metas,
+                        Err(err) if corpus::hidden(&err) => BTreeMap::new(),
                         Err(err) => return Err(abort(err, &[])),
                     }
                 };
+                let live_failed_folders = if failed_folder_ids.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    match call
+                        .fetch_live_folder_projects(&confined, &failed_folder_ids)
+                        .await
+                    {
+                        Ok(folders) => folders,
+                        Err(err) if corpus::hidden(&err) => BTreeMap::new(),
+                        Err(err) => return Err(abort(err, &[])),
+                    }
+                };
+                let mut post_confined = if all_failed_ids.is_empty() && failed_folder_ids.is_empty()
+                {
+                    Some(confined.clone())
+                } else {
+                    match call.confine_post_write_scope(post_scope.clone()).await {
+                        Ok(reconfined) => Some(reconfined),
+                        Err(err) if corpus::hidden(&err) => None,
+                        Err(err) => return Err(abort(err, &[])),
+                    }
+                };
+                if let Some(ref pc) = post_confined {
+                    // Preload hidden containers for both trashed readonly sources
+                    // and trashed failed targets before emitting any witnesses,
+                    // then re-confine once if preloading performed async reads.
+                    let mut preload_metas = Vec::new();
+                    let mut preloaded_ids = BTreeSet::new();
+                    for (_, prepared, error) in &active_failed {
+                        if !plan_allowed_post_write(pc, &prepared.plan) {
+                            continue;
+                        }
+                        if matches!(error, DomainError::SpaceReadOnly)
+                            && let Some(meta) = failed_metas.get(&prepared.plan.source)
+                            && meta.authorize_current_space_write(pc.auth()).is_ok()
+                            && (meta.lifecycle() == Lifecycle::Trashed
+                                || meta.current_lifecycle() == Lifecycle::Trashed)
+                            && !is_note_metadata_hidden(meta, true)
+                            && meta.can_view(pc.auth()).is_ok()
+                            && preloaded_ids.insert(prepared.plan.source.clone())
+                        {
+                            preload_metas.push(meta.clone());
+                        }
+                        if !corpus::provider_hidden(&PortError::Domain(error.clone()))
+                            && let Target::Stable { note, .. } = &prepared.plan.target
+                            && prepared
+                                .egress
+                                .notes
+                                .iter()
+                                .any(|w| w.reference.note_id == *note)
+                            && let Some(meta) = failed_metas.get(note)
+                            && is_note_metadata_hidden(meta, false)
+                            && !is_note_metadata_hidden(meta, true)
+                            && meta.can_view(pc.auth()).is_ok()
+                            && pc
+                                .auth()
+                                .spaces()
+                                .get(&pc.scope().space_id)
+                                .is_some_and(|grant| {
+                                    grant.read_classes.contains(&meta.current_class())
+                                })
+                            && preloaded_ids.insert(note.clone())
+                        {
+                            preload_metas.push(meta.clone());
+                        }
+                    }
+                    if !preload_metas.is_empty() {
+                        match preload_hidden_note_containers(call, pc, &preload_metas).await {
+                            Ok(()) => {}
+                            Err(err) if corpus::hidden(&err) => {}
+                            Err(err) => return Err(abort(err, &[])),
+                        }
+                        post_confined =
+                            match call.confine_post_write_scope(post_scope.clone()).await {
+                                Ok(reconfined) => Some(reconfined),
+                                Err(err) if corpus::hidden(&err) => None,
+                                Err(err) => return Err(abort(err, &[])),
+                            };
+                    }
+                }
                 let Some(post_confined) = post_confined else {
                     any_failed_confined_none = true;
                     for (index, _, _) in active_failed {
@@ -2078,6 +2150,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             "error": DomainError::ResourceNotFound.code(),
                         }));
                     }
+                    any_succeeded |= !committed_items.is_empty();
                     Box::pin(render_batch(
                         call,
                         &post_scope,
@@ -2088,120 +2161,123 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     .await?;
                     continue;
                 };
-                let admitted_origins =
-                    match witness_failed_origins(call, &post_confined, &origins, &failed_metas)
-                        .await
-                    {
-                        Ok(admitted) => admitted,
-                        Err(error) if corpus::hidden(&error) => BTreeSet::new(),
-                        Err(error) => return Err(abort(error, &[])),
-                    };
-                let admitted_readonly = match witness_failed_readonly(
-                    call,
-                    &post_confined,
-                    &readonly_sources,
-                    &failed_metas,
-                )
-                .await
-                {
-                    Ok(admitted) => admitted,
-                    Err(error) if corpus::hidden(&error) => BTreeSet::new(),
-                    Err(error) => return Err(abort(error, &[])),
-                };
                 let mut survived_egress = BranchEgressScope::default();
-                let mut failed_folder_ids = BTreeSet::<FolderId>::new();
-                for (_, prepared, _) in &active_failed {
-                    for w in &prepared.egress.folders {
-                        if w.reference.space_id == post_confined.scope().space_id {
-                            failed_folder_ids.insert(w.reference.folder_id.clone());
-                        }
-                    }
-                }
-                let live_failed_folders = if failed_folder_ids.is_empty() {
-                    BTreeMap::new()
-                } else {
-                    let fids: Vec<_> = failed_folder_ids.into_iter().collect();
-                    match call.fetch_live_folder_projects(&post_confined, &fids).await {
-                        Ok(folders) => folders,
-                        Err(err) if corpus::hidden(&err) => BTreeMap::new(),
-                        Err(err) => return Err(abort(err, &[])),
-                    }
-                };
-                let trashed_failed_target_metas: Vec<_> = active_failed
-                    .iter()
-                    .filter_map(|(_, prepared, error)| {
-                        if corpus::provider_hidden(&PortError::Domain(error.clone())) {
-                            return None;
-                        }
-                        let Target::Stable { note, .. } = &prepared.plan.target else {
-                            return None;
-                        };
-                        if !prepared
-                            .egress
-                            .notes
-                            .iter()
-                            .any(|w| w.reference.note_id == *note)
-                        {
-                            return None;
-                        }
-                        failed_metas
-                            .get(note)
-                            .filter(|meta| {
-                                is_note_metadata_hidden(meta, false)
-                                    && !is_note_metadata_hidden(meta, true)
-                                    && post_confined
-                                        .auth()
-                                        .spaces()
-                                        .get(&post_confined.scope().space_id)
-                                        .is_some_and(|grant| {
-                                            grant.read_classes.contains(&meta.current_class())
-                                        })
-                            })
-                            .cloned()
-                    })
-                    .collect();
-                if !trashed_failed_target_metas.is_empty() {
-                    match preload_hidden_note_containers(
-                        call,
-                        &post_confined,
-                        &trashed_failed_target_metas,
-                    )
-                    .await
-                    {
-                        Ok(()) => {}
-                        Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => return Err(abort(err, &[])),
-                    }
-                }
-                let mut source_drifted = false;
                 for (index, mut prepared, error) in active_failed {
+                    let item_cp = call.egress_checkpoint();
                     let hidden_err = corpus::provider_hidden(&PortError::Domain(error.clone()));
-                    let base_admitted = if origin_only(&error) {
-                        admitted_origins.contains(&prepared.plan.source)
-                            && plan_allowed_post_write(&post_confined, &prepared.plan)
-                    } else if matches!(error, DomainError::SpaceReadOnly) {
-                        admitted_readonly.contains(&prepared.plan.source)
-                            && plan_allowed_post_write(&post_confined, &prepared.plan)
-                    } else if hidden_err {
-                        true
-                    } else {
-                        match super::super::note_tools::witness_commit_note_error(
-                            call,
-                            &post_scope,
-                            &prepared.plan.source,
-                            prepared.plan.source_class,
-                            prepared.plan.source_project.as_ref(),
-                            &PortError::Domain(error.clone()),
-                            None,
-                        )
-                        .await
-                        {
-                            Ok(()) => true,
-                            Err(err) if corpus::hidden(&err) => false,
-                            Err(err) => return Err(abort(err, &[])),
-                        }
+                    let folders_fresh = prepared.egress.folders.iter().all(|w| {
+                        w.reference.space_id == post_confined.scope().space_id
+                            && live_failed_folders.get(&w.reference.folder_id) == Some(&w.project)
+                    });
+                    let target_note_id = match &prepared.plan.target {
+                        Target::Stable { note, .. } => Some(note.clone()),
+                        Target::Authored { .. } => None,
                     };
-                    if base_admitted
+                    let other_notes_fresh = prepared.egress.notes.iter().all(|w| {
+                        if target_note_id.as_ref() == Some(&w.reference.note_id) {
+                            return true;
+                        }
+                        w.reference.space_id == post_confined.scope().space_id
+                            && failed_metas.get(&w.reference.note_id).is_some_and(|meta| {
+                                !is_note_metadata_hidden(meta, false)
+                                    && meta.current_project().map(|p| p.folder_id) == w.project
+                                    && meta.current_class() == w.class
+                            })
+                    });
+                    let mut admitted = plan_allowed_post_write(&post_confined, &prepared.plan)
+                        && folders_fresh
+                        && other_notes_fresh;
+                    if admitted {
+                        if origin_only(&error) {
+                            admitted = match failed_metas.get(&prepared.plan.source) {
+                                Some(current) => {
+                                    match corpus::note_metadata(call, &post_confined, current).await
+                                    {
+                                        Ok(()) => true,
+                                        Err(err) if corpus::hidden(&err) => false,
+                                        Err(err) => return Err(abort(err, &[])),
+                                    }
+                                }
+                                None => false,
+                            };
+                        } else if matches!(error, DomainError::SpaceReadOnly) {
+                            admitted = match failed_metas.get(&prepared.plan.source) {
+                                Some(current)
+                                    if current
+                                        .authorize_current_space_write(post_confined.auth())
+                                        .is_err() =>
+                                {
+                                    match corpus::admit_note_metadata_write(
+                                        call,
+                                        &post_confined,
+                                        current,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => true,
+                                        Err(err) if corpus::hidden(&err) => false,
+                                        Err(err) => return Err(abort(err, &[])),
+                                    }
+                                }
+                                Some(current) => {
+                                    match corpus::note_metadata(call, &post_confined, current).await
+                                    {
+                                        Ok(()) => true,
+                                        Err(err)
+                                            if corpus::hidden(&err)
+                                                && (current.lifecycle() == Lifecycle::Trashed
+                                                    || current.current_lifecycle()
+                                                        == Lifecycle::Trashed) =>
+                                        {
+                                            match corpus::admit_note_metadata_write(
+                                                call,
+                                                &post_confined,
+                                                current,
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => match witness_hidden_note_container(
+                                                    call,
+                                                    &post_confined,
+                                                    current,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(_) => true,
+                                                    Err(e) if corpus::hidden(&e) => false,
+                                                    Err(e) => return Err(abort(e, &[])),
+                                                },
+                                                Err(e) if corpus::hidden(&e) => false,
+                                                Err(e) => return Err(abort(e, &[])),
+                                            }
+                                        }
+                                        Err(err) if corpus::hidden(&err) => false,
+                                        Err(err) => return Err(abort(err, &[])),
+                                    }
+                                }
+                                None => false,
+                            };
+                        } else if !hidden_err {
+                            admitted = match super::super::note_tools::witness_commit_note_error(
+                                call,
+                                &post_scope,
+                                &prepared.plan.source,
+                                prepared.plan.source_class,
+                                prepared.plan.source_project.as_ref(),
+                                &PortError::Domain(error.clone()),
+                                super::super::note_tools::CommitErrorTarget::Note {
+                                    space_metadata_probed: false,
+                                },
+                            )
+                            .await
+                            {
+                                Ok(()) => true,
+                                Err(err) if corpus::hidden(&err) => false,
+                                Err(err) => return Err(abort(err, &[])),
+                            };
+                        }
+                    }
+                    if admitted
                         && (origin_only(&error) || matches!(error, DomainError::SpaceReadOnly))
                         && prepared.plan.source_project.is_some()
                         && failed_metas.get(&prepared.plan.source).is_some_and(|meta| {
@@ -2209,13 +2285,13 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                 != prepared.plan.source_project
                         })
                     {
-                        source_drifted = true;
+                        match corpus::witness_space_metadata(call, &post_confined) {
+                            Ok(()) => {}
+                            Err(err) if corpus::hidden(&err) => admitted = false,
+                            Err(err) => return Err(abort(err, &[])),
+                        }
                     }
-                    let folders_fresh = prepared.egress.folders.iter().all(|w| {
-                        w.reference.space_id == post_confined.scope().space_id
-                            && live_failed_folders.get(&w.reference.folder_id) == Some(&w.project)
-                    });
-                    let admitted = if !base_admitted || !folders_fresh {
+                    let admitted = if !admitted {
                         false
                     } else if let Target::Stable {
                         note,
@@ -2242,12 +2318,11 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             .egress
                             .notes
                             .retain(|witness| witness.reference.note_id != *note);
-                        if !plan_allowed_post_write(&post_confined, &prepared.plan) {
-                            false
-                        } else if !had_target_witness {
+                        if !had_target_witness {
                             !hidden_err
                         } else if let Some(meta) = failed_metas.get(note).filter(|meta| {
                             !is_note_metadata_hidden(meta, true)
+                                && meta.can_view(post_confined.auth()).is_ok()
                                 && post_confined
                                     .auth()
                                     .spaces()
@@ -2297,21 +2372,33 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             } else if hidden_err {
                                 false
                             } else {
-                                match witness_hidden_note_container(call, &post_confined, meta)
+                                match corpus::admit_note_metadata_write(call, &post_confined, meta)
                                     .await
                                 {
-                                    Ok(container_project) => {
-                                        if container_project != *project {
-                                            match corpus::witness_space_metadata(
-                                                call,
-                                                &post_confined,
-                                            ) {
-                                                Ok(()) => true,
-                                                Err(err) if corpus::hidden(&err) => false,
-                                                Err(err) => return Err(abort(err, &[])),
+                                    Ok(()) => {
+                                        match witness_hidden_note_container(
+                                            call,
+                                            &post_confined,
+                                            meta,
+                                        )
+                                        .await
+                                        {
+                                            Ok(container_project) => {
+                                                if container_project != *project {
+                                                    match corpus::witness_space_metadata(
+                                                        call,
+                                                        &post_confined,
+                                                    ) {
+                                                        Ok(()) => true,
+                                                        Err(err) if corpus::hidden(&err) => false,
+                                                        Err(err) => return Err(abort(err, &[])),
+                                                    }
+                                                } else {
+                                                    true
+                                                }
                                             }
-                                        } else {
-                                            true
+                                            Err(err) if corpus::hidden(&err) => false,
+                                            Err(err) => return Err(abort(err, &[])),
                                         }
                                     }
                                     Err(err) if corpus::hidden(&err) => false,
@@ -2326,21 +2413,20 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     };
                     if admitted
                         && crate::mcp::egress_allowed_under_scope(&post_confined, &prepared.egress)
+                        && crate::mcp::egress_allowed_under_scope(
+                            &post_confined,
+                            &call.egress_delta_since(&item_cp),
+                        )
                     {
                         survived_egress.merge_from(&prepared.egress);
                     } else {
+                        call.restore_egress(item_cp);
                         results[index] = Some(json!({
                             "index": index,
                             "ok": false,
                             "error": DomainError::ResourceNotFound.code(),
                         }));
                     }
-                }
-                if source_drifted
-                    && let Err(err) = corpus::witness_space_metadata(call, &post_confined)
-                    && !corpus::hidden(&err)
-                {
-                    return Err(abort(err, &[]));
                 }
                 call.merge_egress(survived_egress)
                     .map_err(|err| batch_error(call, err))?;
@@ -2355,6 +2441,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         }
+        any_succeeded |= !committed_items.is_empty();
         Box::pin(render_batch(
             call,
             &post_scope,
@@ -2405,7 +2492,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 {
                     queried = true;
                     let ids: Vec<_> = note_ids.iter().cloned().collect();
-                    match fetch_note_metadata_batch(call, &scope, &ids).await {
+                    match call.fetch_live_note_metadata_chunked(&scope, &ids).await {
                         Ok(metas) => {
                             for (id, meta) in metas {
                                 if !is_note_metadata_hidden(&meta, false) {
@@ -2479,11 +2566,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }
         }
     }
-    if call.is_in_app()
-        && any_failed_confined_none
-        && !call.has_committed()
-        && !call.has_real_commit()
-    {
+    if call.is_in_app() && any_failed_confined_none && !any_succeeded && !call.has_real_commit() {
         call.rollback_egress(plan_checkpoint);
         return Err(DomainError::ResourceNotFound.into());
     }

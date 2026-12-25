@@ -2588,6 +2588,12 @@ async fn exercise_ability_and_mcp_review_regressions(pg: bool) {
     fixture.close().await;
 }
 
+struct FolderDisclosurePause {
+    target: notarium_core::model::FolderRef,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 /// Observe folder disclosure calls or pause a Space lookup before it returns.
 pub(super) struct PausingSpaceCatalog {
     inner: Arc<dyn notarium_core::ports::ControlCatalogPort>,
@@ -2600,6 +2606,7 @@ pub(super) struct PausingSpaceCatalog {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    folder_disclosure_pause: std::sync::Mutex<Option<FolderDisclosurePause>>,
 }
 
 impl PausingSpaceCatalog {
@@ -2610,6 +2617,7 @@ impl PausingSpaceCatalog {
             single_reads: Default::default(),
             batch_reads: Default::default(),
             pause: std::sync::Mutex::new(None),
+            folder_disclosure_pause: std::sync::Mutex::new(None),
         }
     }
 
@@ -2622,6 +2630,23 @@ impl PausingSpaceCatalog {
             tracked,
             ..Self::new(Arc::new(inner))
         }
+    }
+
+    pub(super) fn pause_folder_disclosure(
+        &self,
+        folder: notarium_core::model::FolderRef,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.folder_disclosure_pause.lock().unwrap() = Some(FolderDisclosurePause {
+            target: folder,
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
     }
 
     fn pause_next_space(
@@ -2650,7 +2675,25 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
             self.single_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        self.inner.disclosure(ctx, source)
+        let waiter = {
+            let mut slot = self.folder_disclosure_pause.lock().unwrap();
+            if let Some(pending) = slot.as_ref()
+                && matches!(&source, CatalogDisclosure::Folder(folder) if folder == &pending.target)
+            {
+                slot.take()
+                    .map(|pending| (pending.entered, pending.release))
+            } else {
+                None
+            }
+        };
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            if let Some((entered, release)) = waiter {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            inner.disclosure(ctx, source).await
+        })
     }
     fn folder_disclosures(
         &self,

@@ -1201,35 +1201,13 @@ async fn acquire_folder_writer(
     } else {
         super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
     };
-    let writer = call
-        .settled_corpus_writer(
-            scope.clone(),
-            pre_commit.clone(),
-            Some(route.mutation_class),
-            Some(required_project),
-        )
-        .await?;
-    if call.is_in_app() {
-        let space_id = &route.scope.space_id;
-        let class_allowed = writer
-            .auth()
-            .spaces()
-            .get(space_id)
-            .is_some_and(|grant| grant.read_classes.contains(&route.mutation_class));
-        let project_allowed = match required_project {
-            super::super::RequiredProjectScope::Project(project) => {
-                writer.auth().can_access_project(space_id, project)
-            }
-            super::super::RequiredProjectScope::SpaceWide => {
-                writer.auth().can_access_space_wide(space_id)
-            }
-        };
-        if !class_allowed || !project_allowed {
-            call.rollback_egress(pre_commit.clone());
-            return Err(DomainError::ResourceNotFound.into());
-        }
-    }
-    Ok(writer)
+    call.settled_corpus_writer(
+        scope.clone(),
+        pre_commit.clone(),
+        Some(route.mutation_class),
+        Some(required_project),
+    )
+    .await
 }
 
 pub(super) async fn handle(
@@ -1248,7 +1226,7 @@ pub(super) async fn handle(
         Ok(planned) => planned,
         Err(err) => {
             call.rollback_revoked_hidden_delta(pre_commit.clone(), None, &err)
-                .await;
+                .await?;
             return Err(err);
         }
     };
