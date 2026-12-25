@@ -433,11 +433,18 @@ impl ControlPort for ProjectOnlySelectControl {
             if strip_memory_write {
                 let mut grants = auth.spaces().clone();
                 if let Some(grant) = grants.get_mut(&space_id) {
-                    grant.write_classes.remove(&DocClass::AgentMemory);
+                    grant.role = SpaceRole::Viewer;
+                    grant.write_classes.clear();
                 }
-                return Ok(auth
-                    .for_agent_run(scoped_run(6, 9), space_id, ChatAudience::Personal, grants)
-                    .unwrap());
+                return Ok(EngineAuthContext::for_human(
+                    notarium_core::auth::VerifiedHuman::attest(
+                        auth.principal().clone(),
+                        auth.grant().clone(),
+                        grants,
+                        false,
+                    )
+                    .with_human_management(true),
+                ));
             }
             Ok(auth)
         })
@@ -8863,7 +8870,7 @@ async fn writer_fence_and_proposal_settlement_regressions(
         "observe_note_for_proposal must abort before preview_proposal issues a second get_note"
     );
 
-    // 21(a2). `proposals.rs::rollback_proposal_error_egress` + `settle_rejected_error_egress`:
+    // 21(a2). `proposals.rs::prepare` + `settle_rejected_error_egress`:
     // a foreign `SpaceReadOnly` (`commits_on_error`, non-hidden) on a write-locked foreign project
     // whose foreign Space consent is revoked while `witness_folder_readonly_in_writable_space`
     // reads folder disclosure must collapse to `ResourceNotFound` with empty egress instead of
@@ -9831,9 +9838,10 @@ async fn batch_link_and_confinement_regressions(
         "revoked foreign cursor incarnation mismatch must emit empty egress: {inc_egress:?}"
     );
 
-    // 5. `organize/links/proposal.rs`: non-committing operational errors (`Unavailable`) during
-    // `link_many` proposal planning must propagate as `Unavailable` with empty egress instead of
-    // being masked as `ResourceNotFound`.
+    // 5. `organize/links/proposal.rs` + `mcp/mod.rs::settle_proposal_fatal_error`: non-committing
+    // operational errors (`Unavailable`) during `link_many` proposal planning must roll back
+    // `batch_checkpoint` immediately without invoking `verify_egress_batch_fresh` and propagate
+    // as `Unavailable` with empty egress (even when later `select_provider` calls narrow consent).
     let link_unavail_id = scoped_note(8, 6);
     case.note(
         work,
@@ -9842,9 +9850,29 @@ async fn batch_link_and_confinement_regressions(
         DocClass::UserDoc,
     )
     .await;
-    let unavail_reg = case.registry_with_fault(
-        &case.local,
-        SettlementFault::LocateNoteTransient(link_unavail_id.clone()),
+    let unavail_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: work.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: Some(2),
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let unavail_reg = ToolRegistry::new(
+        unavail_ctrl.clone(),
+        super::boundary_invariants::settlement_catalog(
+            fixture,
+            SettlementFault::LocateNoteTransient(link_unavail_id.clone()),
+        ),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
     );
     let unavail_auth = case.run(PROPOSAL);
     unavail_auth.taint().mark_external_read();
@@ -9878,6 +9906,11 @@ async fn batch_link_and_confinement_regressions(
     assert!(
         unavail_egress.is_empty(),
         "non-committing operational error must emit empty egress: {unavail_egress:?}"
+    );
+    assert_eq!(
+        unavail_ctrl.select_calls.load(Ordering::SeqCst),
+        2,
+        "non-committing Unavailable must not trigger post-error verify_egress_batch_fresh"
     );
 
     // 6(a). `note_tools.rs::witness_commit_note_error` (`SpaceReadOnly` arm post-read
@@ -10367,11 +10400,17 @@ async fn batch_link_and_confinement_regressions(
         arrived = nmv_arr => { arrived.unwrap(); }
     }
     nmv_active.store(true, Ordering::SeqCst);
+    reads.note_metadata_calls.store(0, Ordering::SeqCst);
     nmv_rel.send(()).unwrap();
     let (nmv_err, _) = *nmv_pending.await.err().expect(
         "narrowing consent during read_note_receipt with space_metadata_probed must fail closed",
     );
     assert_unknown_commit(nmv_err);
+    assert_eq!(
+        reads.note_metadata_calls.load(Ordering::SeqCst),
+        0,
+        "read_note_receipt must fail closed itself before falling through to witness_move_destination"
+    );
     // Pure replay of the same committed move_note goes through `replay_note_write` (metadata
     // call 0 is `route_metadata_snapshot`, call 1 is `read_confined_note_receipt`); narrowing
     // consent during call 1 must roll back `pre_commit` (including `space_metadata`) and return
@@ -10402,6 +10441,7 @@ async fn batch_link_and_confinement_regressions(
         arrived = nmv_r_arr => { arrived.unwrap(); }
     }
     nmv_active.store(true, Ordering::SeqCst);
+    reads.note_metadata_calls.store(0, Ordering::SeqCst);
     nmv_r_rel.send(()).unwrap();
     let (nmv_r_err, nmv_r_egress) = *nmv_r_pending.await.err().expect(
         "narrowed pure-replay move_note receipt with space_metadata_probed must fail closed",
@@ -10410,6 +10450,11 @@ async fn batch_link_and_confinement_regressions(
     assert!(
         nmv_r_egress.is_empty(),
         "narrowed pure-replay move_note receipt must not leak space_metadata: {nmv_r_egress:?}"
+    );
+    assert_eq!(
+        reads.note_metadata_calls.load(Ordering::SeqCst),
+        0,
+        "pure-replay read_note_receipt must fail closed itself before witness_move_destination"
     );
 
     // 10. `organize/folders.rs` & `note_tools/create.rs`: demoted `Viewer` under narrowed
@@ -10502,7 +10547,7 @@ async fn batch_link_and_confinement_regressions(
     let (mro_err, mro_egress) = *mem_ro_reg
         .call_tool_with_egress_for_test(
             McpInvocationContext {
-                account: AccountContext::new(case.run(238), budget()),
+                account: AccountContext::new(case.run(242), budget()),
                 target: EgressTarget::InAppProvider {
                     provider: case.local.resource.id.clone(),
                     model: case.local.model.clone(),
@@ -10833,7 +10878,7 @@ async fn batch_link_and_confinement_regressions(
     let ab_s3_p1 = ab_s3_reg
         .call_tool_with_egress_for_test(
             McpInvocationContext {
-                account: AccountContext::new(case.run(241), budget()),
+                account: AccountContext::new(case.run(243), budget()),
                 target: EgressTarget::InAppProvider {
                     provider: case.local.resource.id.clone(),
                     model: case.local.model.clone(),
@@ -10853,7 +10898,7 @@ async fn batch_link_and_confinement_regressions(
     let (ab_s3_err, ab_s3_egress) = *ab_s3_reg
         .call_tool_with_egress_for_test(
             McpInvocationContext {
-                account: AccountContext::new(case.run(241), budget()),
+                account: AccountContext::new(case.run(243), budget()),
                 target: EgressTarget::InAppProvider {
                     provider: case.local.resource.id.clone(),
                     model: case.local.model.clone(),
@@ -10999,9 +11044,9 @@ async fn batch_link_and_confinement_regressions(
     .await;
     let auth_ctrl = Arc::new(ProjectOnlySelectControl {
         inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
-        project_only: work.clone(),
+        project_only: shared_cp_work.clone(),
         active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        flip_after_selects: Some(1),
+        flip_after_selects: Some(2),
         strip_class_after_selects: None,
         select_calls: AtomicUsize::new(0),
         inspect_calls: Arc::new(AtomicUsize::new(0)),
@@ -11056,14 +11101,29 @@ async fn batch_link_and_confinement_regressions(
         "rolled-back AuthenticationFailed must emit empty egress: {af_egress:?}"
     );
 
-    // 17. `note_tools/create/proposal.rs`: post-loop `folder_witnesses` transient error must flow
-    // through `settle_proposal_fatal_error`, roll back `batch_checkpoint`, and propagate
-    // `PortError::Unavailable` with empty egress instead of being swallowed or leaking witnesses.
+    // 17. `note_tools/create/proposal.rs`: post-loop `folder_witnesses` commits-on-error failure
+    // (`HiddenFolderOrigin(work)`) after consent narrows to `peer` must flow through
+    // `settle_proposal_fatal_error(..., Some(required_scope = work), ...)` and roll back item 0's
+    // `plan_fail_peer` witness instead of leaking it through `proposals::prepare`'s
+    // `required_scope = None` fallback.
+    let cp_post_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cp_post_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: peer.clone(),
+        active: cp_post_active.clone(),
+        flip_after_selects: None,
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
     let cp_post_reg = ToolRegistry::new(
-        Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+        cp_post_ctrl,
         super::boundary_invariants::settlement_catalog(
             fixture,
-            SettlementFault::FolderDisclosureTransient(shared_cp_work.clone()),
+            SettlementFault::HiddenFolderOrigin(work.clone()),
         ),
         Arc::new(TestEngine(
             fixture.canonical.clone(),
@@ -11071,7 +11131,152 @@ async fn batch_link_and_confinement_regressions(
         )),
         fixture.control.clone(),
     );
-    let (cp_post_err, cp_post_egress) = *cp_post_reg
+    let (cp_post_arr, cp_post_rel) = reads.pause_note_metadata();
+    let cp_post_auth = case.run(PROPOSAL);
+    cp_post_auth.taint().mark_external_read();
+    let mut cp_post_pending = Box::pin(cp_post_reg.call_personal_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(cp_post_auth, budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(9, 24),
+        },
+        binding.clone(),
+        "create_notes",
+        json!({
+            "project": work_handle,
+            "notes": [
+                {
+                    "title": "Post Loop Peer Link",
+                    "body": "Body",
+                    "links": [{"relation": "references", "to": plan_fail_peer}]
+                }
+            ]
+        }),
+    ));
+    tokio::select! {
+        res = &mut cp_post_pending => panic!("create_notes proposal finished before peer metadata pause: {:?}", res.err()),
+        arrived = cp_post_arr => { arrived.unwrap(); }
+    }
+    cp_post_active.store(true, Ordering::SeqCst);
+    cp_post_rel.send(()).unwrap();
+    let (cp_post_err, cp_post_egress) = *cp_post_pending
+        .await
+        .err()
+        .expect("post-loop folder_witnesses hidden error after narrowing must fail closed");
+    assert_eq!(
+        cp_post_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert!(
+        cp_post_egress.is_empty(),
+        "post-loop folder_witnesses settlement with required_scope(work) must roll back peer witness: {cp_post_egress:?}"
+    );
+
+    // 18. `mcp/mod.rs::settle_batch_proposal_egress` & `proposals.rs::prepare`:
+    // when `needs_proposal` records a stronger `ForeignSpaceWitnessKind::Skill` trigger on a
+    // foreign Space `shared` (via colliding Skill note) alongside a writable `UserDoc` item in
+    // the same `shared` Space, revoking `DocClass::Skill` (while `UserDoc` stays live) before
+    // `settle_batch_proposal_egress` must fail closed with `ResourceNotFound` + empty egress
+    // instead of dropping `(shared, Skill)` due to `Metadata` presence in `rollback_foreign`.
+    let mut shared_ok_cmd = mutation(
+        shared,
+        EnsureFolderPath {
+            base: None,
+            path: "shared-ok-dir".into(),
+        },
+    );
+    shared_ok_cmd.identity.key = scoped_key(10, 1);
+    let shared_ok_dir = fixture
+        .canonical
+        .ensure_folder_path(shared.clone(), shared_ok_cmd)
+        .await
+        .unwrap()
+        .folder;
+    let mut shared_sk_cmd = mutation(
+        shared,
+        EnsureFolderPath {
+            base: None,
+            path: ".abilities/skills".into(),
+        },
+    );
+    shared_sk_cmd.identity.key = scoped_key(10, 2);
+    let shared_sk_dir = fixture
+        .canonical
+        .ensure_folder_path(shared.clone(), shared_sk_cmd)
+        .await
+        .unwrap()
+        .folder;
+    let col_skill_id = scoped_note(10, 1);
+    case.note(
+        work,
+        col_skill_id.clone(),
+        "col-primary-doc",
+        DocClass::UserDoc,
+    )
+    .await;
+    let mut shared_col_sk = mutation(
+        shared,
+        CreateNote {
+            note: col_skill_id.clone(),
+            parent: Some(shared_sk_dir.folder_id.clone()),
+            slug: "col-foreign-skill".into(),
+            class: DocClass::Skill,
+            folder_page: false,
+            carrier: "---\nnotarium:\n  schema: 1\n  kind: skill\n  name: col-foreign-skill\n  description: Colliding skill\n---\n\nBody.\n".into(),
+        },
+    );
+    shared_col_sk.identity.key = scoped_key(10, 3);
+    fixture
+        .canonical
+        .create_note(shared.clone(), shared_col_sk)
+        .await
+        .unwrap();
+    let shared_user_doc = scoped_note(10, 2);
+    let mut shared_ud_cmd = mutation(
+        shared,
+        CreateNote {
+            note: shared_user_doc.clone(),
+            parent: Some(shared_ok_dir.folder_id.clone()),
+            slug: "shared-writable-doc".into(),
+            class: DocClass::UserDoc,
+            folder_page: false,
+            carrier: "# Shared Writable\n\nBody.\n".into(),
+        },
+    );
+    shared_ud_cmd.identity.key = scoped_key(10, 4);
+    fixture
+        .canonical
+        .create_note(shared.clone(), shared_ud_cmd)
+        .await
+        .unwrap();
+    let sk_trig_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+        project_only: peer.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: None,
+        strip_class_after_selects: Some((6, DocClass::Skill)),
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let sk_trig_reg = ToolRegistry::new(
+        sk_trig_ctrl.clone(),
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let (sk_trig_err, sk_trig_egress) = *sk_trig_reg
         .call_personal_tool_with_egress_for_test(
             McpInvocationContext {
                 account: AccountContext::new(case.run(PROPOSAL), budget()),
@@ -11080,28 +11285,859 @@ async fn batch_link_and_confinement_regressions(
                     model: foreign_prov.model.clone(),
                     primary_project: None,
                 },
-                request_key: scoped_key(9, 24),
+                request_key: scoped_key(10, 5),
             },
             binding.clone(),
-            "create_notes",
+            "link_many",
             json!({
-                "project": shared_work_handle,
-                "notes": [
-                    {"title": "Post Loop Valid", "body": "Body"},
-                    {"title": "Post Loop Invalid Link", "body": "Body", "links": [{"relation": "references", "to": scoped_note(9, 25)}]}
+                "links": [
+                    {"from": col_skill_id, "relation": "references", "toTitle": "Collision"},
+                    {"from": shared_user_doc, "relation": "references", "toTitle": "Writable Foreign"}
                 ]
             }),
         )
         .await
         .err()
-        .expect("post-loop folder_witnesses transient error in create_notes proposal must fail");
-    assert!(
-        matches!(cp_post_err, PortError::Unavailable(_)),
-        "post-loop folder_witnesses transient error must propagate as Unavailable: {cp_post_err:?}"
+        .expect("revoked Skill trigger on shared Space must fail closed even when UserDoc survives");
+    assert_eq!(
+        sk_trig_err,
+        PortError::Domain(DomainError::ResourceNotFound)
     );
     assert!(
-        cp_post_egress.is_empty(),
-        "non-committing post-loop folder_witnesses error must emit empty egress: {cp_post_egress:?}"
+        sk_trig_egress.is_empty(),
+        "revoked Skill trigger failure must emit empty egress: {sk_trig_egress:?}"
+    );
+    assert!(
+        sk_trig_ctrl.select_calls.load(Ordering::SeqCst) >= 3,
+        "settle_batch_proposal_egress must run live verification after Skill strip"
+    );
+
+    // 19(a). `organize/links.rs::many` post-`render_batch` `DocClass` revocation on trashed
+    // replay: item 0 is a trashed `UserDoc` note in `work` (so `render_batch` records only a
+    // classless `FolderEgressWitness(work)`), item 1 fails in `failed_witnesses`; revoking
+    // `DocClass::UserDoc` (keeping `AgentMemory`) before `failed_witnesses` finishes must fail
+    // closed with `ResourceNotFound` + empty egress.
+    let lm_cl_locked = case.folder("work/lm-cl-locked").await;
+    let lm_cl_0 = scoped_note(10, 6);
+    let lm_cl_1 = scoped_note(10, 7);
+    case.note(work, lm_cl_0.clone(), "lm-cl-0", DocClass::UserDoc)
+        .await;
+    case.note(
+        &lm_cl_locked,
+        lm_cl_1.clone(),
+        "lm-cl-1",
+        DocClass::AgentMemory,
+    )
+    .await;
+    fixture
+        .canonical
+        .set_folder_write_lock(case.scope.clone(), lm_cl_locked.folder_id.clone(), true)
+        .await
+        .unwrap();
+    let lm_cl_args = json!({
+        "links": [
+            {"from": lm_cl_0, "relation": "references", "toTitle": "Authored"},
+            {"from": lm_cl_1, "relation": "references", "toTitle": "Locked"}
+        ]
+    });
+    let lm_cl_run_id = scoped_run(10, 6);
+    let lm_cl_auth = || {
+        case.scope
+            .auth()
+            .for_agent_run(
+                lm_cl_run_id.clone(),
+                case.scope.scope().space_id.clone(),
+                ChatAudience::Personal,
+                case.scope.auth().spaces().clone(),
+            )
+            .unwrap()
+    };
+    let lm_cl_first = case
+        .local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(lm_cl_auth(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(10, 6),
+            },
+            "link_many",
+            lm_cl_args.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lm_cl_first.structured_content["results"][0]["ok"],
+        json!(true)
+    );
+    assert_eq!(
+        lm_cl_first.structured_content["results"][1]["ok"],
+        json!(false)
+    );
+    let mut trash_lm_cl0 = mutation(
+        &case.scope,
+        DeleteNote {
+            note: lm_cl_0.clone(),
+            disposition: DeleteDisposition::Trash,
+        },
+    );
+    trash_lm_cl0.identity.key = scoped_key(10, 7);
+    fixture
+        .canonical
+        .delete_note(case.scope.clone(), trash_lm_cl0)
+        .await
+        .unwrap();
+    let lm_cl_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: peer.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: None,
+        strip_class_after_selects: Some((100, DocClass::UserDoc)),
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let lm_cl_reg = ToolRegistry::new(
+        lm_cl_ctrl.clone(),
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    // Pause on `render_batch` batch metadata read first, then pause on `failed_witnesses` batch
+    // metadata read after `render_batch` has finished and written classless `Folder(work)`.
+    let (lm_rb_arr, lm_rb_rel) = reads.pause_note_metadata_batch();
+    let mut lm_cl_replay = Box::pin(lm_cl_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(lm_cl_auth(), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(10, 6),
+        },
+        "link_many",
+        lm_cl_args,
+    ));
+    tokio::select! {
+        res = &mut lm_cl_replay => panic!("link_many replay finished before render_batch pause: {:?}", res.err()),
+        arrived = lm_rb_arr => { arrived.unwrap(); }
+    }
+    let (lm_fw_arr, lm_fw_rel) = reads.pause_note_metadata_batch();
+    lm_rb_rel.send(()).unwrap();
+    tokio::select! {
+        res = &mut lm_cl_replay => panic!("link_many replay finished before failed_witnesses pause: {:?}", res.err()),
+        arrived = lm_fw_arr => { arrived.unwrap(); }
+    }
+    lm_cl_ctrl.select_calls.store(100, Ordering::SeqCst);
+    lm_fw_rel.send(()).unwrap();
+    let (lm_cl_err, lm_cl_egress) = *lm_cl_replay
+        .await
+        .err()
+        .expect("revoking UserDoc during failed_witnesses after trashed-source render_batch must fail closed");
+    assert_eq!(lm_cl_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        lm_cl_egress.is_empty(),
+        "failed trashed-replay link_many must roll back plan_checkpoint: {lm_cl_egress:?}"
+    );
+    fixture
+        .canonical
+        .set_folder_write_lock(case.scope.clone(), lm_cl_locked.folder_id.clone(), false)
+        .await
+        .unwrap();
+
+    // 19(b). `note_tools/create.rs::create_many` post-`render_created_batch` `DocClass`
+    // revocation on trashed link target: item 0 links to a trashed `AgentMemory` note in `work`
+    // (classless `Folder(work)` witness), item 1 fails into `failed_items`; revoking
+    // `AgentMemory` before `failed_items`'s `verify_egress_batch_fresh` cut must fail closed
+    // with `ResourceNotFound` + empty egress.
+    let cm_cl_locked = case.folder("work/cm-cl-locked").await;
+    fixture
+        .canonical
+        .set_folder_write_lock(case.scope.clone(), cm_cl_locked.folder_id.clone(), true)
+        .await
+        .unwrap();
+    let cm_cl_mem = scoped_note(10, 8);
+    case.note(work, cm_cl_mem.clone(), "cm-cl-mem", DocClass::AgentMemory)
+        .await;
+    let cm_cl_args = json!({
+        "project": work_handle,
+        "notes": [
+            {
+                "title": "CM Class OK",
+                "body": "Links to AgentMemory target.",
+                "links": [{"relation": "references", "to": cm_cl_mem}]
+            },
+            {
+                "title": "CM Class Locked",
+                "path": "cm-cl-locked",
+                "body": "Hits locked folder."
+            }
+        ]
+    });
+    let cm_cl_run_id = scoped_run(10, 8);
+    let cm_cl_auth = || {
+        case.scope
+            .auth()
+            .for_agent_run(
+                cm_cl_run_id.clone(),
+                case.scope.scope().space_id.clone(),
+                ChatAudience::Personal,
+                case.scope.auth().spaces().clone(),
+            )
+            .unwrap()
+    };
+    let cm_cl_first = case
+        .local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(cm_cl_auth(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(10, 8),
+            },
+            "create_notes",
+            cm_cl_args.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cm_cl_first.structured_content["results"][0]["ok"],
+        json!(true)
+    );
+    assert_eq!(
+        cm_cl_first.structured_content["results"][1]["ok"],
+        json!(false)
+    );
+    let mut trash_cm_mem = mutation(
+        &case.scope,
+        DeleteNote {
+            note: cm_cl_mem.clone(),
+            disposition: DeleteDisposition::Trash,
+        },
+    );
+    trash_cm_mem.identity.key = scoped_key(10, 9);
+    fixture
+        .canonical
+        .delete_note(case.scope.clone(), trash_cm_mem)
+        .await
+        .unwrap();
+    let cm_cl_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: peer.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: None,
+        strip_class_after_selects: Some((100, DocClass::AgentMemory)),
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let cm_cl_reg = ToolRegistry::new(
+        cm_cl_ctrl.clone(),
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let (cm_cl_arr, cm_cl_rel) = reads.pause_note_metadata_batch();
+    let mut cm_cl_replay = Box::pin(cm_cl_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(cm_cl_auth(), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(10, 8),
+        },
+        "create_notes",
+        cm_cl_args,
+    ));
+    tokio::select! {
+        res = &mut cm_cl_replay => panic!("create_notes replay finished before exact_metas pause: {:?}", res.err()),
+        arrived = cm_cl_arr => { arrived.unwrap(); }
+    }
+    cm_cl_ctrl.select_calls.store(99, Ordering::SeqCst);
+    cm_cl_rel.send(()).unwrap();
+    let (cm_cl_err, cm_cl_egress) = *cm_cl_replay
+        .await
+        .err()
+        .expect("revoking AgentMemory before create_many failed_items cut must fail closed");
+    assert_eq!(cm_cl_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        cm_cl_egress.is_empty(),
+        "failed trashed-target create_many replay must roll back pre_commit: {cm_cl_egress:?}"
+    );
+    fixture
+        .canonical
+        .set_folder_write_lock(case.scope.clone(), cm_cl_locked.folder_id.clone(), false)
+        .await
+        .unwrap();
+
+    // 20(a). `organize/links/proposal.rs` (`RejectedProposalDelta.required_scope`):
+    // item 0 hits empty-delta `SpaceReadOnly` on a `UserDoc` note in a foreign Space where the
+    // human owner is `Viewer`, item 1 is a valid `AgentMemory` note in primary `work`; stripping
+    // `UserDoc` while `AgentMemory` stays live on both Spaces must collapse item 0 from
+    // `SPACE_READ_ONLY` to `RESOURCE_NOT_FOUND` on the unified batch cut.
+    let primary_mem_link_id = scoped_note(10, 10);
+    case.note(
+        work,
+        primary_mem_link_id.clone(),
+        "primary-mem-link",
+        DocClass::AgentMemory,
+    )
+    .await;
+    let viewer_strip_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+        project_only: shared_cp_work.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: None,
+        strip_class_after_selects: Some((4, DocClass::UserDoc)),
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: true,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let viewer_strip_reg = ToolRegistry::new(
+        viewer_strip_ctrl.clone(),
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let viewer_strip_auth = case.run(PROPOSAL);
+    viewer_strip_auth.taint().mark_external_read();
+    let viewer_strip_res = viewer_strip_reg
+        .call_personal_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(viewer_strip_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: foreign_prov.resource.id.clone(),
+                    model: foreign_prov.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(10, 10),
+            },
+            binding.clone(),
+            "link_many",
+            json!({
+                "links": [
+                    {"from": shared_user_doc, "relation": "references", "toTitle": "Viewer RO"},
+                    {"from": primary_mem_link_id, "relation": "references", "toTitle": "Primary Mem"}
+                ]
+            }),
+        )
+        .await
+        .expect("link_many proposal with surviving primary AgentMemory item must succeed");
+    assert_eq!(
+        viewer_strip_res.structured_content["outcome"],
+        json!("approvalRequired")
+    );
+    let viewer_strip_env: Value = serde_json::from_str(
+        viewer_strip_res
+            .proposal()
+            .expect("proposal envelope")
+            .envelope(),
+    )
+    .unwrap();
+    assert_eq!(
+        viewer_strip_env["action"]["action"][0]["error"],
+        json!(DomainError::ResourceNotFound.code()),
+        "empty-delta foreign SpaceReadOnly must collapse to RESOURCE_NOT_FOUND when UserDoc is stripped: {viewer_strip_env}"
+    );
+    assert!(
+        viewer_strip_ctrl.select_calls.load(Ordering::SeqCst) >= 5,
+        "settle_batch_proposal_egress must evaluate RejectedProposalDelta.required_scope after UserDoc strip"
+    );
+
+    // 20(b). `organize/links.rs::single`: demoted `Viewer` replaying a journaled `link` saved
+    // for `work` returns `SpaceReadOnly` + empty egress under narrowed `project_only = peer`
+    // (parity with fresh calls, zero saved-project oracle), and collapses to `ResourceNotFound`
+    // + empty egress when Space consent is fully revoked.
+    let lv_src = scoped_note(10, 11);
+    case.note(work, lv_src.clone(), "lv-src", DocClass::UserDoc)
+        .await;
+    let lv_run_id = scoped_run(10, 11);
+    let lv_editor_auth = case
+        .scope
+        .auth()
+        .for_agent_run(
+            lv_run_id.clone(),
+            case.scope.scope().space_id.clone(),
+            ChatAudience::Personal,
+            case.scope.auth().spaces().clone(),
+        )
+        .unwrap();
+    let lv_args = json!({
+        "from": lv_src,
+        "relation": "references",
+        "toTitle": "Viewer Link Replay"
+    });
+    case.local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(lv_editor_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(10, 11),
+            },
+            "link",
+            lv_args.clone(),
+        )
+        .await
+        .unwrap();
+    let mut lv_viewer_grants = case.scope.auth().spaces().clone();
+    if let Some(grant) = lv_viewer_grants.get_mut(&case.scope.scope().space_id) {
+        grant.role = SpaceRole::Viewer;
+        grant.write_classes.clear();
+    }
+    let lv_viewer_auth = || {
+        case.scope
+            .auth()
+            .for_agent_run(
+                lv_run_id.clone(),
+                case.scope.scope().space_id.clone(),
+                ChatAudience::Personal,
+                lv_viewer_grants.clone(),
+            )
+            .unwrap()
+    };
+    let (lv_narrow_reg, lv_narrow_active) =
+        registry_with_project_only_flip(fixture, &case.local, peer.clone());
+    lv_narrow_active.store(true, Ordering::SeqCst);
+    let (lv_ro_err, lv_ro_egress) = *lv_narrow_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(lv_viewer_auth(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(10, 11),
+            },
+            "link",
+            lv_args.clone(),
+        )
+        .await
+        .err()
+        .expect("demoted Viewer link replay under narrowed peer must fail");
+    assert_eq!(lv_ro_err, PortError::Domain(DomainError::SpaceReadOnly));
+    assert!(lv_ro_egress.is_empty());
+    let lv_revoked_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: shared_cp_work.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: Some(1),
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let lv_revoked_reg = ToolRegistry::new(
+        lv_revoked_ctrl,
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let (lv_rev_err, lv_rev_egress) = *lv_revoked_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(lv_viewer_auth(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(10, 11),
+            },
+            "link",
+            lv_args,
+        )
+        .await
+        .err()
+        .expect("demoted Viewer link replay with revoked Space consent must fail closed");
+    assert_eq!(lv_rev_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(lv_rev_egress.is_empty());
+
+    // 21. `read_tools/retrieval.rs`: setting `observed_scope` before `record_folder_origin`
+    // ensures an empty-delta commits-on-error failure (`BudgetExceeded`) from folder disclosure
+    // checks live Space consent via `known_scope` and collapses to `ResourceNotFound` when revoked.
+    let ret_bgt_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: shared_cp_work.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: Some(1),
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let ret_bgt_reg = ToolRegistry::new(
+        ret_bgt_ctrl.clone(),
+        super::boundary_invariants::settlement_catalog(
+            fixture,
+            SettlementFault::FolderDisclosureBudget(work.clone()),
+        ),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let ret_bgt_auth = case
+        .scope
+        .auth()
+        .for_agent_run(
+            scoped_run(10, 12),
+            case.scope.scope().space_id.clone(),
+            ChatAudience::Personal,
+            case.scope.auth().spaces().clone(),
+        )
+        .unwrap();
+    let (ret_bgt_err, ret_bgt_egress) = *ret_bgt_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(ret_bgt_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(10, 12),
+            },
+            "search",
+            json!({"query": "anything", "project": work_handle}),
+        )
+        .await
+        .err()
+        .expect("empty-delta folder disclosure BudgetExceeded after revocation must fail closed");
+    assert_eq!(
+        ret_bgt_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert!(ret_bgt_egress.is_empty());
+    assert!(
+        ret_bgt_ctrl.select_calls.load(Ordering::SeqCst) >= 2,
+        "settle_rejected_error_egress must invoke live known_scope verification when record_folder_origin fails"
+    );
+
+    // 22. `note_tools/create.rs::execute` + `create_many`: post-write `AuthenticationFailed`
+    // under narrowed consent must NOT collapse to per-item `ResourceNotFound` (which would
+    // continue executing item 1); it must preserve `AuthenticationFailed` and abort the batch.
+    let af_cm_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: peer.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: Some(2),
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let af_cm_reg = ToolRegistry::new(
+        af_cm_ctrl.clone(),
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    reads.create_note_at_calls.store(0, Ordering::SeqCst);
+    *reads.fail_next_create_domain.lock().unwrap() = Some(DomainError::AuthenticationFailed);
+    let (af_cm_err, af_cm_egress) = *af_cm_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(
+                    case.scope
+                        .auth()
+                        .for_agent_run(
+                            scoped_run(10, 13),
+                            case.scope.scope().space_id.clone(),
+                            ChatAudience::Personal,
+                            case.scope.auth().spaces().clone(),
+                        )
+                        .unwrap(),
+                    budget(),
+                ),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(10, 13),
+            },
+            "create_notes",
+            json!({
+                "project": work_handle,
+                "notes": [
+                    {"title": "AuthFail Item 0", "body": "Body 0"},
+                    {"title": "AuthFail Item 1", "body": "Body 1"}
+                ]
+            }),
+        )
+        .await
+        .err()
+        .expect("AuthenticationFailed on item 0 must abort create_notes batch");
+    assert_eq!(
+        af_cm_err,
+        PortError::Domain(DomainError::AuthenticationFailed)
+    );
+    assert!(af_cm_egress.is_empty());
+    assert!(
+        reads.fail_next_create_domain.lock().unwrap().is_none(),
+        "create_note_at fault must have been consumed on item 0"
+    );
+    assert_eq!(
+        reads.create_note_at_calls.load(Ordering::SeqCst),
+        1,
+        "AuthenticationFailed on item 0 must abort before attempting item 1"
+    );
+    assert!(
+        af_cm_ctrl.select_calls.load(Ordering::SeqCst) >= 3,
+        "post-write confined() must have hit narrowed project_only = peer on call 2+"
+    );
+
+    // 23. `mcp/mod.rs` (`egress_allowed_for_space` + `SpaceFreshCut::notes`): a project-pinned
+    // `Keeper` with Space-wide provider consent reading a Space-root `readonly_abilities` Skill
+    // (> 32 KiB -> `BudgetExceeded`) must preserve `BudgetExceeded` and its `NoteEgressWitness`
+    // while consent stays Space-wide, and roll back to `ResourceNotFound` + empty egress when
+    // provider consent narrows mid-call to `project_only = Some(work)`.
+    let mut root_sk_cmd = mutation(
+        &case.scope,
+        EnsureFolderPath {
+            base: None,
+            path: ".abilities".into(),
+        },
+    );
+    root_sk_cmd.identity.key = scoped_key(10, 14);
+    let root_sk_dir = fixture
+        .canonical
+        .ensure_folder_path(case.scope.clone(), root_sk_cmd)
+        .await
+        .unwrap()
+        .folder;
+    let kp_big_skill_id = scoped_note(10, 14);
+    let kp_big_skill_ref = notarium_core::model::NoteRef {
+        space_id: case.scope.scope().space_id.clone(),
+        note_id: kp_big_skill_id.clone(),
+    };
+    let big_body = "x".repeat(33 * 1024);
+    let mut kp_big_cmd = mutation(
+        &case.scope,
+        CreateNote {
+            note: kp_big_skill_id.clone(),
+            parent: Some(root_sk_dir.folder_id.clone()),
+            slug: "kp-big-role".into(),
+            class: DocClass::Skill,
+            folder_page: false,
+            carrier: format!(
+                "---\nkind: role\nname: kp-big-role\ndescription: Oversized pinned role\n---\n{big_body}\n"
+            ),
+        },
+    );
+    kp_big_cmd.identity.key = scoped_key(10, 15);
+    fixture
+        .canonical
+        .create_note(case.scope.clone(), kp_big_cmd)
+        .await
+        .unwrap();
+    let kp_approval = fixture
+        .control
+        .schedule_ability_candidate(
+            fixture.human.clone(),
+            ScheduleAbilitySelection {
+                space: case.scope.scope().space_id.clone(),
+                project: Some(work.clone()),
+                role: AbilityIdentity::Note {
+                    note: kp_big_skill_ref.clone(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let kp_now_ms = fixture.storage.clock.0.load(Ordering::SeqCst);
+    let kp_slot_secs = (kp_now_ms / 1000) - ((kp_now_ms / 1000).rem_euclid(3600));
+    let kp_slot = notarium_core::value::Timestamp::from_unix_parts(kp_slot_secs, 0).unwrap();
+    let kp_sched_id = ScheduleId::from_bytes([10, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let mut kp_sched_id_cmd = identity(fixture, &fixture.human, 14).await;
+    kp_sched_id_cmd.key = scoped_key(10, 18);
+    let kp_created_sched = fixture
+        .control
+        .create_schedule(
+            fixture.human.clone(),
+            AccountMutation {
+                identity: kp_sched_id_cmd,
+                input: CreateSchedule {
+                    id: kp_sched_id.clone(),
+                    definition: ScheduleDefinition {
+                        space: case.scope.scope().space_id.clone(),
+                        project: Some(work.clone()),
+                        title: "Oversized Space-Root Role Keeper".into(),
+                        init_prompt: "Run review.".into(),
+                        cron: "0 0 * * * *".into(),
+                        timezone: "UTC".into(),
+                        approved_role: kp_approval.approved_role.clone(),
+                        limits: notarium_core::ports::control::RunLimits::default(),
+                    },
+                    approved_skills: kp_approval.approved_skills.clone(),
+                    next_slot: kp_slot,
+                    paused: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let kp_sched_maint = MaintenanceContext {
+        authority: ServiceAuthority::admit(ServicePurpose::Scheduler),
+        budget: budget(),
+    };
+    let ScheduleClaim::Claimed {
+        context: kp_keeper_ctx,
+        ..
+    } = fixture
+        .control
+        .claim_schedule(
+            kp_sched_maint,
+            ClaimSchedule {
+                schedule: kp_sched_id,
+                slot: kp_slot,
+                current_role: kp_approval.approved_role.clone(),
+                expected: kp_created_sched.value.revision,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected project-pinned Keeper schedule claim to succeed");
+    };
+    let kp_keeper_auth = kp_keeper_ctx.auth().clone();
+    let (kp_ok_err, kp_ok_egress) = *case
+        .local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(kp_keeper_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: Some(work.clone()),
+                },
+                request_key: scoped_key(10, 16),
+            },
+            "get_ability",
+            json!({"ref": "kp-big-role"}),
+        )
+        .await
+        .err()
+        .expect("oversized Space-root pinned skill for project-pinned Keeper must fail with BudgetExceeded");
+    assert!(
+        matches!(
+            &kp_ok_err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "live Space-wide consent for project-pinned Keeper must preserve BudgetExceeded: {kp_ok_err:?}"
+    );
+    assert!(
+        kp_ok_egress
+            .notes
+            .iter()
+            .any(|w| w.reference == kp_big_skill_ref && w.project.is_none()),
+        "BudgetExceeded on Space-root pinned skill must retain NoteEgressWitness: {kp_ok_egress:?}"
+    );
+    let kp_narrow_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: work.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: Some(2),
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let kp_narrow_reg = ToolRegistry::new(
+        kp_narrow_ctrl.clone(),
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let (kp_rev_err, kp_rev_egress) = *kp_narrow_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(kp_keeper_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: Some(work.clone()),
+                },
+                request_key: scoped_key(10, 17),
+            },
+            "get_ability",
+            json!({"ref": "kp-big-role"}),
+        )
+        .await
+        .err()
+        .expect("mid-call project_only narrowing for Keeper Space-root skill must fail closed");
+    assert_eq!(kp_rev_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        kp_rev_egress.is_empty(),
+        "narrowed Keeper Space-root skill must roll back NoteEgressWitness: {kp_rev_egress:?}"
+    );
+    assert!(
+        kp_narrow_ctrl.select_calls.load(Ordering::SeqCst) >= 3,
+        "narrowing must happen on post-read settlement re-confine (select_calls >= 3)"
     );
     let _ = peer_handle;
 }

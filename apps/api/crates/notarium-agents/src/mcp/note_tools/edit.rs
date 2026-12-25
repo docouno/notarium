@@ -1002,7 +1002,7 @@ async fn settle_edit_commit_error(
         if !call.has_real_commit() {
             call.rollback_egress(pre_commit);
         }
-        return err;
+        return call.preserve_auth_failed(&error, err);
     }
     if had_body_read
         && notarium_core::auth::PendingTaint::commits_on_error(&error)
@@ -1023,7 +1023,7 @@ async fn settle_edit_commit_error(
             if !call.has_real_commit() {
                 call.rollback_egress(pre_commit);
             }
-            return err;
+            return call.preserve_auth_failed(&error, err);
         }
     }
     error

@@ -649,11 +649,10 @@ async fn map_folder_error(
     match witness {
         Ok(()) => error,
         Err(err) => {
-            let collapsed = call.collapse_hidden(err);
             if !call.has_real_commit() {
                 call.rollback_egress(pre_commit.clone());
             }
-            collapsed
+            call.preserve_auth_failed(&error, err)
         }
     }
 }
@@ -1580,6 +1579,11 @@ pub(super) async fn handle(
     } else {
         super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
     };
+    let unchanged_required_scope = (
+        &route.scope,
+        Some(route.mutation_class),
+        Some(unchanged_required_project),
+    );
     let unchanged_settled = match call
         .lookup_journal::<bool>("folder-unchanged-settled")
         .await
@@ -1589,11 +1593,7 @@ pub(super) async fn handle(
             return Err(call
                 .settle_pre_commit_error_delta(
                     pre_commit.clone(),
-                    Some((
-                        &route.scope,
-                        Some(route.mutation_class),
-                        Some(unchanged_required_project),
-                    )),
+                    Some(unchanged_required_scope),
                     err,
                 )
                 .await);
@@ -1673,17 +1673,10 @@ pub(super) async fn handle(
                 {
                     Ok(value) => value.unwrap_or(false),
                     Err(err) => {
-                        let req_project = if route.requires_space_wide_post_write(name) {
-                            super::super::RequiredProjectScope::SpaceWide
-                        } else {
-                            super::super::RequiredProjectScope::from_option(
-                                route.addressed_project.as_ref(),
-                            )
-                        };
                         return Err(call
                             .settle_pre_commit_error_delta(
                                 pre_commit.clone(),
-                                Some((&route.scope, Some(route.mutation_class), Some(req_project))),
+                                Some(unchanged_required_scope),
                                 err,
                             )
                             .await);
@@ -1719,15 +1712,10 @@ pub(super) async fn handle(
     {
         Ok(ok) => ok,
         Err(err) => {
-            let req_project = if route.requires_space_wide_post_write(name) {
-                super::super::RequiredProjectScope::SpaceWide
-            } else {
-                super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
-            };
             return Err(call
                 .settle_pre_commit_error_delta(
                     pre_commit.clone(),
-                    Some((&route.scope, Some(route.mutation_class), Some(req_project))),
+                    Some(unchanged_required_scope),
                     err,
                 )
                 .await);

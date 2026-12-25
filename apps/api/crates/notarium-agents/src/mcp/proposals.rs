@@ -119,10 +119,9 @@ async fn admit_proposal_targets(
                 .auth
                 .pinned_write_space()
                 .is_some_and(|pin| pin != space_id)
+                && call.auth.can_access_space_wide(space_id)
             {
-                map.entry(space_id.clone())
-                    .and_modify(|cur| *cur = (*cur).max(kind))
-                    .or_insert(kind);
+                super::merge_foreign_space(map, space_id.clone(), kind);
             }
         };
     match call.tool {
@@ -155,6 +154,13 @@ async fn admit_proposal_targets(
             let owner_scope = planning.confined_space(scope.scope().clone()).await?;
             let owner_note =
                 corpus::note_in_space_preflight(planning, &owner_scope, &note_id).await?;
+            if call.is_in_app() {
+                call.invalidate_provider_selection(&scope.scope().space_id);
+            }
+            let scope = call
+                .confine_scope(scope)
+                .await
+                .map_err(|err| call.collapse_hidden(err))?;
             corpus::admit_provider_note_read(call, &scope, &owner_note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
@@ -238,49 +244,15 @@ async fn admit_proposal_targets(
                 .confined_space(scope.scope().clone())
                 .await?
                 .restrict_to_project(&project.folder)?;
-            let ro_cp = call.egress_checkpoint();
-            if let Err(err) = corpus::authorize_folder_direct_write_with_witness(
+            corpus::authorize_folder_direct_write_with_witness(
                 planning,
                 &writer,
                 Some((call, &scope)),
                 &project.folder,
                 class,
+                required_read,
             )
-            .await
-            {
-                if call.is_in_app() && matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
-                {
-                    call.invalidate_provider_selection(&scope.scope().space_id);
-                    let post_check: Result<(), PortError> = async {
-                        let fresh = call
-                            .confine_scope(scope.clone())
-                            .await
-                            .map_err(|e| call.collapse_hidden(e))?;
-                        corpus::admit_folder_boundary(
-                            call,
-                            &fresh,
-                            &project.folder,
-                            Some(&project.folder.folder_id),
-                            required_read,
-                        )
-                        .await
-                        .map_err(|e| call.collapse_hidden(e))?;
-                        if !crate::mcp::egress_allowed_under_scope(
-                            &fresh,
-                            &call.egress_delta_since(&ro_cp),
-                        ) {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        Ok(())
-                    }
-                    .await;
-                    if let Err(post_err) = post_check {
-                        call.rollback_egress(ro_cp);
-                        return Err(post_err);
-                    }
-                }
-                return Err(err);
-            }
+            .await?;
             // Carry the exact FolderRef and provider-visible prefix into the
             // plan. A concurrent rename must not redirect a second lookup.
             return Ok(AdmittedProposalTarget::Project(
@@ -374,11 +346,10 @@ pub(super) async fn prepare(
     // multi-Space `locate_notes` collisions) across rollback.
     let mut touched_foreign = std::collections::BTreeMap::new();
     for (space_id, kind) in &trigger_foreign_spaces {
-        if call.auth.pinned_write_space() != Some(space_id) {
-            touched_foreign
-                .entry(space_id.clone())
-                .and_modify(|cur: &mut super::ForeignSpaceWitnessKind| *cur = (*cur).max(*kind))
-                .or_insert(*kind);
+        if call.auth.pinned_write_space() != Some(space_id)
+            && call.auth.can_access_space_wide(space_id)
+        {
+            super::merge_foreign_space(&mut touched_foreign, space_id.clone(), *kind);
         }
     }
     let checkpoint = call.egress_checkpoint();
@@ -426,10 +397,7 @@ pub(super) async fn prepare(
                 })
                 .await?;
                 for (space_id, kind) in observed_spaces {
-                    extra_foreign_spaces
-                        .entry(space_id)
-                        .and_modify(|cur| *cur = (*cur).max(kind))
-                        .or_insert(kind);
+                    super::merge_foreign_space(&mut extra_foreign_spaces, space_id, kind);
                 }
                 ProposedAction::Links(links)
             }
@@ -446,6 +414,7 @@ pub(super) async fn prepare(
         };
         for space_id in proposal_target_spaces(&action) {
             if call.auth.pinned_write_space() != Some(&space_id)
+                && call.auth.can_access_space_wide(&space_id)
                 && !touched_foreign.contains_key(&space_id)
             {
                 extra_foreign_spaces
@@ -457,21 +426,21 @@ pub(super) async fn prepare(
         // Ready items keep their exact targets even if preview or sizing fails.
         plan_checkpoint = call.egress_checkpoint();
         for (space, kind) in observed_plan_foreign {
-            extra_foreign_spaces
-                .entry(space)
-                .and_modify(|cur| *cur = (*cur).max(kind))
-                .or_insert(kind);
+            super::merge_foreign_space(&mut extra_foreign_spaces, space, kind);
         }
-        // If `needs_proposal` routed here because of external Spaces that
-        // subsequently vanished before planning ran (outside `plan_links`,
-        // which verifies `trigger_foreign_spaces` in its own batch cut),
-        // re-verify live consent before preserving each foreign Space's error
-        // witness (rolling back and failing closed if consent was revoked or
-        // narrowed).
+        // If `needs_proposal` routed here because of external Spaces whose
+        // witness kind is not already covered by the surviving egress delta
+        // (for example vanished Spaces or a stronger `Skill` trigger when only
+        // `UserDoc` survived), re-verify live consent before preserving each
+        // foreign Space's error witness (rolling back and failing closed if
+        // consent was revoked or narrowed).
+        let current_delta = call.egress_delta_since(&checkpoint);
+        let current_spaces = current_delta.spaces();
         let mut ran_trigger_foreign_check = false;
         for (space_id, kind) in &trigger_foreign_spaces {
             if call.auth.pinned_write_space() != Some(space_id)
-                && !extra_foreign_spaces.contains_key(space_id)
+                && call.auth.can_access_space_wide(space_id)
+                && !super::delta_covers_foreign(&current_delta, &current_spaces, space_id, *kind)
             {
                 ran_trigger_foreign_check = true;
                 if !call
@@ -482,10 +451,7 @@ pub(super) async fn prepare(
                     plan_checkpoint = checkpoint.clone();
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                extra_foreign_spaces
-                    .entry(space_id.clone())
-                    .and_modify(|cur| *cur = (*cur).max(*kind))
-                    .or_insert(*kind);
+                super::merge_foreign_space(&mut extra_foreign_spaces, space_id.clone(), *kind);
             }
         }
         let has_live_foreign_non_instance = if call.is_in_app() {
@@ -1089,16 +1055,10 @@ pub(super) async fn needs_proposal(
          extra: Option<(SpaceId, super::ForeignSpaceWitnessKind)>| {
             let mut spaces = call.observed_foreign_error_spaces_since(&pre_needs_checkpoint);
             for (id, kind) in base {
-                spaces
-                    .entry(id.clone())
-                    .and_modify(|cur| *cur = (*cur).max(*kind))
-                    .or_insert(*kind);
+                super::merge_foreign_space(&mut spaces, id.clone(), *kind);
             }
             if let Some((id, kind)) = extra {
-                spaces
-                    .entry(id)
-                    .and_modify(|cur| *cur = (*cur).max(kind))
-                    .or_insert(kind);
+                super::merge_foreign_space(&mut spaces, id, kind);
             }
             call.rollback_egress(pre_needs_checkpoint.clone());
             spaces
@@ -1140,12 +1100,14 @@ pub(super) async fn needs_proposal(
             match corpus::locate_note_preflight(call, &note).await {
                 Ok((scope, located)) => {
                     if external(&scope.scope().space_id) {
-                        let kind = if located.facts.class == DocClass::Skill {
-                            super::ForeignSpaceWitnessKind::Skill
-                        } else {
-                            super::ForeignSpaceWitnessKind::Metadata
-                        };
-                        trigger_foreign_spaces.insert(scope.scope().space_id.clone(), kind);
+                        if scope.auth().can_access_space_wide(&scope.scope().space_id) {
+                            let kind = if located.facts.class == DocClass::Skill {
+                                super::ForeignSpaceWitnessKind::Skill
+                            } else {
+                                super::ForeignSpaceWitnessKind::Metadata
+                            };
+                            trigger_foreign_spaces.insert(scope.scope().space_id.clone(), kind);
+                        }
                         true
                     } else {
                         false
@@ -1196,15 +1158,19 @@ pub(super) async fn needs_proposal(
                                                         .contains(&located.facts.class)
                                             });
                                 if writable {
-                                    let kind = if located.facts.class == DocClass::Skill {
-                                        super::ForeignSpaceWitnessKind::Skill
-                                    } else {
-                                        super::ForeignSpaceWitnessKind::Metadata
-                                    };
-                                    let spaces = harvest_and_rollback(
-                                        &trigger_foreign_spaces,
-                                        Some((scope.scope().space_id.clone(), kind)),
-                                    );
+                                    let extra = scope
+                                        .auth()
+                                        .can_access_space_wide(&scope.scope().space_id)
+                                        .then(|| {
+                                            let kind = if located.facts.class == DocClass::Skill {
+                                                super::ForeignSpaceWitnessKind::Skill
+                                            } else {
+                                                super::ForeignSpaceWitnessKind::Metadata
+                                            };
+                                            (scope.scope().space_id.clone(), kind)
+                                        });
+                                    let spaces =
+                                        harvest_and_rollback(&trigger_foreign_spaces, extra);
                                     return Ok(ProposalDecision::Proposal {
                                         prebound_exceeded,
                                         trigger_foreign_spaces: spaces,

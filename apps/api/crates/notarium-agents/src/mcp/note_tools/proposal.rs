@@ -1626,6 +1626,7 @@ pub(super) async fn resolve_destination(
         Some((provider, &confined_provider)),
         &anchor.reference,
         class,
+        Some(class),
     )
     .await
     {
@@ -1633,7 +1634,19 @@ pub(super) async fn resolve_destination(
             && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
             && !provider.egress_checkpoint().difference(&before).is_empty()
         {
-            corpus::witness_space_metadata(provider, &confined_provider)?;
+            let res: Result<(), PortError> = async {
+                let fresh_dest = provider
+                    .confine_scope(confined_provider.clone())
+                    .await
+                    .map_err(|e| provider.collapse_hidden(e))?;
+                corpus::witness_space_metadata(provider, &fresh_dest)
+                    .map_err(|e| provider.collapse_hidden(e))
+            }
+            .await;
+            if let Err(err) = res {
+                provider.rollback_egress(before);
+                return Err(err);
+            }
         }
         return Err(error);
     }

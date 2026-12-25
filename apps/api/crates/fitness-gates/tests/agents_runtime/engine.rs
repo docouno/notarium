@@ -108,6 +108,8 @@ pub struct ProjectionFixtures {
     fail_next_move_note_not_committed: Mutex<bool>,
     fail_nth_link_many_not_committed: Mutex<Option<usize>>,
     pub fail_create_at: Mutex<Option<(NoteId, DomainError)>>,
+    pub fail_next_create_domain: Mutex<Option<DomainError>>,
+    pub create_note_at_calls: std::sync::atomic::AtomicUsize,
     pub fail_next_edit_domain: Mutex<Option<DomainError>>,
     pub fail_next_link_domain: Mutex<Option<DomainError>>,
     pub fail_link_many_item_domain: Mutex<Option<(usize, DomainError)>>,
@@ -622,6 +624,12 @@ canonical_port!(NoteWritePort;
         request: Mutation<CreateNoteAt>,
     ) -> PortFuture<'_, Committed<NotePlacement>> {
         Box::pin(async move {
+            self.1
+                .create_note_at_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(error) = self.1.fail_next_create_domain.lock().unwrap().take() {
+                return Err(error.into());
+            }
             if let Some((note, error)) = self.1.fail_create_at.lock().unwrap().take() {
                 assert_eq!(request.input.note, note);
                 return Err(error.into());

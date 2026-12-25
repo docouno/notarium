@@ -629,7 +629,7 @@ pub(super) async fn handle(
                     if !call.has_real_commit() {
                         call.rollback_egress(pre_commit);
                     }
-                    return Err(err);
+                    return Err(call.preserve_auth_failed(&error, err));
                 }
             }
             return Err(error);

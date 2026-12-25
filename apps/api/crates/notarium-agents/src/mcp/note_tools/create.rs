@@ -343,14 +343,25 @@ async fn project_placement(
             return Err(invalid(ValidationReason::SourceMismatch));
         }
     }
+    let (witness_call, witness_scope) = provider_ctx.unwrap_or((call, &read_scope));
+    let live_witness_scope = if witness_call.is_in_app() {
+        witness_call.invalidate_provider_selection(&witness_scope.scope().space_id);
+        witness_call
+            .confine_scope(witness_scope.clone())
+            .await
+            .map_err(|err| witness_call.collapse_hidden(err))?
+    } else {
+        witness_scope.clone()
+    };
     corpus::admit_folder_write(
-        call,
-        &read_scope,
+        witness_call,
+        &live_witness_scope,
         &project.reference,
         active_project.as_ref(),
         DocClass::UserDoc,
     )
-    .await?;
+    .await
+    .map_err(|err| witness_call.collapse_hidden(err))?;
     let facts = ResourceFacts {
         space,
         class: DocClass::UserDoc,
@@ -362,31 +373,71 @@ async fn project_placement(
     };
     if let Err(error) = write_scope.auth().authorize_direct_write(&facts, &facts) {
         if matches!(error, DomainError::SpaceReadOnly) {
-            let (witness_call, witness_scope) = provider_ctx.unwrap_or((call, &read_scope));
-            if is_trashed_replay {
-                if write_scope
-                    .auth()
-                    .authorize_direct_class_write(&facts.space, DocClass::UserDoc, false)
-                    .is_ok()
-                {
+            let ro_cp = witness_call.egress_checkpoint();
+            let class_writable = write_scope
+                .auth()
+                .authorize_direct_class_write(&facts.space, DocClass::UserDoc, false)
+                .is_ok();
+            let witness_res = if is_trashed_replay {
+                if class_writable {
                     corpus::witness_readonly_folder_or_trashed_ancestry(
                         witness_call,
-                        witness_scope,
+                        &live_witness_scope,
                         &project.reference,
                         Some(&project.reference.folder_id),
                     )
-                    .await?;
+                    .await
+                } else {
+                    Ok(())
                 }
             } else {
                 corpus::witness_folder_readonly_in_writable_space(
                     witness_call,
-                    witness_scope,
+                    &live_witness_scope,
                     &write_scope,
                     &facts.space,
                     &project.reference,
                     DocClass::UserDoc,
                 )
-                .await?;
+                .await
+            };
+            if let Err(err) = witness_res {
+                if !witness_call.has_real_commit() {
+                    witness_call.rollback_egress(ro_cp);
+                }
+                return Err(err);
+            }
+            if witness_call.is_in_app() && class_writable {
+                witness_call.invalidate_provider_selection(&live_witness_scope.scope().space_id);
+                let post_check: Result<(), PortError> = async {
+                    let fresh = witness_call
+                        .confine_scope(live_witness_scope.clone())
+                        .await
+                        .map_err(|e| witness_call.collapse_hidden(e))?;
+                    corpus::admit_folder_boundary(
+                        witness_call,
+                        &fresh,
+                        &project.reference,
+                        Some(&project.reference.folder_id),
+                        Some(DocClass::UserDoc),
+                    )
+                    .await
+                    .map_err(|e| witness_call.collapse_hidden(e))?;
+                    if !crate::mcp::egress_allowed_under_scope(
+                        &fresh,
+                        &witness_call.egress_delta_since(&ro_cp),
+                    ) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(post_err) = post_check {
+                    if !witness_call.has_real_commit() {
+                        witness_call.rollback_egress(ro_cp);
+                    }
+                    return Err(post_err);
+                }
             }
         }
         return Err(error.into());
@@ -1437,7 +1488,7 @@ async fn execute(
                 .await;
                 if let Err(err) = witness_result {
                     call.rollback_egress(pre_write.clone());
-                    return Err(err);
+                    return Err(call.preserve_auth_failed(&error, err));
                 }
                 return Err(error);
             }
@@ -2355,6 +2406,25 @@ pub(super) async fn create_many(
     let input: BatchInput = decode(raw)?;
     let mut placement = placement(call, &input.project, None, &pre_commit).await?;
     let mut titles: BTreeMap<String, BTreeSet<NoteId>> = BTreeMap::new();
+    let abort_item = |call: &ToolCallContext<'_>,
+                      item_cp: notarium_core::ports::BranchEgressScope,
+                      error: PortError|
+     -> PortError {
+        if !call.has_real_commit() {
+            call.rollback_egress(pre_commit.clone());
+        } else {
+            call.rollback_egress(item_cp);
+        }
+        if call.has_committed() {
+            super::finish_commit_receipt_error(
+                LABEL,
+                !call.has_real_commit(),
+                call.collapse_hidden(error),
+            )
+        } else {
+            error
+        }
+    };
     let mut created = Vec::with_capacity(input.notes.len());
     let mut failed_items = Vec::new();
     let mut writer_error: Option<DomainError> = None;
@@ -2381,52 +2451,22 @@ pub(super) async fn create_many(
                 created.push(Ok(item));
             }
             Err(error) => {
-                if call.egress_overflowed()
-                    || !notarium_core::auth::PendingTaint::commits_on_error(&error)
+                if !call.egress_overflowed()
+                    && notarium_core::auth::PendingTaint::commits_on_error(&error)
+                    && matches!(&error, PortError::Domain(domain) if *domain != DomainError::AuthenticationFailed)
+                    && let PortError::Domain(domain) = error
                 {
-                    if !call.has_real_commit() {
-                        call.rollback_egress(pre_commit);
-                    } else {
-                        call.rollback_egress(item_checkpoint);
-                    }
-                    return Err(if call.has_committed() {
-                        super::finish_commit_receipt_error(
-                            LABEL,
-                            !call.has_real_commit(),
-                            call.collapse_hidden(error),
-                        )
-                    } else {
-                        error
-                    });
-                }
-                match error {
-                    PortError::Domain(domain) if domain != DomainError::AuthenticationFailed => {
-                        if call.is_in_app() {
-                            failed_items.push(FailedCreateItem {
-                                index,
-                                space_metadata_probed: failed_scope.space_metadata_probed,
-                                link_target_scopes: failed_scope.link_target_scopes,
-                                egress: call.take_egress_since(item_checkpoint),
-                            });
-                        }
-                        created.push(Err(domain))
-                    }
-                    other => {
-                        if !call.has_real_commit() {
-                            call.rollback_egress(pre_commit);
-                        } else {
-                            call.rollback_egress(item_checkpoint);
-                        }
-                        return Err(if call.has_committed() {
-                            super::finish_commit_receipt_error(
-                                LABEL,
-                                !call.has_real_commit(),
-                                call.collapse_hidden(other),
-                            )
-                        } else {
-                            other
+                    if call.is_in_app() {
+                        failed_items.push(FailedCreateItem {
+                            index,
+                            space_metadata_probed: failed_scope.space_metadata_probed,
+                            link_target_scopes: failed_scope.link_target_scopes,
+                            egress: call.take_egress_since(item_checkpoint),
                         });
                     }
+                    created.push(Err(domain));
+                } else {
+                    return Err(abort_item(call, item_checkpoint, error));
                 }
             }
         }
@@ -2451,51 +2491,27 @@ pub(super) async fn create_many(
             }
             Ok(None) => None,
             Err(error) => {
-                if call.egress_overflowed()
-                    || !notarium_core::auth::PendingTaint::commits_on_error(&error)
+                if !call.egress_overflowed()
+                    && notarium_core::auth::PendingTaint::commits_on_error(&error)
+                    && let PortError::Domain(ref domain) = error
+                    && *domain != DomainError::AuthenticationFailed
                 {
-                    if !call.has_real_commit() {
-                        call.rollback_egress(pre_commit);
-                    } else {
-                        call.rollback_egress(link_checkpoint);
-                    }
-                    return Err(if call.has_committed() {
-                        super::finish_commit_receipt_error(
-                            LABEL,
-                            !call.has_real_commit(),
-                            call.collapse_hidden(error),
-                        )
-                    } else {
-                        error
-                    });
-                }
-                call.invalidate_provider_selection(&placement.project.scope.space_id);
-                match error {
-                    PortError::Domain(domain) if domain != DomainError::AuthenticationFailed => {
-                        Some(call.batch_domain_error_code(&domain))
-                    }
-                    other => {
-                        if !call.has_real_commit() {
-                            call.rollback_egress(pre_commit);
-                        } else {
-                            call.rollback_egress(link_checkpoint);
-                        }
-                        return Err(if call.has_committed() {
-                            super::finish_commit_receipt_error(
-                                LABEL,
-                                !call.has_real_commit(),
-                                call.collapse_hidden(other),
-                            )
-                        } else {
-                            other
-                        });
-                    }
+                    call.invalidate_provider_selection(&placement.project.scope.space_id);
+                    Some(call.batch_domain_error_code(domain))
+                } else {
+                    return Err(abort_item(call, link_checkpoint, error));
                 }
             }
         };
         ready_to_render.push((index, draft, link_error));
     }
     let any_succeeded = !ready_to_render.is_empty();
+    let mut succeeded_target_scopes: LinkTargetScopes = BTreeSet::new();
+    let mut succeeded_space_probed = false;
+    for (_, draft, _) in &ready_to_render {
+        succeeded_space_probed |= draft.space_metadata_probed;
+        succeeded_target_scopes.extend(draft.link_target_scopes.iter().cloned());
+    }
     if any_succeeded {
         Box::pin(render_created_batch(
             call,
@@ -2583,8 +2599,8 @@ pub(super) async fn create_many(
             .map_err(settle_err)?;
         if !cut.delta_allowed(call, &pre_delta, Some(base_required))
             || cut.space_live(space_id).is_none_or(|scope| {
-                !has_user_doc_read_class(scope)
-                    || !scope.auth().can_access_project(space_id, project_id)
+                (succeeded_space_probed && !scope.auth().can_access_space_wide(space_id))
+                    || !link_targets_allowed(scope, &succeeded_target_scopes)
             })
         {
             return Err(settle_err(DomainError::ResourceNotFound.into()));

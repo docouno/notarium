@@ -197,6 +197,7 @@ pub(super) async fn retrieve(
             let maybe_scope = if call.is_in_app() {
                 if let Some(narrowed) = call.try_narrowed_space(target.scope.clone()).await? {
                     let scope = narrowed.scope;
+                    observed_scope = Some(scope.scope().clone());
                     if let Some(allowed) = &narrowed.allowed_classes {
                         effective_classes.retain(|class| allowed.contains(class));
                     }
@@ -232,10 +233,11 @@ pub(super) async fn retrieve(
                     None
                 }
             } else {
-                Some(call.confined_space(target.scope.clone()).await?)
+                let scope = call.confined_space(target.scope.clone()).await?;
+                observed_scope = Some(scope.scope().clone());
+                Some(scope)
             };
             if let Some(mut scope) = maybe_scope {
-                observed_scope = Some(scope.scope().clone());
                 // Scope remote query intent ids to this tool invocation so multi-step
                 // chat/keeper runs sharing one run RequestId can issue repeated search
                 // or recall calls without colliding on provider_call_log intent keys.

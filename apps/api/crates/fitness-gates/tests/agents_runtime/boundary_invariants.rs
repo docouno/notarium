@@ -7862,7 +7862,7 @@ pub(super) enum SettlementFault {
     HiddenFolderOrigin(notarium_core::model::FolderRef),
     LocateNoteTransient(NoteId),
     LocateNoteAuthFailed(NoteId),
-    FolderDisclosureTransient(notarium_core::model::FolderRef),
+    FolderDisclosureBudget(notarium_core::model::FolderRef),
 }
 
 struct HookedCatalog {
@@ -7911,19 +7911,11 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         {
             return Box::pin(async { Err(DomainError::ResourceNotFound.into()) });
         }
-        if let Some(SettlementFault::FolderDisclosureTransient(folder)) = &self.settlement
+        if let Some(SettlementFault::FolderDisclosureBudget(folder)) = &self.settlement
             && matches!(&source, CatalogDisclosure::Folder(target) if target == folder)
         {
             return Box::pin(async {
-                Err(PortError::Unavailable(
-                    notarium_core::error::OperationalFailure::new(
-                        ContentDigest::from_bytes([0xE8; 32]),
-                        notarium_core::error::CommitEffect::NotCommitted,
-                        notarium_core::error::RetryAdvice::After(Duration::from_millis(5)),
-                        true,
-                    )
-                    .unwrap(),
-                ))
+                Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
             });
         }
         if let Some(ref hide_space) = self.hide_folder_space

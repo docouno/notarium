@@ -237,7 +237,8 @@ pub(in crate::mcp) async fn authorize_note_write_with_witness(
     let Err(error) = check() else {
         return Ok(());
     };
-    witness_note_write_rejection(
+    let ro_cp = provider.egress_checkpoint();
+    if let Err(err) = witness_note_write_rejection(
         provider,
         provider_scope,
         note,
@@ -248,7 +249,56 @@ pub(in crate::mcp) async fn authorize_note_write_with_witness(
             .is_ok(),
         &error,
     )
-    .await?;
+    .await
+    {
+        if !provider.has_real_commit() {
+            provider.rollback_egress(ro_cp);
+        }
+        return Err(err);
+    }
+    if provider.is_in_app() && matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
+        provider.invalidate_provider_selection(&provider_scope.scope().space_id);
+        let post_check: Result<(), PortError> = async {
+            let fresh = provider
+                .confine_scope(provider_scope.clone())
+                .await
+                .map_err(|e| provider.collapse_hidden(e))?;
+            fresh
+                .auth()
+                .can_view_resource(facts)
+                .map_err(|e| provider.collapse_hidden(e.into()))?;
+            if let Some(meta) = known_metadata {
+                meta.can_view(fresh.auth())
+                    .map_err(|e| provider.collapse_hidden(e.into()))?;
+            }
+            if let Some(selection) = provider
+                .provider_selection(&fresh)
+                .await
+                .map_err(|e| provider.collapse_hidden(e))?
+            {
+                if !selection.policy.allowed_classes.contains(&facts.class) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                if let Some(confined) = &selection.project_only
+                    && facts.project.as_ref() != Some(&confined.folder_id)
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+            }
+            if !crate::mcp::egress_allowed_under_scope(&fresh, &provider.egress_delta_since(&ro_cp))
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(post_err) = post_check {
+            if !provider.has_real_commit() {
+                provider.rollback_egress(ro_cp);
+            }
+            return Err(post_err);
+        }
+    }
     Err(error)
 }
 
@@ -1405,7 +1455,7 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
                 if !call.has_real_commit() {
                     call.rollback_egress(pre_commit);
                 }
-                return Err(err);
+                return Err(call.preserve_auth_failed(&error, err));
             }
             return Err(error);
         }
@@ -1753,7 +1803,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                     if !call.has_real_commit() {
                         call.rollback_egress(pre_commit);
                     }
-                    return Err(err);
+                    return Err(call.preserve_auth_failed(&error, err));
                 }
                 return Err(error);
             }
@@ -2179,7 +2229,7 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
                 if !call.has_real_commit() {
                     call.rollback_egress(pre_commit);
                 }
-                return Err(err);
+                return Err(call.preserve_auth_failed(&error, err));
             }
             return Err(error);
         }

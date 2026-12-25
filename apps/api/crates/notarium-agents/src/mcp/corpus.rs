@@ -126,6 +126,7 @@ pub(super) async fn locate_note_preflight(
                 );
                 let mut extra_foreign = std::collections::BTreeMap::new();
                 let mut witness_err = None;
+                let mut failed_scope = None;
                 for (scope, note) in &admitted {
                     let space_id = &scope.scope().space_id;
                     if call.auth.pinned_write_space() == Some(space_id)
@@ -135,6 +136,7 @@ pub(super) async fn locate_note_preflight(
                         if let Err(err) =
                             record_note_origin_by_id(call, scope, &note.reference.note_id).await
                         {
+                            failed_scope = Some(scope.scope());
                             witness_err = Some(call.collapse_hidden(err));
                             break;
                         }
@@ -144,17 +146,18 @@ pub(super) async fn locate_note_preflight(
                         } else {
                             super::ForeignSpaceWitnessKind::Metadata
                         };
-                        extra_foreign
-                            .entry(space_id.clone())
-                            .and_modify(|cur: &mut super::ForeignSpaceWitnessKind| {
-                                *cur = (*cur).max(kind);
-                            })
-                            .or_insert(kind);
+                        super::merge_foreign_space(&mut extra_foreign, space_id.clone(), kind);
                     }
                 }
                 let final_err = witness_err.unwrap_or(error);
                 let settled = call
-                    .settle_rejected_error_egress(cp.clone(), cp, None, extra_foreign, final_err)
+                    .settle_rejected_error_egress(
+                        cp.clone(),
+                        cp,
+                        failed_scope,
+                        extra_foreign,
+                        final_err,
+                    )
                     .await?;
                 return Err(settled);
             }
@@ -1449,7 +1452,7 @@ pub(super) async fn authorize_folder_direct_write(
     target: &FolderRef,
     class: DocClass,
 ) -> Result<CatalogFolder, PortError> {
-    authorize_folder_direct_write_with_witness(call, scope, None, target, class).await
+    authorize_folder_direct_write_with_witness(call, scope, None, target, class, Some(class)).await
 }
 
 pub(super) async fn witness_folder_readonly_in_writable_space(
@@ -1734,13 +1737,15 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
     provider_ctx: Option<(&ToolCallContext<'_>, &SpaceContext)>,
     target: &FolderRef,
     class: DocClass,
+    required_read: Option<DocClass>,
 ) -> Result<CatalogFolder, PortError> {
+    let (witness_call, witness_scope) = provider_ctx.unwrap_or((write_call, write_scope));
+    let ro_cp = witness_call.egress_checkpoint();
     let (folder, facts) =
         load_active_folder_direct_write_facts(write_call, write_scope, target, class).await?;
     if let Err(error) = write_scope.auth().authorize_direct_write(&facts, &facts) {
         if matches!(error, DomainError::SpaceReadOnly) {
-            let (witness_call, witness_scope) = provider_ctx.unwrap_or((write_call, write_scope));
-            witness_folder_readonly_in_writable_space(
+            if let Err(err) = witness_folder_readonly_in_writable_space(
                 witness_call,
                 witness_scope,
                 write_scope,
@@ -1748,7 +1753,45 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
                 target,
                 class,
             )
-            .await?;
+            .await
+            {
+                if !witness_call.has_real_commit() {
+                    witness_call.rollback_egress(ro_cp);
+                }
+                return Err(err);
+            }
+            if witness_call.is_in_app() {
+                witness_call.invalidate_provider_selection(&witness_scope.scope().space_id);
+                let post_check: Result<(), PortError> = async {
+                    let fresh = witness_call
+                        .confine_scope(witness_scope.clone())
+                        .await
+                        .map_err(|e| witness_call.collapse_hidden(e))?;
+                    admit_folder_boundary(
+                        witness_call,
+                        &fresh,
+                        target,
+                        folder.project.as_ref(),
+                        required_read,
+                    )
+                    .await
+                    .map_err(|e| witness_call.collapse_hidden(e))?;
+                    if !crate::mcp::egress_allowed_under_scope(
+                        &fresh,
+                        &witness_call.egress_delta_since(&ro_cp),
+                    ) {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(post_err) = post_check {
+                    if !witness_call.has_real_commit() {
+                        witness_call.rollback_egress(ro_cp);
+                    }
+                    return Err(post_err);
+                }
+            }
         }
         return Err(error.into());
     }
@@ -1880,6 +1923,7 @@ pub(super) async fn authorize_nearest_folder_write(
         Some((call, read_scope)),
         &anchor.reference,
         class,
+        Some(class),
     )
     .await?;
     Ok((anchor, tail))

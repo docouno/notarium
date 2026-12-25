@@ -220,22 +220,47 @@ pub(in crate::mcp::note_tools) async fn prepare(
         }
         _ => return Err(invalid(ValidationReason::InvalidQuery)),
     };
-    let provider_scope = provider
-        .confined_space(project.scope.clone())
-        .await
-        .map_err(|err| provider.collapse_hidden(err))?;
-    let place = project_placement(owner, Some((provider, &provider_scope)), project, false).await?;
-    let required_project = if place.project.space_metadata_probed {
+    let required_project = if project.space_metadata_probed {
         crate::mcp::RequiredProjectScope::SpaceWide
     } else {
-        crate::mcp::RequiredProjectScope::Project(&place.project.reference.folder_id)
+        crate::mcp::RequiredProjectScope::Project(&project.reference.folder_id)
     };
     let required_scope = (
-        &place.project.scope,
+        &project.scope,
         Some(DocClass::UserDoc),
         Some(required_project),
     );
     let batch_checkpoint = provider.egress_checkpoint();
+    let provider_scope = provider
+        .confined_space(project.scope.clone())
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
+    let place = match project_placement(
+        owner,
+        Some((provider, &provider_scope)),
+        project.clone(),
+        false,
+    )
+    .await
+    {
+        Ok(place) => place,
+        Err(error) => {
+            let settled = provider
+                .settle_proposal_fatal_error(
+                    batch_checkpoint,
+                    Some(required_scope),
+                    &[],
+                    std::collections::BTreeMap::new(),
+                    error,
+                )
+                .await;
+            return Err(settled);
+        }
+    };
+    let provider_scope = provider
+        .confined_space(place.project.scope.clone())
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
     let mut invalid_deltas: Vec<crate::mcp::RejectedProposalDelta> = Vec::new();
     let mut steps = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
@@ -327,6 +352,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                         index,
                         delta,
                         foreign,
+                        required_scope: None,
                     });
                 }
                 let code = provider.batch_domain_error_code(&error);

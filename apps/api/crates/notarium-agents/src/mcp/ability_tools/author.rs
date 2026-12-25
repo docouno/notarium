@@ -194,7 +194,7 @@ async fn resolve_target_scope(
             if call.auth.is_instance_space(&ctx.scope().space_id) {
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
-            if !call.auth.can_access_space_wide(&ctx.scope().space_id) {
+            if !ctx.auth().can_access_space_wide(&ctx.scope().space_id) {
                 return Err(DomainError::ResourceNotFound.into());
             }
             require_skill_write(call, &ctx.scope().space_id)?;

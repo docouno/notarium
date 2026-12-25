@@ -156,6 +156,11 @@ pub(in crate::mcp) async fn plan_links(
             SpaceId,
             super::super::super::ForeignSpaceWitnessKind,
         )> = None;
+        let mut item_required_scope: Option<(
+            notarium_core::model::HistoryScope,
+            DocClass,
+            Option<FolderId>,
+        )> = None;
         let attempted = async {
             let source = NoteId::parse(&link.source)?;
             super::validate_single_link(&source, &link.edge)?;
@@ -174,11 +179,14 @@ pub(in crate::mcp) async fn plan_links(
                     .await
                     .map_err(|err| provider.collapse_hidden(err))?
             };
-            let is_non_primary = provider
+            let is_non_primary_space_wide = provider
                 .auth
                 .pinned_write_space()
-                .is_some_and(|pin| pin != &provider_scope.scope().space_id);
-            if is_non_primary {
+                .is_some_and(|pin| pin != &provider_scope.scope().space_id)
+                && provider_scope
+                    .auth()
+                    .can_access_space_wide(&provider_scope.scope().space_id);
+            if is_non_primary_space_wide {
                 item_non_primary_space = Some((
                     provider_scope.scope().space_id.clone(),
                     super::super::super::ForeignSpaceWitnessKind::Metadata,
@@ -187,7 +195,12 @@ pub(in crate::mcp) async fn plan_links(
             corpus::admit_provider_note_read(provider, &provider_scope, &provider_note)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            if is_non_primary && provider_note.facts.class == DocClass::Skill {
+            item_required_scope = Some((
+                provider_scope.scope().clone(),
+                provider_note.facts.class,
+                provider_note.facts.project.clone(),
+            ));
+            if is_non_primary_space_wide && provider_note.facts.class == DocClass::Skill {
                 item_non_primary_space = Some((
                     provider_scope.scope().space_id.clone(),
                     super::super::super::ForeignSpaceWitnessKind::Skill,
@@ -195,10 +208,22 @@ pub(in crate::mcp) async fn plan_links(
             }
             let scope = call.confined_space(provider_scope.scope().clone()).await?;
             let source_note = corpus::note_in_space(call, &scope, &source).await?;
+            if provider.is_in_app() {
+                provider.invalidate_provider_selection(&provider_scope.scope().space_id);
+            }
+            let provider_scope = provider
+                .confine_scope(provider_scope)
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
             corpus::admit_provider_note_read(provider, &provider_scope, &source_note)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            if is_non_primary && source_note.facts.class == DocClass::Skill {
+            item_required_scope = Some((
+                provider_scope.scope().clone(),
+                source_note.facts.class,
+                source_note.facts.project.clone(),
+            ));
+            if is_non_primary_space_wide && source_note.facts.class == DocClass::Skill {
                 item_non_primary_space = Some((
                     provider_scope.scope().space_id.clone(),
                     super::super::super::ForeignSpaceWitnessKind::Skill,
@@ -264,12 +289,21 @@ pub(in crate::mcp) async fn plan_links(
                 if let Some((id, kind)) = item_non_primary_space {
                     record_foreign(&mut foreign, id, kind);
                 }
+                let hidden = corpus::provider_hidden(&PortError::Domain(error.clone()));
+                let required_scope = if delta.is_empty() && !hidden {
+                    item_required_scope
+                } else {
+                    None
+                };
                 let index = planned.len();
-                if provider.is_in_app() && (!delta.is_empty() || !foreign.is_empty()) {
+                if provider.is_in_app()
+                    && (!delta.is_empty() || !foreign.is_empty() || required_scope.is_some())
+                {
                     rejected_deltas.push(crate::mcp::RejectedProposalDelta {
                         index,
                         delta,
                         foreign,
+                        required_scope,
                     });
                 }
                 let code = provider.batch_domain_error_code(&error);
@@ -285,10 +319,24 @@ pub(in crate::mcp) async fn plan_links(
                 for (id, kind) in observed_non_primary_spaces {
                     record_foreign(&mut extra_item_foreign, id, kind);
                 }
+                let single_required = if name == ToolName::Link {
+                    item_required_scope
+                } else {
+                    None
+                };
+                let required_scope = single_required.as_ref().map(|(history, class, project)| {
+                    (
+                        history,
+                        Some(*class),
+                        Some(crate::mcp::RequiredProjectScope::from_option(
+                            project.as_ref(),
+                        )),
+                    )
+                });
                 let settled = provider
                     .settle_proposal_fatal_error(
                         batch_checkpoint,
-                        None,
+                        required_scope,
                         &rejected_deltas,
                         extra_item_foreign,
                         error,

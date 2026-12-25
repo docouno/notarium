@@ -512,84 +512,8 @@ impl AbilityErrorWitnesses {
                 .filter(|id| !is_keeper && call.auth.pinned_write_space() != Some(*id))
                 .map(|id| (id.clone(), super::ForeignSpaceWitnessKind::Skill))
                 .collect();
-        if force_commit {
-            let overflowed = call.egress_overflowed();
-            let (settled_delta, mut delta_foreign) =
-                call.take_settled_rejected_egress_since(checkpoint.clone());
-            delta_foreign.retain(|id, _| !is_keeper && call.auth.pinned_write_space() != Some(id));
-            if extra_foreign.is_empty() {
-                call.rollback_egress(checkpoint);
-                return Ok(DomainError::ResourceNotFound.into());
-            }
-            let mut all_foreign = extra_foreign.clone();
-            for (id, kind) in &delta_foreign {
-                all_foreign
-                    .entry(id.clone())
-                    .and_modify(|cur| *cur = (*cur).max(*kind))
-                    .or_insert(*kind);
-            }
-            let deltas: Vec<&_> = if settled_delta.is_empty() {
-                Vec::new()
-            } else {
-                vec![&settled_delta]
-            };
-            let checks: Vec<SpaceId> = all_foreign.keys().cloned().collect();
-            let cut = match Box::pin(call.verify_egress_batch_fresh(&deltas, &checks, None)).await {
-                Ok(cut) => cut,
-                Err(check_err) => {
-                    call.rollback_egress(checkpoint);
-                    return Ok(call.collapse_hidden(check_err));
-                }
-            };
-            let settled_ok =
-                settled_delta.is_empty() || cut.delta_allowed(call, &settled_delta, None);
-            let stripped_skill_foreign: Vec<(&SpaceId, super::ForeignSpaceWitnessKind)> =
-                delta_foreign
-                    .iter()
-                    .filter(|(id, kind)| {
-                        **kind == super::ForeignSpaceWitnessKind::Skill
-                            && !settled_delta.skill_spaces.contains(*id)
-                    })
-                    .map(|(id, kind)| (id, *kind))
-                    .collect();
-            let stripped_skill_ok = stripped_skill_foreign
-                .iter()
-                .all(|(id, kind)| cut.foreign_allowed(call, id, *kind));
-            let all_live = extra_foreign
-                .iter()
-                .all(|(id, kind)| cut.foreign_allowed(call, id, *kind));
-            if settled_ok && stripped_skill_ok && all_live {
-                if !settled_delta.is_empty() {
-                    call.merge_egress(settled_delta)?;
-                }
-                if !overflowed {
-                    let mut live_on_ok: std::collections::BTreeMap<
-                        &SpaceId,
-                        super::ForeignSpaceWitnessKind,
-                    > = extra_foreign.iter().map(|(id, kind)| (id, *kind)).collect();
-                    for (id, kind) in stripped_skill_foreign {
-                        live_on_ok
-                            .entry(id)
-                            .and_modify(|cur| *cur = (*cur).max(kind))
-                            .or_insert(kind);
-                    }
-                    for (id, kind) in live_on_ok {
-                        if cut.foreign_allowed(call, id, kind) {
-                            call.witness_foreign_space_error(id, kind)?;
-                        }
-                    }
-                }
-                call.preserve_egress_on_transient_error();
-                return Ok(error);
-            }
+        if force_commit && extra_foreign.is_empty() {
             call.rollback_egress(checkpoint);
-            if !overflowed {
-                for (id, kind) in &all_foreign {
-                    if cut.foreign_allowed(call, id, *kind) {
-                        call.witness_foreign_space_error(id, *kind)?;
-                    }
-                }
-            }
             return Ok(DomainError::ResourceNotFound.into());
         }
         let preserve_system_class_forbidden = matches!(
@@ -603,8 +527,11 @@ impl AbilityErrorWitnesses {
                 checkpoint.clone(),
                 None,
                 extra_foreign,
-                self.system_ability,
-                preserve_system_class_forbidden,
+                super::RejectedEgressSettlementOptions {
+                    extra_system_ability: self.system_ability,
+                    preserve_system_class_forbidden,
+                    force_commit,
+                },
                 error,
             )
             .await?;
