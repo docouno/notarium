@@ -31,9 +31,14 @@ pub(super) fn runtime_epochs(
 pub(super) fn json(value: &impl Serialize) -> Result<String, PortError> {
     serde_json::to_string(value).map_err(|_| invalid(ValidationReason::InvalidQuery))
 }
-pub(super) fn parse<T: DeserializeOwned>(value: &str) -> Result<T, PortError> {
-    serde_json::from_str(value).map_err(|_| invalid(ValidationReason::InvalidState))
+pub(super) fn parse_closed<T: DeserializeOwned + Serialize>(value: &str) -> Result<T, PortError> {
+    crate::store::values::closed_json(value).map_err(|_| invalid(ValidationReason::InvalidState))
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyObject {}
+
 pub(super) fn name(value: &str) -> Result<(), PortError> {
     if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
         return Err(invalid(ValidationReason::InvalidQuery));
@@ -85,7 +90,7 @@ pub(super) fn owned(owner: &str, actual: &str) -> Result<(), PortError> {
     Ok(())
 }
 pub(super) fn header(value: &str) -> Result<String, PortError> {
-    let name = reqwest::header::HeaderName::from_bytes(value.as_bytes())
+    let name = http::header::HeaderName::from_bytes(value.as_bytes())
         .map_err(|_| invalid(ValidationReason::InvalidQuery))?;
     let name = name.as_str();
     if name.len() > 128
@@ -123,9 +128,7 @@ pub(super) fn injection(value: &mut CredentialInjection) -> Result<(), PortError
     Ok(())
 }
 pub(super) fn secret(value: &str) -> Result<(), PortError> {
-    if value.is_empty()
-        || value.len() > 8192
-        || reqwest::header::HeaderValue::from_str(value).is_err()
+    if value.is_empty() || value.len() > 8192 || http::header::HeaderValue::from_str(value).is_err()
     {
         return Err(invalid(ValidationReason::InvalidQuery));
     }
@@ -169,11 +172,11 @@ pub(super) async fn model_read(
 ) -> Result<ProviderModelsRow, PortError> {
     rows!(tx,ProviderModelsRow,fetch_optional,"SELECT * FROM provider_models WHERE resource_id=$1 AND model_id=$2","SELECT * FROM v1_control.provider_models WHERE resource_id=$1 AND model_id=$2";resource,id)?.ok_or(DomainError::ResourceNotFound.into())
 }
-pub(super) fn credential_info(row: &CredentialsRow) -> Result<ProviderCredentialInfo, PortError> {
+pub(crate) fn credential_info(row: &CredentialsRow) -> Result<ProviderCredentialInfo, PortError> {
     Ok(ProviderCredentialInfo {
         id: CredentialId::parse(&row.id)?,
         name: row.name.clone(),
-        injection: parse(&row.injection)?,
+        injection: parse_closed(&row.injection)?,
         has_secret: !row.secret.is_empty(),
         limits: stored_limits(row.rpm, row.tpm)?,
         disabled: row.disabled_at.is_some(),
@@ -188,7 +191,7 @@ pub(super) struct Timeouts {
     pub total_ms: u32,
 }
 pub(super) fn timeout(row: &ProviderResourcesRow) -> Result<u32, PortError> {
-    let value: Timeouts = parse(&row.timeouts)?;
+    let value: Timeouts = parse_closed(&row.timeouts)?;
     if value.version != 1 || !(1..=120_000).contains(&value.total_ms) {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -223,8 +226,8 @@ pub(super) fn scope(
         },
     }
 }
-pub(super) fn resource_info(row: &ProviderResourcesRow) -> Result<ProviderResourceInfo, PortError> {
-    let headers: BTreeMap<String, String> = parse(&row.headers)?;
+pub(crate) fn resource_info(row: &ProviderResourcesRow) -> Result<ProviderResourceInfo, PortError> {
+    let headers: BTreeMap<String, String> = parse_closed(&row.headers)?;
     Ok(ProviderResourceInfo {
         id: ProviderResourceId::parse(&row.id)?,
         owner: PrincipalId::parse(&row.owner_id)?,
@@ -255,8 +258,8 @@ pub(super) struct Capabilities {
     pub version: u8,
     pub tools: bool,
 }
-pub(super) fn model_info(row: &ProviderModelsRow) -> Result<ProviderModelInfo, PortError> {
-    let capabilities: Capabilities = parse(&row.capabilities)?;
+pub(crate) fn model_info(row: &ProviderModelsRow) -> Result<ProviderModelInfo, PortError> {
+    let capabilities: Capabilities = parse_closed(&row.capabilities)?;
     if capabilities.version != 1 || row.tokenizer_profile != "conservative-model-cap-v1" {
         return Err(invalid(ValidationReason::InvalidState));
     }
@@ -358,14 +361,14 @@ pub(super) fn target_space(target: &ProviderAttachmentTarget) -> &SpaceId {
         ProviderAttachmentTarget::Project(project) => &project.space_id,
     }
 }
-pub(super) fn attachment_info(
+pub(crate) fn attachment_info(
     row: &ProviderAttachmentsRow,
 ) -> Result<ProviderAttachmentInfo, PortError> {
     Ok(ProviderAttachmentInfo {
         id: RequestId::parse(&row.id)?,
         resource: ProviderResourceId::parse(&row.resource_id)?,
         target: attachment_target(row)?,
-        disclosure: parse(&row.disclosure)?,
+        disclosure: parse_closed(&row.disclosure)?,
         state: match row.state.as_str() {
             "pending" => ProviderAttachmentState::Pending,
             "approved" => ProviderAttachmentState::Approved,
@@ -377,4 +380,95 @@ pub(super) fn attachment_info(
         expires_at_ms: row.expires_at,
         revision: ControlRevision::new(row.revision as u64)?,
     })
+}
+
+pub(crate) fn validate_stored_credential(row: &CredentialsRow) -> Result<(), PortError> {
+    CredentialId::parse(&row.id)?;
+    PrincipalId::parse(&row.owner_id)?;
+    name(&row.name).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if row.secret.is_empty()
+        || row.secret.len() > 65_536
+        || row.consent_epoch <= 0
+        || row.runtime_epoch <= 0
+        || row.revision < 0
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    stored_limits(row.rpm, row.tpm).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    match row.kind.as_str() {
+        "oidc-client-secret" => {
+            let _: EmptyObject = parse_closed(&row.injection)?;
+            Ok(())
+        }
+        "provider-header-v1" => {
+            let mut inj: CredentialInjection = parse_closed(&row.injection)?;
+            let raw_header = inj.header.clone();
+            injection(&mut inj).map_err(|_| invalid(ValidationReason::InvalidState))?;
+            if inj.header != raw_header {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            credential_info(row)?;
+            Ok(())
+        }
+        _ => Err(invalid(ValidationReason::InvalidState)),
+    }
+}
+
+pub(crate) fn validate_stored_resource(row: &ProviderResourcesRow) -> Result<(), PortError> {
+    name(&row.name).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if row.consent_epoch <= 0 || row.runtime_epoch <= 0 || row.revision < 0 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let wire_kind = wire(&row.wire)?;
+    crate::outbound::validate_provider_base_url(&row.base_url, wire_kind)
+        .map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if row.headers.len() > 65536 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let headers: BTreeMap<String, String> = parse_closed(&row.headers)?;
+    if headers.len() > 16 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    for (k, v) in &headers {
+        let canonical = header(k).map_err(|_| invalid(ValidationReason::InvalidState))?;
+        if canonical != *k || v.is_empty() {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+    }
+    resource_info(row)?;
+    Ok(())
+}
+
+pub(crate) fn validate_stored_model(row: &ProviderModelsRow) -> Result<(), PortError> {
+    if row.revision < 0 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    model_info(row)?;
+    Ok(())
+}
+
+pub(crate) fn validate_stored_attachment(row: &ProviderAttachmentsRow) -> Result<(), PortError> {
+    let columns_valid = match row.target_kind.as_str() {
+        "personal" => row.target_owner.is_some() && row.target_project.is_none(),
+        "space" => row.target_owner.is_none() && row.target_project.is_none(),
+        "project" => row.target_owner.is_none() && row.target_project.is_some(),
+        _ => false,
+    };
+    if !columns_valid
+        || row.resource_epoch <= 0
+        || row.credential_epoch.is_some_and(|e| e <= 0)
+        || row.revision < 0
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let info = attachment_info(row)?;
+    if info.disclosure.classes.is_empty()
+        || info
+            .disclosure
+            .classes
+            .contains(&notarium_core::classes::DocClass::EncryptedNote)
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
 }

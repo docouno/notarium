@@ -59,14 +59,26 @@ impl Room {
         self.carrier.last_writer_peer = None;
     }
 
+    pub(super) fn advance_policy_eviction_settled(&self, eviction_gen: u64) {
+        if eviction_gen != 0 {
+            let prev = self
+                .policy_eviction_settled
+                .fetch_max(eviction_gen, Ordering::AcqRel);
+            let cur_settled = prev.max(eviction_gen);
+            let mut scopes = self
+                .policy_evicted_scopes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            scopes.prune_settled(cur_settled);
+        }
+    }
+
     pub async fn checkpoint(&mut self, budget: &CallBudget) -> Result<(), PortError> {
-        let revoke_watermark = self.hub.upgrade().map(|hub| hub.current_revoke_seq());
+        let eviction_gen = self.policy_eviction_requested.load(Ordering::Acquire);
         if self.first_dirty.is_some() {
             self.settle(budget, false).await?;
         }
-        if let Some(watermark) = revoke_watermark {
-            self.prune_settled_revocations(watermark);
-        }
+        self.advance_policy_eviction_settled(eviction_gen);
         Ok(())
     }
 
@@ -357,15 +369,64 @@ async fn fence(
         .map(|_| ())
 }
 
+#[cfg(test)]
+pub(crate) type BeforeRecoverCloseHook =
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync;
+
 pub(crate) async fn recover_fenced(
     store: &CanonicalStore,
     budget: &CallBudget,
     scope: &HistoryScope,
     note: &NoteId,
 ) -> Result<bool, PortError> {
+    recover_fenced_inner(
+        store,
+        budget,
+        scope,
+        note,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(crate) async fn recover_fenced_with_hook(
+    store: &CanonicalStore,
+    budget: &CallBudget,
+    scope: &HistoryScope,
+    note: &NoteId,
+    before_close: Option<&BeforeRecoverCloseHook>,
+) -> Result<bool, PortError> {
+    recover_fenced_inner(store, budget, scope, note, before_close).await
+}
+
+async fn recover_fenced_inner(
+    store: &CanonicalStore,
+    budget: &CallBudget,
+    scope: &HistoryScope,
+    note: &NoteId,
+    #[cfg(test)] before_close: Option<&BeforeRecoverCloseHook>,
+) -> Result<bool, PortError> {
+    let deadline = tokio::time::Instant::now()
+        .checked_add(budget.remaining)
+        .ok_or_else(|| DomainError::validation(ValidationReason::InvalidRange))?;
+    let step_budget = || -> Result<CallBudget, PortError> {
+        if budget.cancellation.is_cancelled() {
+            return Err(crate::hub::cancelled_error(b"collab_recover_fenced"));
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(crate::hub::deadline_error(b"collab_recover_fenced"));
+        }
+        let mut next = budget.clone();
+        next.remaining = remaining;
+        Ok(next)
+    };
     let authority = ServiceAuthority::admit(ServicePurpose::CollabRecovery);
+    let read_budget = step_budget()?;
     let Some(input) = store
-        .read_fenced_collab_recovery(Some(budget), scope, note, &authority)
+        .read_fenced_collab_recovery(Some(&read_budget), scope, note, &authority)
         .await?
     else {
         return Ok(false);
@@ -395,26 +456,76 @@ pub(crate) async fn recover_fenced(
     }
     let final_carrier = carrier.materialize(&replay.final_body, &replay.final_overrides)?;
     let same = carrier.matches_base(&final_carrier);
-    store
-        .close_collab_session(
-            budget,
-            CloseCollabSession {
-                scope: scope.clone(),
-                note: note.clone(),
-                owner_id: None,
-                expected_lease: collab.session.lease_epoch,
-                expected_lineage: collab.session.lineage_epoch,
-                final_yrs_snapshot: Some(replay.final_snapshot),
-                compacted_through_update_seq: Some(0),
-                carrier_settlement: (!same).then(|| CollabCarrierSettlement {
-                    actor: recovery(),
-                    carrier: final_carrier,
-                }),
-                unchanged_carrier_digest: same.then_some(carrier.carrier_blob_blake3),
-            },
-        )
-        .await?;
-    Ok(true)
+    #[cfg(test)]
+    if let Some(hook) = before_close {
+        hook().await;
+    }
+    let close_budget = step_budget()?;
+    match Box::pin(store.close_collab_session(
+        &close_budget,
+        CloseCollabSession {
+            scope: scope.clone(),
+            note: note.clone(),
+            owner_id: None,
+            expected_lease: collab.session.lease_epoch,
+            expected_lineage: collab.session.lineage_epoch,
+            final_yrs_snapshot: Some(replay.final_snapshot),
+            compacted_through_update_seq: Some(0),
+            carrier_settlement: (!same).then(|| CollabCarrierSettlement {
+                actor: recovery(),
+                carrier: final_carrier,
+            }),
+            unchanged_carrier_digest: same.then_some(carrier.carrier_blob_blake3),
+        },
+    ))
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(
+            err @ PortError::Domain(
+                DomainError::RevisionConflict { .. }
+                | DomainError::ValidationFailed {
+                    diagnostic:
+                        notarium_core::error::Diagnostic {
+                            reason:
+                                ValidationReason::InvalidState
+                                | ValidationReason::InvalidAuthority
+                                | ValidationReason::SourceMismatch,
+                            ..
+                        },
+                },
+            ),
+        ) => {
+            let lease_budget = step_budget()?;
+            match store
+                .owns_space_writer_lease(Some(&lease_budget), scope)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) | Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                    return Ok(false);
+                }
+                Err(lease_err) => return Err(lease_err),
+            }
+            let recheck_budget = step_budget()?;
+            match Box::pin(store.read_collab_session_after_transition(&recheck_budget, scope, note))
+                .await
+            {
+                Ok(None) | Err(PortError::Domain(DomainError::ResourceNotFound)) => Ok(false),
+                Ok(Some(snap))
+                    if snap.session.room_state != notarium_canonical::CollabRoomState::Fenced
+                        || snap.session.lease_epoch != collab.session.lease_epoch
+                        || snap.session.lineage_epoch != collab.session.lineage_epoch
+                        || snap.session.carrier_rev_id != collab.session.carrier_rev_id =>
+                {
+                    Ok(false)
+                }
+                Ok(Some(_)) => Err(err),
+                Err(read_err) => Err(read_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn restore(

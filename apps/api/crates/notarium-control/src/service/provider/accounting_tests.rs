@@ -390,14 +390,14 @@ async fn recovery(pg: bool) {
     let cancellation = Cancellation::default();
     let active = fixture
         .revoker
-        .register_provider(
+        .register(
             MaintenanceContext {
                 authority: ServiceAuthority::admit(ServicePurpose::Revocation),
                 budget: budget(),
             },
-            vec![RevocationSelector::ProviderCall(RequestId::from_bytes(
-                [20; 16],
-            ))],
+            vec![VersionedSelector::terminal(
+                RevocationSelector::ProviderCall(RequestId::from_bytes([20; 16])),
+            )],
             cancellation.clone(),
         )
         .await

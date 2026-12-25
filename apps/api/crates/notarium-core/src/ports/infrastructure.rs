@@ -2,17 +2,17 @@ use super::{PortFuture, PortStream, context::*, provider::ProviderRuntimeEpochs,
 use crate::{
     DomainError, DomainResult,
     classes::{DocClass, ProviderPart},
-    error::{Diagnostic, ValidationReason},
+    error::ValidationReason,
     ids::*,
     model::*,
     patch::*,
     query::FieldFilterAstV1,
     receipt::*,
-    value::YamlValue,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -35,6 +35,33 @@ pub trait StructuralSnapshot: Send + Sync {
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>>;
     fn outgoing(&self, node: DenseNodeId) -> DomainResult<DenseNodeIter<'_>>;
     fn incoming(&self, node: DenseNodeId) -> DomainResult<DenseNodeIter<'_>>;
+    /// Compact visible note set matching `filter` that avoids `O(N)` node-vector
+    /// expansion across the projection -> search boundary. The default fallback
+    /// collects `filter_notes`; production snapshots and scale harnesses should
+    /// override this with a compact bitmap representation. Return `None` when the
+    /// predicate does not restrict the note set.
+    fn filter_note_set<'a>(
+        &'a self,
+        filter: &'a FieldFilterAstV1,
+    ) -> PortFuture<'a, Option<DenseNodeSet>> {
+        Box::pin(async move {
+            Ok(self
+                .filter_notes(filter)
+                .await?
+                .map(|iter| DenseNodeSet::Ids(iter.collect())))
+        })
+    }
+    /// Compact visible note set in `folder`'s subtree that avoids `O(N)`
+    /// node-vector expansion across the projection -> search boundary. The
+    /// default fallback collects `folder_subtree`; production snapshots and scale
+    /// harnesses should override this with a compact bitmap representation.
+    fn folder_subtree_set<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeSet> {
+        Box::pin(async move {
+            Ok(DenseNodeSet::Ids(
+                self.folder_subtree(folder).await?.collect(),
+            ))
+        })
+    }
     /// Collect the first visible neighbors in each direction, outgoing first.
     /// A live projection waits out writer holds before returning the bounded page.
     fn neighbor_page(
@@ -471,80 +498,6 @@ impl BoardMoveFacts {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct PlannedNoteRestoration {
-    pub note: NoteId,
-    pub current_revision: RevisionId,
-    pub restored_from_revision: Option<RevisionId>,
-    pub planned_lifecycle: Lifecycle,
-    /// Exact placement prepared by the canonical rollback command.
-    pub planned_parent_folder: FolderId,
-    pub planned_class: DocClass,
-    pub planned_ability: Option<AbilityId>,
-    pub planned_header_diagnostic: Option<Diagnostic>,
-    pub planned_carrier: Option<String>,
-    pub planned_fields: BTreeMap<String, Option<YamlValue>>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BoardViewRollbackFacts {
-    pub view: ViewRef,
-    pub view_revision: RevisionId,
-    pub schema_revision: Option<RevisionId>,
-    pub descriptor_fingerprint: ContentDigest,
-    pub group_field: String,
-    pub group_field_kind: BoardGroupFieldKind,
-    pub groups: Vec<EvaluatedBoardGroup>,
-    /// Post-restoration group membership for each eligible target (`None` = outside view).
-    pub post_restore_membership: BTreeMap<NoteId, Option<GroupKey>>,
-}
-
-#[derive(Clone, Debug)]
-pub struct RollbackBoardFacts {
-    authority: BoardPlannerAuthority,
-    scope: HistoryScope,
-    cutoff: SpaceSeq,
-    views: BTreeMap<ViewRef, BoardViewRollbackFacts>,
-}
-impl RollbackBoardFacts {
-    pub fn attest(
-        authority: &BoardPlannerAuthority,
-        scope: HistoryScope,
-        cutoff: SpaceSeq,
-        views: BTreeMap<ViewRef, BoardViewRollbackFacts>,
-    ) -> Self {
-        Self {
-            authority: authority.clone(),
-            scope,
-            cutoff,
-            views,
-        }
-    }
-    pub fn verify_authority(&self, expected: &BoardPlannerAuthority) -> DomainResult<()> {
-        if self.authority.matches(expected) {
-            Ok(())
-        } else {
-            Err(DomainError::validation(ValidationReason::InvalidAuthority))
-        }
-    }
-    pub fn scope(&self) -> &HistoryScope {
-        &self.scope
-    }
-    pub fn cutoff(&self) -> SpaceSeq {
-        self.cutoff
-    }
-    pub fn views(&self) -> &BTreeMap<ViewRef, BoardViewRollbackFacts> {
-        &self.views
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct RollbackBoardFactsRequest {
-    pub cutoff: Option<SpaceSeq>,
-    pub views: Vec<ViewRef>,
-    pub eligible_notes: Vec<PlannedNoteRestoration>,
-}
-
 pub trait BoardMutationFactsProvider: Send + Sync {
     fn evaluate_move<'a>(
         &'a self,
@@ -553,13 +506,23 @@ pub trait BoardMutationFactsProvider: Send + Sync {
         cutoff: Option<SpaceSeq>,
         intent: MoveBoardCard,
     ) -> PortFuture<'a, BoardMoveFacts>;
+}
 
-    fn evaluate_rollback<'a>(
-        &'a self,
-        authority: &'a BoardPlannerAuthority,
-        ctx: SpaceContext,
-        request: RollbackBoardFactsRequest,
-    ) -> PortFuture<'a, RollbackBoardFacts>;
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VaultFileStamp {
+    pub identity: ContentDigest,
+    pub size: u64,
+    pub mtime_seconds: i64,
+    pub mtime_nanos: u32,
+    pub digest: ContentDigest,
+}
+
+/// File evidence provided by the vault and forwarded to the canonical writer.
+#[derive(Clone, Debug, Serialize)]
+pub struct VaultObservationCommit {
+    pub prior: ContentDigest,
+    pub observed: VaultFileStamp,
+    pub claimed_note: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -578,6 +541,7 @@ pub enum InterceptedPayload {
         observation: ExternalObservation,
         body: BodyPatchPlan,
         header: HeaderMutation,
+        vault_commit: Option<VaultObservationCommit>,
     },
 }
 #[derive(Clone, Debug)]
@@ -612,6 +576,7 @@ pub enum FilenamePin {
     Unpinned,
     Pinned {
         note: NoteId,
+        /// The room's canonical slug, without a filesystem extension.
         filename: String,
         lease: LeaseEpoch,
     },
@@ -676,7 +641,7 @@ pub struct CommitPermit {
     pub epoch: LeaseEpoch,
 }
 /// Pure transition kernel; storage applies consume and commit under one fence lock.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RoomFenceState {
     note: NoteId,
     scope: HistoryScope,
@@ -775,7 +740,7 @@ pub trait EventBusPort: Send + Sync {
         after: ChangeCursor,
     ) -> PortFuture<'_, Box<dyn PortStream<SpaceEvent>>>;
 }
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "target", rename_all = "snake_case")]
 pub enum RevocationSelector {
     Principal(PrincipalId),
@@ -786,6 +751,10 @@ pub enum RevocationSelector {
     ProviderCall(RequestId),
     Schedule(ScheduleId),
     ScheduledRun(AgentRunId),
+    AgentRun {
+        space: SpaceId,
+        run: AgentRunId,
+    },
     Grant(GrantId),
     OAuthGrant(OAuthGrantId),
     OAuthFamily(OAuthFamilyId),
@@ -796,7 +765,31 @@ pub enum RevocationSelector {
     },
     Space(SpaceId),
 }
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub type AuthorityVersion = u64;
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub struct VersionedSelector {
+    pub selector: RevocationSelector,
+    pub observed_version: AuthorityVersion,
+}
+
+impl VersionedSelector {
+    pub const fn new(selector: RevocationSelector, observed_version: AuthorityVersion) -> Self {
+        Self {
+            selector,
+            observed_version,
+        }
+    }
+
+    pub const fn terminal(selector: RevocationSelector) -> Self {
+        Self {
+            selector,
+            observed_version: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RevocationReason {
     Logout,
@@ -805,53 +798,98 @@ pub enum RevocationReason {
     SpaceClosed,
     CredentialRemoved,
 }
+/// Transaction lock shared by canonical archive effects and Control delivery.
+/// Both Cloud participants use the same primary PostgreSQL database.
+pub const ARCHIVE_REVOCATION_FENCE: i64 = 0x4e54_4152_435f_5631;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RevocationNotice {
+    pub selector: RevocationSelector,
+    pub authority_version: AuthorityVersion,
+    pub reason: RevocationReason,
+}
+
+pub trait RevocationSubscriber: Send + Sync {
+    fn on_revocation<'a>(
+        &'a self,
+        ctx: MaintenanceContext,
+        notice: RevocationNotice,
+    ) -> PortFuture<'a, ()>;
+
+    /// Return `false` once a weak-backed subscriber's owner has been dropped so
+    /// the revocation registry can prune dead subscriptions on subsequent writes.
+    fn is_alive(&self) -> bool {
+        true
+    }
+}
+
 pub trait SessionRevocationPort: Send + Sync {
-    /// Register only after locking and revalidating all selected database
-    /// authorities. Keep the lease until the socket is closed; release it BEFORE
-    /// acquiring a database transaction for usage settlement. The registry owner
-    /// coordinates all service instances, cancels on lease/connection loss, and
-    /// never admits a registration through an active mutation fence.
-    fn register_provider(
+    /// Register freshly revalidated selectors and their observed per-selector
+    /// monotonic authority versions. Any selector already revoked at a higher
+    /// `authority_version` fails admission immediately without blocking Control.
+    fn register(
         &self,
         ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>>;
-    /// Close matching admissions, cancel active calls, and wait for their leases
-    /// to drop. The caller already holds database authority locks and retains
-    /// this fence through COMMIT/ROLLBACK, including cancellation of its waiter.
-    /// Selector batches are acquired atomically; implementations must not wait
-    /// for database settlement while draining registrations.
-    fn fence_provider(
-        &self,
-        ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>>;
-    /// Recovery alone may claim an inactive call. Atomically return None when
-    /// any live registration/fence exists for this call; otherwise close its
-    /// admissions until the returned lease drops. Never cancel an active call
-    /// merely because another process considers its database row old.
-    fn fence_inactive_provider(
-        &self,
-        ctx: MaintenanceContext,
-        call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>>;
-    /// Completion means all admitted registrations and run callbacks are invalidated.
-    /// The service budget's request ID identifies the durable event and remains
-    /// stable across retries, allowing the registry owner to deduplicate delivery.
+
+    /// O(1) liveness check used by provider call recovery to avoid settling an
+    /// active in-flight call.
+    fn is_active(&self, selector: &RevocationSelector) -> bool;
+
+    /// Advance the selector's revocation high-water mark to `authority_version`,
+    /// cancel matching live registrations with `observed_version < authority_version`,
+    /// and notify registered subscribers asynchronously.
     fn revoke(
         &self,
         ctx: MaintenanceContext,
         selector: RevocationSelector,
+        authority_version: AuthorityVersion,
         reason: RevocationReason,
     ) -> PortFuture<'_, ()>;
+
+    /// Attach a subscriber (such as live collaboration eviction) to receive
+    /// revocation notices after cancellation.
+    fn subscribe(&self, subscriber: Arc<dyn RevocationSubscriber>);
 }
 
 /// Loss of distributed registry authority invalidates a lease and cancels every
-/// associated call. A local cache alone cannot implement this Cloud contract.
-pub trait RevocationLease: Send {
+/// associated call.
+pub trait RevocationLease: Send + Sync {
     fn check(&self) -> Result<(), crate::error::PortError>;
 }
+
+/// Revocation lease bound to an archive job or download. Requires an explicit
+/// distributed authority refresh under the shared archive settlement fence.
+pub trait ArchiveRevocationLease: RevocationLease {
+    /// Refresh distributed authority under the shared archive settlement lock.
+    /// The caller still checks the synchronous lease before the effect.
+    fn revalidate_archive(&self) -> PortFuture<'_, ()>;
+}
+
+/// Dual-credential archive read registration sharing one revocation lease and
+/// one expiry boundary. `origin` is `Some` only when caller and original
+/// exporter differ in credential or delegated ceiling.
+#[derive(Clone)]
+pub struct RegisteredArchiveReaders {
+    pub caller: SpaceContext,
+    pub origin: Option<SpaceContext>,
+    pub lease: Arc<dyn ArchiveRevocationLease>,
+}
+
+impl std::fmt::Debug for RegisteredArchiveReaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredArchiveReaders")
+            .field("has_origin", &self.origin.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Format limits shared by paired backup producers and consumers.
+pub const MAX_BACKUP_SPACES: usize = 65_536;
+pub const MAX_BACKUP_KEYS: usize = 4096;
+pub const MAX_BACKUP_SQLITE_IMAGE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BackupBudget {
@@ -881,7 +919,10 @@ impl BackupBudget {
             (
                 BackupRetentionBudget::SqliteWal { max_pinned_bytes },
                 BackupRetentionProgress::SqliteWal { pinned_bytes },
-            ) => pinned_bytes > max_pinned_bytes,
+            ) => {
+                pinned_bytes > max_pinned_bytes
+                    || progress.spool_bytes > MAX_BACKUP_SQLITE_IMAGE_BYTES
+            }
             (
                 BackupRetentionBudget::PostgresSnapshot { max_age },
                 BackupRetentionProgress::PostgresSnapshot { age },
@@ -930,6 +971,68 @@ pub struct BackupSpool {
     pub witness: BackupWitness,
 }
 
+/// Participant-owned async cleanup hook for a [`TemporaryBackupSpool`].
+/// Implementations also retain a best-effort `Drop` fallback if the caller
+/// drops the last handle without calling [`TemporaryBackupSpool::close`].
+pub trait TemporaryBackupOwner: Send + Sync + 'static {
+    fn close(self: Box<Self>) -> PortFuture<'static, ()>;
+}
+
+/// Private working file for an in-process backup consumer. Keep a lease alive
+/// for every reader. Call [`Self::close`] on the last lease to reclaim the
+/// file asynchronously off the caller's executor; dropping the last lease
+/// triggers best-effort participant cleanup.
+#[derive(Clone)]
+pub struct TemporaryBackupSpool {
+    inner: Arc<TemporaryBackupFile>,
+}
+
+struct TemporaryBackupFile {
+    receipt: BackupSpool,
+    path: PathBuf,
+    owner: Box<dyn TemporaryBackupOwner>,
+}
+
+impl std::fmt::Debug for TemporaryBackupSpool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TemporaryBackupSpool")
+            .field("artifact", &self.inner.receipt.artifact)
+            .field("kind", &self.inner.receipt.kind)
+            .field("bytes", &self.inner.receipt.bytes)
+            .field("digest", &self.inner.receipt.digest)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TemporaryBackupSpool {
+    pub fn new(receipt: BackupSpool, path: PathBuf, owner: impl TemporaryBackupOwner) -> Self {
+        Self {
+            inner: Arc::new(TemporaryBackupFile {
+                receipt,
+                path,
+                owner: Box::new(owner),
+            }),
+        }
+    }
+
+    pub fn receipt(&self) -> &BackupSpool {
+        &self.inner.receipt
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// Release this handle. If it is the last live handle, asynchronously
+    /// reclaim the temporary spool file and await participant cleanup.
+    pub async fn close(self) -> Result<(), crate::error::PortError> {
+        if let Some(file) = Arc::into_inner(self.inner) {
+            file.owner.close().await?;
+        }
+        Ok(())
+    }
+}
+
 /// Dropping any phase must abort and release the resources it owns. Implementations
 /// retain source snapshots until stable spool or abort, and CAS holds through copy.
 pub trait BackupParticipantPort: Send + Sync {
@@ -941,7 +1044,7 @@ pub trait BackupParticipantPort: Send + Sync {
     ) -> PortFuture<'_, Box<dyn PreparedBackup>>;
     /// Rebind restored Spaces before serving the materialized backup. Canonical
     /// requires each cutoff to equal that Space's stored head, including zero.
-    /// Control clamps saved acknowledgements to those ceilings in the new histories.
+    /// Control validates the restored Space set without mutating client cursors.
     fn restore_cursors(
         &self,
         ctx: MaintenanceContext,
@@ -951,6 +1054,8 @@ pub trait BackupParticipantPort: Send + Sync {
 pub trait PreparedBackup: Send {
     fn acquire_hold(&mut self) -> PortFuture<'_, Box<dyn BackupHold>>;
     fn pause_writes(&mut self) -> PortFuture<'_, Box<dyn PausedBackup>>;
+    /// Acknowledge the cleanup of resources still owned by this phase.
+    fn abort(self: Box<Self>) -> PortFuture<'static, ()>;
 }
 pub trait BackupHold: Send {
     fn witness(&self) -> &BackupWitness;
@@ -970,6 +1075,6 @@ pub trait BackupSnapshot: Send {
         &mut self,
         budget: BackupBudget,
         cancellation: Cancellation,
-    ) -> PortFuture<'_, BackupSpool>;
+    ) -> PortFuture<'_, TemporaryBackupSpool>;
     fn close(self: Box<Self>) -> PortFuture<'static, ()>;
 }

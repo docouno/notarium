@@ -17,7 +17,7 @@ use croaring::Bitmap;
 use notarium_core::{
     DomainError,
     classes::DocClass,
-    ids::{ContentDigest, ModelProfileId, NoteId, SpaceSeq},
+    ids::{ContentDigest, NoteId, SpaceSeq},
     model::DenseNodeId,
     ports::{Cancellation, StructuralSnapshot},
 };
@@ -165,7 +165,9 @@ impl ProjectedVectorFilter<'_> {
 
 #[derive(Clone, Copy)]
 enum SearchMode<'a> {
+    #[cfg(any(test, feature = "test-support"))]
     Indexed,
+    #[cfg(any(test, feature = "test-support"))]
     Exact,
     Projected(&'a ProjectedVectorFilter<'a>),
 }
@@ -228,6 +230,7 @@ pub struct VectorHit {
 #[derive(Debug)]
 pub struct VectorResults {
     pub hits: Vec<VectorHit>,
+    #[cfg(any(test, feature = "test-support"))]
     pub hnsw_hops: usize,
 }
 
@@ -278,12 +281,9 @@ pub struct CompactionPlan {
 }
 
 impl CompactionPlan {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn replaced_ids(&self) -> &[u64] {
         &self.replaced_ids
-    }
-
-    pub fn target_id(&self) -> u64 {
-        self.target_id
     }
 
     pub fn execute(&self, cancel: &Cancellation) -> Result<Option<MmapSegment>, VectorError> {
@@ -330,10 +330,6 @@ pub struct FlushL0Plan {
 }
 
 impl FlushL0Plan {
-    pub fn flushed_seq(&self) -> SpaceSeq {
-        self.flushed_seq
-    }
-
     pub fn execute(&self, cancel: &Cancellation) -> Result<Option<MmapSegment>, VectorError> {
         let result = self.execute_inner(cancel);
         if result.is_err() {
@@ -406,6 +402,7 @@ impl VectorSnapshot {
         &self.epoch
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search(
         &self,
         query: &QuantizedVector,
@@ -447,6 +444,7 @@ impl VectorSnapshot {
     }
 
     /// Apply snapshot visibility before admitting a candidate into the result heap.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search_visible(
         &self,
         query: &QuantizedVector,
@@ -466,6 +464,7 @@ impl VectorSnapshot {
     }
 
     /// Exhaustive quantized scoring for callers that need a recall reference.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn search_exact(
         &self,
         query: &QuantizedVector,
@@ -498,10 +497,12 @@ impl VectorSnapshot {
         if limit == 0 {
             return Ok(VectorResults {
                 hits: Vec::new(),
+                #[cfg(any(test, feature = "test-support"))]
                 hnsw_hops: 0,
             });
         }
         let mut hits = Vec::new();
+        #[cfg(any(test, feature = "test-support"))]
         let mut hnsw_hops = 0;
         self.search_mutable(
             query,
@@ -530,8 +531,11 @@ impl VectorSnapshot {
         let active_segments = active.len().max(1);
         for (segment, allowed) in active {
             budget.check()?;
+            #[cfg(any(test, feature = "test-support"))]
             let exact =
                 matches!(mode, SearchMode::Exact) || allowed.cardinality() <= EXACT_SCAN_LIMIT;
+            #[cfg(not(any(test, feature = "test-support")))]
+            let exact = allowed.cardinality() <= EXACT_SCAN_LIMIT;
             let data = &segment.data;
             let mut vis_cache: HashMap<u32, bool> = HashMap::new();
             let result = data.search_mode(
@@ -557,7 +561,10 @@ impl VectorSnapshot {
                     Ok(ok)
                 },
             )?;
-            hnsw_hops += result.hnsw_hops;
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                hnsw_hops += result.hnsw_hops;
+            }
             for neighbor in result.neighbors {
                 let metadata = data
                     .metadata(neighbor.slot)
@@ -570,7 +577,11 @@ impl VectorSnapshot {
         }
         if single_source {
             budget.check()?;
-            return Ok(VectorResults { hits, hnsw_hops });
+            return Ok(VectorResults {
+                hits,
+                #[cfg(any(test, feature = "test-support"))]
+                hnsw_hops,
+            });
         }
         hits.sort_unstable_by(|left, right| {
             right
@@ -597,7 +608,11 @@ impl VectorSnapshot {
             rank <= limit || representative
         });
         budget.check()?;
-        Ok(VectorResults { hits, hnsw_hops })
+        Ok(VectorResults {
+            hits,
+            #[cfg(any(test, feature = "test-support"))]
+            hnsw_hops,
+        })
     }
 
     fn allowed_slots<'a>(
@@ -849,9 +864,10 @@ pub struct VectorEpoch {
 }
 
 impl VectorEpoch {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open(
         layout: Arc<SearchLayout>,
-        model: ModelProfileId,
+        model: notarium_core::ids::ModelProfileId,
         dimension: usize,
     ) -> Result<Self, VectorError> {
         let dimension = u32::try_from(dimension).map_err(|_| VectorError::InvalidDimension)?;
@@ -956,10 +972,12 @@ impl VectorEpoch {
 
     /// Copy a numerical embedding with the same model and rendered text.
     /// Every new chunk keeps its own metadata and source spans.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn find_vector(&self, key: ContentDigest) -> Option<QuantizedVector> {
         find_cached_vector(self.mutable.chunks(), &self.segments, key)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply(&mut self, seq: SpaceSeq, operation: MutableOperation) -> Result<(), VectorError> {
         self.apply_batch(seq, vec![operation])
     }
@@ -1319,6 +1337,7 @@ impl VectorEpoch {
         self.commit_flush_l0(plan, replacement, &HashSet::new())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn seed(&mut self, builder: SegmentBuilder, seq: SpaceSeq) -> Result<(), VectorError> {
         if seq < self.manifest.vector_seq || !self.segments.is_empty() || !self.mutable.is_empty() {
             return Err(VectorError::CorruptIndex);
@@ -1329,6 +1348,7 @@ impl VectorEpoch {
 
     /// Publish pre-sealed bounded segments produced during a multi-segment backfill.
     /// All staged segments are parts of the same pinned revision set.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn seed_segments(
         &mut self,
         staged: Vec<(u64, MmapSegment)>,
@@ -1597,10 +1617,12 @@ impl VectorEpoch {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn compact(&mut self) -> Result<(), VectorError> {
         self.compact_cancellable(&Cancellation::default())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn compact_cancellable(&mut self, cancel: &Cancellation) -> Result<(), VectorError> {
         if self.has_active_plan() {
             return Err(VectorError::BufferFull);

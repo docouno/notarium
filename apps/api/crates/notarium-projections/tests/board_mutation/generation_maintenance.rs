@@ -44,7 +44,7 @@ async fn prepare_abandoned_candidate(
     scope.space_id
 }
 
-async fn purge_offline(store: &CanonicalStore, owner: &SpaceContext, victim: &NoteId) {
+async fn purge(store: &CanonicalStore, owner: &SpaceContext, victim: &NoteId) {
     store
         .delete_note(
             owner.clone(),
@@ -71,6 +71,76 @@ async fn purge_offline(store: &CanonicalStore, owner: &SpaceContext, victim: &No
         inventory.rows.first().map(|fence| &fence.note_id),
         Some(victim)
     );
+}
+
+#[tokio::test]
+async fn sqlite_purge_unlinks_old_checkpoints_while_another_space_pins_the_generation() {
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let config =
+        CanonicalConfig::local_default(InstallationId::from_bytes(random_bytes()), root.clone());
+    let (store, canonical) = CanonicalRuntime::open(config).await.unwrap();
+    let (scope_a, owner_a) = open_space(&store).await;
+    let (scope_b, owner_b) = open_space(&store).await;
+    let victim = note(&store, &owner_a, "victim", DocClass::UserDoc, "A".into()).await;
+    let survivor = note(&store, &owner_b, "survivor", DocClass::UserDoc, "B".into()).await;
+    let initial = ProjectionGeneration::new(1).unwrap();
+    let next = initial.checked_next().unwrap();
+    let mut runtime = ProjectorRuntime::start_sqlite(
+        store.clone(),
+        projection_context(),
+        root.clone(),
+        initial,
+        ProjectionConfig::default(),
+    )
+    .await
+    .unwrap();
+    sync(&store, &runtime, &scope_a).await;
+    sync(&store, &runtime, &scope_b).await;
+    let engine = runtime.engine();
+    let causal = CausalBasis::Await(AwaitWatermarks::default());
+    let held = engine
+        .acquire_snapshot(owner_b, causal.clone())
+        .await
+        .unwrap();
+    assert_eq!(held.cut().generation, initial);
+    let head_a = store.read_space(&scope_a.space_id).await.unwrap().last_seq;
+    let head_b = held.cut().projected_seq;
+    let old_a = find_checkpoint_file(&root, initial, &scope_a.space_id, head_a).unwrap();
+    let old_b = find_checkpoint_file(&root, initial, &scope_b.space_id, head_b).unwrap();
+
+    runtime.rotate(next, &budget()).await.unwrap();
+    sync(&store, &runtime, &scope_b).await;
+    assert!(old_a.is_file());
+    purge(&store, &owner_a, &victim.note).await;
+    sync(&store, &runtime, &scope_a).await;
+    let current = engine.acquire_snapshot(owner_a, causal).await.unwrap();
+    assert_eq!(current.cut().generation, next);
+    assert!(current.lookup(&victim.note).unwrap().is_none());
+    assert!(!old_a.exists());
+    assert!(old_b.is_file());
+    assert!(root.derived(initial).is_file());
+    let retained = rusqlite::Connection::open_with_flags(
+        root.derived(initial),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count = |id: &NoteId| {
+        retained
+            .query_row(
+                "SELECT COUNT(*) FROM projected_notes WHERE note_id = ?1",
+                [id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(count(&victim.note), 0);
+    assert_eq!(count(&survivor.note), 1);
+    drop(retained);
+    assert!(held.lookup(&survivor.note).unwrap().is_some());
+    drop((held, current));
+    runtime.shutdown().await.unwrap();
+    canonical.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -118,7 +188,7 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
         .unwrap();
     assert!(old.lookup(&victim.note).unwrap().is_some());
     runtime.shutdown().await.unwrap();
-    purge_offline(&canonical, &owner, &victim.note).await;
+    purge(&canonical, &owner, &victim.note).await;
     let head = canonical
         .read_space(&scope.space_id)
         .await
@@ -136,12 +206,15 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
     };
     let control = GenerationControl::open_sqlite(&root).await.unwrap();
     let old_descriptor = control.active().await.unwrap().unwrap();
+    assert_eq!(
+        canonical
+            .live_visibility_fence()
+            .required_erasure_seq(&scope),
+        head,
+        "offline SQLite purge immediately advances required_erasure_seq on the fence"
+    );
     {
         let db = rusqlite::Connection::open(&old_db).unwrap();
-        assert!(
-            !contains_victim(&db),
-            "offline SQLite purge removes purged rows even after ProjectorRuntime stops"
-        );
         db.execute("UPDATE derived_schema_meta SET schema_version = 999", [])
             .unwrap();
     }
@@ -157,8 +230,17 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
     assert!(!root.derived(next).exists());
     {
         let db = rusqlite::Connection::open(&old_db).unwrap();
-        db.execute("UPDATE derived_schema_meta SET schema_version = 0", [])
-            .unwrap();
+        // Recreate the previous candidate layout, which had no key ordinal.
+        db.execute_batch(
+            "ALTER TABLE candidate_lookup_keys RENAME TO new_candidates;
+             CREATE TABLE candidate_lookup_keys AS
+               SELECT space_id, tier, scope_folder_dense_id, leaf_norm_key, target_dense_id,
+                      target_note_id, created_at_sec, created_at_nsec FROM new_candidates;
+             DROP TABLE new_candidates;
+             UPDATE derived_schema_meta SET schema_version = 5;",
+        )
+        .unwrap();
+        assert!(contains_victim(&db));
     }
     let prepared = DerivedStore::open_sqlite(&root, next).await.unwrap();
     let abandoned = prepare_abandoned_candidate(&prepared, &control, &old_descriptor).await;
@@ -224,9 +306,33 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
         assert!(!contains_abandoned(&db));
     }
     assert_eq!(old.cut().generation, initial);
-    assert!(old.lookup(&created.note).unwrap().is_some());
-    assert!(old.lookup(&victim.note).unwrap().is_none());
+    // `old` was acquired before the offline purge; even after the new
+    // generation catches up and re-admits the Space, the pre-purge snapshot
+    // stays fail-closed (CursorStale) while still pinning its obsolete files
+    // until dropped.
+    assert!(matches!(
+        old.lookup(&created.note),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
+    assert!(matches!(
+        old.lookup(&victim.note),
+        Err(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::CursorStale
+    ));
     assert!(old_db.exists(), "the held snapshot pins its old files");
+    {
+        let db = rusqlite::Connection::open(&old_db).unwrap();
+        assert!(!contains_victim(&db));
+        let remaining: i64 = db
+            .query_row(
+                "SELECT count(*) FROM candidate_lookup_keys WHERE target_note_id = ?",
+                [victim.note.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
     drop(old);
     tokio::time::timeout(Duration::from_secs(4), async {
         while old_db.exists() {
@@ -243,7 +349,6 @@ async fn sqlite_recovers_an_older_generation_and_keeps_held_files() {
 #[tokio::test]
 async fn postgres_recovers_only_after_the_old_worker_releases_its_admission() {
     let fixture = PgFixture::required();
-    let blobs = Scratch::new();
     let cache = Scratch::new();
     let other_cache = Scratch::new();
     let id = hex::encode(&random_bytes()[..6]);
@@ -252,9 +357,7 @@ async fn postgres_recovers_only_after_the_old_worker_releases_its_admission() {
     let config = CanonicalConfig {
         installation_id: InstallationId::from_bytes(random_bytes()),
         sql: SqlBackendConfig::postgres_default(fixture.canonical(), &canonical_schema),
-        blobs: BlobBackendConfig::Local {
-            data_root: blobs.root(),
-        },
+        blobs: fixture.s3_blobs(&canonical_schema).await,
         writer: WriterConfig::default(),
         snapshot_retention: Duration::from_secs(60),
         default_backup_budget: default_postgres_backup_budget(),
@@ -389,7 +492,6 @@ async fn postgres_recovers_only_after_the_old_worker_releases_its_admission() {
 #[tokio::test]
 async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
     let fixture = PgFixture::required();
-    let blobs = Scratch::new();
     let cache = Scratch::new();
     let id = hex::encode(&random_bytes()[..6]);
     let canonical_schema = format!("test_pg_recovery_{id}");
@@ -397,9 +499,7 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
     let config = CanonicalConfig {
         installation_id: InstallationId::from_bytes(random_bytes()),
         sql: SqlBackendConfig::postgres_default(fixture.canonical(), &canonical_schema),
-        blobs: BlobBackendConfig::Local {
-            data_root: blobs.root(),
-        },
+        blobs: fixture.s3_blobs(&canonical_schema).await,
         writer: WriterConfig::default(),
         snapshot_retention: Duration::from_secs(60),
         default_backup_budget: default_postgres_backup_budget(),
@@ -465,9 +565,19 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
         .space_fast_index_dir(initial, &scope_b.space_id);
     assert!(old_files_a.is_dir());
     assert!(old_files_b.is_dir());
+    let causal = CausalBasis::Await(AwaitWatermarks::default());
+    let held = runtime
+        .engine()
+        .acquire_snapshot(owner_a.clone(), causal.clone())
+        .await
+        .unwrap();
+    let old_head = store.read_space(&scope_b.space_id).await.unwrap().last_seq;
+    let obsolete_file =
+        find_checkpoint_file(&cache.root(), initial, &scope_b.space_id, old_head).unwrap();
     runtime.shutdown().await.unwrap();
 
-    purge_offline(&store, &owner_b, &victim_b.note).await;
+    purge(&store, &owner_b, &victim_b.note).await;
+    assert!(obsolete_file.is_file());
     let obsolete = format!("UPDATE {old_schema}.derived_schema_meta SET mmap_format_ver = 0");
     let stamped = sqlx::query(sqlx::AssertSqlSafe(obsolete))
         .execute(&pool)
@@ -573,7 +683,6 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
     assert_eq!(active.publication_epoch, previous.publication_epoch + 1);
     assert!(control.candidate().await.unwrap().is_none());
 
-    let causal = CausalBasis::Await(AwaitWatermarks::default());
     let snapshot_a = runtime
         .engine()
         .acquire_snapshot(owner_a, causal.clone())
@@ -593,16 +702,23 @@ async fn postgres_recovers_obsolete_format_and_resets_obsolete_candidate() {
     assert!(snapshot_a.lookup(&note_a.note).unwrap().is_some());
     assert!(snapshot_b.lookup(&note_b.note).unwrap().is_some());
     assert!(snapshot_b.lookup(&victim_b.note).unwrap().is_none());
-    let victim_query = format!(
-        "SELECT EXISTS (SELECT 1 FROM {new_schema}.projected_notes WHERE space_id = $1 AND note_id = $2)"
-    );
-    let victim_exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(victim_query))
-        .bind(scope_b.space_id.as_str())
-        .bind(victim_b.note.as_str())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert!(!victim_exists);
+    assert!(!obsolete_file.exists());
+    assert!(old_files_a.is_dir());
+    // The old index format does not change the layout of projected_notes.
+    // Check both schemas before releasing the pin on the old generation.
+    for schema in [&old_schema, &new_schema] {
+        let victim_query = format!(
+            "SELECT EXISTS (SELECT 1 FROM {schema}.projected_notes WHERE space_id = $1 AND note_id = $2)"
+        );
+        let victim_exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(victim_query))
+            .bind(scope_b.space_id.as_str())
+            .bind(victim_b.note.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!victim_exists);
+    }
+    drop(held);
     assert!(!contains_abandoned().await);
     assert!(
         find_checkpoint_file(&cache.root(), next, &scope_a.space_id, head_a)

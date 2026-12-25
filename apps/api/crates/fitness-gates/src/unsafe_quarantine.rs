@@ -1,5 +1,6 @@
 //! Static unsafe-code quarantine verifier shared across crates that contain
-//! small audited unsafe leaves (`notarium-projections` and `notarium-search`).
+//! small audited unsafe leaves (`notarium-projections`, `notarium-search`,
+//! `notarium-jobs`, and `notarium-vault`).
 
 use std::{
     collections::BTreeSet,
@@ -451,6 +452,28 @@ pub fn unsafe_block_count(code_line: &str) -> usize {
                 let mut j = i;
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
+                }
+                // Skip optional `extern ["ABI"]` qualifier on `unsafe extern "C" fn` declarations
+                // while still counting `unsafe extern { ... }` blocks and `unsafe { ... }` blocks.
+                if bytes[j..].starts_with(b"extern")
+                    && (j + 6 >= bytes.len() || !is_ident_char(bytes[j + 6]))
+                {
+                    j += 6;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j] != b'"' {
+                            j += 1;
+                        }
+                        if j < bytes.len() {
+                            j += 1;
+                        }
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                    }
                 }
                 let followed_by_fn = bytes[j..].starts_with(b"fn")
                     && (j + 2 >= bytes.len() || !is_ident_char(bytes[j + 2]));

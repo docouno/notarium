@@ -29,7 +29,7 @@ use crate::{
     runtime::apply::check_stop,
 };
 
-const MEMORY_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MEMORY_BYTES: usize = 4 * 1024 * 1024;
 const RAW_PAGE_BYTES: usize = 1024 * 1024;
 const SPILL_PREFIX: &str = "link_spill_";
 
@@ -54,6 +54,10 @@ pub(super) struct Key(Vec<u8>);
 impl Key {
     pub(super) fn new(table: u8) -> Self {
         Self(vec![table])
+    }
+
+    pub(super) fn entry_bytes(&self, value_capacity: usize) -> usize {
+        self.0.capacity() + value_capacity + 112
     }
 
     pub(super) fn number(mut self, value: u32) -> Self {
@@ -314,7 +318,7 @@ impl Backing {
                         .saturating_sub(old.capacity())
                         .saturating_add(encoded.capacity())
                 } else {
-                    bytes.saturating_add(key.0.capacity() + encoded.capacity() + 112)
+                    bytes.saturating_add(key.entry_bytes(encoded.capacity()))
                 };
                 if size <= MEMORY_BYTES {
                     *bytes = size;
@@ -692,7 +696,7 @@ impl Scratch {
                             .saturating_sub(old.capacity())
                             .saturating_add(encoded.capacity())
                     } else {
-                        bytes.saturating_add(key.0.capacity() + encoded.capacity() + 112)
+                        bytes.saturating_add(key.entry_bytes(encoded.capacity()))
                     };
                     if size > MEMORY_BYTES {
                         break;
@@ -1095,13 +1099,13 @@ mod tests {
         let target = "x".repeat(16_384);
         for ordinal in (0..TOTAL).rev() {
             let dense = 1u32;
-            cold.index
-                .put_async(
-                    Key::new(COLD_LINK).number(dense).number(ordinal),
-                    &(dense, &root, false, ordinal, &target),
-                )
-                .await
-                .unwrap();
+            cold.queue(
+                Key::new(COLD_LINK).number(dense).number(ordinal),
+                Scratch::encode_value(&(dense, &root, false, ordinal, &target)).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert!(cold.pending_bytes < MEMORY_BYTES);
         }
         let spill_path = {
             let backing = cold.index.backing().unwrap();

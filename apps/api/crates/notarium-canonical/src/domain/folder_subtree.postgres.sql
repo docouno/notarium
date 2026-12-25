@@ -6,7 +6,7 @@ WITH RECURSIVE subtree(folder_id, depth) AS (
     CROSS JOIN LATERAL (
         SELECT folder_id FROM folder_heads
         WHERE space_id = $1 AND parent_folder_id = parent.folder_id
-          AND lifecycle_state = 'active'
+          AND lifecycle_state IN ('active', 'trashed')
         OFFSET 0
     ) AS child
     WHERE parent.depth < $3

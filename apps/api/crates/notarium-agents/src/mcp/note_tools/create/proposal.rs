@@ -1,0 +1,497 @@
+use notarium_core::{
+    classes::DocClass,
+    error::{PortError, ValidationReason},
+    ids::{ContentDigest, NoteId},
+    model::HistoryScope,
+    patch::CarrierPatchPlan,
+    ports::{Mutation, Preconditions},
+    receipt::{CausalBasis, ReceiptSet},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{
+    BatchInput, CreateInput, CreateProject, PreparedDraft, ToolCallContext,
+    batch_operational_error, decode, invalid, observe_project, prepare_links, project_placement,
+    receipt_result,
+};
+use crate::mcp::{
+    ToolName, corpus,
+    note_tools::proposal::{ConfirmedStep, Destination, assert_absent_id, resolve_destination},
+};
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::mcp) struct ProposedCreates {
+    project: CreateProject,
+    batch: bool,
+    steps: Vec<CreateStep>,
+}
+
+impl ProposedCreates {
+    pub(in crate::mcp) fn target_space(&self) -> &notarium_core::ids::SpaceId {
+        &self.project.scope.space_id
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum CreateStep {
+    Ready(Box<ProposedDraft>),
+    Invalid { code: String },
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProposedDraft {
+    note: NoteId,
+    destination: Destination,
+    slug: String,
+    folder_page: bool,
+    carrier: String,
+    body_bytes: usize,
+    body_hash: ContentDigest,
+}
+
+impl ProposedCreates {
+    pub(in crate::mcp) fn scope(&self) -> &HistoryScope {
+        &self.project.scope
+    }
+
+    pub(in crate::mcp) fn tool_name(&self) -> ToolName {
+        if self.batch {
+            ToolName::CreateNotes
+        } else {
+            ToolName::CreateNote
+        }
+    }
+}
+
+pub(in crate::mcp::note_tools) async fn describe(
+    reviewer: &mut ToolCallContext<'_>,
+    plan: &ProposedCreates,
+) -> Result<Value, PortError> {
+    let placement = project_placement(reviewer, plan.project.clone(), false).await?;
+    let mut notes = Vec::with_capacity(plan.steps.len());
+    for (index, step) in plan.steps.iter().enumerate() {
+        let detail = match step {
+            CreateStep::Ready(draft) => {
+                let destination = draft
+                    .destination
+                    .describe(reviewer, &placement.write_scope, DocClass::UserDoc)
+                    .await?;
+                json!({
+                    "index":index, "noteId":draft.note, "destination":destination,
+                    "fileName":format!("{}.md", draft.slug), "folderPage":draft.folder_page,
+                    "content":draft.carrier,
+                })
+            }
+            CreateStep::Invalid { code } => json!({ "index":index, "error":code }),
+        };
+        notes.push(detail);
+    }
+    Ok(
+        json!({ "spaceId":plan.project.scope.space_id, "projectFolder":plan.project.reference.folder_id, "notes":notes }),
+    )
+}
+
+/// Exact JSON-escaped UTF-8 byte count of `text` (excluding surrounding quotes),
+/// matching `serde_json` string serialization without allocating.
+pub(super) fn json_escaped_str_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2usize,
+            0x00..=0x1f => 6usize,
+            _ => 1usize,
+        })
+        .sum()
+}
+
+/// Zero-allocation lower bound on the JSON-serialized `ProposedDraft.carrier`
+/// bytes produced by applying `plan` to `draft.body` and splicing `draft.links`
+/// (with empty batch bindings, before any batch upgrades).
+fn normalized_carrier_lower_bound(
+    draft: &super::NoteDraft,
+    plan: &CarrierPatchPlan,
+    links_escaped_bytes: usize,
+) -> Result<usize, PortError> {
+    let mut bytes = 2usize; // opening and closing JSON quotes
+    let mut cursor = 0usize;
+    for edit in &plan.edits {
+        let start = edit.bytes.0.start();
+        let end = edit.bytes.0.end();
+        let prefix = draft
+            .body
+            .get(cursor..start)
+            .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+        bytes = bytes
+            .saturating_add(json_escaped_str_len(prefix))
+            .saturating_add(json_escaped_str_len(&edit.replacement));
+        cursor = end;
+    }
+    let tail = draft
+        .body
+        .get(cursor..)
+        .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+    bytes = bytes
+        .saturating_add(json_escaped_str_len(tail))
+        .saturating_add(links_escaped_bytes);
+    Ok(bytes)
+}
+
+/// Validate pure create argument shape in a single pass and return whether the
+/// normalized carrier (including `draft.links`) exceeds the chat proposal
+/// envelope lower bound. Callers only enforce the returned `bool` when routing
+/// to a proposal, keeping direct primary-Space writes uncapped without double
+/// decoding or double `finalize_document`.
+pub(in crate::mcp::note_tools) fn validate_create_input(
+    tool: ToolName,
+    args: &Value,
+) -> Result<bool, PortError> {
+    let max_body = notarium_core::ports::AppendChat::MAX_STRUCTURED_BODY_BYTES - 256;
+    match tool {
+        ToolName::CreateNote => {
+            let input: CreateInput = decode(args.clone())?;
+            let (plan, links_bytes) =
+                super::validate_draft_syntax(&input.draft, input.folder_page)?;
+            Ok(normalized_carrier_lower_bound(&input.draft, &plan, links_bytes)? > max_body)
+        }
+        ToolName::CreateNotes => {
+            let input: BatchInput = decode(args.clone())?;
+            let mut any_valid = false;
+            let mut any_fits = false;
+            for raw in input.notes {
+                if let Ok(draft) = decode::<super::NoteDraft>(raw)
+                    && let Ok((plan, links_bytes)) = super::validate_draft_syntax(&draft, false)
+                {
+                    any_valid = true;
+                    if normalized_carrier_lower_bound(&draft, &plan, links_bytes)? <= max_body {
+                        any_fits = true;
+                        break;
+                    }
+                }
+            }
+            if !any_valid {
+                return Err(invalid(ValidationReason::InvalidQuery));
+            }
+            Ok(!any_fits)
+        }
+        _ => Err(invalid(ValidationReason::InvalidQuery)),
+    }
+}
+
+pub(in crate::mcp::note_tools) async fn prepare(
+    owner: &ToolCallContext<'_>,
+    provider: &ToolCallContext<'_>,
+    tool: ToolName,
+    args: Value,
+) -> Result<ProposedCreates, PortError> {
+    let (project, drafts, batch, folder_page) = match tool {
+        ToolName::CreateNote => {
+            let input: CreateInput = decode(args)?;
+            (
+                input.project,
+                vec![Ok(input.draft)],
+                false,
+                input.folder_page,
+            )
+        }
+        ToolName::CreateNotes => {
+            let input: BatchInput = decode(args)?;
+            (
+                input.project,
+                input.notes.into_iter().map(decode).collect(),
+                true,
+                false,
+            )
+        }
+        _ => return Err(invalid(ValidationReason::InvalidQuery)),
+    };
+    let project = observe_project(owner, &project).await?;
+    if project.scope.space_id != project.reference.space_id {
+        return Err(invalid(ValidationReason::ScopeMismatch));
+    }
+    let provider_scope = provider
+        .space(project.scope.clone())
+        .map_err(|err| provider.collapse_hidden(err))?;
+    let project_info = owner
+        .registry
+        .catalog
+        .folder(owner.account(), project.reference.clone())
+        .await?;
+    if project_info.reference != project.reference
+        || project_info.space.id != project.scope.space_id
+        || project_info.lifecycle != notarium_core::model::Lifecycle::Active
+    {
+        return Err(notarium_core::DomainError::ResourceNotFound.into());
+    }
+    corpus::admit_folder_write(
+        provider,
+        &provider_scope,
+        &project.reference,
+        &project_info.ancestor_folders,
+        DocClass::UserDoc,
+    )
+    .await
+    .map_err(|err| provider.collapse_hidden(err))?;
+    let place = project_placement(owner, project, false).await?;
+    let mut draft_plans = Vec::with_capacity(drafts.len());
+    for (index, draft) in drafts.into_iter().enumerate() {
+        let plan = async {
+            let draft = PreparedDraft::new(owner, &place, draft?, folder_page, index as u16, None)?;
+            assert_absent_id(owner, &place.write_scope, &draft.note).await?;
+            let relative_path = super::super::resolve_create_path_suffix(
+                owner,
+                &place.write_scope,
+                &place.project.reference.folder_id,
+                &place.path,
+                place.project.project_prefix_digest,
+                &draft.raw_path,
+            )
+            .await?;
+            let (anchor, tail) = resolve_destination(
+                owner,
+                provider,
+                &place.write_scope,
+                &provider_scope,
+                Some(place.project.reference.folder_id.clone()),
+                &relative_path,
+                DocClass::UserDoc,
+            )
+            .await?;
+            if draft.folder_page {
+                super::check_cover_destination(&anchor, &tail, None)?;
+            }
+            Ok::<_, PortError>((draft, Destination::new(anchor, tail)))
+        }
+        .await;
+        draft_plans.push(plan);
+    }
+    let mut steps = Vec::with_capacity(draft_plans.len());
+    for plan in draft_plans {
+        let item_checkpoint = provider.egress_checkpoint();
+        let proposed = async {
+            let (draft, destination) = plan?;
+            // Approval governs these exact create bytes. A title reference
+            // stays authored until the target is known to exist.
+            prepare_links(
+                owner,
+                Some(provider),
+                &place.read_scope,
+                Some(&place.project.reference.folder_id),
+                &draft,
+            )
+            .await?;
+            Ok::<_, PortError>(ProposedDraft {
+                note: draft.note,
+                destination,
+                slug: draft.slug,
+                folder_page: draft.folder_page,
+                carrier: draft.carrier,
+                body_bytes: draft.draft.body.len(),
+                body_hash: notarium_syntax::content_digest(&draft.draft.body),
+            })
+        }
+        .await;
+        steps.push(match proposed {
+            Ok(draft) => CreateStep::Ready(Box::new(draft)),
+            Err(PortError::Domain(error))
+                if batch
+                    && !provider.egress_overflowed()
+                    && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
+                        error.clone(),
+                    ))
+                    && !matches!(
+                        error,
+                        notarium_core::DomainError::AuthenticationFailed
+                            | notarium_core::DomainError::RateLimited { .. }
+                    ) =>
+            {
+                let item_skill_spaces =
+                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint);
+                let item_out_of_project_spaces = provider
+                    .observed_non_primary_out_of_project_note_spaces_since(
+                        &item_checkpoint,
+                        &place.project.reference,
+                    );
+                provider.rollback_egress(item_checkpoint);
+                for skill_space in &item_skill_spaces {
+                    provider.witness_foreign_space_error(
+                        skill_space,
+                        super::super::super::ForeignSpaceWitnessKind::Skill,
+                    )?;
+                }
+                for out_space in &item_out_of_project_spaces {
+                    if !item_skill_spaces.contains(out_space) {
+                        provider.witness_foreign_space_error(
+                            out_space,
+                            super::super::super::ForeignSpaceWitnessKind::Metadata,
+                        )?;
+                    }
+                }
+                CreateStep::Invalid {
+                    code: error.code().to_owned(),
+                }
+            }
+            Err(error) => {
+                let item_skill_spaces =
+                    provider.observed_non_primary_skill_spaces_since(&item_checkpoint);
+                provider.rollback_egress(item_checkpoint);
+                if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                    for skill_space in &item_skill_spaces {
+                        provider.witness_foreign_space_error(
+                            skill_space,
+                            super::super::super::ForeignSpaceWitnessKind::Skill,
+                        )?;
+                    }
+                }
+                return Err(error);
+            }
+        });
+    }
+    if !steps
+        .iter()
+        .any(|step| matches!(step, CreateStep::Ready(_)))
+    {
+        return Err(invalid(ValidationReason::InvalidQuery));
+    }
+    corpus::record_folder_origin(provider, &provider_scope, &place.project.reference)
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
+    let mut witnessed_anchors = std::collections::BTreeSet::new();
+    for step in &steps {
+        if let CreateStep::Ready(draft) = step
+            && witnessed_anchors.insert(draft.destination.anchor.clone())
+        {
+            corpus::record_folder_origin(provider, &provider_scope, &draft.destination.anchor)
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
+        }
+    }
+    Ok(ProposedCreates {
+        project: place.project,
+        batch,
+        steps,
+    })
+}
+
+async fn apply_one(
+    owner: &mut ToolCallContext<'_>,
+    project: &CreateProject,
+    draft: ProposedDraft,
+    step: &ConfirmedStep<'_>,
+    index: u16,
+) -> Result<Value, PortError> {
+    const LABEL: &str = "notarium.mcp.confirmed-create-notes-batch.v1";
+    let (write_ctx, identity) = step(&project.scope, "create_note", index)?;
+    let scope = write_ctx.restrict_to_project(&project.reference)?;
+    let bound = draft.destination.bind(scope.clone(), None)?;
+    let leased = owner.fence_confirmed_effect(bound).await?;
+    let check_scope = leased.clone();
+    let checked_before = super::super::verify_proposal_note_replay_write(
+        owner,
+        &check_scope,
+        &draft.note,
+        true,
+        CausalBasis::Await(Default::default()),
+    )
+    .await?;
+    let committed = owner
+        .registry
+        .engine
+        .create_note_at(
+            leased,
+            Mutation {
+                identity,
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateNoteAt {
+                    note: draft.note.clone(),
+                    destination: draft.destination.to_port(),
+                    slug: draft.slug,
+                    class: DocClass::UserDoc,
+                    carrier: draft.carrier,
+                    folder_page: draft.folder_page,
+                },
+            },
+        )
+        .await?;
+    if committed.replayed && !checked_before {
+        super::super::verify_proposal_note_replay_write(
+            owner,
+            &check_scope,
+            &draft.note,
+            false,
+            CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
+        )
+        .await?;
+    }
+    owner.mark_committed();
+    let parent = committed.value.parent.clone();
+    let committed = notarium_core::ports::Committed {
+        value: committed.value.note_revision(),
+        receipt: committed.receipt,
+        replayed: committed.replayed,
+    };
+    let mut result = receipt_result(owner, scope, &draft.note, committed, "created")
+        .await
+        .map_err(|error| super::super::post_commit_error(LABEL, error))?;
+    if result.get("noteId").is_some() {
+        result["bodyBytes"] = json!(draft.body_bytes);
+        result["bodyHash"] = json!(draft.body_hash);
+        if draft.folder_page {
+            result["folderPage"] =
+                json!({"status":"present", "folderId":parent, "noteId":draft.note});
+        }
+    }
+    Ok(result)
+}
+
+pub(in crate::mcp::note_tools) async fn apply(
+    owner: &mut ToolCallContext<'_>,
+    plan: ProposedCreates,
+    step: &ConfirmedStep<'_>,
+) -> Result<Value, PortError> {
+    if !plan.batch {
+        let [CreateStep::Ready(draft)]: [CreateStep; 1] = plan
+            .steps
+            .try_into()
+            .map_err(|_| invalid(ValidationReason::InvalidState))?
+        else {
+            return Err(invalid(ValidationReason::InvalidState));
+        };
+        return apply_one(owner, &plan.project, *draft, step, 0).await;
+    }
+    const LABEL: &str = "notarium.mcp.confirmed-create-notes-batch.v1";
+    let mut results = Vec::with_capacity(plan.steps.len());
+    for (index, row) in plan.steps.into_iter().enumerate() {
+        let result = match row {
+            CreateStep::Ready(draft) => {
+                apply_one(owner, &plan.project, *draft, step, index as u16).await
+            }
+            CreateStep::Invalid { code } => {
+                results.push(json!({"index":index, "ok":false, "error":code}));
+                continue;
+            }
+        };
+        match result {
+            Ok(mut value) => {
+                value["index"] = json!(index);
+                value["ok"] = json!(true);
+                results.push(value);
+            }
+            Err(error) => match batch_operational_error(LABEL, error, owner.has_committed()) {
+                PortError::Domain(domain)
+                    if !matches!(
+                        domain,
+                        notarium_core::DomainError::AuthenticationFailed
+                            | notarium_core::DomainError::RateLimited { .. }
+                    ) =>
+                {
+                    results.push(json!({"index": index, "ok": false, "error": domain.code()}));
+                }
+                operational => return Err(operational),
+            },
+        }
+    }
+    Ok(json!({"results":results}))
+}

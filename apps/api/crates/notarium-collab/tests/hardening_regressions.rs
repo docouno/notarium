@@ -244,6 +244,7 @@ async fn unhosted_active_room_pins_filename_against_move_and_rename() {
                     note: seed.note.clone(),
                     slug: "should-fail-rename".into(),
                     title: None,
+                    plan: None,
                 },
             ),
         )
@@ -443,7 +444,12 @@ async fn live_join_reuses_memory_and_cold_open_recovers_the_closed_lease() {
     let note = create_note(&store, &owner, 41, text, None).await.note;
     let (writer, ready) = synced_client(&hub, &owner, &note, 901).await;
     let digest = ContentDigest::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
-    let blob = root.data_root().blob(&owner.scope().space_id, digest);
+    let pub_id = store
+        .active_blob_publication_id_for_test(&owner.scope().space_id, digest)
+        .await
+        .unwrap()
+        .expect("active local publication id");
+    let blob = root.data_root().blob(&owner.scope().space_id, &pub_id);
     let saved = blob.with_extension("held");
     std::fs::rename(&blob, &saved).unwrap();
     let (reader, _) = synced_client(&hub, &owner, &note, 902).await;
@@ -548,10 +554,13 @@ async fn stale_incarnation_rejected_raw_title_editable_lease_precondition_and_ro
 
     // 2. Open room on n1; verify max_active_rooms=1 closes n2 with 1013.
     let (mut c1, ready) = synced_client(&hub, &owner, &n1.note, 901).await;
-    let blob = root.data_root().blob(
-        &owner.scope().space_id,
-        ContentDigest::from_bytes(*blake3::hash(b"Second note.\n").as_bytes()),
-    );
+    let n2_digest = ContentDigest::from_bytes(*blake3::hash(b"Second note.\n").as_bytes());
+    let n2_pub_id = store
+        .active_blob_publication_id_for_test(&owner.scope().space_id, n2_digest)
+        .await
+        .unwrap()
+        .expect("active local publication id for n2");
+    let blob = root.data_root().blob(&owner.scope().space_id, &n2_pub_id);
     let saved = blob.with_extension("held");
     std::fs::rename(&blob, &saved).unwrap();
     let mut over_cap = open(&hub, &owner, &n2.note).await;
@@ -796,24 +805,21 @@ impl RevocationLease for MiniLease {
 
 #[derive(Default)]
 struct MiniRevocationRegistry {
-    providers: Mutex<Vec<(Vec<RevocationSelector>, Cancellation)>>,
-}
-
-fn selector_matches(a: &RevocationSelector, b: &RevocationSelector) -> bool {
-    match (a, b) {
-        (RevocationSelector::Principal(x), RevocationSelector::Principal(y)) => x == y,
-        (RevocationSelector::Session(x), RevocationSelector::Session(y)) => x == y,
-        _ => false,
-    }
+    providers: Mutex<Vec<(Vec<notarium_core::ports::VersionedSelector>, Cancellation)>>,
+    subscribers: Mutex<Vec<Arc<dyn notarium_core::ports::RevocationSubscriber>>>,
 }
 
 impl MiniRevocationRegistry {
-    fn cancel_matching(&self, selectors: &[RevocationSelector]) {
+    fn cancel_matching(
+        &self,
+        selector: &RevocationSelector,
+        authority_version: notarium_core::ports::AuthorityVersion,
+    ) {
         let providers = self.providers.lock().expect("providers");
         for (registered, cancellation) in providers.iter() {
             if registered
                 .iter()
-                .any(|r| selectors.iter().any(|s| selector_matches(r, s)))
+                .any(|r| &r.selector == selector && r.observed_version < authority_version)
             {
                 cancellation.cancel();
             }
@@ -822,10 +828,10 @@ impl MiniRevocationRegistry {
 }
 
 impl SessionRevocationPort for MiniRevocationRegistry {
-    fn register_provider(
+    fn register(
         &self,
         _ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
+        selectors: Vec<notarium_core::ports::VersionedSelector>,
         cancellation: Cancellation,
     ) -> PortFuture<'_, Box<dyn RevocationLease>> {
         self.providers
@@ -835,33 +841,43 @@ impl SessionRevocationPort for MiniRevocationRegistry {
         Box::pin(async move { Ok(Box::new(MiniLease(cancellation)) as Box<dyn RevocationLease>) })
     }
 
-    fn fence_provider(
-        &self,
-        _ctx: MaintenanceContext,
-        selectors: Vec<RevocationSelector>,
-    ) -> PortFuture<'_, Box<dyn RevocationLease>> {
-        self.cancel_matching(&selectors);
-        Box::pin(async move {
-            Ok(Box::new(MiniLease(Cancellation::default())) as Box<dyn RevocationLease>)
-        })
-    }
-
-    fn fence_inactive_provider(
-        &self,
-        _ctx: MaintenanceContext,
-        _call: RequestId,
-    ) -> PortFuture<'_, Option<Box<dyn RevocationLease>>> {
-        Box::pin(async { Ok(None) })
+    fn is_active(&self, selector: &RevocationSelector) -> bool {
+        self.providers
+            .lock()
+            .expect("providers")
+            .iter()
+            .any(|(registered, c)| {
+                !c.is_cancelled() && registered.iter().any(|r| &r.selector == selector)
+            })
     }
 
     fn revoke(
         &self,
-        _ctx: MaintenanceContext,
+        ctx: MaintenanceContext,
         selector: RevocationSelector,
-        _reason: RevocationReason,
+        authority_version: notarium_core::ports::AuthorityVersion,
+        reason: RevocationReason,
     ) -> PortFuture<'_, ()> {
-        self.cancel_matching(std::slice::from_ref(&selector));
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.cancel_matching(&selector, authority_version);
+            let subs = self.subscribers.lock().expect("subscribers").clone();
+            let notice = notarium_core::ports::RevocationNotice {
+                selector,
+                authority_version,
+                reason,
+            };
+            for sub in subs {
+                sub.on_revocation(ctx.clone(), notice.clone()).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn subscribe(&self, subscriber: Arc<dyn notarium_core::ports::RevocationSubscriber>) {
+        self.subscribers
+            .lock()
+            .expect("subscribers")
+            .push(subscriber);
     }
 }
 
@@ -956,7 +972,8 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
     //    Revoking `s_a` must settle ONLY room A and leave B/C unsettled until
     //    their own revocations run (catching any premature `std::mem::take` theft).
     let registry = Arc::new(MiniRevocationRegistry::default());
-    let revocations = hub.revocations(registry.clone());
+    hub.subscribe_revocations(registry.as_ref());
+    let revocations: Arc<dyn SessionRevocationPort> = registry;
 
     let n_a = create_note(&store, &owner, 32, "Room A.\n", None).await;
     let n_b = create_note(&store, &owner, 33, "Room B.\n", None).await;
@@ -1002,11 +1019,15 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
             async move {
                 let cancel = Cancellation::default();
                 let lease = rev
-                    .register_provider(
+                    .register(
                         maintenance_ctx(ServicePurpose::Revocation),
                         vec![
-                            RevocationSelector::Principal(p),
-                            RevocationSelector::Session(s),
+                            notarium_core::ports::VersionedSelector::terminal(
+                                RevocationSelector::Principal(p),
+                            ),
+                            notarium_core::ports::VersionedSelector::terminal(
+                                RevocationSelector::Session(s),
+                            ),
                         ],
                         cancel.clone(),
                     )
@@ -1032,48 +1053,18 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
     ed_c.send_update(&ed_c.append("Edit C.\n")).await;
     ed_c.ack().await;
 
-    // Phase 1 fence all three sessions and wait for their PeerGuards to close
-    // (guaranteed removed from `hub.peers` and recorded in `pending_revoke_settlement`).
-    let _fence_a = revocations
-        .fence_provider(
-            maintenance_ctx(ServicePurpose::Revocation),
-            vec![RevocationSelector::Session(s_a.clone())],
-        )
-        .await
-        .unwrap();
-    let _fence_b = revocations
-        .fence_provider(
-            maintenance_ctx(ServicePurpose::Revocation),
-            vec![RevocationSelector::Session(s_b.clone())],
-        )
-        .await
-        .unwrap();
-    let _fence_c = revocations
-        .fence_provider(
-            maintenance_ctx(ServicePurpose::Revocation),
-            vec![RevocationSelector::Session(s_c.clone())],
-        )
-        .await
-        .unwrap();
-    assert_eq!(close_code(&mut c_a.peer).await, 1008);
-    assert_eq!(close_code(&mut c_b.peer).await, 1008);
-    assert_eq!(close_code(&mut c_c.peer).await, 1008);
-    tokio::time::sleep(Duration::from_millis(30)).await;
-
-    // None of A/B/C auto-checkpointed on viewer disconnect.
-    assert_eq!(note_head(&store, &owner, &n_a.note).await.1, "Room A.\n");
-    assert_eq!(note_head(&store, &owner, &n_b.note).await.1, "Room B.\n");
-    assert_eq!(note_head(&store, &owner, &n_c.note).await.1, "Room C.\n");
-
-    // Step 1: Revoking ONLY `s_a` settles room A and MUST NOT steal or touch B/C.
+    // Step 1: Revoking ONLY `s_a` closes peer A (`1008`) and settles room A
+    // without touching B/C.
     revocations
         .revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Session(s_a),
+            1,
             RevocationReason::Logout,
         )
         .await
         .unwrap();
+    assert_eq!(close_code(&mut c_a.peer).await, 1008);
     assert_eq!(
         note_head(&store, &owner, &n_a.note).await.1,
         "Room A.\nEdit A.\n"
@@ -1089,15 +1080,17 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
         "revoke(s_a) must not steal room C"
     );
 
-    // Step 2: Revoking `s_b` still finds its own preserved pending marker and settles B.
+    // Step 2: Revoking `s_b` closes peer B (`1008`) and settles B while leaving C untouched.
     revocations
         .revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Session(s_b),
+            1,
             RevocationReason::Logout,
         )
         .await
         .unwrap();
+    assert_eq!(close_code(&mut c_b.peer).await, 1008);
     assert_eq!(
         note_head(&store, &owner, &n_b.note).await.1,
         "Room B.\nEdit B.\n"
@@ -1109,16 +1102,19 @@ async fn split_sender_drop_closes_disconnected_and_concurrent_revocations_settle
         revocations.revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Session(s_c),
+            1,
             RevocationReason::Logout,
         ),
         revocations.revoke(
             maintenance_ctx(ServicePurpose::Revocation),
             RevocationSelector::Principal(p_c),
+            1,
             RevocationReason::PermissionChanged,
         ),
     );
     r_c1.unwrap();
     r_c2.unwrap();
+    assert_eq!(close_code(&mut c_c.peer).await, 1008);
     assert_eq!(
         note_head(&store, &owner, &n_c.note).await.1,
         "Room C.\nEdit C.\n"
@@ -1309,6 +1305,11 @@ async fn room_error_exit_drains_buffered_intercept_and_shutdown_reports_stop_tim
     match shutdown_err {
         PortError::DeadlineExceeded(failure) => {
             assert_eq!(
+                failure.effect(),
+                notarium_core::error::CommitEffect::Unknown,
+                "shutdown timeout after starting room close must report CommitEffect::Unknown"
+            );
+            assert_eq!(
                 failure.diagnostic_ref(),
                 notarium_core::ids::ContentDigest::from_bytes(
                     *blake3::hash(b"collab_hub_shutdown").as_bytes()
@@ -1339,6 +1340,68 @@ async fn room_error_exit_drains_buffered_intercept_and_shutdown_reports_stop_tim
             .contains("Confirmed.")
     );
     drop((c2, hub));
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_budget_ends_at_peer_handoff() {
+    use std::sync::atomic::AtomicBool;
+
+    const LIMIT: Duration = Duration::from_millis(50);
+    struct EndCallOnRecheck {
+        checked: AtomicBool,
+        cancel: Option<Cancellation>,
+    }
+    impl RevocationLease for EndCallOnRecheck {
+        fn check(&self) -> Result<(), PortError> {
+            if self.checked.swap(true, Ordering::Relaxed) {
+                // Finish the call budget synchronously after the SQL read.
+                if let Some(token) = &self.cancel {
+                    token.cancel();
+                } else {
+                    std::thread::sleep(LIMIT);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = fast_config();
+    cfg.max_total_peers = 1;
+    let (_root, store, runtime, hub, owner) = open_sqlite_env("connect-budget", cfg).await;
+    let note = create_note(&store, &owner, 1, "Initial text.\n", None)
+        .await
+        .note;
+    for cancel in [true, false] {
+        let mut ctx = owner.clone();
+        ctx.budget = budget();
+        if !cancel {
+            ctx.budget.remaining = LIMIT;
+        }
+        let lease = EndCallOnRecheck {
+            checked: AtomicBool::new(false),
+            cancel: cancel.then(|| ctx.budget.cancellation.clone()),
+        };
+        let auth = CollabSessionAuth::new(Box::new(lease), Cancellation::default(), None);
+        let result = hub.connect(ctx, note.clone(), auth).await;
+        match (cancel, result) {
+            (true, Err(PortError::Cancelled(f))) | (false, Err(PortError::DeadlineExceeded(f))) => {
+                assert_eq!(f.effect(), CommitEffect::NotCommitted);
+            }
+            _ => panic!("connect must stop before handing off an expired or cancelled call"),
+        }
+    }
+
+    // Both failed attempts released the sole permit. Cancelling after a
+    // successful handoff must leave the registered peer free to handshake.
+    let mut peer = Client::new(open(&hub, &owner, &note).await, 901);
+    owner.budget.cancellation.cancel();
+    peer.ready(LineageHello::Fresh).await;
+    peer.sync().await;
+    assert_eq!(peer.text(), "Initial text.\n");
+    drop(peer);
+    hub.shutdown(&budget()).await.unwrap();
+    drop(hub);
     runtime.shutdown().await.unwrap();
 }
 
@@ -1691,6 +1754,7 @@ async fn sqlite_savepoint_batch_enforces_idempotency_replay_and_key_reuse() {
     let mut c_ok = mutation(
         &owner,
         CreateNote {
+            folder_page: false,
             note: NoteId::from_bytes([133; 16]),
             parent: None,
             slug: "idemp-a".into(),
@@ -1702,6 +1766,7 @@ async fn sqlite_savepoint_batch_enforces_idempotency_replay_and_key_reuse() {
     let mut c_diff = mutation(
         &owner,
         CreateNote {
+            folder_page: false,
             note: NoteId::from_bytes([134; 16]),
             parent: None,
             slug: "idemp-b".into(),
@@ -1715,6 +1780,7 @@ async fn sqlite_savepoint_batch_enforces_idempotency_replay_and_key_reuse() {
     let col_a = mutation(
         &owner,
         CreateNote {
+            folder_page: false,
             note: NoteId::from_bytes([135; 16]),
             parent: None,
             slug: "same-slug-sp".into(),
@@ -1725,6 +1791,7 @@ async fn sqlite_savepoint_batch_enforces_idempotency_replay_and_key_reuse() {
     let col_b = mutation(
         &owner,
         CreateNote {
+            folder_page: false,
             note: NoteId::from_bytes([136; 16]),
             parent: None,
             slug: "same-slug-sp".into(),
@@ -2012,6 +2079,7 @@ async fn revoke_recovers_unsettled_room_and_invalid_shutdown_budget_keeps_hub_op
     hub.revoke(
         &maintenance_ctx(ServicePurpose::Revocation),
         &RevocationSelector::Session(session_id),
+        1,
         RevocationReason::Logout,
     )
     .await
@@ -2023,6 +2091,68 @@ async fn revoke_recovers_unsettled_room_and_invalid_shutdown_budget_keeps_hub_op
 
     hub.shutdown(&budget()).await.unwrap();
     drop((client, hub));
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_commands_commit_the_exact_planned_header() {
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("live-planned-edits", fast_config()).await;
+
+    // The title shrinks more than the new status grows. Only status is
+    // mirrored in the shared map, so that map alone is not the final header.
+    let yaml = format!(
+        "title: {}\n#{}\n",
+        "a".repeat(100),
+        "b".repeat(1_048_576 - 110)
+    );
+    assert_eq!(yaml.len(), 1_048_576);
+    let source = format!("---\n{yaml}---\nBody");
+    let note = create_note(&store, &owner, 151, &source, None).await;
+    let (_client, _) = synced_client(&hub, &owner, &note.note, 951).await;
+    let change = edit(
+        &owner,
+        &note.note,
+        &source,
+        CarrierEditOrigin::Header,
+        4,
+        4 + 108,
+        "title: x\nstatus: done\n",
+    );
+    store.edit_note(owner.clone(), change).await.unwrap();
+    let expected = format!("---\ntitle: x\nstatus: done\n{}", &source[4 + 108..]);
+    assert!(note_head(&store, &owner, &note.note).await.1 == expected);
+
+    hub.shutdown(&budget()).await.unwrap();
+    drop((_client, hub));
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_commands_preserve_unedited_view_blocks() {
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("live-planned-body", fast_config()).await;
+    // A prepared edit must not assign an ID to an untouched view block.
+    let source = "Intro\n\n```nota\ntype: table\n```\n";
+    let view = create_note(&store, &owner, 152, source, None).await;
+    let (_view_client, _) = synced_client(&hub, &owner, &view.note, 952).await;
+    let append = edit(
+        &owner,
+        &view.note,
+        source,
+        CarrierEditOrigin::Body,
+        source.len(),
+        source.len(),
+        "Tail",
+    );
+    store.edit_note(owner.clone(), append).await.unwrap();
+    assert_eq!(
+        note_head(&store, &owner, &view.note).await.1,
+        format!("{source}Tail")
+    );
+
+    hub.shutdown(&budget()).await.unwrap();
+    drop((_view_client, hub));
     runtime.shutdown().await.unwrap();
 }
 
@@ -2109,6 +2239,7 @@ async fn header_edge_cases_and_fenced_or_pinned_title_renames() {
                     note: n_active.note.clone(),
                     slug: "collab-note-185".into(),
                     title: Some("Blocked Title".into()),
+                    plan: None,
                 },
             ),
         )
@@ -2153,6 +2284,7 @@ async fn header_edge_cases_and_fenced_or_pinned_title_renames() {
                     note: n_fenced.note.clone(),
                     slug: "renamed-after-fence".into(),
                     title: Some("Fresh Title".into()),
+                    plan: None,
                 },
             ),
         )
@@ -2254,6 +2386,7 @@ async fn move_pin_unpinned_rejects_room_opened_after_fence_table_eviction() {
                     note: note.note.clone(),
                     slug: "should-fail".into(),
                     title: None,
+                    plan: None,
                 },
             ),
         )
@@ -2502,7 +2635,7 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
     hub_cfg.idle_unload = Duration::from_secs(60);
     let hub_a = CollabHub::new(store_a.clone(), hub_cfg.clone()).unwrap();
     hub_a.register().unwrap();
-    let hub_b = CollabHub::new(store_b.clone(), hub_cfg).unwrap();
+    let hub_b = CollabHub::new(store_b.clone(), hub_cfg.clone()).unwrap();
     hub_b.register().unwrap();
 
     let scope = test_scope();
@@ -2532,7 +2665,15 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
     }
 
     let n1 = create_note(&store_a, &owner, 211, "Note1.\n", parent.clone()).await;
-    let n2 = create_note(&store_a, &owner, 212, "Note2.\n", parent).await;
+    let n2 = create_note(&store_a, &owner, 212, "Note2.\n", parent.clone()).await;
+    let n3 = create_note(&store_a, &owner, 213, "Note3.\n", parent.clone()).await;
+    let n4 = create_note(&store_a, &owner, 214, "Note4.\n", parent).await;
+    let other_editor = context(
+        &scope,
+        PrincipalId::from_bytes([55; 16]),
+        SpaceRole::Editor,
+        None,
+    );
 
     // 1. Open n1 on A (A's RoomFenceTable has active=true) and broadcast across
     //    two split-session peers using PG single-statement autocommit CTE.
@@ -2586,11 +2727,22 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         "Note1.\nFromA.\n"
     );
 
-    // Open n2 on B (PG lease_epoch = 1, strictly lower than A's local fence epoch 5!)
-    // and write confirmed WAL, leaving n2 active when A takes back over.
+    // Open n2 (owner) and n3 (other_editor) on hub_b, plus n4 on a second hub
+    // `hub_b_close` backed by `store_b`, all with confirmed WAL so when A takes
+    // back over we can verify `Logout`, `shutdown`, and `SpaceClosed` on a
+    // superseded PG pod against genuinely LIVE room actors.
+    let hub_b_close = CollabHub::new(store_b.clone(), hub_cfg.clone()).unwrap();
     let (mut b_n2, _) = synced_client(&hub_b, &owner, &n2.note, 3020).await;
     b_n2.send_update(&b_n2.append("FromB.\n")).await;
     b_n2.ack().await;
+    let (mut b_n3, _) = synced_client(&hub_b, &other_editor, &n3.note, 3021).await;
+    b_n3.send_update(&b_n3.append("FromB3.\n")).await;
+    b_n3.ack().await;
+    let (mut b_n4, _) = synced_client(&hub_b_close, &owner, &n4.note, 3022).await;
+    b_n4.send_update(&b_n4.append("FromB4.\n")).await;
+    b_n4.ack().await;
+    assert_eq!(hub_b.active_room_count(), 2);
+    assert_eq!(hub_b_close.active_room_count(), 1);
 
     // 3. Mode 1A & 1B: Runtime A takes back Space lease (epoch 3):
     //    - n1 was active on A earlier, now closed on PG -> A must clear stale active=true!
@@ -2606,6 +2758,48 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         .await
         .unwrap();
     wait_until(async || hub_a.active_room_count() == 0).await;
+
+    assert!(store_a.owns_space_writer_lease(None, &scope).await.unwrap());
+    assert!(!store_b.owns_space_writer_lease(None, &scope).await.unwrap());
+
+    // Superseded PG pod B no longer holds the Space writer lease (epoch 2 < 3)
+    // while `n2`/`n3`/`n4` are `Fenced` in PG and B still holds live room actors.
+    // 1. `Logout` on `owner` evicts `b_n2` without `InvalidAuthority`, leaving
+    //    `b_n3` alive on `hub_b` (`active_room_count() == 1`).
+    assert_eq!(hub_b.active_room_count(), 2);
+    hub_b
+        .revoke(
+            &maintenance_ctx(ServicePurpose::Revocation),
+            &notarium_core::ports::RevocationSelector::Principal(owner.auth().principal().clone()),
+            2,
+            notarium_core::ports::RevocationReason::Logout,
+        )
+        .await
+        .expect("superseded PG pod must handle Logout revocation without InvalidAuthority");
+    assert_eq!(
+        hub_b.active_room_count(),
+        1,
+        "b_n3 (distinct principal) must remain live on hub_b right before hub_b.shutdown()"
+    );
+    // 2. `SpaceClosed` on superseded `hub_b_close` with live `b_n4` must reconcile
+    //    both the live actor and `list_fenced_collab_sessions` without `InvalidAuthority`.
+    assert_eq!(hub_b_close.active_room_count(), 1);
+    hub_b_close
+        .revoke(
+            &maintenance_ctx(ServicePurpose::Revocation),
+            &notarium_core::ports::RevocationSelector::Space(scope.space_id.clone()),
+            2,
+            notarium_core::ports::RevocationReason::SpaceClosed,
+        )
+        .await
+        .expect("superseded PG pod must handle SpaceClosed revocation without InvalidAuthority");
+    assert_eq!(hub_b_close.active_room_count(), 0);
+    // 3. `hub_b.shutdown()` while `b_n3` is genuinely live must reconcile it cleanly.
+    hub_b
+        .shutdown(&budget())
+        .await
+        .expect("superseded PG pod with live stale room must shut down cleanly on first call");
+    assert_eq!(hub_b.active_room_count(), 0);
 
     // Mode 1A check: direct edit_note on n1 via store_a succeeds without stale active block!
     let n1_cur = note_head(&store_a, &owner, &n1.note).await.1;
@@ -2624,7 +2818,7 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         "Note1.\nFromA.\nAfterTakeover.\n"
     );
 
-    // Mode 1B check: n2 is marked fenced on A and recovery settles B's WAL.
+    // Mode 1B check: n2/n3/n4 are marked fenced on A and recovery settles all WAL edits.
     assert!(
         store_a
             .room_fences()
@@ -2635,16 +2829,149 @@ async fn postgres_two_owner_takeover_unhosted_pin_and_single_cte_broadcast() {
         .recover_fenced_rooms(&maintenance_ctx(ServicePurpose::CollabRecovery), &scope)
         .await
         .unwrap();
-    assert_eq!(rec_a, 1);
+    assert_eq!(rec_a, 3);
     assert_eq!(
         note_head(&store_a, &owner, &n2.note).await.1,
         "Note2.\nFromB.\n"
     );
+    assert_eq!(
+        note_head(&store_a, &owner, &n3.note).await.1,
+        "Note3.\nFromB3.\n"
+    );
+    assert_eq!(
+        note_head(&store_a, &owner, &n4.note).await.1,
+        "Note4.\nFromB4.\n"
+    );
 
-    drop(b_n2);
+    // 4. Same-pod PG `advance_space_lease` post-commit / pre-grant window:
+    //    holding `n2`'s `RoomFenceState` lock pauses `update_lease` AFTER
+    //    `tx.commit()` (exposing `spaces.active_epoch = 4` in PG) and BEFORE
+    //    `grant_and_finish()`. Both a concurrent `owns_space_writer_lease` and
+    //    a same-command `advance_space_lease(4)` retry on pod A must park on
+    //    `PendingLocalGrant` while `held_n2_fence` is held and then resolve
+    //    cleanly (`Ok(true)` / `Ok(4)`) once released.
+    let n2_fence_lock = store_a.room_fences().get_or_init(&scope, &n2.note);
+    let held_n2_fence = n2_fence_lock.lock_owned().await;
+    let adv_store = store_a.clone();
+    let adv_scope = scope.clone();
+    let adv_task = tokio::spawn(async move {
+        adv_store
+            .advance_space_lease(
+                &maintenance_ctx(ServicePurpose::Revocation),
+                &adv_scope,
+                LeaseEpoch::new(4).unwrap(),
+            )
+            .await
+    });
+    // Deterministically wait until PostgreSQL durably exposes `active_epoch = 4`
+    // (proving `adv_task` committed its PG transaction and is now parked on
+    // `held_n2_fence` before `grant_and_finish()`).
+    let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if store_b
+            .get_space(&scope.space_id)
+            .await
+            .unwrap()
+            .active_epoch
+            == LeaseEpoch::new(4).unwrap()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < probe_deadline,
+            "advance_space_lease did not commit active_epoch = 4 to PG within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let wait_store = store_a.clone();
+    let wait_scope = scope.clone();
+    let waiter = tokio::spawn(async move {
+        wait_store
+            .owns_space_writer_lease(Some(&budget()), &wait_scope)
+            .await
+    });
+    let retry_store = store_a.clone();
+    let retry_scope = scope.clone();
+    let retry_adv = tokio::spawn(async move {
+        retry_store
+            .advance_space_lease(
+                &maintenance_ctx(ServicePurpose::Revocation),
+                &retry_scope,
+                LeaseEpoch::new(4).unwrap(),
+            )
+            .await
+    });
+    // Deterministically verify BOTH spawned tasks actually entered the
+    // `PendingLocalGrant` wait loop while `held_n2_fence` is held (no sleep race),
+    // and also verify the `DeadlineExceeded` path of `wait_for_pending_writer_grant`.
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while store_a.pending_writer_waiters() < 2 {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "expected both waiter and retry_adv to park in PendingLocalGrant, saw {}",
+            store_a.pending_writer_waiters()
+        );
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !adv_task.is_finished(),
+        "adv_task must remain parked on held_n2_fence"
+    );
+    assert!(
+        !waiter.is_finished(),
+        "owns_space_writer_lease must park on PendingLocalGrant rather than returning early"
+    );
+    assert!(
+        !retry_adv.is_finished(),
+        "same-command advance_space_lease retry must park on PendingLocalGrant rather than failing InvalidState"
+    );
+    let timeout_store = store_a.clone();
+    let timeout_scope = scope.clone();
+    let timeout_budget = notarium_core::ports::CallBudget {
+        request: RequestId::from_bytes([0xE4; 16]),
+        cancellation: Cancellation::default(),
+        remaining: Duration::from_millis(200),
+    };
+    let timeout_task = tokio::spawn(async move {
+        timeout_store
+            .owns_space_writer_lease(Some(&timeout_budget), &timeout_scope)
+            .await
+    });
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while store_a.pending_writer_waiters() < 3 {
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "expected timeout_task to park in PendingLocalGrant wait loop, saw {}",
+            store_a.pending_writer_waiters()
+        );
+        tokio::task::yield_now().await;
+    }
+    let timeout_err = timeout_task.await.unwrap().expect_err(
+        "short-budget owns_space_writer_lease while PendingLocalGrant is held must time out",
+    );
+    assert!(
+        matches!(timeout_err, PortError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded while awaiting PendingLocalGrant, got {timeout_err:?}"
+    );
+    drop(held_n2_fence);
+    assert_eq!(
+        adv_task.await.unwrap().unwrap(),
+        LeaseEpoch::new(4).unwrap()
+    );
+    assert_eq!(
+        retry_adv.await.unwrap().unwrap(),
+        LeaseEpoch::new(4).unwrap(),
+        "same-command advance_space_lease retry during post-commit/pre-grant window must succeed idempotently"
+    );
+    assert!(
+        waiter.await.unwrap().unwrap(),
+        "concurrent owns_space_writer_lease during same-pod PG lease advance must return Ok(true)"
+    );
+
+    drop((b_n2, b_n3, b_n4));
     hub_a.shutdown(&budget()).await.unwrap();
-    let _ = hub_b.shutdown(&budget()).await;
-    drop((hub_a, hub_b));
+    hub_b_close.shutdown(&budget()).await.unwrap();
+    drop((hub_a, hub_b, hub_b_close));
     runtime_a.shutdown().await.unwrap();
     runtime_b.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&schema).await;
@@ -2888,6 +3215,7 @@ async fn revoke_does_not_fence_live_replacement_room_and_recovery_clears_unsettl
     hub.revoke(
         &maintenance_ctx(ServicePurpose::Revocation),
         &RevocationSelector::Session(session_a),
+        1,
         RevocationReason::Logout,
     )
     .await
@@ -2905,5 +3233,500 @@ async fn revoke_does_not_fence_live_replacement_room_and_recovery_clears_unsettl
         "Start.\nFromA.\nFromB.\n"
     );
     drop(hub);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn collab_connect_rejects_in_app_provider_and_proposal_readonly() {
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("collab-rejects-iap-proposal", fast_config()).await;
+    let note = create_note(&store, &owner, 211, "Live doc.\n", None).await;
+    let space_id = owner.scope().space_id.clone();
+
+    let iap_auth = owner
+        .auth()
+        .for_agent_run(
+            notarium_core::ids::AgentRunId::from_bytes([0xB0; 16]),
+            space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            owner.auth().spaces().clone(),
+        )
+        .unwrap()
+        .for_in_app_provider(
+            notarium_core::auth::InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0xB1; 16]),
+                model: ModelProfileId::from_bytes([0xB2; 16]),
+                primary_space: space_id.clone(),
+                primary_project: None,
+                primary_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                space_id.clone(),
+                notarium_core::auth::ProviderSpaceGrant {
+                    read_classes: std::collections::BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let iap_ctx = SpaceContext::new(iap_auth, owner.scope().clone(), budget()).unwrap();
+    let cancel_iap = Cancellation::default();
+    let iap_res = hub
+        .connect(iap_ctx, note.note.clone(), test_auth(&cancel_iap, None))
+        .await;
+    assert!(
+        matches!(iap_res, Err(PortError::Domain(DomainError::AccessDenied))),
+        "CollabHub::connect must reject InAppProvider contexts"
+    );
+
+    let cred = AuthenticatedCredential::Session(AuthSessionId::from_bytes([0xB3; 16]));
+    let human_mgr = EngineAuthContext::for_human(
+        VerifiedHuman::attest(
+            owner.auth().principal().clone(),
+            owner.auth().grant().clone(),
+            owner.auth().spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(cred.clone()),
+    );
+    let proposal_ro_auth = EngineAuthContext::for_proposal_human(
+        &human_mgr,
+        VerifiedHuman::attest(
+            owner.auth().principal().clone(),
+            owner.auth().grant().clone(),
+            owner.auth().spaces().clone(),
+            false,
+        )
+        .with_human_management(true)
+        .with_credential(cred),
+        notarium_core::auth::ProposalHumanAccess::ReadOnly,
+    )
+    .unwrap();
+    let proposal_ro_ctx =
+        SpaceContext::new(proposal_ro_auth, owner.scope().clone(), budget()).unwrap();
+    let cancel_ro = Cancellation::default();
+    let ro_res = hub
+        .connect(
+            proposal_ro_ctx,
+            note.note.clone(),
+            test_auth(&cancel_ro, None),
+        )
+        .await;
+    assert!(
+        matches!(ro_res, Err(PortError::Domain(DomainError::AccessDenied))),
+        "CollabHub::connect must reject ProposalHumanAccess::ReadOnly contexts"
+    );
+    assert_eq!(hub.active_room_count(), 0);
+
+    // Unwrapped owner still connects cleanly to the exact same note.
+    let (client, _) = synced_client(&hub, &owner, &note.note, 3301).await;
+    assert_eq!(client.text(), "Live doc.\n");
+    drop(client);
+
+    hub.shutdown(&budget()).await.unwrap();
+    drop(hub);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_room_actor_shuts_down_cleanly_after_remote_close_and_space_archive() {
+    use notarium_core::ports::ControlCatalogPort;
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("stale-actor-archived-shutdown", CollabConfig::default()).await;
+    let seed = create_note(&store, &owner, 41, "Initial.\n", None).await;
+    let (mut client, _) = synced_client(&hub, &owner, &seed.note, 3401).await;
+    client.send_update(&client.append("Edited.\n")).await;
+    client.ack().await;
+
+    // Simulate another pod fencing, closing, and archiving the Shared Space
+    // while `hub` still hosts the stale in-memory room actor.
+    let active_snap = store
+        .read_collab_session(None, owner.scope(), &seed.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let fenced = store
+        .fence_collab_session(
+            &budget(),
+            notarium_canonical::FenceCollabSession {
+                scope: owner.scope().clone(),
+                note: seed.note.clone(),
+                owner_id: active_snap.session.owner_id.clone().unwrap(),
+                expected_lease: active_snap.session.lease_epoch,
+                expected_lineage: active_snap.session.lineage_epoch,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .close_collab_session(
+            &budget(),
+            notarium_canonical::CloseCollabSession {
+                scope: owner.scope().clone(),
+                note: seed.note.clone(),
+                owner_id: None,
+                expected_lease: fenced.lease_epoch,
+                expected_lineage: fenced.lineage_epoch,
+                final_yrs_snapshot: active_snap.session.yrs_snapshot_blob.clone(),
+                compacted_through_update_seq: Some(0),
+                carrier_settlement: None,
+                unchanged_carrier_digest: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .change_lifecycle(
+            budget(),
+            notarium_core::receipt::AccountCommandIdentity {
+                owner: owner.auth().principal().clone(),
+                actor: owner.auth().principal().clone(),
+                key: CommandKey::from_bytes([0xD4; 16]),
+                hash: ContentDigest::from_bytes([0xD4; 32]),
+                expected: notarium_core::ids::ControlRevision::ZERO,
+            },
+            owner.scope().clone(),
+            notarium_core::auth::SpaceLifecycle::Archived,
+        )
+        .await
+        .unwrap();
+
+    // First `hub.shutdown()` must reconcile the `ResourceNotFound` from the
+    // stale actor's `close_collab_session` against durable `Closed`/Archived
+    // state and succeed cleanly on the very first call.
+    hub.shutdown(&budget())
+        .await
+        .expect("stale room actor shutdown must succeed on first call after remote close+archive");
+    assert_eq!(hub.active_room_count(), 0);
+
+    drop((client, hub));
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_room_actor_shuts_down_on_active_space_and_concurrent_fenced_recovery_converges() {
+    use notarium_core::ports::ControlCatalogPort;
+    let (_root, store, runtime, hub, owner) = open_sqlite_env(
+        "stale-actor-active-and-concurrent-rec",
+        CollabConfig::default(),
+    )
+    .await;
+    let seed_reactivated = create_note(&store, &owner, 43, "Reactivated note.\n", None).await;
+    let (mut c2, _) = synced_client(&hub, &owner, &seed_reactivated.note, 3412).await;
+    c2.send_update(&c2.append("Edit 2.\n")).await;
+    c2.ack().await;
+
+    // Remotely fence + close the room, then archive and reactivate the Space.
+    let snap = store
+        .read_collab_session(None, owner.scope(), &seed_reactivated.note)
+        .await
+        .unwrap()
+        .unwrap();
+    let fenced = store
+        .fence_collab_session(
+            &budget(),
+            notarium_canonical::FenceCollabSession {
+                scope: owner.scope().clone(),
+                note: seed_reactivated.note.clone(),
+                owner_id: snap.session.owner_id.clone().unwrap(),
+                expected_lease: snap.session.lease_epoch,
+                expected_lineage: snap.session.lineage_epoch,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .close_collab_session(
+            &budget(),
+            notarium_canonical::CloseCollabSession {
+                scope: owner.scope().clone(),
+                note: seed_reactivated.note.clone(),
+                owner_id: None,
+                expected_lease: fenced.lease_epoch,
+                expected_lineage: fenced.lineage_epoch,
+                final_yrs_snapshot: snap.session.yrs_snapshot_blob.clone(),
+                compacted_through_update_seq: Some(0),
+                carrier_settlement: None,
+                unchanged_carrier_digest: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .change_lifecycle(
+            budget(),
+            notarium_core::receipt::AccountCommandIdentity {
+                owner: owner.auth().principal().clone(),
+                actor: owner.auth().principal().clone(),
+                key: CommandKey::from_bytes([0xD5; 16]),
+                hash: ContentDigest::from_bytes([0xD5; 32]),
+                expected: notarium_core::ids::ControlRevision::ZERO,
+            },
+            owner.scope().clone(),
+            notarium_core::auth::SpaceLifecycle::Archived,
+        )
+        .await
+        .unwrap();
+    store
+        .change_lifecycle(
+            budget(),
+            notarium_core::receipt::AccountCommandIdentity {
+                owner: owner.auth().principal().clone(),
+                actor: owner.auth().principal().clone(),
+                key: CommandKey::from_bytes([0xD6; 16]),
+                hash: ContentDigest::from_bytes([0xD6; 32]),
+                expected: notarium_core::ids::ControlRevision::ZERO,
+            },
+            owner.scope().clone(),
+            notarium_core::auth::SpaceLifecycle::Active,
+        )
+        .await
+        .unwrap();
+
+    // Also create a fenced room and race two concurrent `recover_fenced_rooms`
+    // calls against it; both must converge without `InvalidState`/`RevisionConflict`.
+    let hub2 = CollabHub::new(store.clone(), CollabConfig::default()).unwrap();
+    let seed_race = create_note(&store, &owner, 44, "Race base.\n", None).await;
+    let (mut c3, _) = synced_client(&hub2, &owner, &seed_race.note, 3413).await;
+    c3.send_update(&c3.append("Race edit.\n")).await;
+    c3.ack().await;
+    let race_snap = store
+        .read_collab_session(None, owner.scope(), &seed_race.note)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .fence_collab_session(
+            &budget(),
+            notarium_canonical::FenceCollabSession {
+                scope: owner.scope().clone(),
+                note: seed_race.note.clone(),
+                owner_id: race_snap.session.owner_id.clone().unwrap(),
+                expected_lease: race_snap.session.lease_epoch,
+                expected_lineage: race_snap.session.lineage_epoch,
+            },
+        )
+        .await
+        .unwrap();
+    let m1 = maintenance_ctx(ServicePurpose::CollabRecovery);
+    let m2 = maintenance_ctx(ServicePurpose::CollabRecovery);
+    let (r1, r2) = tokio::join!(
+        hub.recover_fenced_rooms(&m1, owner.scope()),
+        hub2.recover_fenced_rooms(&m2, owner.scope()),
+    );
+    assert!(
+        r1.is_ok() && r2.is_ok(),
+        "concurrent recover_fenced_rooms must converge cleanly without error: r1={r1:?}, r2={r2:?}"
+    );
+    assert_eq!(
+        r1.unwrap() + r2.unwrap(),
+        1,
+        "exactly one concurrent caller must recover the fenced room"
+    );
+    assert_eq!(
+        note_head(&store, &owner, &seed_race.note).await.1,
+        "Race base.\nRace edit.\n"
+    );
+
+    // First `hub.shutdown()` must succeed cleanly on the Active/reactivated Space!
+    hub.shutdown(&budget()).await.expect(
+        "stale room actors on active/reactivated Space must shut down cleanly on first call",
+    );
+    assert_eq!(hub.active_room_count(), 0);
+    hub2.shutdown(&budget()).await.expect(
+        "stale actor on hub2 after remote fence+recovery must shut down cleanly on first call",
+    );
+
+    drop((c2, c3, hub, hub2));
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn room_apply_command_unknown_commit_does_not_retry_after_cancel_or_deadline() {
+    struct AllowLease;
+    impl notarium_core::ports::RevocationLease for AllowLease {
+        fn check(&self) -> Result<(), PortError> {
+            Ok(())
+        }
+    }
+
+    let (_root, store, runtime, hub, owner) =
+        open_sqlite_env("room-unknown-no-retry", CollabConfig::default()).await;
+
+    // Case 1: Caller cancels while first commit is paused in SQL; first attempt
+    // rolls back with CommitEffect::Unknown, and Room::apply_command must NOT
+    // issue a second write after caller cancellation.
+    {
+        let note = create_note(&store, &owner, 241, "Cancel base.\n", None)
+            .await
+            .note;
+        let (_client, _) = synced_client(&hub, &owner, &note, 9101).await;
+        let base_text = note_head(&store, &owner, &note).await.1;
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let faults = store.writer_faults().unwrap();
+        *faults.active_sql_pause_once.lock().unwrap() =
+            Some(notarium_canonical::writer::ActiveSqlPauseGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+        faults
+            .rollback_commit_response_once
+            .store(true, Ordering::SeqCst);
+
+        let session_owner = session_role_context(
+            owner.scope(),
+            241,
+            owner.auth().principal().clone(),
+            SpaceRole::Owner,
+            AuthSessionId::from_bytes([0xD1; 16]),
+        );
+        let cancel = Cancellation::default();
+        let mut cancel_budget = session_owner.budget.clone();
+        cancel_budget.cancellation = cancel.clone();
+        let acct =
+            notarium_core::ports::AccountContext::new(session_owner.auth().clone(), cancel_budget);
+        let cancel_ctx = session_owner
+            .with_canonical_effect(
+                &acct,
+                notarium_core::ports::AuthorityGuard::new(
+                    Cancellation::default(),
+                    None,
+                    Arc::new(AllowLease),
+                ),
+            )
+            .unwrap();
+        let cmd = edit(
+            &owner,
+            &note,
+            &base_text,
+            CarrierEditOrigin::Body,
+            base_text.len(),
+            base_text.len(),
+            "MustNotRetryAfterCancel.\n",
+        );
+        let edit_store = store.clone();
+        let edit_task = tokio::spawn(async move { edit_store.edit_note(cancel_ctx, cmd).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("first intercepted edit must reach active SQL pause")
+            .expect("pause gate entered sender");
+        cancel.cancel();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), edit_task)
+            .await
+            .expect("cancelled edit must return without retrying")
+            .unwrap()
+            .expect_err("cancelled intercepted edit must fail with CommitEffect::Unknown");
+        assert!(
+            matches!(
+                err,
+                PortError::Unavailable(ref f)
+                    | PortError::Cancelled(ref f)
+                    | PortError::DeadlineExceeded(ref f)
+                    if f.effect() == notarium_core::error::CommitEffect::Unknown
+            ),
+            "expected Unknown commit outcome on cancel, got {err:?}"
+        );
+
+        let _ = release_tx.send(());
+        // The outer edit can return before the room observes the interruption.
+        // Wait for the room to finish resolving its uncertain attempt.
+        wait_until(async || hub.active_room_count() == 0).await;
+        let head_after = note_head(&store, &owner, &note).await.1;
+        assert!(
+            !head_after.contains("MustNotRetryAfterCancel"),
+            "Room::apply_command must not retry a cancelled mutation after CommitEffect::Unknown: {head_after:?}"
+        );
+    }
+
+    // Case 2: Caller deadline expires while first commit is paused in SQL; first
+    // attempt rolls back with CommitEffect::Unknown, and Room::apply_command must
+    // NOT issue a second write with a fresh room budget.
+    {
+        let note = create_note(&store, &owner, 242, "Deadline base.\n", None)
+            .await
+            .note;
+        let (_client, _) = synced_client(&hub, &owner, &note, 9102).await;
+        let base_text = note_head(&store, &owner, &note).await.1;
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let faults = store.writer_faults().unwrap();
+        *faults.active_sql_pause_once.lock().unwrap() =
+            Some(notarium_canonical::writer::ActiveSqlPauseGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+        faults
+            .rollback_commit_response_once
+            .store(true, Ordering::SeqCst);
+
+        let session_owner = session_role_context(
+            owner.scope(),
+            242,
+            owner.auth().principal().clone(),
+            SpaceRole::Owner,
+            AuthSessionId::from_bytes([0xD2; 16]),
+        );
+        let mut short_budget = session_owner.budget.clone();
+        short_budget.remaining = Duration::from_millis(80);
+        let acct =
+            notarium_core::ports::AccountContext::new(session_owner.auth().clone(), short_budget);
+        let short_ctx = session_owner
+            .with_canonical_effect(
+                &acct,
+                notarium_core::ports::AuthorityGuard::new(
+                    Cancellation::default(),
+                    None,
+                    Arc::new(AllowLease),
+                ),
+            )
+            .unwrap();
+        let cmd = edit(
+            &owner,
+            &note,
+            &base_text,
+            CarrierEditOrigin::Body,
+            base_text.len(),
+            base_text.len(),
+            "MustNotRetryAfterDeadline.\n",
+        );
+        let edit_store = store.clone();
+        let edit_task = tokio::spawn(async move { edit_store.edit_note(short_ctx, cmd).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("first intercepted edit must reach active SQL pause")
+            .expect("pause gate entered sender");
+
+        let err = tokio::time::timeout(Duration::from_secs(5), edit_task)
+            .await
+            .expect("expired edit must return without retrying")
+            .unwrap()
+            .expect_err("expired intercepted edit must fail with CommitEffect::Unknown");
+        assert!(
+            matches!(
+                err,
+                PortError::Unavailable(ref f)
+                    | PortError::DeadlineExceeded(ref f)
+                    if f.effect() == notarium_core::error::CommitEffect::Unknown
+            ),
+            "expected Unknown commit outcome on deadline expiry, got {err:?}"
+        );
+
+        let _ = release_tx.send(());
+        wait_until(async || hub.active_room_count() == 0).await;
+        let head_after = note_head(&store, &owner, &note).await.1;
+        assert!(
+            !head_after.contains("MustNotRetryAfterDeadline"),
+            "Room::apply_command must not retry an expired mutation after CommitEffect::Unknown: {head_after:?}"
+        );
+    }
+
+    hub.shutdown(&budget()).await.unwrap();
     runtime.shutdown().await.unwrap();
 }

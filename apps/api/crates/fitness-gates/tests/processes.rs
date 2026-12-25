@@ -103,3 +103,63 @@ fn daemon_serves_starter_routes_on_an_ephemeral_port() {
         );
     }
 }
+
+#[test]
+fn runtime_binaries_dispatch_internal_sqlite_verifier_mode() {
+    use std::{
+        io::Read,
+        time::{Duration, Instant},
+    };
+
+    for name in ["notariumd", "notarium-sidecar"] {
+        let mut child = Command::new(binary(name))
+            .arg(notarium_jobs::SQLITE_VERIFIER_ARGUMENT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn runtime binary with verifier flag; run make build app=api first");
+        // Close stdin immediately so the verifier exits promptly on EOF instead of
+        // booting the server (notariumd) or returning scaffold exit code 2 (sidecar).
+        drop(child.stdin.take());
+        let mut stdout = child.stdout.take().expect("piped verifier stdout");
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let partial = stdout_reader.join().unwrap_or_default();
+                panic!(
+                    "{name} did not exit within 10s when invoked with {}; stdout={:?}",
+                    notarium_jobs::SQLITE_VERIFIER_ARGUMENT,
+                    String::from_utf8_lossy(&partial)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let stdout = stdout_reader.join().unwrap();
+        assert!(
+            stdout.starts_with(b"NOTARIUM_SQLITE_VERIFY_3\n"),
+            "{name} must emit the internal SQLite verifier protocol handshake on stdout; got {:?}",
+            String::from_utf8_lossy(&stdout)
+        );
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "{name} verifier must exit with code 1 on empty protocol stdin"
+        );
+        assert!(
+            !String::from_utf8_lossy(&stdout).contains("listening on"),
+            "{name} must not start the HTTP server when invoked with {}",
+            notarium_jobs::SQLITE_VERIFIER_ARGUMENT
+        );
+    }
+}

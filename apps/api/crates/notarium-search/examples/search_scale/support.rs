@@ -13,7 +13,7 @@ use notarium_core::{
         LeaseEpoch, ModelProfileId, NoteId, PrincipalId, ProjectionGeneration, RequestId,
         RevisionId, SpaceId, SpaceSeq,
     },
-    model::{DenseNodeId, DenseNodeIter, Lifecycle, SnapshotCut},
+    model::{DenseNodeId, DenseNodeIter, DenseNodeSet, Lifecycle, SnapshotCut},
     ports::{
         CallBudget, Cancellation, MaintenanceContext, MoveFolder, Mutation, NoteCard,
         NoteWritePort, PageLimit, PortFuture, SearchPort, SearchQuery, ServiceAuthority,
@@ -552,6 +552,29 @@ impl StructuralSnapshot for ProjectionSnapshot {
                 (false, false) => 0..0,
             };
             Ok(DenseNodeIter::from_iter(self.cut.generation, range))
+        })
+    }
+
+    fn folder_subtree_set<'a>(&'a self, folder: &'a FolderId) -> PortFuture<'a, DenseNodeSet> {
+        Box::pin(async move {
+            let has_selective = self.in_folder(&self.selective, folder);
+            let has_broad = self.in_folder(&self.broad, folder);
+            let total = self.notes.len() as u32;
+            let split = self.selective_notes as u32;
+            let range = match (has_selective, has_broad) {
+                (true, true) => 0..total,
+                (true, false) => 0..split,
+                (false, true) => split..total,
+                (false, false) => 0..0,
+            };
+            let mut bitmap = croaring::Bitmap::new();
+            if !range.is_empty() {
+                bitmap.add_range(range);
+            }
+            Ok(DenseNodeSet::PortableRoaring {
+                generation: self.cut.generation,
+                bytes: bitmap.serialize::<croaring::Portable>(),
+            })
         })
     }
 

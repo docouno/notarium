@@ -1,0 +1,251 @@
+use std::{future::Future, num::NonZeroUsize};
+
+use notarium_canonical::{backup::BoundedIoPool, codec};
+use notarium_core::{
+    error::{CommitEffect, PortError, ValidationReason},
+    ports::{Cancellation, MaintenanceContext},
+};
+use tokio::{
+    sync::{Semaphore, oneshot},
+    time::Instant,
+};
+
+use crate::{backup_format::invalid, import::check_cancelled};
+
+const SOURCE_WORKERS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+const BACKUP_IO_WORKERS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+static SOURCE_SLOTS: Semaphore = Semaphore::const_new(SOURCE_WORKERS.get());
+static BACKUP_POOL: BoundedIoPool =
+    BoundedIoPool::new("notarium-jobs-backup", BACKUP_IO_WORKERS, "spawn_backup_io");
+static SOURCE_POOL: BoundedIoPool = BoundedIoPool::new(
+    "notarium-jobs-source",
+    SOURCE_WORKERS,
+    "spawn_archive_source",
+);
+
+pub(crate) fn spawn_backup_io<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
+) -> Result<oneshot::Receiver<Result<T, PortError>>, PortError> {
+    BACKUP_POOL.spawn("backup_io_worker", work)
+}
+
+/// Run a potentially stalled external archive source read on a dedicated,
+/// reusable worker pool isolated from Tokio's blocking pool so cancellation
+/// returns promptly while keeping admission bounded until the read exits.
+pub(crate) async fn read_source<T: Send + 'static>(
+    cancellation: &Cancellation,
+    work: impl FnOnce() -> Result<T, PortError> + Send + 'static,
+) -> Result<T, PortError> {
+    if cancellation.is_cancelled() {
+        return Err(source_cancelled());
+    }
+    let permit = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Err(source_cancelled()),
+        permit = SOURCE_SLOTS.acquire() => permit.expect("archive source slot semaphore is never closed"),
+    };
+    if cancellation.is_cancelled() {
+        return Err(source_cancelled());
+    }
+    let rx = SOURCE_POOL.spawn("read_archive_source", move || {
+        let _permit = permit;
+        work()
+    })?;
+    wait_for_io(cancellation, async move {
+        rx.await.map_err(|_| {
+            codec::internal_not_committed(
+                "read_archive_source",
+                "archive source worker dropped reply",
+            )
+        })?
+    })
+    .await
+}
+
+pub(crate) async fn wait_for_io<T>(
+    cancellation: &Cancellation,
+    work: impl Future<Output = Result<T, PortError>>,
+) -> Result<T, PortError> {
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(source_cancelled()),
+        result = work => result,
+    }
+}
+
+fn source_cancelled() -> PortError {
+    codec::cancelled_not_committed("read_archive_source", "archive source read cancelled")
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MaintenanceDeadline {
+    operation: &'static str,
+    ends: Instant,
+}
+
+impl MaintenanceDeadline {
+    pub(crate) fn remaining(self) -> std::time::Duration {
+        self.ends.saturating_duration_since(Instant::now())
+    }
+
+    pub(crate) fn expired(self) -> PortError {
+        codec::deadline_not_committed(self.operation, "maintenance deadline exceeded")
+    }
+
+    // A synchronous publication can run in the same poll that completed the
+    // previous phase, before the coordinator gets to poll its timer again.
+    pub(crate) fn check(self, cancellation: &Cancellation) -> Result<(), PortError> {
+        check_cancelled(cancellation)?;
+        if self.remaining().is_zero() {
+            return Err(self.expired());
+        }
+        Ok(())
+    }
+}
+
+/// One wall-clock deadline for verification, materialization and publication.
+/// On a signalled cancellation, let bounded work observe it and drain before
+/// returning. An abandoned outer future still revokes the child operation.
+pub(crate) async fn bounded<T, F: Future<Output = Result<T, PortError>>>(
+    mut ctx: MaintenanceContext,
+    operation: &'static str,
+    work: impl FnOnce(MaintenanceContext, MaintenanceDeadline) -> F,
+) -> Result<T, PortError> {
+    let deadline = MaintenanceDeadline {
+        operation,
+        ends: Instant::now()
+            .checked_add(ctx.budget.remaining)
+            .ok_or_else(|| invalid(ValidationReason::InvalidRange))?,
+    };
+    deadline.check(&ctx.budget.cancellation)?;
+    let cancellation = ctx.budget.cancellation.child();
+    let external = std::mem::replace(&mut ctx.budget.cancellation, cancellation.clone());
+    let _cancel_on_drop = crate::worker::StopOnDrop(cancellation.clone());
+    // Keep the storage pipeline out of its caller's future. A single
+    // allocation per maintenance operation covers all phases and retries.
+    let mut work = Box::pin(work(ctx, deadline));
+    let stopped = tokio::select! {
+        biased;
+        () = external.cancelled() => codec::cancelled_not_committed(operation, "maintenance cancelled"),
+        () = tokio::time::sleep_until(deadline.ends) => deadline.expired(),
+        result = &mut work => return result,
+    };
+    cancellation.cancel();
+    // A commit already in flight must report its actual outcome.
+    work.await.map_err(|error| match error {
+        PortError::Cancelled(failure) if failure.effect() == CommitEffect::NotCommitted => stopped,
+        other => other,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notarium_core::{
+        ids::RequestId,
+        ports::{CallBudget, ServiceAuthority, ServicePurpose},
+    };
+    use std::time::Duration;
+
+    fn context(remaining: Duration) -> MaintenanceContext {
+        MaintenanceContext {
+            authority: ServiceAuthority::admit(ServicePurpose::Backup),
+            budget: CallBudget {
+                request: RequestId::from_bytes([1; 16]),
+                cancellation: Cancellation::default(),
+                remaining,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_reaches_publication_in_the_same_poll() {
+        let ctx = context(Duration::from_secs(30));
+        let caller = ctx.budget.cancellation.clone();
+        let result: Result<(), _> = bounded(ctx, "backup", |ctx, deadline| async move {
+            caller.cancel();
+            deadline.check(&ctx.budget.cancellation)?;
+            panic!("published after caller cancellation")
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(PortError::Cancelled(failure)) if failure.effect() == CommitEffect::NotCommitted
+        ));
+    }
+
+    #[tokio::test]
+    async fn synchronous_work_cannot_publish_after_the_absolute_deadline() {
+        let ctx = context(Duration::from_millis(10));
+        let caller = ctx.budget.cancellation.clone();
+        let result: Result<(), _> = bounded(ctx, "backup", |ctx, deadline| async move {
+            std::thread::sleep(deadline.remaining());
+            deadline.check(&ctx.budget.cancellation)?;
+            panic!("published after the deadline")
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(PortError::DeadlineExceeded(failure)) if failure.effect() == CommitEffect::NotCommitted
+        ));
+        assert!(!caller.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_commit_preserves_the_acknowledgement() {
+        for outcome in [
+            Ok(()),
+            Err(codec::unknown_commit_non_idempotent(
+                "publish",
+                "lost reply",
+            )),
+        ] {
+            let ctx = context(Duration::from_secs(30));
+            let caller = ctx.budget.cancellation.clone();
+            let reply = outcome.clone();
+            let result = bounded(ctx, "backup", |ctx, deadline| async move {
+                deadline.check(&ctx.budget.cancellation)?;
+                caller.cancel();
+                tokio::task::yield_now().await;
+                reply
+            })
+            .await;
+            assert_eq!(result, outcome);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_source_returns_an_internal_failure() {
+        let result = read_source::<()>(&Cancellation::default(), || panic!("source failed")).await;
+        assert!(matches!(
+            result,
+            Err(PortError::Internal(failure)) if failure.effect() == CommitEffect::NotCommitted
+        ));
+    }
+
+    #[tokio::test]
+    async fn caller_can_cancel_before_a_blocking_source_returns() {
+        let cancelled = Cancellation::default();
+        let worker_cancel = cancelled.clone();
+        let (started, observed) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let waiter = tokio::spawn(async move {
+            read_source(&worker_cancel, move || {
+                started.send(()).unwrap();
+                let _ = gate.recv();
+                Ok(())
+            })
+            .await
+        });
+        observed.await.unwrap();
+        cancelled.cancel();
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+                .await
+                .expect("caller stopped waiting")
+                .unwrap(),
+            Err(PortError::Cancelled(failure)) if failure.effect() == CommitEffect::NotCommitted
+        ));
+        release.send(()).unwrap();
+    }
+}

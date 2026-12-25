@@ -2,7 +2,6 @@
 mod support;
 use notarium_control::service::AuthenticationMode;
 use notarium_core::{auth::SecretString, error::PortError, ports::*};
-use std::time::Duration;
 use support::*;
 
 fn maintenance() -> MaintenanceContext {
@@ -12,7 +11,7 @@ fn maintenance() -> MaintenanceContext {
     }
 }
 
-async fn logout_waits_for_socket_release(pg: bool) {
+async fn logout_cancels_active_and_rejects_stale_registration(pg: bool) {
     let _serial = AUTH_TEST_LOCK.lock().await;
     let mut fixture = Fixture::new(pg, "provider_fence").await;
     let service = fixture.service(AuthenticationMode::Password).await.unwrap();
@@ -34,57 +33,43 @@ async fn logout_waits_for_socket_release(pg: bool) {
     let cancelled = Cancellation::default();
     let active = fixture
         .revoker
-        .register_provider(maintenance(), vec![selector.clone()], cancelled.clone())
+        .register(
+            maintenance(),
+            vec![VersionedSelector::terminal(selector.clone())],
+            cancelled.clone(),
+        )
         .await
         .unwrap();
     let other = fixture.service(AuthenticationMode::Password).await.unwrap();
     let token = session.token.expose().to_owned();
-    let logout = tokio::spawn(async move {
-        other
-            .logout(evidence(AuthEvidenceKind::Session, &token))
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while !cancelled.is_cancelled() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
+    other
+        .logout(evidence(AuthEvidenceKind::Session, &token))
+        .await
+        .unwrap();
+    assert!(cancelled.is_cancelled());
     assert!(active.check().is_err());
-    assert!(
-        !logout.is_finished(),
-        "COMMIT must wait for the active socket lease"
-    );
     assert_eq!(
         fixture
             .observer
             .count("SELECT count(*) FROM sessions WHERE revoked_at IS NOT NULL")
             .await,
-        0
+        1
     );
-    // A concurrent registration cannot pass the same mutation fence.
-    let registry = fixture.revoker.clone();
-    let registering = tokio::spawn(async move {
-        registry
-            .register_provider(maintenance(), vec![selector], Cancellation::default())
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(!registering.is_finished());
+    // A late registration with the revoked terminal session selector is rejected immediately.
+    let late_cancel = Cancellation::default();
+    assert!(matches!(
+        fixture
+            .revoker
+            .register(
+                maintenance(),
+                vec![VersionedSelector::terminal(selector)],
+                late_cancel.clone(),
+            )
+            .await,
+        Err(PortError::Cancelled(_))
+    ));
+    assert!(late_cancel.is_cancelled());
     drop(active);
-    tokio::time::timeout(Duration::from_secs(2), logout)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let registration = tokio::time::timeout(Duration::from_secs(2), registering)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    // The registry is an admission fence, not an authority cache. A real caller
-    // must revalidate under SQL locks before acquiring this lease.
     assert!(matches!(
         service
             .resolve(evidence(AuthEvidenceKind::Session, session.token.expose()))
@@ -93,23 +78,15 @@ async fn logout_waits_for_socket_release(pg: bool) {
             notarium_core::DomainError::AuthenticationFailed
         ))
     ));
-    assert_eq!(
-        fixture
-            .observer
-            .count("SELECT count(*) FROM sessions WHERE revoked_at IS NOT NULL")
-            .await,
-        1
-    );
-    drop(registration);
     drop(service);
     fixture.close().await;
 }
 
 #[tokio::test]
 async fn sqlite_logout_fences_provider_registration() {
-    logout_waits_for_socket_release(false).await;
+    logout_cancels_active_and_rejects_stale_registration(false).await;
 }
 #[tokio::test]
 async fn postgres_logout_fences_provider_registration() {
-    logout_waits_for_socket_release(true).await;
+    logout_cancels_active_and_rejects_stale_registration(true).await;
 }

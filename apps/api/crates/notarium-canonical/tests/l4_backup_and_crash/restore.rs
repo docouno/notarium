@@ -39,6 +39,7 @@ async fn materialize_child_first_folders_and_recover_an_active_room() {
                     &space.scope,
                     &space.owner,
                     CreateNote {
+                        folder_page: false,
                         note: note.clone(),
                         parent: Some(child.clone()),
                         slug: "room".into(),
@@ -93,9 +94,8 @@ async fn materialize_child_first_folders_and_recover_an_active_room() {
         pause.resume().await.unwrap();
         let artifact = cut.spool(budget, Cancellation::default()).await.unwrap();
         cut.close().await.unwrap();
-        let record = store.get_backup_artifact(&artifact.artifact).await.unwrap();
         if let Some((fixtures, _)) = &case.pg_cleanup {
-            let mut invalid = decode_postgres_spool_v1(&record.artifact_path).unwrap();
+            let mut invalid = decode_postgres_spool_v1(artifact.path()).unwrap();
             let folders = invalid
                 .tables
                 .iter_mut()
@@ -140,8 +140,10 @@ async fn materialize_child_first_folders_and_recover_an_active_room() {
         }
         let root = TempDataRoot::new("restore-active-child-first");
         let cfg = case
-            .restored_config(&record.artifact_path, &root.data_root())
+            .restored_config(artifact.path(), &root.data_root())
             .await;
+        let cut_after = artifact.receipt().witness.histories[0].after;
+        artifact.close().await.unwrap();
         hold.release().await.unwrap();
         drop(prepared);
         let (target, runtime) = CanonicalRuntime::open(cfg.clone()).await.unwrap();
@@ -158,7 +160,7 @@ async fn materialize_child_first_folders_and_recover_an_active_room() {
                 maintenance_ctx(ServicePurpose::Restore),
                 vec![ChangeCursor {
                     scope: scope.clone(),
-                    after: artifact.witness.histories[0].after,
+                    after: cut_after,
                 }],
             )
             .await
@@ -236,6 +238,7 @@ async fn restore_interruption_while_waiting_for_safe_point_preserves_history() {
                     &space.scope,
                     &space.owner,
                     CreateNote {
+                        folder_page: false,
                         note: sample_note_id(0x90),
                         parent: None,
                         slug: "receipt".into(),
@@ -428,6 +431,7 @@ async fn pg_restore_lock_and_commit_interruption_report_distinct_effects() {
                         &target.scope,
                         &space.owner,
                         CreateNote {
+                            folder_page: false,
                             note: sample_note_id(0x95),
                             parent: None,
                             slug: "granted".into(),
@@ -446,4 +450,67 @@ async fn pg_restore_lock_and_commit_interruption_report_distinct_effects() {
         }
     }
     case.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_bounded_aborts_stalled_pg_gates_and_preserves_sqlite_drain() {
+    // 1. PostgreSQL: a stalled background cleanup holding visibility, writer
+    //    commit gate, and backup hold workers must not hang `shutdown_bounded`,
+    //    must be aborted during Phase 2, and late cleanup registrations must
+    //    be closed under the mutex and aborted immediately.
+    let mut pg_case = BackendCase::open_pg_s3().await;
+    let space = pg_case
+        .store
+        .create_space(backup_test_space(0xe5))
+        .await
+        .unwrap();
+    let stalled_aborted = pg_case
+        .store
+        .stall_shutdown_gates_for_test(&space.scope.space_id)
+        .await;
+    let started = Instant::now();
+    pg_case
+        .runtime
+        .take()
+        .expect("pg runtime")
+        .shutdown_bounded(Duration::from_millis(80))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bounded PG shutdown must not hang on stalled Phase 1 gates: elapsed={:?}",
+        started.elapsed()
+    );
+    tokio::time::timeout(Duration::from_secs(2), stalled_aborted)
+        .await
+        .expect("stalled cleanup task must be aborted on bounded shutdown timeout")
+        .unwrap_err();
+    let (late_completed, late_dropped) = pg_case
+        .store
+        .register_delayed_cleanup_for_test(Duration::from_secs(60));
+    tokio::time::timeout(Duration::from_secs(2), late_dropped)
+        .await
+        .expect("cleanup task registered after bounded shutdown must be aborted immediately")
+        .unwrap_err();
+    assert!(!late_completed.load(Ordering::Acquire));
+    pg_case.shutdown().await;
+
+    // 2. SQLite: `shutdown_bounded` ignores the timeout so in-flight cleanup
+    //    tasks always drain before `DataRootOwnerLock` is released.
+    let mut sqlite_case = BackendCase::open_sqlite().await;
+    let (sqlite_completed, _sqlite_dropped) = sqlite_case
+        .store
+        .register_delayed_cleanup_for_test(Duration::from_millis(120));
+    sqlite_case
+        .runtime
+        .take()
+        .expect("sqlite runtime")
+        .shutdown_bounded(Duration::from_millis(20))
+        .await
+        .unwrap();
+    assert!(
+        sqlite_completed.load(Ordering::Acquire),
+        "SQLite bounded shutdown must drain cleanup tasks before releasing DataRootOwnerLock"
+    );
+    sqlite_case.shutdown().await;
 }

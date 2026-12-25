@@ -26,6 +26,7 @@ pub(super) async fn check(
         note: note.clone(),
         slug: "authorized-conflict".into(),
         title: None,
+        plan: None,
     };
     let mov = MoveNote {
         note: note.clone(),
@@ -33,6 +34,7 @@ pub(super) async fn check(
         slug: rename.slug.clone(),
     };
     let link = Link {
+        target_title: None,
         source: note.clone(),
         target: LinkTarget::Folder(project.clone()),
         relation: "related".into(),
@@ -78,6 +80,7 @@ pub(super) async fn check(
     assert_conflict(links.items.into_iter().next().unwrap().unwrap_err().into());
 
     let create = CreateNote {
+        folder_page: false,
         note: note.clone(),
         parent: None,
         slug: "collision".into(),

@@ -11,6 +11,17 @@ pub const NORMALIZATION_UNICODE_VERSION: (u8, u8, u8) = unicode_normalization::U
 pub fn lookup_key(input: &str) -> String {
     input.nfd().default_case_fold().nfc().collect()
 }
+/// Normalize the spelling of a relative archive entry without folding its case.
+pub fn portable_archive_path(path: &str, max_depth: usize) -> DomainResult<String> {
+    let normalized: String = path.nfc().collect();
+    for (depth, component) in normalized.split('/').enumerate() {
+        if depth >= max_depth {
+            return Err(DomainError::validation(ValidationReason::BudgetExceeded));
+        }
+        PortableFilename::parse(component)?;
+    }
+    Ok(normalized)
+}
 pub(crate) fn source_location(source: &str, offset: usize) -> SourceLocation {
     let prefix = &source[..offset];
     let mut line = 1;
@@ -73,7 +84,7 @@ impl PortableFilename {
             end -= 1;
         }
         let shortened = prefix[..end].trim_end_matches(['.', ' ']);
-        let shortened = if shortened.is_empty() {
+        let shortened = if shortened.is_empty() || validate_component(shortened).is_err() {
             "note"
         } else {
             shortened
@@ -105,4 +116,18 @@ pub fn validate_component(value: &str) -> DomainResult<()> {
         return Err(invalid());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_uses_fallback_when_truncation_exposes_a_reserved_name() {
+        let slug = format!("CON{}a", " ".repeat(210));
+        PortableFilename::note_slug(&slug).unwrap();
+        let revision = RevisionId::from_bytes([1; 16]);
+        let conflict = PortableFilename::conflict(&slug, &revision).unwrap();
+        assert_eq!(conflict.as_str(), format!("note.conflict-{revision}.md"));
+    }
 }

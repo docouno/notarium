@@ -1,11 +1,13 @@
-use notarium_canonical::{ProjectionErasures, ProjectionVisibilityCleanup};
 use notarium_core::{
+    auth::ChatAudience,
     error::ValidationReason,
+    ids::AgentRunId,
     model::NoteRef,
     patch::CarrierEditOrigin,
     ports::{
-        AppendChat, ChatEntryKind, ChatInputBody, ChatPort, ChatThreadKind, CreateChat,
-        DeleteDisposition, DeleteNote, EditNote, PageLimit, RedactChatEntry,
+        AppendChat, ChatEntryKind, ChatInputBody, ChatPort, ChatRunRequest, ChatThreadKind,
+        ClaimChatRun, ClaimChatRunOutcome, CreateChat, DeleteDisposition, DeleteNote, EditNote,
+        FinishChatRunOutcome, PageLimit, RedactChatEntry,
     },
     span::ByteSpan,
 };
@@ -14,25 +16,6 @@ use notarium_projections::derived::{DerivedMutation, ProjectedChatRef, StageKey}
 use super::*;
 
 const CARRIER: &str = "# Doomed while offline\n";
-
-/// Inject a missed physical cleanup to exercise recovery of stale derived data.
-pub(super) fn disable_cleanup(store: &CanonicalStore) {
-    struct NoProjector;
-
-    impl ProjectionVisibilityCleanup for NoProjector {
-        fn erase_visibility<'a>(
-            &'a self,
-            _canonical: &'a CanonicalStore,
-            _: &'a ProjectionErasures,
-        ) -> PortFuture<'a, ()> {
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    store
-        .set_projection_visibility_cleanup(&projection_context(), Arc::new(NoProjector))
-        .unwrap();
-}
 
 pub(super) struct OfflineErasures {
     source: SpaceContext,
@@ -362,26 +345,77 @@ async fn append(
     target: &HistoryScope,
     note: &NoteId,
 ) -> ThreadEntrySeq {
-    store
-        .append_chat(
-            owner.clone(),
-            mutation(
-                owner,
-                AppendChat {
-                    thread: thread.clone(),
-                    parent,
-                    kind,
-                    body: ChatInputBody::Text("Link".into()),
-                    referenced_notes: vec![NoteRef {
-                        space_id: target.space_id.clone(),
-                        note_id: note.clone(),
-                    }],
-                    tainted: false,
-                },
-            ),
+    let is_human = kind == ChatEntryKind::Human;
+    let input = AppendChat {
+        tool_calls: Vec::new(),
+        interruption: None,
+        compacts_through: (kind == ChatEntryKind::Compaction).then_some(parent),
+        egress_delta: None,
+        proposed_diff: None,
+        proposed_effect: None,
+        thread: thread.clone(),
+        parent,
+        kind,
+        body: ChatInputBody::Text("Link".into()),
+        referenced_notes: vec![NoteRef {
+            space_id: target.space_id.clone(),
+            note_id: note.clone(),
+        }],
+        tainted: false,
+    };
+    if is_human {
+        return store
+            .append_chat(owner.clone(), mutation(owner, input))
+            .await
+            .unwrap()
+            .value
+            .seq;
+    }
+    let run = AgentRunId::from_bytes([0x5A; 16]);
+    let agent = owner
+        .auth()
+        .for_agent_run(
+            run.clone(),
+            owner.scope().space_id.clone(),
+            ChatAudience::Personal,
+            owner.auth().spaces().clone(),
         )
+        .unwrap();
+    let agent_ctx = SpaceContext::new(agent, owner.scope().clone(), owner.budget.clone()).unwrap();
+    assert_eq!(
+        store
+            .claim_active_run(
+                agent_ctx.clone(),
+                ClaimChatRun {
+                    thread: thread.clone(),
+                    run: run.clone(),
+                    expected_leaf: parent,
+                    previous_run: None,
+                },
+            )
+            .await
+            .unwrap(),
+        ClaimChatRunOutcome::Claimed
+    );
+    let seq = store
+        .append_chat(agent_ctx.clone(), mutation(&agent_ctx, input))
         .await
         .unwrap()
         .value
-        .seq
+        .seq;
+    assert_eq!(
+        store
+            .finish_run_if_queue_empty(
+                agent_ctx,
+                ChatRunRequest {
+                    thread: thread.clone(),
+                    expected_run: run,
+                },
+            )
+            .await
+            .unwrap()
+            .outcome,
+        FinishChatRunOutcome::Cleared
+    );
+    seq
 }

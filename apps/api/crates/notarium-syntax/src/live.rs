@@ -42,33 +42,15 @@ pub fn raw_header_plan(
     }
     let old_header = &before[..old.carrier.body.start()];
     let new_header = &after[..new.carrier.body.start()];
-    let mut prefix = old_header
-        .bytes()
-        .zip(new_header.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old_header.is_char_boundary(prefix) || !new_header.is_char_boundary(prefix) {
-        prefix -= 1;
-    }
-    let mut suffix = old_header[prefix..]
-        .bytes()
-        .rev()
-        .zip(new_header[prefix..].bytes().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old_header.is_char_boundary(old_header.len() - suffix)
-        || !new_header.is_char_boundary(new_header.len() - suffix)
-    {
-        suffix -= 1;
-    }
     let plan = patch::plan(
         before,
         old.carrier.body,
-        vec![(
+        vec![patch::minimal_edit(
+            before,
             CarrierEditOrigin::Header,
-            ByteSpan::new(prefix, old_header.len() - suffix)?,
-            new_header[prefix..new_header.len() - suffix].into(),
-        )],
+            ByteSpan::new(0, old_header.len())?,
+            new_header,
+        )?],
     )?;
     Ok(HeaderPatchPlan {
         base_header_hash: content_digest(old_header),
@@ -172,19 +154,20 @@ pub fn raw_header_plan_between(
     if old_prefix == new_prefix || is_room_separator_extension(before, after, &old, &new) {
         return Ok(None);
     }
-    // Use an inert sentinel body when `before` had a non-empty body so
-    // `raw_header_plan` never collides with literal `---`/BOM or leading `\n`
-    // in `before`'s old body, while preserving the exact `0..old.body.start()`
-    // edit coordinates and `base_header_hash`.
-    let safe_body = if old.body.is_empty() { "" } else { "x" };
-    let before_synth = format!("{old_prefix}{safe_body}");
-    let mut after_synth = String::with_capacity(new_prefix.len() + new.eol.len() + safe_body.len());
-    after_synth.push_str(new_prefix);
-    if new.header.is_some() && !safe_body.is_empty() && !new_prefix.ends_with(['\r', '\n']) {
-        after_synth.push_str(new.eol);
-    }
-    after_synth.push_str(safe_body);
-    raw_header_plan(&before_synth, &after_synth, class, identity).map(Some)
+    // Both prefixes have empty bodies. A separator, when needed, belongs
+    // to the projection of the final body, never to the previous one.
+    raw_header_plan(old_prefix, new_prefix, class, identity).map(Some)
+}
+
+/// Upper bound for an unchanged or field-edited header and a staged body.
+/// Retain the original framing (including opaque headers and fence padding)
+/// and allow for a full YAML mapping, two new fences and a body separator.
+pub fn max_projected_bytes(base: &Carrier, body_bytes: usize) -> usize {
+    base.body
+        .start()
+        .saturating_add(crate::yaml::MAX_YAML_BYTES)
+        .saturating_add("---\r\n---\r\n\r\n".len())
+        .saturating_add(body_bytes)
 }
 
 /// Combines the header framing from `header_source` with `body`, guaranteeing

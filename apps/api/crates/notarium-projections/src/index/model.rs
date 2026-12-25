@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use notarium_core::{
     classes::DocClass,
-    ids::{AbilityId, ClusterId, NoteId},
+    ids::{ClusterId, NoteId},
     model::Lifecycle,
     query::{FieldObservation, FieldValue},
     value::{Date, ExactNumber, ScalarValue, Timestamp},
@@ -189,7 +189,6 @@ pub enum PostingKey {
     DocClass(DocClass),
     FolderDirect(u32),
     FolderSubtree(u32),
-    Ability(AbilityId),
     Tag(String),
     FieldOk(String),
     FieldBad(String),
@@ -208,7 +207,6 @@ impl PostingKey {
             Self::DocClass(class) => vec![5, class_tag(*class)],
             Self::FolderDirect(folder) => encode_fixed(6, &folder.to_be_bytes()),
             Self::FolderSubtree(folder) => encode_fixed(7, &folder.to_be_bytes()),
-            Self::Ability(id) => encode_fixed(8, id.as_str().as_bytes()),
             Self::Tag(tag) => encode_fixed(9, tag.as_bytes()),
             Self::FieldOk(key) => encode_fixed(10, key.as_bytes()),
             Self::FieldBad(key) => encode_fixed(11, key.as_bytes()),
@@ -409,7 +407,6 @@ pub struct IndexNote<'a> {
     pub trashed_ancestor: bool,
     pub fields: &'a BTreeMap<String, FieldObservation<FieldValue>>,
     pub tags: &'a [String],
-    pub ability: Option<&'a AbilityId>,
 }
 
 pub(crate) struct NotePostings {
@@ -451,9 +448,6 @@ impl IndexNote<'_> {
                 ordinary: keys,
                 scalars,
             });
-        }
-        if let Some(ability) = self.ability {
-            add(PostingKey::Ability(ability.clone()));
         }
         for tag in self.tags {
             add(PostingKey::Tag(tag.clone()));

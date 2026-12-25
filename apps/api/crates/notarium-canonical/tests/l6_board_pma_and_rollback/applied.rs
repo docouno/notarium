@@ -2,6 +2,7 @@ use super::*;
 use notarium_canonical::{
     CloseCollabSession, CollabCarrierSettlement, CollabRoomState, CollabSessionRecord,
     OpenCollabSession, RoomCommandSettlement, RoomFenceTable,
+    vault::{VaultFileStamp, VaultObservation, VaultPath},
 };
 use notarium_core::{
     ids::RevisionId,
@@ -89,7 +90,11 @@ impl PausedRoom {
                     InterceptedOutcome::NoteRevision(committed),
                 )))
             }
-            InterceptedPayload::ExternalObservation { observation, .. } => {
+            InterceptedPayload::ExternalObservation {
+                observation,
+                vault_commit,
+                ..
+            } => {
                 let outcome = self
                     .store
                     .commit_intercepted_external_observation(
@@ -98,6 +103,7 @@ impl PausedRoom {
                         request.preconditions,
                         observation,
                         settlement,
+                        vault_commit,
                     )
                     .await?;
                 Ok(InterceptionResult::Applied(Box::new(
@@ -245,6 +251,7 @@ pub(super) async fn check(
                 scope,
                 actor,
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     class: DocClass::UserDoc,
                     parent: None,
@@ -361,6 +368,7 @@ pub(super) async fn check(
     assert!(matches!(answer, Err(PortError::Unavailable(f))
         if f.effect() == notarium_core::error::CommitEffect::Unknown));
     check_room_command_commit(store, ctx, &room).await;
+    check_vault_observation_on_live_room(store, ctx, &room).await;
     check_planned_observation_conflict_replay(store, ctx).await;
 
     planner.tracked_notes.lock().unwrap().insert(note.clone());
@@ -430,6 +438,7 @@ pub(super) async fn check(
     let answer = answer.unwrap();
     assert_eq!(answer.receipt, first.receipt);
     assert_eq!(answer.value.revision, first.value.revision);
+    assert!(!answer.replayed);
     assert_eq!(answer.value.rank_revision, first.value.rank_revision);
     assert_eq!(answer.value.rank, first.value.rank);
     assert_eq!(answer.value.group, first.value.group);
@@ -502,6 +511,8 @@ async fn check_board_conflict_replay(
             ));
         } else {
             let replayed = queued_result.unwrap();
+            assert!(!committed.replayed);
+            assert!(replayed.replayed);
             assert_eq!(replayed.receipt, committed.receipt);
             assert_eq!(replayed.value.rank_revision, committed.value.rank_revision);
         }
@@ -583,6 +594,7 @@ async fn check_planned_observation_conflict_replay(store: &CanonicalStore, ctx: 
                 ctx.scope(),
                 ctx.auth().principal(),
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "planned-observation-race".into(),
@@ -676,6 +688,7 @@ async fn check_move_pin(store: &CanonicalStore, ctx: &SpaceContext, room: &Pause
         scope,
         actor,
         BatchItem::Create(CreateNote {
+            folder_page: false,
             note: note.clone(),
             parent: None,
             slug: "before-room-move".into(),
@@ -807,6 +820,7 @@ async fn check_rename_placement_and_deadline(
                 note: note.clone(),
                 slug: slug.into(),
                 title: None,
+                plan: None,
             },
         )
     };
@@ -937,6 +951,7 @@ async fn check_observation_conflict(
                                     note: base.note.clone(),
                                     slug: format!("observed-change-{i}"),
                                     title: None,
+                                    plan: None,
                                 },
                             ),
                         )
@@ -1046,6 +1061,7 @@ async fn check_room_command_commit(store: &CanonicalStore, ctx: &SpaceContext, r
                 scope,
                 actor,
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "room-carrier-command".into(),
@@ -1132,26 +1148,7 @@ async fn check_room_command_commit(store: &CanonicalStore, ctx: &SpaceContext, r
         .unwrap();
     assert_eq!(closed.room_state, CollabRoomState::Closed);
     let rollback = store
-        .rollback_agent_run(
-            ctx.clone(),
-            next_mutation(
-                scope,
-                actor,
-                RollbackAgentRun {
-                    expected_run_revision: store
-                        .inspect_agent_run_revision_for_test(&scope.space_id, &run)
-                        .await
-                        .unwrap()
-                        .unwrap(),
-                    run,
-                    expected_entities: vec![NoteRevision {
-                        note: note.clone(),
-                        revision: settled.carrier_rev_id.clone(),
-                    }],
-                    associated_board_expectations: vec![],
-                },
-            ),
-        )
+        .rollback_agent_run_by_id(ctx.clone(), next_mutation(scope, actor, run))
         .await
         .unwrap();
     assert!(rollback.value.skipped_manual_edits.is_empty());
@@ -1248,6 +1245,8 @@ async fn check_room_command_commit(store: &CanonicalStore, ctx: &SpaceContext, r
     let ExternalObservationResult::Committed(queued) = queued.unwrap() else {
         panic!("the same queued observation must return its committed receipt");
     };
+    assert!(!applied.replayed);
+    assert!(queued.replayed);
     assert_eq!(queued.receipt, applied.receipt);
     assert_eq!(queued.value, applied.value);
     let checkpoint = store
@@ -1263,15 +1262,32 @@ async fn check_room_command_commit(store: &CanonicalStore, ctx: &SpaceContext, r
     );
     assert_eq!(checkpoint.carrier_rev_id, applied.value.revision);
     assert_eq!(checkpoint.updated_seq, applied.receipt.seq());
-    let rows = store.execute_diagnostic_read_sql_for_test(None, &format!(
-        "SELECT count(*) FROM materialized_observations o
-         JOIN revisions base ON base.space_id=o.space_id AND base.rev_id='{}'
-         JOIN revisions observed ON observed.space_id=o.space_id AND observed.rev_id=o.observed_revision
-         WHERE o.space_id='{}' AND o.note_id='{}' AND o.rel_path='room-carrier-command.md'
-           AND o.observed_revision='{}' AND o.applied_seq={} AND o.disk_identity=base.content_blake3
-           AND o.blake3_hash=observed.content_blake3",
-        created.value.revision.as_str(), scope.space_id.as_str(),note.as_str(),applied.value.revision.as_str(),applied.receipt.seq().get()
-    )).await.unwrap();
+    let rows = store
+        .execute_diagnostic_read_sql_for_test(
+            None,
+            &format!(
+                "SELECT count(*) FROM note_heads h
+         JOIN revisions base ON base.space_id=h.space_id AND base.rev_id='{}'
+         JOIN revisions observed ON observed.space_id=h.space_id
+           AND observed.entity_type='note' AND observed.entity_key=h.note_id
+           AND observed.rev_id=h.head_rev_id
+         JOIN change_commands c ON c.space_id=h.space_id AND c.last_seq=h.updated_seq
+         JOIN command_receipts r ON r.space_id=c.space_id
+           AND r.history_incarnation=c.history_incarnation AND r.canonical_seq=c.last_seq
+         WHERE h.space_id='{}' AND h.note_id='{}' AND h.slug='room-carrier-command'
+           AND h.head_rev_id='{}' AND h.updated_seq={} AND h.byte_size={}
+           AND observed.space_seq=h.updated_seq AND observed.content_blake3=h.content_blake3
+           AND observed.content_blake3<>base.content_blake3",
+                created.value.revision.as_str(),
+                scope.space_id.as_str(),
+                note.as_str(),
+                applied.value.revision.as_str(),
+                applied.receipt.seq().get(),
+                new_file.len(),
+            ),
+        )
+        .await
+        .unwrap();
     assert_eq!(rows, 1);
     let later = store
         .close_collab_session(
@@ -1300,9 +1316,186 @@ async fn check_room_command_commit(store: &CanonicalStore, ctx: &SpaceContext, r
     else {
         panic!("the accepted observation must survive a later carrier settlement");
     };
+    assert!(replayed.replayed);
     assert_eq!(replayed.value, applied.value);
     assert_eq!(replayed.receipt, applied.receipt);
     assert_ne!(replayed.value.revision, later.carrier_rev_id);
+}
+
+async fn check_vault_observation_on_live_room(
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+    room: &PausedRoom,
+) {
+    let note = sample_note_id(0xec);
+    let base = "Original materialized note.\n";
+    let edited = "External edit to the live note.\n";
+    let merged = "---\nstatus: room edit\n---\nExternal edit to the live note.\n";
+    let created = store
+        .create_note(
+            ctx.clone(),
+            next_mutation(
+                ctx.scope(),
+                ctx.auth().principal(),
+                CreateNote {
+                    folder_page: false,
+                    note: note.clone(),
+                    class: DocClass::UserDoc,
+                    parent: None,
+                    slug: "live-vault-note".into(),
+                    carrier: base.into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([1; 32]),
+            ContentDigest::from_bytes([2; 32]),
+            None,
+        )
+        .await
+        .unwrap();
+    let digest = notarium_syntax::content_digest(base);
+    let observation = VaultObservation {
+        note: note.clone(),
+        revision: created.value.revision.clone(),
+        carrier_digest: digest,
+        path: VaultPath {
+            relative: "live-vault-note.md".into(),
+            key: "live-vault-note.md".into(),
+        },
+        file: VaultFileStamp {
+            identity: ContentDigest::from_bytes([3; 32]),
+            size: base.len() as u64,
+            mtime_seconds: 42,
+            mtime_nanos: 0,
+            digest,
+        },
+    };
+    store
+        .put_vault_observation(ctx.clone(), &binding, None, observation.clone())
+        .await
+        .unwrap();
+    let active = store
+        .open_collab_session(
+            &ctx.budget,
+            OpenCollabSession {
+                scope: ctx.scope().clone(),
+                note: note.clone(),
+                owner_id: "vault-room".into(),
+                expected_carrier_rev: observation.revision.clone(),
+                expected_lease: None,
+                expected_lineage: None,
+                initial_yrs_snapshot: None,
+                allow_fenced_recovery: false,
+            },
+        )
+        .await
+        .unwrap();
+    let request = next_mutation(
+        ctx.scope(),
+        ctx.auth().principal(),
+        ExternalObservation {
+            note: note.clone(),
+            observed_digest: notarium_syntax::content_digest(edited),
+            base_revision: observation.revision.clone(),
+            disk_identity: observation.file.identity,
+            content: ObservedContent::Carrier(edited.into()),
+        },
+    );
+    let mut changed = observation.clone();
+    changed.file.mtime_nanos = 1;
+    let observed = VaultFileStamp {
+        digest: notarium_syntax::content_digest(edited),
+        size: edited.len() as u64,
+        mtime_nanos: 2,
+        ..observation.file.clone()
+    };
+    let (stale, ()) = room
+        .during_interception_reply(
+            store.accept_vault_observation(
+                ctx.clone(),
+                &binding,
+                observation.clone(),
+                observed.clone(),
+                Some(note.clone()),
+                request.clone(),
+            ),
+            async {
+                store
+                    .put_vault_observation(
+                        ctx.clone(),
+                        &binding,
+                        Some(observation.clone()),
+                        changed.clone(),
+                    )
+                    .await
+                    .unwrap();
+                (
+                    PauseReply::Commit(PausedRoom::settlement_for(
+                        &active,
+                        observation.revision.clone(),
+                        merged,
+                        b"vault checkpoint".to_vec(),
+                        None,
+                    )),
+                    (),
+                )
+            },
+        )
+        .await;
+    assert_validation_err(&stale, ValidationReason::CursorStale);
+
+    room.accept(
+        &active,
+        observation.revision.clone(),
+        merged,
+        b"vault checkpoint".to_vec(),
+        None,
+    );
+    let ExternalObservationResult::Committed(applied) = store
+        .accept_vault_observation(
+            ctx.clone(),
+            &binding,
+            changed.clone(),
+            observed.clone(),
+            Some(note.clone()),
+            request.clone(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the current vault observation must commit through the room");
+    };
+    let ExternalObservationResult::Committed(replayed) = store
+        .accept_vault_observation(
+            ctx.clone(),
+            &binding,
+            changed,
+            observed.clone(),
+            Some(note.clone()),
+            request,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the committed vault observation must be replayable");
+    };
+    assert_eq!(replayed.receipt, applied.receipt);
+    let durable = store
+        .vault_observation_for(ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(durable.file, observed);
+    assert_eq!(durable.revision, observation.revision);
+    assert_eq!(durable.carrier_digest, digest);
+    let current = store.read_vault_note(ctx, &note).await.unwrap().unwrap();
+    assert_eq!(current.note.revision, applied.value.revision);
+    assert_eq!(current.carrier, merged);
 }
 
 #[tokio::test]
@@ -1407,6 +1600,7 @@ async fn committed_room_observation_survives_process_exit() {
                 &scope,
                 &actor,
                 CreateNote {
+                    folder_page: false,
                     note: note.clone(),
                     parent: None,
                     slug: "crash-room-note".into(),

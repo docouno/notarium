@@ -1,11 +1,10 @@
 //! One concrete adapter binds all control operations to one authority owner.
 use super::{ControlService, provider::ProviderService};
 use notarium_core::{
-    auth::EngineAuthContext,
+    auth::{EngineAuthContext, ProposalHumanAccess},
     ids::*,
     model::*,
     ports::{control::*, *},
-    receipt::*,
     value::Timestamp,
 };
 use std::sync::Arc;
@@ -33,6 +32,38 @@ impl ControlPlane {
 impl ControlPort for ControlPlane {
     fn resolve_auth(&self, ctx: PreAuthContext) -> PortFuture<'_, EngineAuthContext> {
         Box::pin(self.control.resolve(ctx))
+    }
+    fn revalidate_auth(&self, ctx: AccountContext) -> PortFuture<'_, EngineAuthContext> {
+        Box::pin(async move {
+            let budget = crate::store::lease::OperationBudget::new(ctx.budget.clone());
+            Ok(self
+                .control
+                .current_account(&ctx, &budget)
+                .await?
+                .auth()
+                .clone())
+        })
+    }
+    fn revalidate_chat_viewer(
+        &self,
+        ctx: AccountContext,
+    ) -> PortFuture<'_, (EngineAuthContext, Option<std::time::Instant>)> {
+        Box::pin(self.control.revalidate_chat_viewer(ctx))
+    }
+    fn fence_canonical_effect(
+        &self,
+        authority: EngineAuthContext,
+        ctx: SpaceContext,
+        effect: CanonicalEffect,
+    ) -> PortFuture<'_, SpaceContext> {
+        Box::pin(self.control.fence_canonical_effect(authority, ctx, effect))
+    }
+    fn revalidate_proposal_human(
+        &self,
+        ctx: AccountContext,
+        access: ProposalHumanAccess,
+    ) -> PortFuture<'_, EngineAuthContext> {
+        Box::pin(self.control.revalidate_proposal_human(ctx, access))
     }
     fn whoami(&self, ctx: AccountContext) -> PortFuture<'_, PrincipalInfo> {
         Box::pin(self.control.whoami(ctx))
@@ -90,22 +121,19 @@ impl ControlPort for ControlPlane {
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode> {
         Box::pin(self.control.get_episode(ctx, episode))
     }
+    fn get_episode_by_name(
+        &self,
+        ctx: AccountContext,
+        name: String,
+    ) -> PortFuture<'_, Option<AgentEpisode>> {
+        Box::pin(self.control.get_episode_by_name(ctx, name))
+    }
     fn update_episode(
         &self,
         ctx: AccountContext,
-        request: AccountMutation<EpisodeUpdate>,
+        request: AccountMutation<EpisodeMutation>,
     ) -> PortFuture<'_, ControlCommit<AgentEpisode>> {
         Box::pin(self.control.update_episode(ctx, request))
-    }
-    fn touch_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, ()> {
-        Box::pin(self.control.touch_episode(ctx, episode))
-    }
-    fn acknowledge_delta(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AcknowledgeDelta>,
-    ) -> PortFuture<'_, ControlCommit<AcknowledgedCursor>> {
-        Box::pin(self.control.acknowledge_delta(ctx, request))
     }
     fn bootstrap_context(
         &self,
@@ -118,48 +146,25 @@ impl ControlPort for ControlPlane {
     ) -> PortFuture<'_, BootstrapContext> {
         Box::pin(self.control.bootstrap_context(ctx, episode, space, page))
     }
-    fn discover_abilities(
+    fn list_ability_mutes(
         &self,
         ctx: AccountContext,
-        request: AbilityQuery,
-    ) -> PortFuture<'_, ControlPage<AbilityDescriptor>> {
-        Box::pin(self.control.discover_abilities(ctx, request))
+    ) -> PortFuture<'_, std::collections::BTreeSet<AbilityIdentity>> {
+        Box::pin(self.control.list_ability_mutes(ctx))
     }
-    fn resolve_ability(
+    fn set_ability_mute(
         &self,
         ctx: AccountContext,
-        request: AbilitySelection,
-    ) -> PortFuture<'_, AbilityResolution> {
-        Box::pin(self.control.resolve_ability(ctx, request))
+        request: AccountMutation<SetAbilityMute>,
+    ) -> PortFuture<'_, ControlCommit<SetAbilityMute>> {
+        Box::pin(self.control.set_ability_mute(ctx, request))
     }
-    fn get_ability(
+    fn narrow_auth_for_provider(
         &self,
         ctx: AccountContext,
-        reference: AbilityRef,
-        project: Option<FolderRef>,
-    ) -> PortFuture<'_, AbilityDescriptor> {
-        Box::pin(self.control.get_ability(ctx, reference, project))
-    }
-    fn update_ability_binding(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityBindingUpdate>,
-    ) -> PortFuture<'_, ControlCommit<AbilityDescriptor>> {
-        Box::pin(self.control.update_ability_binding(ctx, request))
-    }
-    fn set_ability_preference(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityPreferenceUpdate>,
-    ) -> PortFuture<'_, ControlCommit<AbilityPreferenceUpdate>> {
-        Box::pin(self.control.set_ability_preference(ctx, request))
-    }
-    fn set_ability_trail(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityTrailUpdate>,
-    ) -> PortFuture<'_, ControlCommit<AbilityTrailUpdate>> {
-        Box::pin(self.control.set_ability_trail(ctx, request))
+        request: NarrowProviderAuth,
+    ) -> PortFuture<'_, EngineAuthContext> {
+        Box::pin(self.provider.narrow_auth_for_provider(ctx, request))
     }
     fn lookup_mcp_dedup(
         &self,
@@ -168,16 +173,33 @@ impl ControlPort for ControlPlane {
     ) -> PortFuture<'_, Option<McpDedupHit>> {
         Box::pin(self.control.lookup_mcp_dedup(ctx, key))
     }
-    fn record_mcp_dedup(&self, ctx: AccountContext, record: McpDedupRecord) -> PortFuture<'_, ()> {
+    fn record_mcp_dedup(
+        &self,
+        ctx: AccountContext,
+        record: McpDedupRecord,
+    ) -> PortFuture<'_, McpDedupHit> {
         Box::pin(self.control.record_mcp_dedup(ctx, record))
     }
-    fn resolve_memory_target(
+    fn abort_tentative_mcp_dedup(
+        &self,
+        ctx: MaintenanceContext,
+        owner: PrincipalId,
+        actor: String,
+        keys: Vec<CommandKey>,
+        owner_call: RequestId,
+    ) -> PortFuture<'_, ()> {
+        Box::pin(
+            self.control
+                .abort_tentative_mcp_dedup(ctx, owner, actor, keys, owner_call),
+        )
+    }
+    fn inspect_memory_target(
         &self,
         ctx: AccountContext,
         target: MemoryTarget,
         category: String,
-    ) -> PortFuture<'_, ResolvedMemoryTarget> {
-        Box::pin(self.control.resolve_memory_target(ctx, target, category))
+    ) -> PortFuture<'_, MemoryTargetSnapshot> {
+        Box::pin(self.control.inspect_memory_target(ctx, target, category))
     }
     fn create_schedule(
         &self,
@@ -185,6 +207,13 @@ impl ControlPort for ControlPlane {
         request: AccountMutation<CreateSchedule>,
     ) -> PortFuture<'_, ControlCommit<AgentSchedule>> {
         Box::pin(self.control.create_schedule(ctx, request))
+    }
+    fn schedule_ability_candidate(
+        &self,
+        ctx: AccountContext,
+        selection: ScheduleAbilitySelection,
+    ) -> PortFuture<'_, ScheduleAbilityCandidate> {
+        Box::pin(self.control.schedule_ability_candidate(ctx, selection))
     }
     fn get_schedule(
         &self,
@@ -222,6 +251,14 @@ impl ControlPort for ControlPlane {
     ) -> PortFuture<'_, ControlPage<AgentSchedule>> {
         Box::pin(self.control.list_due_schedules(ctx, now, page))
     }
+    fn list_expired_schedule_runs(
+        &self,
+        ctx: MaintenanceContext,
+        now: Timestamp,
+        page: ControlPageRequest,
+    ) -> PortFuture<'_, ControlPage<ScheduleRunReceipt>> {
+        Box::pin(self.control.list_expired_schedule_runs(ctx, now, page))
+    }
     fn get_schedule_run(
         &self,
         ctx: ScheduleRunContext,
@@ -251,6 +288,14 @@ impl ControlPort for ControlPlane {
         result: ScheduleResult,
     ) -> PortFuture<'_, ScheduleRunReceipt> {
         Box::pin(self.control.record_schedule_result(ctx, result))
+    }
+    fn ensure_run_inactive(
+        &self,
+        ctx: AccountContext,
+        space: SpaceId,
+        run: AgentRunId,
+    ) -> PortFuture<'_, ()> {
+        Box::pin(self.control.ensure_run_inactive(ctx, space, run))
     }
     fn select_provider(
         &self,

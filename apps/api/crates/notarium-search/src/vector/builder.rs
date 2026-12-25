@@ -12,7 +12,7 @@ use cap_std::{
 };
 use croaring::{Bitmap, Portable};
 use notarium_core::{
-    ids::{ContentDigest, ModelProfileId, NoteId},
+    ids::{ContentDigest, NoteId},
     ports::Cancellation,
 };
 use std::{
@@ -34,7 +34,11 @@ pub struct SegmentBuilder {
 }
 
 impl SegmentBuilder {
-    pub fn new(model: &ModelProfileId, dimension: usize) -> Result<Self, VectorError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(
+        model: &notarium_core::ids::ModelProfileId,
+        dimension: usize,
+    ) -> Result<Self, VectorError> {
         let dimension = u32::try_from(dimension).map_err(|_| VectorError::InvalidDimension)?;
         Self::for_model(&VectorModel::local(model.clone(), dimension))
     }
@@ -95,7 +99,7 @@ impl SegmentBuilder {
 
     #[cfg(test)]
     pub(super) fn with_test_rows(
-        model: &ModelProfileId,
+        model: &notarium_core::ids::ModelProfileId,
         dimension: usize,
         rows: Vec<VectorChunk>,
     ) -> Self {

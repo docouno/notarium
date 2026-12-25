@@ -1,6 +1,6 @@
 use super::{PortFuture, PortStream, context::*, provider::*, types::*};
 use crate::{auth::*, classes::*, ids::*, model::*, receipt::*, value::Timestamp};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 /// Opaque continuation bound by the producer to scope, filters and revisions.
 #[derive(Clone, Debug)]
@@ -42,17 +42,24 @@ pub struct PrincipalInfo {
     pub principal: PrincipalId,
     pub kind: PrincipalKind,
     pub grant: GrantId,
+    pub account_revision: ControlRevision,
+    pub personal_space: Option<SpaceId>,
+    pub has_completion_provider: bool,
 }
 #[derive(Clone, Debug)]
 pub struct AccessibleSpace {
     pub space: Space,
+    pub slug: String,
     pub role: SpaceRole,
     pub history: HistoryScope,
+    /// Upper cursor bound from a complete canonical command.
+    pub last_seq: SpaceSeq,
 }
 #[derive(Clone, Debug)]
 pub struct ProjectInfo {
     pub folder: FolderRef,
     pub name: String,
+    pub project_slug: String,
 }
 #[derive(Clone, Debug)]
 pub struct AccountMutation<T> {
@@ -90,117 +97,165 @@ pub struct SpaceLifecycleChange {
     pub expected: ControlRevision,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum AbilityPlacement {
-    OwnedProject(FolderRef),
-    OwnedSpace(SpaceId),
-    OwnedPersonal(PrincipalId),
+/// Maximum number of active `DocClass::Skill` notes admitted in one `.abilities/`
+/// folder (enforced atomically at write time and matched by catalog readers).
+pub const MAX_ABILITIES_PER_FOLDER: usize = 512;
+
+/// Maximum number of project folders accepted by one `list_project_abilities` batch call.
+pub const MAX_PROJECT_ABILITIES_PROJECTS: usize = 512;
+
+/// Maximum cumulative `AbilitySummary` items returned by one `list_project_abilities` batch call.
+pub const MAX_PROJECT_ABILITIES_BATCH: usize = 4096;
+
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum AbilityScope {
+    Project(FolderRef),
+    Space(SpaceId),
+    Instance,
     System,
 }
-impl AbilityPlacement {
+impl AbilityScope {
     pub fn precedence(&self) -> u8 {
         match self {
-            Self::OwnedProject(_) => 0,
-            Self::OwnedSpace(_) => 1,
-            Self::OwnedPersonal(_) => 2,
+            Self::Project(_) => 0,
+            Self::Space(_) => 1,
+            Self::Instance => 2,
             Self::System => 3,
         }
     }
-}
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct AbilityIdentity {
-    pub id: AbilityId,
-    pub placement: AbilityPlacement,
-}
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct AbilityRef {
-    pub id: AbilityId,
-    pub placement: AbilityPlacement,
-    pub revision: RevisionId,
-}
-impl AbilityRef {
-    pub fn identity(&self) -> AbilityIdentity {
-        AbilityIdentity {
-            id: self.id.clone(),
-            placement: self.placement.clone(),
+
+    /// Directional attachment rule: a Role may only attach Skills at the same
+    /// or broader visible scope, never crossing Spaces or leaking downward.
+    pub fn can_attach(&self, skill_scope: &Self) -> bool {
+        match (self, skill_scope) {
+            (Self::System, Self::System) => true,
+            (Self::Instance, Self::Instance | Self::System) => true,
+            (Self::Space(s), Self::Space(t)) => s == t,
+            (Self::Space(_), Self::Instance | Self::System) => true,
+            (Self::Project(p), Self::Project(q)) => p == q,
+            (Self::Project(p), Self::Space(t)) => &p.space_id == t,
+            (Self::Project(_), Self::Instance | Self::System) => true,
+            _ => false,
+        }
+    }
+
+    pub fn in_project(&self, project: &FolderRef) -> bool {
+        match self {
+            Self::Project(folder) => folder == project,
+            Self::Space(_) => false,
+            Self::Instance | Self::System => true,
         }
     }
 }
-/// Maximum number of auxiliary resource names in a published ability descriptor.
-pub const MAX_ABILITY_AUX_FILES: usize = 256;
-pub const MAX_ABILITY_AUX_PATH_BYTES: usize = 1024;
 
-#[derive(Clone, Debug)]
-pub struct AbilityDescriptor {
-    pub reference: AbilityRef,
-    pub kind: AbilityKind,
-    pub name: String,
-    pub enabled: bool,
-    pub healthy: bool,
-    pub lifecycle: Lifecycle,
-    pub entrypoint: NoteRef,
-    pub auxiliary_files: Vec<String>,
+/// Stable logical identity of an ability across note revisions.
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AbilityIdentity {
+    System { name: String },
+    Note { note: NoteRef },
 }
-#[derive(Clone, Debug)]
-pub struct AbilityQuery {
-    pub page: ControlPageRequest,
-    pub project: Option<FolderRef>,
-    pub kind: Option<AbilityKind>,
-    pub name: Option<String>,
-    pub authoring: bool,
+impl AbilityIdentity {
+    pub fn validate_system_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    }
+
+    pub fn mute_key(&self) -> String {
+        match self {
+            Self::System { name } => format!("system:{name}"),
+            Self::Note { note } => {
+                format!("note:{}:{}", note.space_id.as_str(), note.note_id.as_str())
+            }
+        }
+    }
+
+    pub fn parse_mute_key(raw: &str) -> crate::DomainResult<Self> {
+        if let Some(name) = raw.strip_prefix("system:") {
+            if !Self::validate_system_name(name) {
+                return Err(crate::DomainError::validation(
+                    crate::error::ValidationReason::InvalidState,
+                ));
+            }
+            return Ok(Self::System {
+                name: name.to_owned(),
+            });
+        }
+        if let Some(rest) = raw.strip_prefix("note:")
+            && let Some((space, note)) = rest.split_once(':')
+        {
+            return Ok(Self::Note {
+                note: NoteRef {
+                    space_id: SpaceId::parse(space)?,
+                    note_id: NoteId::parse(note)?,
+                },
+            });
+        }
+        Err(crate::DomainError::validation(
+            crate::error::ValidationReason::InvalidState,
+        ))
+    }
 }
-#[derive(Clone, Debug)]
-pub enum AbilityResolution {
-    Resolved(Box<AbilityDescriptor>),
-    Missing,
-    Disabled,
-    Unhealthy,
-    WrongKind,
-    OutOfScope,
-    Stale,
+
+/// Revision-pinned reference to a Role or Skill (used in episodes and schedules).
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct AbilityRef {
+    pub identity: AbilityIdentity,
+    pub scope: AbilityScope,
+    pub revision: RevisionId,
 }
-#[derive(Clone, Debug)]
-pub enum AbilitySelection {
-    Exact {
-        reference: AbilityRef,
-        project: Option<FolderRef>,
+impl AbilityRef {
+    pub fn identity(&self) -> &AbilityIdentity {
+        &self.identity
+    }
+
+    pub fn note_ref(&self) -> Option<&NoteRef> {
+        match &self.identity {
+            AbilityIdentity::Note { note } => Some(note),
+            AbilityIdentity::System { .. } => None,
+        }
+    }
+
+    pub fn system_name(&self) -> Option<&str> {
+        match &self.identity {
+            AbilityIdentity::System { name } => Some(name.as_str()),
+            AbilityIdentity::Note { .. } => None,
+        }
+    }
+}
+
+/// Frontmatter skill link parsed from a Role note.
+#[derive(
+    Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum AbilitySkillLink {
+    System(String),
+    Note {
+        space_id: Option<SpaceId>,
+        note_id: NoteId,
     },
-    Name {
-        kind: AbilityKind,
-        name: String,
-        project: Option<FolderRef>,
-    },
+    Slug(String),
 }
+
+pub const MAX_ATTACHED_SKILLS: usize = 32;
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum AbilityProjects {
-    All,
-    Selected(Vec<FolderRef>),
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AbilityBindingUpdate {
-    pub ability: AbilityRef,
-    pub enabled: bool,
-    pub expected: ControlRevision,
-    pub projects: AbilityProjects,
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AbilityPreferenceUpdate {
-    pub ability: AbilityRef,
-    pub enabled: bool,
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct AbilityTrailUpdate {
-    pub source: AbilityRef,
-    pub expected_destination: Option<AbilityRef>,
-    pub destination: Option<AbilityRef>,
+pub struct SetAbilityMute {
+    pub ability: AbilityIdentity,
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<RevisionId>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum EpisodeLifecycle {
-    Active,
-    Sleeping,
-    Closed,
-}
 #[derive(Clone, Debug)]
 pub struct AgentEpisode {
     pub id: EpisodeId,
@@ -208,21 +263,16 @@ pub struct AgentEpisode {
     pub name: Option<String>,
     pub active_role: Option<AbilityRef>,
     pub project_hint: Option<FolderRef>,
-    pub lifecycle: EpisodeLifecycle,
-    pub parent: Option<EpisodeId>,
-    pub revision: ControlRevision,
-    pub acknowledgements: BTreeMap<SpaceId, AcknowledgedCursor>,
+    /// Admitted Space ID of a stored `project_hint` that resolved as
+    /// `EpisodeDiagnostic::ProjectUnavailable` (never serialized to clients).
+    pub unavailable_project_space: Option<SpaceId>,
+    pub updated_at_ms: i64,
     pub diagnostics: Vec<EpisodeDiagnostic>,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EpisodeDiagnostic {
     ProjectUnavailable,
     RoleUnavailable,
-}
-#[derive(Clone, Debug)]
-pub struct EpisodeChoice {
-    pub id: EpisodeId,
-    pub name: Option<String>,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum EpisodeSelector {
@@ -233,38 +283,91 @@ pub enum EpisodeSelector {
     Id(EpisodeId),
     Name(String),
 }
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "mode", content = "project", rename_all = "snake_case")]
+pub enum ExpectedEpisodeProject {
+    /// No optimistic precondition on the session's stored `project_hint`.
+    #[default]
+    Any,
+    /// Require the session's stored `project_hint` to be `None`.
+    Unscoped,
+    /// Require the session's stored `project_hint` to equal this project.
+    Project(FolderRef),
+    /// Require the session's stored `project_hint` to be a non-null, currently
+    /// unavailable/hidden project (`EpisodeDiagnostic::ProjectUnavailable`).
+    Unavailable,
+}
+
+impl ExpectedEpisodeProject {
+    pub fn exact(project: Option<FolderRef>) -> Self {
+        match project {
+            Some(folder) => Self::Project(folder),
+            None => Self::Unscoped,
+        }
+    }
+
+    pub fn matches(&self, current: Option<&FolderRef>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Unscoped => current.is_none(),
+            Self::Project(expected) => current == Some(expected),
+            Self::Unavailable => false,
+        }
+    }
+
+    pub fn matches_live(&self, current: Option<&FolderRef>, unavailable: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Unscoped => current.is_none() && !unavailable,
+            Self::Project(expected) => !unavailable && current == Some(expected),
+            Self::Unavailable => unavailable,
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StartEpisode {
     pub selector: EpisodeSelector,
-    /// Initial hint for a new episode. Resume/fork retains the stored selection;
-    /// changing an existing selection requires EpisodeUpdate and its CAS.
+    /// Initial hint for a new session. Resume retains the stored selection;
+    /// changing an existing selection requires EpisodeUpdate.
     pub project_hint: Option<FolderRef>,
+    /// Optional role to bind atomically in the same write transaction when
+    /// starting or resuming this session (forbidden for `BearerScope::Read`).
+    #[serde(default)]
+    pub active_role: Option<AbilityRef>,
+    /// Optimistic precondition on the session's stored `project_hint` so
+    /// bare-name role resolution cannot race a concurrent project switch.
+    #[serde(default)]
+    pub expected_project_hint: ExpectedEpisodeProject,
 }
 #[derive(Clone, Debug)]
 pub enum EpisodeStartResult {
     New(AgentEpisode),
     Resumed(AgentEpisode),
-    Forked(AgentEpisode),
-    Ambiguous(Vec<EpisodeChoice>),
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EpisodeUpdate {
     pub episode: EpisodeId,
-    pub expected: ControlRevision,
     pub name: Option<String>,
     pub active_role: Option<AbilityRef>,
     pub project_hint: Option<FolderRef>,
-    pub lifecycle: EpisodeLifecycle,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub enum AckOwner {
-    Account,
-    Episode(EpisodeId),
+pub struct BindEpisodeRole {
+    pub episode: EpisodeId,
+    pub active_role: AbilityRef,
+    pub project_hint: Option<FolderRef>,
+    #[serde(default)]
+    pub clear_project_hint: bool,
+    /// Optimistic precondition on the stored `project_hint` when inheriting the
+    /// session's project during bare-name role resolution.
+    #[serde(default)]
+    pub expected_project_hint: ExpectedEpisodeProject,
 }
-#[derive(Clone, Debug)]
-pub struct AcknowledgeDelta {
-    pub owner: AckOwner,
-    pub delivered: ChangeCursor,
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum EpisodeMutation {
+    Full(EpisodeUpdate),
+    BindRole(BindEpisodeRole),
 }
 #[derive(Clone, Debug)]
 pub struct ContextSelection {
@@ -278,7 +381,6 @@ pub struct ContextSelection {
 pub struct BootstrapContext {
     pub episode: AgentEpisode,
     pub selection: ContextSelection,
-    pub owner_acknowledgements: BTreeMap<SpaceId, AcknowledgedCursor>,
     pub continuation: Option<String>,
 }
 
@@ -288,6 +390,7 @@ pub struct McpDedupKey {
     pub request_key: CommandKey,
     pub request_hash: ContentDigest,
     pub operation: String,
+    pub caller: Option<RequestId>,
 }
 #[derive(Clone, Debug)]
 pub struct McpDedupRecord {
@@ -295,12 +398,14 @@ pub struct McpDedupRecord {
     pub safe_result: String,
     pub effect: super::telemetry::AgentEffect,
     pub ttl_ms: u64,
+    pub tentative: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct McpDedupHit {
     pub operation: String,
     pub safe_result: String,
     pub effect: super::telemetry::AgentEffect,
+    pub replayed: bool,
 }
 
 pub use super::schedules::*;
@@ -311,7 +416,10 @@ pub struct ProviderSelection {
     pub model: ModelProfileId,
     pub runtime_epochs: ProviderRuntimeEpochs,
     pub project: Option<FolderRef>,
+    pub project_only: Option<FolderRef>,
     pub policy: ProviderPolicy,
+    pub completion: Option<CompletionModelLimits>,
+    pub revocation_scope: ProviderRevocationScope,
 }
 #[derive(Clone, Debug)]
 pub struct CompletionBudget {
@@ -347,6 +455,29 @@ impl std::fmt::Debug for CompletionEvent {
 
 pub trait ControlPort: Send + Sync {
     fn resolve_auth(&self, ctx: PreAuthContext) -> PortFuture<'_, EngineAuthContext>;
+    /// Refreshes a previously verified credential and intersects its current
+    /// authority with the original delegation, project pin and branch taint.
+    fn revalidate_auth(&self, ctx: AccountContext) -> PortFuture<'_, EngineAuthContext>;
+    /// Revalidate stream authority and pin the natural expiry of this credential.
+    fn revalidate_chat_viewer(
+        &self,
+        ctx: AccountContext,
+    ) -> PortFuture<'_, (EngineAuthContext, Option<std::time::Instant>)>;
+    /// Register and revalidate short-lived authority for one canonical write or
+    /// its replay. The original grants also cover a proposal's source Space.
+    fn fence_canonical_effect(
+        &self,
+        authority: EngineAuthContext,
+        ctx: SpaceContext,
+        effect: CanonicalEffect,
+    ) -> PortFuture<'_, SpaceContext>;
+    /// Rebuilds independent authority from the same live interactive credential.
+    /// The read variant grants proposal admission without management or write authority.
+    fn revalidate_proposal_human(
+        &self,
+        ctx: AccountContext,
+        access: ProposalHumanAccess,
+    ) -> PortFuture<'_, EngineAuthContext>;
     fn whoami(&self, ctx: AccountContext) -> PortFuture<'_, PrincipalInfo>;
     fn list_spaces(
         &self,
@@ -387,17 +518,16 @@ pub trait ControlPort: Send + Sync {
         request: AccountMutation<StartEpisode>,
     ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>>;
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode>;
+    fn get_episode_by_name(
+        &self,
+        ctx: AccountContext,
+        name: String,
+    ) -> PortFuture<'_, Option<AgentEpisode>>;
     fn update_episode(
         &self,
         ctx: AccountContext,
-        request: AccountMutation<EpisodeUpdate>,
+        request: AccountMutation<EpisodeMutation>,
     ) -> PortFuture<'_, ControlCommit<AgentEpisode>>;
-    fn touch_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, ()>;
-    fn acknowledge_delta(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AcknowledgeDelta>,
-    ) -> PortFuture<'_, ControlCommit<AcknowledgedCursor>>;
     fn bootstrap_context(
         &self,
         ctx: AccountContext,
@@ -407,54 +537,51 @@ pub trait ControlPort: Send + Sync {
         space: Option<SpaceId>,
         page: ControlPageRequest,
     ) -> PortFuture<'_, BootstrapContext>;
-    fn discover_abilities(
+    fn list_ability_mutes(&self, ctx: AccountContext) -> PortFuture<'_, BTreeSet<AbilityIdentity>>;
+    fn set_ability_mute(
         &self,
         ctx: AccountContext,
-        request: AbilityQuery,
-    ) -> PortFuture<'_, ControlPage<AbilityDescriptor>>;
-    fn resolve_ability(
+        request: AccountMutation<SetAbilityMute>,
+    ) -> PortFuture<'_, ControlCommit<SetAbilityMute>>;
+    fn narrow_auth_for_provider(
         &self,
         ctx: AccountContext,
-        request: AbilitySelection,
-    ) -> PortFuture<'_, AbilityResolution>;
-    fn get_ability(
-        &self,
-        ctx: AccountContext,
-        reference: AbilityRef,
-        project: Option<FolderRef>,
-    ) -> PortFuture<'_, AbilityDescriptor>;
-    fn update_ability_binding(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityBindingUpdate>,
-    ) -> PortFuture<'_, ControlCommit<AbilityDescriptor>>;
-    fn set_ability_preference(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityPreferenceUpdate>,
-    ) -> PortFuture<'_, ControlCommit<AbilityPreferenceUpdate>>;
-    fn set_ability_trail(
-        &self,
-        ctx: AccountContext,
-        request: AccountMutation<AbilityTrailUpdate>,
-    ) -> PortFuture<'_, ControlCommit<AbilityTrailUpdate>>;
+        request: NarrowProviderAuth,
+    ) -> PortFuture<'_, EngineAuthContext>;
     fn lookup_mcp_dedup(
         &self,
         ctx: AccountContext,
         key: McpDedupKey,
     ) -> PortFuture<'_, Option<McpDedupHit>>;
-    fn record_mcp_dedup(&self, ctx: AccountContext, record: McpDedupRecord) -> PortFuture<'_, ()>;
-    fn resolve_memory_target(
+    fn record_mcp_dedup(
+        &self,
+        ctx: AccountContext,
+        record: McpDedupRecord,
+    ) -> PortFuture<'_, McpDedupHit>;
+    fn abort_tentative_mcp_dedup(
+        &self,
+        ctx: MaintenanceContext,
+        owner: PrincipalId,
+        actor: String,
+        keys: Vec<CommandKey>,
+        owner_call: RequestId,
+    ) -> PortFuture<'_, ()>;
+    fn inspect_memory_target(
         &self,
         ctx: AccountContext,
         target: MemoryTarget,
         category: String,
-    ) -> PortFuture<'_, ResolvedMemoryTarget>;
+    ) -> PortFuture<'_, MemoryTargetSnapshot>;
     fn create_schedule(
         &self,
         ctx: AccountContext,
         request: AccountMutation<CreateSchedule>,
     ) -> PortFuture<'_, ControlCommit<AgentSchedule>>;
+    fn schedule_ability_candidate(
+        &self,
+        ctx: AccountContext,
+        selection: ScheduleAbilitySelection,
+    ) -> PortFuture<'_, ScheduleAbilityCandidate>;
     fn get_schedule(
         &self,
         ctx: SpaceContext,
@@ -481,6 +608,12 @@ pub trait ControlPort: Send + Sync {
         now: Timestamp,
         page: ControlPageRequest,
     ) -> PortFuture<'_, ControlPage<AgentSchedule>>;
+    fn list_expired_schedule_runs(
+        &self,
+        ctx: MaintenanceContext,
+        now: Timestamp,
+        page: ControlPageRequest,
+    ) -> PortFuture<'_, ControlPage<ScheduleRunReceipt>>;
     fn get_schedule_run(
         &self,
         ctx: ScheduleRunContext,
@@ -503,6 +636,12 @@ pub trait ControlPort: Send + Sync {
         ctx: MaintenanceContext,
         result: ScheduleResult,
     ) -> PortFuture<'_, ScheduleRunReceipt>;
+    fn ensure_run_inactive(
+        &self,
+        ctx: AccountContext,
+        space: SpaceId,
+        run: AgentRunId,
+    ) -> PortFuture<'_, ()>;
     fn select_provider(
         &self,
         ctx: SpaceContext,

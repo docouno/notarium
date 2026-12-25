@@ -9,9 +9,12 @@ dual-dialect canonical storage with CAS, control storage and rebuildable
 structural projections. The engine ports support declarative Markdown views,
 board reads and knowledge graphs. Control services cover transport-independent
 authentication, Space access, OAuth issuance, OIDC identity, provider services,
-account context, schedule claims, content-free telemetry and backup snapshots.
-The hybrid search library provides search and recall. Transport-independent Yrs rooms support live Markdown editing. Agents and
-the product UI arrive in subsequent waves.
+account context, schedule claims and content-free telemetry.
+The archive library provides ZIP jobs, paired backup, restore and verification for
+SQLite and PostgreSQL with S3-compatible CAS.
+The hybrid search library provides search and recall. Transport-independent Yrs rooms support live Markdown editing. The agent library shares one MCP tool registry across external clients,
+supervised chat runs and scheduled Keepers. The runnable API and greeting
+screen still serve development examples.
 
 ## Start developing
 
@@ -77,11 +80,13 @@ See [development commands and ownership](docs/development.md) for details.
 The implemented library boundaries are documented in [core contracts](docs/core-contracts.md),
 [document syntax](docs/syntax.md), [canonical storage](docs/storage.md) and
 [live collaboration](docs/collab.md).
-See [control storage](docs/control.md) for the control-plane primitives.
+See [control storage](docs/control.md) for the control-plane primitives and
+[MCP tools, chat runs and Keepers](docs/agents.md) for the agent services.
 See [hybrid search](docs/search.md) for search and recall, model setup, and the
 offline scale gate.
 The [projections guide](docs/projections.md) covers note views, graph queries
 and the SQLite and PostgreSQL acceptance workload.
+See [archive jobs and recovery](docs/archive-jobs.md) for library entry points.
 
 ## Contract and delivery
 
@@ -94,9 +99,12 @@ docker run --rm -p 127.0.0.1:3000:3000 notarium:local
 
 The contract comes from actual `notarium-http` declarations; a test detects drift
 in `packages/api-contract/openapi.v1.json`. Desktop packaging builds Rust first
-and includes the executable sidecar outside `app.asar`. Sidecar startup/security
-and migration remain scaffolds: their binaries only support `--help` and reject
-normal operation. The server image runs as UID 1000 without a Node runtime.
+and includes the executable sidecar outside `app.asar`. Separate integration
+tests run vault synchronization and the loopback sidecar against canonical storage.
+The sidecar and migrator expose `--help` and reject normal startup until their application
+lifecycles are available. The sidecar also runs the internal SQLite verification
+process for archive operations. The server image runs as UID 1000 without a
+Node runtime.
 
 ## License
 
