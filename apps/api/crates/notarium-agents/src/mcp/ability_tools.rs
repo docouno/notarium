@@ -485,34 +485,85 @@ impl AbilityErrorWitnesses {
         }
     }
 
-    fn finish_error(
+    async fn finish_error(
         &mut self,
         call: &ToolCallContext<'_>,
         checkpoint: notarium_core::ports::BranchEgressScope,
-        error: &PortError,
+        error: PortError,
         force_commit: bool,
         foreign_observed: bool,
-    ) -> Result<(), PortError> {
-        let should_commit =
-            force_commit || notarium_core::auth::PendingTaint::commits_on_error(error);
-        if should_commit {
-            if force_commit {
+    ) -> Result<PortError, PortError> {
+        if !call.is_in_app() {
+            if !force_commit && !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                call.rollback_egress(checkpoint);
+            }
+            return Ok(error);
+        }
+        let is_keeper = matches!(call.auth.kind(), PrincipalKind::Keeper(_));
+        let extra_foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind> =
+            self.skill_spaces
+                .iter()
+                .filter(|id| !is_keeper && call.auth.pinned_write_space() != Some(*id))
+                .map(|id| (id.clone(), super::ForeignSpaceWitnessKind::Skill))
+                .collect();
+        if force_commit {
+            let overflowed = call.egress_overflowed();
+            call.rollback_egress(checkpoint);
+            if extra_foreign.is_empty() {
+                return Ok(DomainError::ResourceNotFound.into());
+            }
+            let checks: Vec<_> = extra_foreign
+                .iter()
+                .map(|(id, kind)| (id.clone(), *kind))
+                .collect();
+            let cut = match Box::pin(call.verify_egress_batch_fresh(&[], &checks, None)).await {
+                Ok(cut) => cut,
+                Err(check_err) => return Ok(call.collapse_hidden(check_err)),
+            };
+            let all_live = extra_foreign
+                .iter()
+                .all(|(id, kind)| cut.foreign_allowed(call, id, *kind));
+            if !overflowed {
+                for (id, kind) in &extra_foreign {
+                    if cut.foreign_allowed(call, id, *kind) {
+                        call.witness_foreign_space_error(id, *kind)?;
+                    }
+                }
+            }
+            if all_live {
                 call.preserve_egress_on_transient_error();
+                return Ok(error);
             }
-            call.settle_rejected_egress(checkpoint)?;
-            if self.system_ability {
-                call.record_system_ability("")?;
-            }
-            for space_id in &self.skill_spaces {
-                call.witness_foreign_space_error(space_id, super::ForeignSpaceWitnessKind::Skill)?;
-            }
-            if foreign_observed {
+            return Ok(DomainError::ResourceNotFound.into());
+        }
+        let preserve_system_class_forbidden = matches!(
+            &error,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::ClassEgressForbidden
+        );
+        let settled = call
+            .settle_rejected_error_egress_with_system(
+                checkpoint.clone(),
+                checkpoint.clone(),
+                None,
+                extra_foreign,
+                self.system_ability,
+                preserve_system_class_forbidden,
+                error,
+            )
+            .await?;
+        if foreign_observed && notarium_core::auth::PendingTaint::commits_on_error(&settled) {
+            let pinned = call.auth.pinned_write_space();
+            let surviving = call.egress_delta_since(&checkpoint).spaces();
+            if let Some(pin) = pinned
+                && surviving
+                    .iter()
+                    .any(|id| id != pin && !call.auth.is_instance_space(id))
+            {
                 call.auth.taint().mark_external_read();
             }
-        } else {
-            call.rollback_egress(checkpoint);
         }
-        Ok(())
+        Ok(settled)
     }
 }
 
@@ -600,7 +651,7 @@ async fn admit_and_witness_foreign_ability_target(
     {
         return Ok(scope);
     }
-    let Some(grant) = call.auth.spaces().get(space_id) else {
+    let Some(grant) = scope.auth().spaces().get(space_id) else {
         return Err(DomainError::ResourceNotFound.into());
     };
     if grant.project_root.is_some() || !grant.read_classes.contains(&DocClass::Skill) {
@@ -1625,14 +1676,16 @@ async fn list_with_project(
     }
     .await;
     if let Err(error) = outcome {
-        err_witnesses.finish_error(
-            call,
-            err_checkpoint,
-            &error,
-            foreign_cursor_incarnation,
-            false,
-        )?;
-        return Err(error);
+        let settled = err_witnesses
+            .finish_error(
+                call,
+                err_checkpoint,
+                error,
+                foreign_cursor_incarnation,
+                false,
+            )
+            .await?;
+        return Err(settled);
     }
     outcome
 }
@@ -2343,8 +2396,10 @@ async fn get(call: &mut ToolCallContext<'_>, args: GetArgs) -> Result<Value, Por
     }
     .await;
     if let Err(error) = outcome {
-        err_witnesses.finish_error(call, err_checkpoint, &error, false, false)?;
-        return Err(error);
+        let settled = err_witnesses
+            .finish_error(call, err_checkpoint, error, false, false)
+            .await?;
+        return Err(settled);
     }
     outcome
 }
@@ -2920,12 +2975,16 @@ async fn use_ability(
                 call.rollback_egress(prep_checkpoint);
                 return replay_bound_role_payload(call, episode_id, &saved, budget_tokens).await;
             }
-            err_witnesses.finish_error(call, prep_checkpoint, &error, false, foreign_observed)?;
-            return Err(error);
+            let settled = err_witnesses
+                .finish_error(call, prep_checkpoint, error, false, foreign_observed)
+                .await?;
+            return Err(settled);
         }
         Err(error) => {
-            err_witnesses.finish_error(call, prep_checkpoint, &error, false, foreign_observed)?;
-            return Err(error);
+            let settled = err_witnesses
+                .finish_error(call, prep_checkpoint, error, false, foreign_observed)
+                .await?;
+            return Err(settled);
         }
     };
 
@@ -3020,8 +3079,10 @@ async fn use_ability(
     }
     .await;
     if let Err(error) = outcome {
-        err_witnesses.finish_error(call, prep_checkpoint, &error, false, foreign_observed)?;
-        return Err(error);
+        let settled = err_witnesses
+            .finish_error(call, prep_checkpoint, error, false, foreign_observed)
+            .await?;
+        return Err(settled);
     }
     if foreign_observed {
         call.auth.taint().mark_external_read();
@@ -3436,8 +3497,10 @@ async fn replay_pinned_role_payload(
         }
         .await;
     if let Err(error) = outcome {
-        err_witnesses.finish_error(call, err_checkpoint, &error, false, foreign_observed)?;
-        return Err(error);
+        let settled = err_witnesses
+            .finish_error(call, err_checkpoint, error, false, foreign_observed)
+            .await?;
+        return Err(settled);
     }
     if foreign_observed {
         call.auth.taint().mark_external_read();
@@ -3496,8 +3559,10 @@ pub(super) async fn validate_session_role(
     }
     .await;
     if let Err(error) = outcome {
-        err_witnesses.finish_error(call, err_checkpoint, &error, false, false)?;
-        return Err(error);
+        let settled = err_witnesses
+            .finish_error(call, err_checkpoint, error, false, false)
+            .await?;
+        return Err(settled);
     }
     outcome
 }

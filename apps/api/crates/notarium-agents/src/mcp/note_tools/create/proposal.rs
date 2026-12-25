@@ -235,16 +235,8 @@ pub(in crate::mcp::note_tools) async fn prepare(
         Some(DocClass::UserDoc),
         Some(required_project),
     );
-    struct InvalidCreateDelta {
-        index: usize,
-        delta: notarium_core::ports::BranchEgressScope,
-        foreign: std::collections::BTreeMap<
-            notarium_core::ids::SpaceId,
-            crate::mcp::ForeignSpaceWitnessKind,
-        >,
-    }
     let batch_checkpoint = provider.egress_checkpoint();
-    let mut invalid_deltas: Vec<InvalidCreateDelta> = Vec::new();
+    let mut invalid_deltas: Vec<crate::mcp::RejectedProposalDelta> = Vec::new();
     let mut steps = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
         let item_checkpoint = provider.egress_checkpoint();
@@ -331,7 +323,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
             {
                 let (delta, foreign) = provider.take_settled_rejected_egress_since(item_checkpoint);
                 if provider.is_in_app() && (!delta.is_empty() || !foreign.is_empty()) {
-                    invalid_deltas.push(InvalidCreateDelta {
+                    invalid_deltas.push(crate::mcp::RejectedProposalDelta {
                         index,
                         delta,
                         foreign,
@@ -343,28 +335,15 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 }
             }
             Err(error) => {
-                let mut prior_foreign = std::collections::BTreeMap::<
-                    notarium_core::ids::SpaceId,
-                    crate::mcp::ForeignSpaceWitnessKind,
-                >::new();
-                for invalid in &invalid_deltas {
-                    for (id, kind) in &invalid.foreign {
-                        prior_foreign
-                            .entry(id.clone())
-                            .and_modify(|cur| *cur = (*cur).max(*kind))
-                            .or_insert(*kind);
-                    }
-                }
                 let settled = provider
-                    .settle_pre_commit_error_delta(batch_checkpoint, Some(required_scope), error)
+                    .settle_proposal_fatal_error(
+                        batch_checkpoint,
+                        Some(required_scope),
+                        &invalid_deltas,
+                        std::collections::BTreeMap::new(),
+                        error,
+                    )
                     .await;
-                if provider.is_in_app() && PendingTaint::commits_on_error(&settled) {
-                    for (id, kind) in prior_foreign {
-                        let _ = provider
-                            .witness_foreign_space_error_if_live(&id, kind)
-                            .await?;
-                    }
-                }
                 return Err(settled);
             }
         });
@@ -372,124 +351,78 @@ pub(in crate::mcp::note_tools) async fn prepare(
     let has_ready = steps
         .iter()
         .any(|step| matches!(step, CreateStep::Ready(_)));
-    corpus::record_folder_origin(provider, &provider_scope, &place.project.reference)
-        .await
-        .map_err(|err| provider.collapse_hidden(err))?;
-    if has_ready && provider.is_in_app() {
-        let mut witnessed_anchors =
-            std::collections::BTreeSet::from([place.project.reference.clone()]);
-        let mut extra_anchors = Vec::new();
-        for step in &steps {
-            if let CreateStep::Ready(draft) = step
-                && witnessed_anchors.insert(draft.destination.anchor.clone())
-            {
-                extra_anchors.push(draft.destination.anchor.clone());
+    let folder_witnesses: Result<(), PortError> = async {
+        corpus::record_folder_origin(provider, &provider_scope, &place.project.reference)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
+        if has_ready && provider.is_in_app() {
+            let mut witnessed_anchors =
+                std::collections::BTreeSet::from([place.project.reference.clone()]);
+            let mut extra_anchors = Vec::new();
+            for step in &steps {
+                if let CreateStep::Ready(draft) = step
+                    && witnessed_anchors.insert(draft.destination.anchor.clone())
+                {
+                    extra_anchors.push(draft.destination.anchor.clone());
+                }
             }
-        }
-        if !extra_anchors.is_empty() {
-            let project_pin = crate::mcp::note_tools::hidden_note_project_pin(
-                &provider_scope,
-                provider
-                    .provider_selection(&provider_scope)
-                    .await
-                    .map_err(|err| provider.collapse_hidden(err))?
-                    .as_ref(),
-            );
-            corpus::preload_folder_origins(provider, &provider_scope, &project_pin, &extra_anchors)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
-            for anchor in &extra_anchors {
-                crate::mcp::note_tools::witness_cached_folder(
+            if !extra_anchors.is_empty() {
+                let project_pin = crate::mcp::note_tools::hidden_note_project_pin(
+                    &provider_scope,
+                    provider
+                        .provider_selection(&provider_scope)
+                        .await
+                        .map_err(|err| provider.collapse_hidden(err))?
+                        .as_ref(),
+                );
+                corpus::preload_folder_origins(
                     provider,
                     &provider_scope,
                     &project_pin,
-                    anchor,
+                    &extra_anchors,
                 )
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
+                for anchor in &extra_anchors {
+                    crate::mcp::note_tools::witness_cached_folder(
+                        provider,
+                        &provider_scope,
+                        &project_pin,
+                        anchor,
+                    )
+                    .await
+                    .map_err(|err| provider.collapse_hidden(err))?;
+                }
             }
         }
+        Ok(())
     }
-    if provider.is_in_app() {
-        let ready_delta = provider.egress_delta_since(&batch_checkpoint);
-        let ready_foreign = provider.foreign_error_spaces(&ready_delta);
-        let mut deltas: Vec<&notarium_core::ports::BranchEgressScope> =
-            Vec::with_capacity(invalid_deltas.len() + 1);
-        if !ready_delta.is_empty() {
-            deltas.push(&ready_delta);
-        }
-        let mut foreign_checks: Vec<(
-            notarium_core::ids::SpaceId,
-            crate::mcp::ForeignSpaceWitnessKind,
-        )> = ready_foreign
-            .iter()
-            .map(|(id, kind)| (id.clone(), *kind))
-            .collect();
-        for invalid in &invalid_deltas {
-            if !invalid.delta.is_empty() {
-                deltas.push(&invalid.delta);
-            }
-            for (id, kind) in &invalid.foreign {
-                foreign_checks.push((id.clone(), *kind));
-            }
-        }
-        let cut = match Box::pin(provider.verify_egress_batch_fresh(
-            &deltas,
-            &foreign_checks,
+    .await;
+    if let Err(error) = folder_witnesses {
+        let settled = provider
+            .settle_proposal_fatal_error(
+                batch_checkpoint,
+                Some(required_scope),
+                &invalid_deltas,
+                std::collections::BTreeMap::new(),
+                error,
+            )
+            .await;
+        return Err(settled);
+    }
+    let (collapse_indices, _) = provider
+        .settle_batch_proposal_egress(
+            batch_checkpoint,
             Some(required_scope),
-        ))
-        .await
-        {
-            Ok(cut) => cut,
-            Err(err) => {
-                provider.rollback_egress(batch_checkpoint);
-                return Err(err);
-            }
+            invalid_deltas,
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .await?;
+    for index in collapse_indices {
+        steps[index] = CreateStep::Invalid {
+            code: DomainError::ResourceNotFound.code().to_owned(),
         };
-        if !cut.delta_allowed(provider, &ready_delta, Some(required_scope)) {
-            provider.rollback_egress(batch_checkpoint);
-            let mut all_foreign = ready_foreign;
-            for invalid in &invalid_deltas {
-                for (id, kind) in &invalid.foreign {
-                    all_foreign
-                        .entry(id.clone())
-                        .and_modify(|cur| *cur = (*cur).max(*kind))
-                        .or_insert(*kind);
-                }
-            }
-            for (id, kind) in all_foreign {
-                if cut.foreign_allowed(provider, &id, kind) {
-                    provider.witness_foreign_space_error(&id, kind)?;
-                }
-            }
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        for InvalidCreateDelta {
-            index,
-            delta,
-            foreign,
-        } in invalid_deltas
-        {
-            let delta_ok =
-                delta.is_empty() || cut.delta_allowed(provider, &delta, Some(required_scope));
-            let foreign_ok = foreign
-                .iter()
-                .all(|(id, kind)| cut.foreign_allowed(provider, id, *kind));
-            for (id, kind) in foreign {
-                if cut.foreign_allowed(provider, &id, kind) {
-                    provider.witness_foreign_space_error(&id, kind)?;
-                }
-            }
-            if delta_ok && foreign_ok {
-                if !delta.is_empty() {
-                    provider.merge_egress(delta)?;
-                }
-            } else {
-                steps[index] = CreateStep::Invalid {
-                    code: DomainError::ResourceNotFound.code().to_owned(),
-                };
-            }
-        }
     }
     if !has_ready {
         return Err(invalid(ValidationReason::InvalidQuery));

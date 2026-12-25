@@ -115,29 +115,48 @@ pub(super) async fn locate_note_preflight(
         0 => Err(DomainError::ResourceNotFound.into()),
         1 => Ok(admitted.into_iter().next().expect("checked single match")),
         _ => {
+            let error = invalid(ValidationReason::ScopeMismatch);
             if call.is_in_app() {
+                let cp = call.egress_checkpoint();
+                let is_keeper = matches!(
+                    call.auth.kind(),
+                    notarium_core::auth::PrincipalKind::Keeper(_)
+                );
+                let mut extra_foreign = std::collections::BTreeMap::new();
+                let mut witness_err = None;
                 for (scope, note) in &admitted {
                     let space_id = &scope.scope().space_id;
                     if call.auth.pinned_write_space() == Some(space_id)
-                        || matches!(
-                            call.auth.kind(),
-                            notarium_core::auth::PrincipalKind::Keeper(_)
-                        )
+                        || is_keeper
+                        || !scope.auth().can_access_space_wide(space_id)
                     {
-                        record_note_origin_by_id(call, scope, &note.reference.note_id)
-                            .await
-                            .map_err(|err| call.collapse_hidden(err))?;
+                        if let Err(err) =
+                            record_note_origin_by_id(call, scope, &note.reference.note_id).await
+                        {
+                            witness_err = Some(call.collapse_hidden(err));
+                            break;
+                        }
                     } else {
                         let kind = if note.facts.class == DocClass::Skill {
                             super::ForeignSpaceWitnessKind::Skill
                         } else {
                             super::ForeignSpaceWitnessKind::Metadata
                         };
-                        call.witness_foreign_space_error(space_id, kind)?;
+                        extra_foreign
+                            .entry(space_id.clone())
+                            .and_modify(|cur: &mut super::ForeignSpaceWitnessKind| {
+                                *cur = (*cur).max(kind);
+                            })
+                            .or_insert(kind);
                     }
                 }
+                let final_err = witness_err.unwrap_or(error);
+                let settled = call
+                    .settle_rejected_error_egress(cp.clone(), cp, None, extra_foreign, final_err)
+                    .await?;
+                return Err(settled);
             }
-            Err(invalid(ValidationReason::ScopeMismatch))
+            Err(error)
         }
     }
 }
@@ -244,7 +263,7 @@ pub(super) async fn admit_space_root_boundary(
     if !call.is_in_app() {
         return Ok(());
     }
-    let Some(grant) = call.auth.spaces().get(&scope.scope().space_id) else {
+    let Some(grant) = scope.auth().spaces().get(&scope.scope().space_id) else {
         return Err(DomainError::ResourceNotFound.into());
     };
     if grant.project_root.is_some() {

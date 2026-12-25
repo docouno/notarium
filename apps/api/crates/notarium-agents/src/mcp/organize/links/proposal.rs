@@ -113,6 +113,7 @@ pub(in crate::mcp) async fn plan_links(
     name: ToolName,
     args: Value,
     note_scope: Option<notarium_core::model::HistoryScope>,
+    trigger_foreign_space: Option<&SpaceId>,
 ) -> Result<
     (
         Vec<ProposalLink>,
@@ -144,13 +145,8 @@ pub(in crate::mcp) async fn plan_links(
         std::collections::BTreeMap::<SpaceId, super::super::super::ForeignSpaceWitnessKind>::new();
     let mut observed = BTreeMap::<Source, (RevisionId, Option<FolderId>)>::new();
     let mut planned = Vec::with_capacity(links.len());
-    struct RejectedLinkDelta {
-        index: usize,
-        delta: BranchEgressScope,
-        foreign: std::collections::BTreeMap<SpaceId, super::super::super::ForeignSpaceWitnessKind>,
-    }
     let batch_checkpoint = provider.egress_checkpoint();
-    let mut rejected_deltas = Vec::<RejectedLinkDelta>::new();
+    let mut rejected_deltas = Vec::<crate::mcp::RejectedProposalDelta>::new();
     for link in links {
         let item_checkpoint = provider.egress_checkpoint();
         let mut item_non_primary_space: Option<(
@@ -267,15 +263,11 @@ pub(in crate::mcp) async fn plan_links(
                 }
                 let index = planned.len();
                 if provider.is_in_app() && (!delta.is_empty() || !foreign.is_empty()) {
-                    rejected_deltas.push(RejectedLinkDelta {
+                    rejected_deltas.push(crate::mcp::RejectedProposalDelta {
                         index,
                         delta,
                         foreign,
                     });
-                } else {
-                    for (id, kind) in foreign {
-                        record_foreign(&mut observed_non_primary_spaces, id, kind);
-                    }
                 }
                 let code = provider.batch_domain_error_code(&error);
                 planned.push(ProposalLink::Rejected {
@@ -283,66 +275,22 @@ pub(in crate::mcp) async fn plan_links(
                 });
             }
             Err(error) => {
-                if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                    return Err(error);
+                let mut extra_item_foreign = std::collections::BTreeMap::new();
+                if let Some((id, kind)) = item_non_primary_space {
+                    record_foreign(&mut extra_item_foreign, id, kind);
                 }
-                let mut item_foreign = std::collections::BTreeMap::<
-                    SpaceId,
-                    super::super::super::ForeignSpaceWitnessKind,
-                >::new();
-                for (id, kind) in
-                    provider.foreign_error_spaces(&provider.egress_delta_since(&item_checkpoint))
-                {
-                    record_foreign(&mut item_foreign, id, kind);
+                for (id, kind) in observed_non_primary_spaces {
+                    record_foreign(&mut extra_item_foreign, id, kind);
                 }
-                if let Some((id, kind)) = &item_non_primary_space {
-                    record_foreign(&mut item_foreign, id.clone(), *kind);
-                }
-                let mut prior_foreign = std::collections::BTreeMap::<
-                    SpaceId,
-                    super::super::super::ForeignSpaceWitnessKind,
-                >::new();
-                for rejected in &rejected_deltas {
-                    for (id, kind) in &rejected.foreign {
-                        record_foreign(&mut prior_foreign, id.clone(), *kind);
-                    }
-                }
-                let mut settled = provider
-                    .settle_pre_commit_error_delta(item_checkpoint.clone(), None, error)
+                let settled = provider
+                    .settle_proposal_fatal_error(
+                        batch_checkpoint,
+                        None,
+                        &rejected_deltas,
+                        extra_item_foreign,
+                        error,
+                    )
                     .await;
-                if provider.is_in_app() {
-                    let mut live_item_foreign = Vec::new();
-                    let mut item_foreign_revoked = false;
-                    for (id, kind) in item_foreign {
-                        let live = match provider
-                            .witness_foreign_space_error_if_live(&id, kind)
-                            .await
-                        {
-                            Ok(live) => live,
-                            Err(err) => {
-                                provider.rollback_egress(item_checkpoint);
-                                return Err(err);
-                            }
-                        };
-                        if live {
-                            live_item_foreign.push((id, kind));
-                        } else {
-                            item_foreign_revoked = true;
-                        }
-                    }
-                    if item_foreign_revoked {
-                        provider.rollback_egress(item_checkpoint);
-                        for (id, kind) in live_item_foreign {
-                            provider.witness_foreign_space_error(&id, kind)?;
-                        }
-                        settled = DomainError::ResourceNotFound.into();
-                    }
-                    for (id, kind) in prior_foreign {
-                        let _ = provider
-                            .witness_foreign_space_error_if_live(&id, kind)
-                            .await?;
-                    }
-                }
                 return Err(settled);
             }
         }
@@ -351,101 +299,36 @@ pub(in crate::mcp) async fn plan_links(
         .iter()
         .all(|item| matches!(item, ProposalLink::Rejected { .. }))
     {
-        let mut all_foreign = std::collections::BTreeMap::<
-            SpaceId,
-            super::super::super::ForeignSpaceWitnessKind,
-        >::new();
-        for rejected in &rejected_deltas {
-            for (id, kind) in &rejected.foreign {
-                record_foreign(&mut all_foreign, id.clone(), *kind);
-            }
-        }
-        for (id, kind) in all_foreign {
-            let _ = provider
-                .witness_foreign_space_error_if_live(&id, kind)
-                .await?;
-        }
-        return Err(DomainError::ResourceNotFound.into());
+        let settled = provider
+            .settle_proposal_fatal_error(
+                batch_checkpoint,
+                None,
+                &rejected_deltas,
+                observed_non_primary_spaces,
+                DomainError::ResourceNotFound.into(),
+            )
+            .await;
+        return Err(settled);
     }
-    if provider.is_in_app() {
-        let ready_delta = provider.egress_delta_since(&batch_checkpoint);
-        let mut deltas: Vec<&BranchEgressScope> = Vec::with_capacity(rejected_deltas.len() + 1);
-        if !ready_delta.is_empty() {
-            deltas.push(&ready_delta);
-        }
-        let ready_foreign = provider.foreign_error_spaces(&ready_delta);
-        let mut foreign_checks: Vec<(SpaceId, super::super::super::ForeignSpaceWitnessKind)> =
-            observed_non_primary_spaces
-                .iter()
-                .map(|(id, kind)| (id.clone(), *kind))
-                .collect();
-        for (id, kind) in &ready_foreign {
-            foreign_checks.push((id.clone(), *kind));
-        }
-        for rejected in &rejected_deltas {
-            if !rejected.delta.is_empty() {
-                deltas.push(&rejected.delta);
-            }
-            for (id, kind) in &rejected.foreign {
-                foreign_checks.push((id.clone(), *kind));
-            }
-        }
-        if !deltas.is_empty() || !foreign_checks.is_empty() {
-            let cut =
-                match Box::pin(provider.verify_egress_batch_fresh(&deltas, &foreign_checks, None))
-                    .await
-                {
-                    Ok(cut) => cut,
-                    Err(err) => {
-                        provider.rollback_egress(batch_checkpoint);
-                        return Err(err);
-                    }
-                };
-            if !ready_delta.is_empty() && !cut.delta_allowed(provider, &ready_delta, None) {
-                provider.rollback_egress(batch_checkpoint);
-                let mut all_foreign = observed_non_primary_spaces;
-                for (id, kind) in ready_foreign {
-                    record_foreign(&mut all_foreign, id, kind);
-                }
-                for rejected in &rejected_deltas {
-                    for (id, kind) in &rejected.foreign {
-                        record_foreign(&mut all_foreign, id.clone(), *kind);
-                    }
-                }
-                for (id, kind) in all_foreign {
-                    if cut.foreign_allowed(provider, &id, kind) {
-                        provider.witness_foreign_space_error(&id, kind)?;
-                    }
-                }
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            for RejectedLinkDelta {
-                index,
-                delta,
-                foreign,
-            } in rejected_deltas
-            {
-                let delta_ok = delta.is_empty() || cut.delta_allowed(provider, &delta, None);
-                let foreign_ok = foreign
-                    .iter()
-                    .all(|(id, kind)| cut.foreign_allowed(provider, id, *kind));
-                for (id, kind) in foreign {
-                    if cut.foreign_allowed(provider, &id, kind) {
-                        provider.witness_foreign_space_error(&id, kind)?;
-                        record_foreign(&mut observed_non_primary_spaces, id, kind);
-                    }
-                }
-                if delta_ok && foreign_ok {
-                    if !delta.is_empty() {
-                        provider.merge_egress(delta)?;
-                    }
-                } else {
-                    planned[index] = ProposalLink::Rejected {
-                        error: DomainError::ResourceNotFound.code().to_owned(),
-                    };
-                }
-            }
-        }
+    let required_foreign = trigger_foreign_space
+        .cloned()
+        .map(|id| (id, super::super::super::ForeignSpaceWitnessKind::Metadata));
+    let (collapse_indices, live_foreign) = provider
+        .settle_batch_proposal_egress(
+            batch_checkpoint,
+            None,
+            rejected_deltas,
+            observed_non_primary_spaces.clone(),
+            required_foreign,
+        )
+        .await?;
+    for (id, kind) in live_foreign {
+        record_foreign(&mut observed_non_primary_spaces, id, kind);
+    }
+    for index in collapse_indices {
+        planned[index] = ProposalLink::Rejected {
+            error: DomainError::ResourceNotFound.code().to_owned(),
+        };
     }
     Ok((planned, observed_non_primary_spaces))
 }

@@ -525,8 +525,8 @@ async fn map_folder_error(
         call.rollback_uncommitted_hidden(pre_commit.clone(), &collapsed);
         return collapsed;
     }
-    let confined = async {
-        let pair = match context {
+    let confined = || async {
+        let pair = match &context {
             FolderErrorContext::Preflight {
                 mutation_class,
                 addressed_project,
@@ -537,13 +537,13 @@ async fn map_folder_error(
                 confine_folder_scope(
                     call,
                     scope.clone(),
-                    mutation_class,
-                    addressed_project,
-                    requires_space_wide,
+                    *mutation_class,
+                    *addressed_project,
+                    *requires_space_wide,
                     false,
                 )
                 .await?,
-                planned_project,
+                *planned_project,
             ),
             FolderErrorContext::PostWrite(route, _) => (
                 route
@@ -558,7 +558,7 @@ async fn map_folder_error(
     let witness = Box::pin(async {
         match &error {
             PortError::Domain(DomainError::AbilityWriteForbidden) => {
-                let (scope, project) = confined.await?;
+                let (scope, project) = confined().await?;
                 let result = witness_ability_write_forbidden(call, &scope, folder).await;
                 if !matches!(
                     result,
@@ -569,14 +569,14 @@ async fn map_folder_error(
                 witness_folder_pair(call, &scope, folder, dest_folder, project).await?;
             }
             PortError::Domain(DomainError::RevisionConflict { .. }) => {
-                let (scope, project) = confined.await?;
+                let (scope, project) = confined().await?;
                 if call.tool == ToolName::RenameProject {
                     witness_space_wide_folder_projects(call, &scope).await?;
                 }
                 witness_folder_pair(call, &scope, folder, dest_folder, project).await?;
             }
             PortError::Domain(DomainError::SpaceReadOnly) => {
-                let (scope, project) = confined.await?;
+                let (scope, project) = confined().await?;
                 let space = call
                     .registry
                     .catalog
@@ -604,7 +604,7 @@ async fn map_folder_error(
                 }
             }
             PortError::Domain(DomainError::PathConflict { target }) => {
-                let (scope, project) = confined.await?;
+                let (scope, project) = confined().await?;
                 // A conflicting sibling may itself be a nested project.
                 witness_space_wide_folder_projects(call, &scope).await?;
                 let parent = target.parent.as_ref().map(|id| FolderRef {
@@ -626,16 +626,25 @@ async fn map_folder_error(
                         | ValidationReason::InvalidPathComponent
                 ) =>
             {
-                let (scope, project) = confined.await?;
+                let (scope, project) = confined().await?;
                 witness_folder_pair(call, &scope, folder, dest_folder, project).await?;
                 if diagnostic.reason == ValidationReason::InvalidState {
                     witness_space_wide_folder_projects(call, &scope).await?;
                 }
             }
             _ if notarium_core::auth::PendingTaint::commits_on_error(&error) => {
-                let _ = confined.await?;
+                let _ = confined().await?;
             }
             _ => {}
+        }
+        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            let (post_scope, _) = confined().await?;
+            if !crate::mcp::egress_allowed_under_scope(
+                &post_scope,
+                &call.egress_delta_since(pre_commit),
+            ) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
         }
         Ok(())
     })
@@ -1114,34 +1123,53 @@ async fn witness_hidden_folder_receipt(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder_id: &FolderId,
-) -> Result<Option<FolderId>, PortError> {
-    let scope = call.confined_space(scope.scope().clone()).await?;
-    let space_id = &scope.scope().space_id;
+) -> Result<(Option<FolderId>, SpaceContext), PortError> {
+    let cp = call.egress_checkpoint();
+    let scope = call.confine_post_write_scope(scope.clone()).await?;
+    let space_id = scope.scope().space_id.clone();
     let reference = FolderRef {
         space_id: space_id.clone(),
         folder_id: folder_id.clone(),
     };
     match corpus::record_folder_origin_info(call, &scope, &reference).await {
-        Ok(origin) => return Ok(origin.and_then(|origin| origin.project)),
+        Ok(origin) => {
+            let post = call.confine_post_write_scope(scope).await?;
+            if !crate::mcp::egress_allowed_under_scope(&post, &call.egress_delta_since(&cp)) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            return Ok((origin.and_then(|origin| origin.project), post));
+        }
         Err(error) if corpus::hidden(&error) => {}
         Err(error) => return Err(error),
     }
     let live = admit_trashed_replay_folder(call, &scope, folder_id).await?;
+    let mut scope = call.confine_post_write_scope(scope).await?;
     if let Some(project_id) = live.project.clone() {
         let project = FolderRef {
             space_id: space_id.clone(),
             folder_id: project_id,
         };
         match corpus::record_folder_origin_info(call, &scope, &project).await {
-            Ok(origin) => return Ok(origin.and_then(|origin| origin.project)),
-            Err(error) if corpus::hidden(&error) => {}
+            Ok(origin) => {
+                let post = call.confine_post_write_scope(scope).await?;
+                if !crate::mcp::egress_allowed_under_scope(&post, &call.egress_delta_since(&cp)) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                return Ok((origin.and_then(|origin| origin.project), post));
+            }
+            Err(error) if corpus::hidden(&error) => {
+                scope = call.confine_post_write_scope(scope).await?;
+            }
             Err(error) => return Err(error),
         }
     }
-    if scope.auth().can_access_space_wide(space_id) {
+    if scope.auth().can_access_space_wide(&space_id) {
         corpus::admit_space_root_boundary(call, &scope, None).await?;
-        call.record_space_metadata_witness(space_id)?;
-        return Ok(live.project);
+        call.record_space_metadata_witness(&space_id)?;
+        if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(&cp)) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        return Ok((live.project, scope));
     }
     Err(DomainError::ResourceNotFound.into())
 }
@@ -1152,21 +1180,30 @@ async fn witness_destination_project(
     route: &mut FolderRoute,
     parent: &FolderId,
     replayed: bool,
-) -> Result<(), PortError> {
-    let project = if replayed {
+) -> Result<SpaceContext, PortError> {
+    let (project, post_scope) = if replayed {
         witness_hidden_folder_receipt(call, scope, parent).await?
     } else {
         match snapshot_by_id(call, scope, parent).await {
-            Ok(snapshot) => snapshot.project,
+            Ok(snapshot) => {
+                let post = route
+                    .confine_post_write(call, scope.clone(), call.tool)
+                    .await?;
+                (snapshot.project, post)
+            }
             Err(error) if corpus::hidden(&error) => {
                 witness_hidden_folder_receipt(call, scope, parent).await?
             }
             Err(error) => return Err(error),
         }
     };
+    let post_scope = route
+        .confine_post_write(call, post_scope, call.tool)
+        .await?;
     route
-        .witness_project_drift(call, scope, project.as_ref())
-        .await
+        .witness_project_drift(call, &post_scope, project.as_ref())
+        .await?;
+    Ok(post_scope)
 }
 
 fn include_folder_metadata(
@@ -1225,12 +1262,29 @@ pub(super) async fn handle(
                 .await);
         }
     };
-    let scope = call
-        .confined_space(route.scope.clone())
-        .await
-        .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let scope = match call.confined_space(route.scope.clone()).await {
+        Ok(scope) => scope,
+        Err(err) => {
+            let required_project = if route.requires_space_wide_post_write(name) {
+                super::super::RequiredProjectScope::SpaceWide
+            } else {
+                super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
+            };
+            return Err(call
+                .settle_pre_commit_error_delta(
+                    pre_commit.clone(),
+                    Some((
+                        &route.scope,
+                        Some(route.mutation_class),
+                        Some(required_project),
+                    )),
+                    err,
+                )
+                .await);
+        }
+    };
     let space_id = &scope.scope().space_id;
-    let pre_write: Result<Option<FolderId>, PortError> = async {
+    let pre_write: Result<Option<FolderId>, PortError> = super::super::box_future(|| async {
         call.authorize_space_write(&scope)?;
         scope.auth().folder_mutation_class(space_id)?;
         if call.is_in_app()
@@ -1316,10 +1370,32 @@ pub(super) async fn handle(
             }
         }
         Ok(dest_parent)
-    }
+    })
     .await;
-    let dest_parent =
-        pre_write.inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let dest_parent = match pre_write {
+        Ok(dest_parent) => dest_parent,
+        Err(err) => {
+            let required_project = if route.requires_space_wide_post_write(name) {
+                super::super::RequiredProjectScope::SpaceWide
+            } else {
+                super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
+            };
+            let required_class = if matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
+                && call.egress_delta_since(&pre_commit).is_empty()
+            {
+                None
+            } else {
+                Some(route.mutation_class)
+            };
+            return Err(call
+                .settle_pre_commit_error_delta(
+                    pre_commit.clone(),
+                    Some((&route.scope, required_class, Some(required_project))),
+                    err,
+                )
+                .await);
+        }
+    };
     let in_app = call.is_in_app();
     let identity = call.command_identity(&route.scope, name.name(), 0);
     let preconditions = Preconditions {
@@ -1466,12 +1542,12 @@ pub(super) async fn handle(
                 invalid(ValidationReason::SourceMismatch),
             ));
         }
-        let post_scope = route
+        let mut post_scope = route
             .confine_post_write(call, post_scope, name)
             .await
             .map_err(|err| map_err(call, err))?;
         if in_app && let Some(parent) = dest_parent.as_ref() {
-            witness_destination_project(
+            post_scope = witness_destination_project(
                 call,
                 &post_scope,
                 &mut route,
@@ -1489,6 +1565,7 @@ pub(super) async fn handle(
             current,
             &committed.value.revision,
             "applied",
+            &pre_commit,
         )
         .await
         .map_err(|err| map_err(call, err));
@@ -1598,15 +1675,17 @@ pub(super) async fn handle(
     let map_err = |call: &ToolCallContext<'_>, error| {
         let mapped =
             finish_commit_receipt_error(LABEL, settled_replayed, call.collapse_hidden(error));
-        call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
+        if !call.has_real_commit() {
+            call.rollback_egress(pre_commit.clone());
+        }
         mapped
     };
-    let post_scope = route
+    let mut post_scope = route
         .confine_post_write(call, post_scope, name)
         .await
         .map_err(|err| map_err(call, err))?;
     if in_app && let Some(parent) = dest_parent.as_ref() {
-        witness_destination_project(
+        post_scope = witness_destination_project(
             call,
             &post_scope,
             &mut route,
@@ -1624,6 +1703,7 @@ pub(super) async fn handle(
         Ok(current),
         &revision,
         "unchanged",
+        &pre_commit,
     )
     .await
     .map_err(|err| map_err(call, err))
@@ -1636,6 +1716,7 @@ async fn folder_receipt(
     current: Result<FolderSnapshot, PortError>,
     revision: &RevisionId,
     outcome: &str,
+    pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<Value, PortError> {
     let proof = match current {
         Ok(current) => corpus::folder_metadata_proof(call, scope, &current).await,
@@ -1649,9 +1730,18 @@ async fn folder_receipt(
     match proof {
         Ok(proof) => {
             if call.is_in_app() {
-                route
-                    .witness_project_drift(call, scope, proof.project.as_ref())
+                let post_scope = route
+                    .confine_post_write(call, scope.clone(), call.tool)
                     .await?;
+                route
+                    .witness_project_drift(call, &post_scope, proof.project.as_ref())
+                    .await?;
+                if !crate::mcp::egress_allowed_under_scope(
+                    &post_scope,
+                    &call.egress_delta_since(pre_commit),
+                ) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
             }
             if &proof.revision == revision
                 && proof_ancestors_unchanged(&proof, &route.folder, &route.ancestor_revisions)
@@ -1660,10 +1750,20 @@ async fn folder_receipt(
             }
         }
         Err(error) if call.is_in_app() && corpus::hidden(&error) => {
-            let live_project = witness_hidden_folder_receipt(call, scope, &route.folder).await?;
-            route
-                .witness_project_drift(call, scope, live_project.as_ref())
+            let (live_project, fresh_scope) =
+                witness_hidden_folder_receipt(call, scope, &route.folder).await?;
+            let post_scope = route
+                .confine_post_write(call, fresh_scope, call.tool)
                 .await?;
+            route
+                .witness_project_drift(call, &post_scope, live_project.as_ref())
+                .await?;
+            if !crate::mcp::egress_allowed_under_scope(
+                &post_scope,
+                &call.egress_delta_since(pre_commit),
+            ) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
             return Ok(json!({"outcome": outcome}));
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) if !call.is_in_app() => {}
@@ -1729,23 +1829,33 @@ async fn replay_folder_unchanged(
     drop(fenced);
     let map_err = |call: &ToolCallContext<'_>, error| {
         let mapped = finish_commit_receipt_error(LABEL, true, call.collapse_hidden(error));
-        call.rollback_uncommitted_hidden(pre_commit.clone(), &mapped);
+        if !call.has_real_commit() {
+            call.rollback_egress(pre_commit.clone());
+        }
         mapped
     };
-    let post_scope = route
+    let mut post_scope = route
         .confine_post_write(call, post_scope, call.tool)
         .await
         .map_err(|err| map_err(call, err))?;
     if in_app && let Some(parent) = move_parent {
-        witness_destination_project(call, &post_scope, route, parent, true)
+        post_scope = witness_destination_project(call, &post_scope, route, parent, true)
             .await
             .map_err(|err| map_err(call, err))?;
     }
     let current = snapshot_by_id(call, &post_scope, &folder).await;
     let revision = route.revision.clone();
-    folder_receipt(call, &post_scope, route, current, &revision, "unchanged")
-        .await
-        .map_err(|err| map_err(call, err))
+    folder_receipt(
+        call,
+        &post_scope,
+        route,
+        current,
+        &revision,
+        "unchanged",
+        pre_commit,
+    )
+    .await
+    .map_err(|err| map_err(call, err))
 }
 
 #[cfg(test)]

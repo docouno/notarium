@@ -7860,6 +7860,7 @@ pub(super) enum SettlementFault {
         folders: Arc<std::sync::atomic::AtomicUsize>,
     },
     HiddenFolderOrigin(notarium_core::model::FolderRef),
+    LocateNoteTransient(NoteId),
 }
 
 struct HookedCatalog {
@@ -7874,13 +7875,17 @@ pub(super) fn settlement_catalog(
     fixture: &RuntimeFixture,
     fault: SettlementFault,
 ) -> Arc<dyn notarium_core::ports::ControlCatalogPort> {
+    let fail_locate_note_transient = match &fault {
+        SettlementFault::LocateNoteTransient(note) => Some(note.clone()),
+        _ => None,
+    };
     Arc::new(HookedCatalog {
         inner: Arc::new(SystemAbilityCatalog::new(Arc::new(
             fixture.canonical.clone(),
         ))),
         hide_folder_space: None,
         fail_system_skill_budget: false,
-        fail_locate_note_transient: None,
+        fail_locate_note_transient,
         settlement: Some(fault),
     })
 }

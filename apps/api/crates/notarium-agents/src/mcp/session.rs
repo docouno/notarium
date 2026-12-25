@@ -433,17 +433,16 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     }
     .await;
     if let Err(error) = collected {
-        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            commit_pending_taints_on_error(
-                call,
-                pending_taints,
-                super::ForeignSpaceWitnessKind::Metadata,
-            )?;
-            record_failed_catalog_space_witness(call, failed_space)?;
-        } else {
-            call.rollback_egress(err_checkpoint);
-        }
-        return Err(error);
+        let settled = settle_catalog_list_error(
+            call,
+            err_checkpoint,
+            pending_taints,
+            failed_space,
+            super::ForeignSpaceWitnessKind::Metadata,
+            error,
+        )
+        .await?;
+        return Err(settled);
     }
     for taint in pending_taints {
         taint.commit()?;
@@ -674,17 +673,16 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     }
     .await;
     if let Err(error) = collected {
-        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            commit_pending_taints_on_error(
-                call,
-                pending_taints,
-                super::ForeignSpaceWitnessKind::Projects,
-            )?;
-            record_failed_catalog_space_witness(call, failed_space)?;
-        } else {
-            call.rollback_egress(err_checkpoint);
-        }
-        return Err(error);
+        let settled = settle_catalog_list_error(
+            call,
+            err_checkpoint,
+            pending_taints,
+            failed_space,
+            super::ForeignSpaceWitnessKind::Projects,
+            error,
+        )
+        .await?;
+        return Err(settled);
     }
     for taint in pending_taints {
         taint.commit()?;
@@ -710,44 +708,77 @@ impl PendingMetadataTaint {
     }
 }
 
-fn commit_pending_taints_on_error(
+async fn settle_catalog_list_error(
     call: &ToolCallContext<'_>,
+    err_checkpoint: notarium_core::ports::BranchEgressScope,
     pending: Vec<PendingMetadataTaint>,
-    kind: super::ForeignSpaceWitnessKind,
-) -> Result<(), PortError> {
-    let pinned = call.auth.pinned_write_space();
-    for taint in pending {
-        let space_id = taint.scope.scope().space_id.clone();
-        let witness = pinned.is_some_and(|space| space != &space_id)
-            && taint.scope.auth().can_access_space_wide(&space_id);
-        let _ = taint.commit();
-        if witness {
-            call.witness_foreign_space_error(&space_id, kind)?;
-        }
-    }
-    Ok(())
-}
-
-fn record_failed_catalog_space_witness(
-    call: &ToolCallContext<'_>,
     failed: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
-) -> Result<(), PortError> {
-    let Some((space_id, kind)) = failed else {
-        return Ok(());
-    };
-    if call.auth.pinned_write_space() == Some(&space_id) {
-        match kind {
-            super::ForeignSpaceWitnessKind::Metadata => {
-                call.record_space_metadata_witness(&space_id)
-            }
-            super::ForeignSpaceWitnessKind::Projects => {
-                call.record_space_projects_witness(&space_id)
-            }
-            super::ForeignSpaceWitnessKind::Skill => call.record_skill_space_witness(&space_id),
-        }
-    } else {
-        call.witness_foreign_space_error(&space_id, kind)
+    kind: super::ForeignSpaceWitnessKind,
+    error: PortError,
+) -> Result<PortError, PortError> {
+    if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+        call.rollback_egress(err_checkpoint);
+        return Ok(error);
     }
+    if !call.is_in_app() {
+        for taint in pending {
+            let _ = taint.commit();
+        }
+        return Ok(error);
+    }
+    let pinned = call.auth.pinned_write_space();
+    let mut extra_foreign = std::collections::BTreeMap::new();
+    for taint in &pending {
+        let space_id = &taint.scope.scope().space_id;
+        if pinned.is_some_and(|space| space != space_id)
+            && taint.scope.auth().can_access_space_wide(space_id)
+        {
+            extra_foreign
+                .entry(space_id.clone())
+                .and_modify(|cur: &mut super::ForeignSpaceWitnessKind| *cur = (*cur).max(kind))
+                .or_insert(kind);
+        }
+    }
+    if let Some((space_id, failed_kind)) = failed {
+        if pinned == Some(&space_id) {
+            match failed_kind {
+                super::ForeignSpaceWitnessKind::Metadata => {
+                    call.record_space_metadata_witness(&space_id)?;
+                }
+                super::ForeignSpaceWitnessKind::Projects => {
+                    call.record_space_projects_witness(&space_id)?;
+                }
+                super::ForeignSpaceWitnessKind::Skill => {
+                    call.record_skill_space_witness(&space_id)?;
+                }
+            }
+        } else {
+            extra_foreign
+                .entry(space_id)
+                .and_modify(|cur: &mut super::ForeignSpaceWitnessKind| {
+                    *cur = (*cur).max(failed_kind);
+                })
+                .or_insert(failed_kind);
+        }
+    }
+    let settled = call
+        .settle_rejected_error_egress(
+            err_checkpoint.clone(),
+            err_checkpoint.clone(),
+            None,
+            extra_foreign,
+            error,
+        )
+        .await?;
+    let surviving_spaces = call.egress_delta_since(&err_checkpoint).spaces();
+    if let Some(pin) = pinned
+        && surviving_spaces
+            .iter()
+            .any(|id| id != pin && !call.auth.is_instance_space(id))
+    {
+        call.auth.taint().mark_external_read();
+    }
+    Ok(settled)
 }
 
 async fn project_metadata(
@@ -784,7 +815,12 @@ async fn project_metadata(
         && selection
             .as_ref()
             .is_none_or(|sel| sel.project_only.is_none());
-    let witness_on_error = foreign_space || witness_primary_space_wide;
+    let witness_foreign_space_wide = foreign_space
+        && scope.auth().can_access_space_wide(&scope.scope().space_id)
+        && selection
+            .as_ref()
+            .is_none_or(|sel| sel.project_only.is_none());
+    let witness_on_error = witness_foreign_space_wide || witness_primary_space_wide;
     let proof = match call
         .registry
         .catalog

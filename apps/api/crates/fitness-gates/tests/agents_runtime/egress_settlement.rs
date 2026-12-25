@@ -894,9 +894,18 @@ async fn exercise(pg: bool) {
     boxed_step(|| edit_dir_memory_confinement_regressions(&case, &project, &nested, &binding))
         .await;
     boxed_step(|| commit_error_and_proposal_regressions(&case, &project, &peer, &binding)).await;
+    let foreign_local = Box::pin(writer_fence_and_proposal_settlement_regressions(
+        &case, &shared, &listener, &project, &peer, &binding,
+    ))
+    .await;
     boxed_step(|| {
-        writer_fence_and_proposal_settlement_regressions(
-            &case, &shared, &listener, &project, &peer, &binding,
+        batch_link_and_confinement_regressions(
+            &case,
+            &shared,
+            &foreign_local,
+            &project,
+            &peer,
+            &binding,
         )
     })
     .await;
@@ -7990,7 +7999,7 @@ async fn writer_fence_and_proposal_settlement_regressions(
     work: &FolderRef,
     peer: &FolderRef,
     binding: &PersonalToolInvocation,
-) {
+) -> LoopbackProvider {
     let fixture = case.fixture;
     let reads = &fixture.projections;
     let work_handle = format!("{}/work", case.slug);
@@ -8500,7 +8509,7 @@ async fn writer_fence_and_proposal_settlement_regressions(
             &foreign_local,
             tag,
             target,
-            [DocClass::UserDoc, DocClass::Skill].into(),
+            [DocClass::UserDoc, DocClass::Skill, DocClass::AgentMemory].into(),
         )
         .await;
     }
@@ -8777,10 +8786,9 @@ async fn writer_fence_and_proposal_settlement_regressions(
         lm_pre_res.egress
     );
 
-    // 21(a). `note_tools/proposal.rs::observe_note_for_proposal` + `proposals.rs`: stale
-    // `versionToken` (`RevisionConflict`, non-hidden `commits_on_error`) narrowed away from `work`
-    // while `snapshot` is in flight must collapse to `ResourceNotFound` + empty egress instead of
-    // leaking `RevisionConflict { current }` and revoked `NoteEgressWitness(work)`.
+    // 21(a1). `note_tools/proposal.rs::observe_note_for_proposal`: mid-read narrowing to `peer`
+    // during `snapshot` on a valid `edit_note` proposal in `work` must abort before
+    // `preview_proposal` performs a second `get_note` read (`get_note_calls` increases by 1).
     let obs_id = scoped_note(7, 7);
     case.note(
         work,
@@ -8789,30 +8797,9 @@ async fn writer_fence_and_proposal_settlement_regressions(
         DocClass::UserDoc,
     )
     .await;
-    let obs_stale_rev = call(
-        fixture,
-        &fixture.human,
-        118,
-        "get_note",
-        json!({"ref": obs_id}),
-    )
-    .await
-    .unwrap()
-    .structured_content["versionToken"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    call(
-        fixture,
-        &fixture.human,
-        119,
-        "edit_note",
-        json!({"ref": obs_id, "operation": "append", "content": "Live bump."}),
-    )
-    .await
-    .unwrap();
     let (po_obs_reg, po_obs_flip) =
         registry_with_project_only_flip(fixture, &case.local, peer.clone());
+    let before_obs_reads = reads.get_note_calls.load(Ordering::Relaxed);
     let (arr_obs, res_obs) = reads.pause_note_read();
     let obs_auth = case.run(PROPOSAL);
     obs_auth.taint().mark_external_read();
@@ -8831,8 +8818,7 @@ async fn writer_fence_and_proposal_settlement_regressions(
         json!({
             "ref": obs_id,
             "operation": "append",
-            "content": "Stale rev.",
-            "versionToken": obs_stale_rev,
+            "content": "Valid edit narrowed mid-observe.",
         }),
     ));
     tokio::select! {
@@ -8844,11 +8830,101 @@ async fn writer_fence_and_proposal_settlement_regressions(
     let (obs_err, obs_egress) = *obs_pending
         .await
         .err()
-        .expect("narrowed observe_note_for_proposal RevisionConflict must fail closed");
+        .expect("narrowed observe_note_for_proposal must fail closed");
     assert_eq!(obs_err, PortError::Domain(DomainError::ResourceNotFound));
     assert!(
         obs_egress.is_empty(),
-        "narrowed observe_note_for_proposal RevisionConflict must emit empty egress: {obs_egress:?}"
+        "narrowed observe_note_for_proposal must emit empty egress: {obs_egress:?}"
+    );
+    assert_eq!(
+        reads.get_note_calls.load(Ordering::Relaxed) - before_obs_reads,
+        1,
+        "observe_note_for_proposal must abort before preview_proposal issues a second get_note"
+    );
+
+    // 21(a2). `proposals.rs::rollback_proposal_error_egress` + `settle_rejected_error_egress`:
+    // a foreign `SpaceReadOnly` (`commits_on_error`, non-hidden) on a write-locked foreign project
+    // whose foreign Space consent is revoked while `witness_folder_readonly_in_writable_space`
+    // reads folder disclosure must collapse to `ResourceNotFound` with empty egress instead of
+    // leaking `SpaceReadOnly` and revoked foreign witnesses.
+    let shared_cp_work = FolderRef {
+        space_id: shared.scope().space_id.clone(),
+        folder_id: scoped_folder(3, 1),
+    };
+    fixture
+        .canonical
+        .set_folder_write_lock(shared.clone(), shared_cp_work.folder_id.clone(), true)
+        .await
+        .unwrap();
+    let ro_prop_catalog = Arc::new(super::review_regressions::PausingSpaceCatalog::tracking(
+        fixture,
+        Vec::new(),
+    ));
+    let (ro_prop_rx, ro_prop_release) =
+        ro_prop_catalog.pause_folder_disclosure(shared_cp_work.clone());
+    let ro_prop_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ro_prop_control = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(foreign_local.provider.clone())),
+        project_only: peer.clone(),
+        active: ro_prop_active.clone(),
+        flip_after_selects: None,
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let ro_prop_reg = ToolRegistry::new(
+        ro_prop_control,
+        ro_prop_catalog,
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let ro_prop_auth = case.run(PROPOSAL);
+    ro_prop_auth.taint().mark_external_read();
+    let mut ro_prop_pending = Box::pin(ro_prop_reg.call_personal_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(ro_prop_auth, budget()),
+            target: EgressTarget::InAppProvider {
+                provider: foreign_local.resource.id.clone(),
+                model: foreign_local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(7, 10),
+        },
+        binding.clone(),
+        "remember_about_project",
+        json!({
+            "project": shared_work_handle,
+            "observation": "Foreign SpaceReadOnly narrowed mid-witness.",
+        }),
+    ));
+    tokio::select! {
+        res = &mut ro_prop_pending => panic!("remember_about_project foreign SpaceReadOnly finished before disclosure pause: {:?}", res.err()),
+        arrived = ro_prop_rx => { arrived.unwrap(); }
+    }
+    ro_prop_active.store(true, Ordering::SeqCst);
+    ro_prop_release.send(()).unwrap();
+    let (ro_prop_err, ro_prop_egress) = *ro_prop_pending
+        .await
+        .err()
+        .expect("revoked foreign SpaceReadOnly proposal must fail closed");
+    fixture
+        .canonical
+        .set_folder_write_lock(shared.clone(), shared_cp_work.folder_id.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        ro_prop_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert!(
+        ro_prop_egress.is_empty(),
+        "revoked foreign SpaceReadOnly proposal must emit empty egress: {ro_prop_egress:?}"
     );
 
     // 21(b). `note_tools/proposal.rs::preview_proposal`: mid-read narrowing to `peer` during the
@@ -8957,64 +9033,59 @@ async fn writer_fence_and_proposal_settlement_regressions(
         "narrowed remember_about_project must emit empty egress: {mem_fd_egress:?}"
     );
 
-    // 23. `organize/links.rs`: `link_many` post-fence `Ok(writer)` verification must reject a
-    // planned cross-project `work -> peer` link BEFORE calling `engine.link_many` when
-    // `fence_canonical_effect` narrows `writer` to `project_only = Some(work)` (zero canonical
-    // write committed).
+    // 23. `organize/links.rs`: `link_many` post-fence `Ok(writer)` verification must reject an
+    // item planned while `lm_pf_src` was in `peer` (title-only target) BEFORE calling
+    // `engine.link_many` even when `lm_pf_src` moved into `work` before the fence narrowed
+    // `writer` to `project_only = Some(work)` (canonical write would otherwise succeed).
     let lm_pf_src = scoped_note(7, 8);
+    let lm_pf_work = scoped_note(7, 9);
     case.note(
-        work,
+        peer,
         lm_pf_src.clone(),
         "lm-post-fence-src",
         DocClass::UserDoc,
     )
     .await;
-    let lm_pf_before = call(
-        fixture,
-        &fixture.human,
-        128,
-        "get_note",
-        json!({"ref": lm_pf_src}),
+    case.note(
+        work,
+        lm_pf_work.clone(),
+        "lm-post-fence-work",
+        DocClass::UserDoc,
     )
-    .await
-    .unwrap()
-    .structured_content["versionToken"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    .await;
     let (lm_pf_reg, _, _, lm_pf_restrict) =
         registry_with_fault_flips(fixture, &case.local, work.clone());
-    lm_pf_restrict.store(true, Ordering::SeqCst);
-    let lm_pf_outcome = lm_pf_reg
-        .call_tool_with_egress_for_test(
-            McpInvocationContext {
-                account: AccountContext::new(case.run(244), budget()),
-                target: EgressTarget::InAppProvider {
-                    provider: case.local.resource.id.clone(),
-                    model: case.local.model.clone(),
-                    primary_project: None,
-                },
-                request_key: scoped_key(7, 7),
+    let (lm_arr1, lm_rel1) = reads.pause_note_metadata();
+    let mut lm_pf_pending = Box::pin(lm_pf_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(case.run(244), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
             },
-            "link_many",
-            json!({
-                "links": [{"from": lm_pf_src, "relation": "references", "to": plan_fail_peer}]
-            }),
-        )
-        .await;
-    lm_pf_restrict.store(false, Ordering::SeqCst);
-    let lm_pf_res = lm_pf_outcome
-        .expect("link_many with narrowed Ok(writer) returns batch result with collapsed item");
-    let lm_pf_items = lm_pf_res.structured_content["results"].as_array().unwrap();
-    assert_eq!(lm_pf_items.len(), 1);
-    assert_eq!(lm_pf_items[0]["ok"], json!(false));
-    assert_eq!(lm_pf_items[0]["error"], json!("resource_not_found"));
-    assert!(
-        lm_pf_res.egress.is_empty(),
-        "narrowed Ok(writer) in link_many must emit empty egress: {:?}",
-        lm_pf_res.egress
-    );
-    let lm_pf_after = call(
+            request_key: scoped_key(7, 7),
+        },
+        "link_many",
+        json!({
+            "links": [
+                {"from": lm_pf_src, "relation": "references", "toTitle": "Later"},
+                {"from": lm_pf_work, "relation": "references", "toTitle": "Later Work"}
+            ]
+        }),
+    ));
+    tokio::select! {
+        res = &mut lm_pf_pending => panic!("link_many finished before item 0 metadata pause: {:?}", res.err()),
+        arrived = lm_arr1 => { arrived.unwrap(); }
+    }
+    let (lm_arr2, lm_rel2) = reads.pause_note_metadata();
+    lm_rel1.send(()).unwrap();
+    tokio::select! {
+        res = &mut lm_pf_pending => panic!("link_many finished before item 1 metadata pause: {:?}", res.err()),
+        arrived = lm_arr2 => { arrived.unwrap(); }
+    }
+    case.move_to(&lm_pf_src, work, "lm-post-fence-src").await;
+    let lm_pf_before = call(
         fixture,
         &fixture.human,
         129,
@@ -9027,16 +9098,54 @@ async fn writer_fence_and_proposal_settlement_regressions(
         .as_str()
         .unwrap()
         .to_owned();
+    lm_pf_restrict.store(true, Ordering::SeqCst);
+    lm_rel2.send(()).unwrap();
+    let lm_pf_res = lm_pf_pending
+        .await
+        .expect("link_many with narrowed Ok(writer) returns batch result with collapsed item 0");
+    lm_pf_restrict.store(false, Ordering::SeqCst);
+    let lm_pf_items = lm_pf_res.structured_content["results"].as_array().unwrap();
+    assert_eq!(lm_pf_items.len(), 2);
+    assert_eq!(lm_pf_items[0]["ok"], json!(false));
+    assert_eq!(lm_pf_items[0]["error"], json!("resource_not_found"));
+    assert_eq!(lm_pf_items[1]["ok"], json!(true));
+    assert!(
+        !lm_pf_res
+            .egress
+            .notes
+            .iter()
+            .any(|w| w.reference.note_id == lm_pf_src)
+            && !lm_pf_res
+                .egress
+                .folders
+                .iter()
+                .any(|w| w.reference.folder_id == peer.folder_id),
+        "narrowed Ok(writer) in link_many must not leak peer witnesses: {:?}",
+        lm_pf_res.egress
+    );
+    let lm_pf_after = call(
+        fixture,
+        &fixture.human,
+        130,
+        "get_note",
+        json!({"ref": lm_pf_src}),
+    )
+    .await
+    .unwrap()
+    .structured_content["versionToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(
         lm_pf_after, lm_pf_before,
-        "rejected Ok(writer) in link_many must not commit canonical link"
+        "rejected Ok(writer) in link_many must not commit canonical link even after source moved into work"
     );
 
-    // 24. `read_tools/directory.rs`: continuation `list_notes` hitting `page` `CursorStale`
-    // (edited cover note) when the subfolder is concurrently marked as a nested project AND
-    // consent narrows to `project_only = Some(work)` during `pause_child_folders()` must enforce
-    // `folder_visible == false` -> `admit_space_root_witness` -> `ResourceNotFound` + empty egress
-    // (never leaking stale cover `NoteEgressWitness`).
+    // 24(a). `read_tools/directory.rs`: continuation `list_notes` hitting `page` `CursorStale`
+    // (edited cover note) AFTER `list_child_folders` succeeded (`stale_child_cursor == false`)
+    // when the subfolder is concurrently marked as a nested project AND consent narrows to
+    // `project_only = Some(work)` during `folder_page`'s `pause_note_metadata()` must enforce
+    // `!folder_visible` -> `admit_space_root_witness` -> `ResourceNotFound` + empty egress.
     let page_cov_dir = case.folder("work/page-cover-narrow").await;
     for sub in ["a", "b"] {
         let _ = case.folder(&format!("work/page-cover-narrow/{sub}")).await;
@@ -9093,7 +9202,7 @@ async fn writer_fence_and_proposal_settlement_regressions(
     )
     .await
     .unwrap();
-    let (entered_cov, resume_cov) = fixture.projections.pause_child_folders();
+    let (entered_cov, resume_cov) = reads.pause_note_metadata();
     let mut cov_pending = Box::pin(po_cov_reg.call_tool_with_egress_for_test(
         McpInvocationContext {
             account: AccountContext::new(case.run(245), budget()),
@@ -9113,7 +9222,7 @@ async fn writer_fence_and_proposal_settlement_regressions(
         }),
     ));
     tokio::select! {
-        res = &mut cov_pending => panic!("list_notes page 2 finished before child_folders pause: {:?}", res.err()),
+        res = &mut cov_pending => panic!("list_notes page 2 finished before folder_page metadata pause: {:?}", res.err()),
         arrived = entered_cov => { arrived.unwrap(); }
     }
     case.mark(&page_cov_dir, "page-cover-narrow").await;
@@ -9128,6 +9237,1029 @@ async fn writer_fence_and_proposal_settlement_regressions(
         cov_egress.is_empty(),
         "narrowed page CursorStale must not leak stale cover witness: {cov_egress:?}"
     );
+
+    // 24(b). `read_tools/directory.rs`: continuation `list_notes` hitting `page` `CursorStale`
+    // (`stale_cover = Some(..)`, `folder_visible == true`, `stale_child_cursor == false`) when
+    // `DocClass::UserDoc` consent is revoked during `witness_cursor_error`'s folder disclosure
+    // must fail closed via live `stale_cover` re-read with `ResourceNotFound` + empty egress.
+    let page_cov_dir2 = case.folder("work/page-cover-drift").await;
+    for sub in ["a", "b"] {
+        let _ = case.folder(&format!("work/page-cover-drift/{sub}")).await;
+    }
+    let page_cov2 = call(
+        fixture,
+        &fixture.human,
+        135,
+        "create_note",
+        json!({
+            "project": work_handle,
+            "path": "page-cover-drift",
+            "body": "# Drift Cover V1\n",
+            "folderPage": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let page_cov2_id =
+        NoteId::parse(page_cov2.structured_content["noteId"].as_str().unwrap()).unwrap();
+    let cov2_catalog = Arc::new(super::review_regressions::PausingSpaceCatalog::tracking(
+        fixture,
+        Vec::new(),
+    ));
+    let cov2_control = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: work.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: None,
+        strip_class_after_selects: Some((100, DocClass::UserDoc)),
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let cov2_reg = ToolRegistry::new(
+        cov2_control.clone(),
+        cov2_catalog.clone(),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let cov2_p1 = cov2_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(case.run(246), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(7, 11),
+            },
+            "list_notes",
+            json!({"project": work_handle, "path": "page-cover-drift", "limit": 1}),
+        )
+        .await
+        .unwrap();
+    call(
+        fixture,
+        &fixture.human,
+        136,
+        "edit_note",
+        json!({
+            "ref": page_cov2_id,
+            "fields": {"title": "Drift Cover V2"},
+            "versionToken": page_cov2.structured_content["versionToken"],
+        }),
+    )
+    .await
+    .unwrap();
+    let (cov2_rx, cov2_release) = cov2_catalog.pause_folder_disclosure(page_cov_dir2.clone());
+    let mut cov2_pending = Box::pin(cov2_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(case.run(246), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(7, 12),
+        },
+        "list_notes",
+        json!({
+            "project": work_handle,
+            "path": "page-cover-drift",
+            "limit": 1,
+            "cursor": cov2_p1.structured_content["nextCursor"],
+        }),
+    ));
+    // Release the initial `folder_metadata` disclosure, then pause the second disclosure inside
+    // `witness_cursor_error` after `folder_page` has returned `CursorStale` with `stale_cover`.
+    tokio::select! {
+        res = &mut cov2_pending => panic!("list_notes drift cover finished before folder_metadata pause: {:?}", res.err()),
+        arrived = cov2_rx => { arrived.unwrap(); }
+    }
+    let (cov2_rx2, cov2_release2) = cov2_catalog.pause_folder_disclosure(page_cov_dir2.clone());
+    cov2_release.send(()).unwrap();
+    tokio::select! {
+        res = &mut cov2_pending => panic!("list_notes drift cover finished before witness_cursor_error pause: {:?}", res.err()),
+        arrived = cov2_rx2 => { arrived.unwrap(); }
+    }
+    cov2_control.select_calls.store(100, Ordering::SeqCst);
+    cov2_release2.send(()).unwrap();
+    let (cov2_err, cov2_egress) = *cov2_pending
+        .await
+        .err()
+        .expect("revoked UserDoc during stale_cover re-read must fail closed");
+    assert_eq!(cov2_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        cov2_egress.is_empty(),
+        "revoked UserDoc during stale_cover re-read must emit empty egress: {cov2_egress:?}"
+    );
+    foreign_local
+}
+
+#[allow(clippy::too_many_lines)]
+async fn batch_link_and_confinement_regressions(
+    case: &Case<'_>,
+    shared: &SpaceContext,
+    foreign_prov: &LoopbackProvider,
+    work: &FolderRef,
+    peer: &FolderRef,
+    binding: &PersonalToolInvocation,
+) {
+    let fixture = case.fixture;
+    let reads = &fixture.projections;
+    let work_handle = format!("{}/work", case.slug);
+    let peer_handle = format!("{}/peer", case.slug);
+    let plan_fail_peer = scoped_note(6, 2);
+    let shared_space = fixture
+        .canonical
+        .read_space(&shared.scope().space_id)
+        .await
+        .unwrap();
+
+    // 1. `note_tools/create.rs::resolve_batch_links`: upgrading an in-batch authored link on item
+    // 0 alongside a cross-project link to `peer` must keep `items[0].draft.post_scope` unpinned
+    // so `render_created_batch` succeeds on both the initial call and an idempotent retry.
+    let batch_upgrade_args = json!({
+        "project": work_handle,
+        "notes": [
+            {
+                "title": "Batch Upgrade Source",
+                "body": "Links to sibling and peer.",
+                "links": [
+                    {"relation": "references", "toTitle": "Batch Upgrade Sibling"},
+                    {"relation": "references", "to": plan_fail_peer},
+                ],
+            },
+            {
+                "title": "Batch Upgrade Sibling",
+                "body": "Sibling target in work.",
+            },
+        ],
+    });
+    let mut first_batch_ids = None;
+    for attempt in 0..2 {
+        let res = case
+            .local
+            .registry
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(247), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: case.local.resource.id.clone(),
+                        model: case.local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(8, 1),
+                },
+                "create_notes",
+                batch_upgrade_args.clone(),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("create_notes batch link upgrade attempt {attempt} must succeed: {err:?}")
+            });
+        let items = res.structured_content["results"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["ok"], json!(true));
+        assert_eq!(items[1]["ok"], json!(true));
+        assert!(items[0].get("linkError").is_none(), "{items:?}");
+        let ids = (
+            items[0]["noteId"].as_str().unwrap().to_owned(),
+            items[1]["noteId"].as_str().unwrap().to_owned(),
+        );
+        if let Some(prev) = &first_batch_ids {
+            assert_eq!(prev, &ids);
+        } else {
+            first_batch_ids = Some(ids);
+        }
+    }
+
+    // 2. `ability_tools.rs::AbilityErrorWitnesses::finish_error`: mid-call revocation of foreign
+    // Space / Skill consent during a `ScopeMismatch` error in `list_abilities` must re-verify
+    // live consent, collapse to `ResourceNotFound`, and emit empty egress.
+    let ab_catalog = Arc::new(super::review_regressions::PausingSpaceCatalog::tracking(
+        fixture,
+        Vec::new(),
+    ));
+    let (ab_rx, ab_release) = ab_catalog.pause_folder_disclosure(work.clone());
+    let ab_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ab_control = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+        project_only: peer.clone(),
+        active: ab_active.clone(),
+        flip_after_selects: None,
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let ab_reg = ToolRegistry::new(
+        ab_control,
+        ab_catalog,
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let mut ab_pending = Box::pin(ab_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(case.run(248), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: foreign_prov.resource.id.clone(),
+                model: foreign_prov.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(8, 2),
+        },
+        "list_abilities",
+        json!({"space": shared_space.slug, "project": work_handle}),
+    ));
+    tokio::select! {
+        res = &mut ab_pending => panic!("list_abilities ScopeMismatch finished before work disclosure pause: {:?}", res.err()),
+        arrived = ab_rx => { arrived.unwrap(); }
+    }
+    ab_active.store(true, Ordering::SeqCst);
+    ab_release.send(()).unwrap();
+    let (ab_err, ab_egress) = *ab_pending
+        .await
+        .err()
+        .expect("revoked list_abilities ScopeMismatch must fail closed");
+    assert_eq!(ab_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        ab_egress.is_empty(),
+        "revoked list_abilities ScopeMismatch must emit empty egress: {ab_egress:?}"
+    );
+
+    // 3. `session.rs::settle_catalog_list_error`: `get_my_projects` failing with `BudgetExceeded`
+    // on a foreign Space whose consent is revoked before error settlement must collapse to
+    // `ResourceNotFound` without leaking `space_projects(shared)`.
+    let sess_auth = case.run(249);
+    let flip_at = sess_auth
+        .spaces()
+        .keys()
+        .filter(|id| !sess_auth.is_instance_space(id) && *id <= &shared.scope().space_id)
+        .count();
+    let sess_control = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+        project_only: peer.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: Some(flip_at),
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let sess_reg = ToolRegistry::new(
+        sess_control,
+        super::boundary_invariants::settlement_catalog(
+            fixture,
+            SettlementFault::SpaceBudget(shared.scope().space_id.clone()),
+        ),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let (sess_err, sess_egress) = *sess_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(sess_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: foreign_prov.resource.id.clone(),
+                    model: foreign_prov.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(8, 3),
+            },
+            "get_my_projects",
+            json!({}),
+        )
+        .await
+        .err()
+        .expect("revoked foreign get_my_projects BudgetExceeded must fail closed");
+    assert_eq!(sess_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        !sess_egress
+            .space_projects
+            .contains(&shared.scope().space_id),
+        "revoked foreign get_my_projects must not leak space_projects(shared): {sess_egress:?}"
+    );
+
+    // 4. `read_tools/directory.rs`: `foreign_cursor_incarnation` must re-verify live foreign Space
+    // consent before returning `HistoryIncarnationMismatch` and collapse to `ResourceNotFound`
+    // with empty egress when consent was revoked.
+    let mut stale_space_identity = identity(fixture, &fixture.human, 188).await;
+    stale_space_identity.key = scoped_key(8, 99);
+    let stale_history = fixture
+        .control
+        .create_space(
+            fixture.human.clone(),
+            AccountMutation {
+                identity: stale_space_identity,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0x88; 16]),
+                    kind: notarium_core::auth::SpaceKind::Shared,
+                    name: "Stale Cursor Space".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .history;
+    let stale_foreign = owner(&fixture.control, stale_history).await;
+    let stale_foreign_id = stale_foreign.scope().space_id.clone();
+    let stale_foreign_space = fixture
+        .canonical
+        .read_space(&stale_foreign_id)
+        .await
+        .unwrap();
+    let stale_human = AccountContext::new(stale_foreign.auth().clone(), budget());
+    let stale_proj_ref = fixture
+        .canonical
+        .ensure_folder_path(
+            stale_foreign.clone(),
+            mutation(
+                &stale_foreign,
+                EnsureFolderPath {
+                    base: None,
+                    path: "sf-proj".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .folder;
+    let mark_cmd = change(
+        &fixture.canonical,
+        &stale_foreign,
+        &stale_proj_ref,
+        MarkProject {
+            folder: stale_proj_ref.folder_id.clone(),
+            project_slug: "sf-proj".into(),
+            display_name: None,
+        },
+    )
+    .await;
+    fixture
+        .canonical
+        .mark_project(stale_foreign.clone(), mark_cmd)
+        .await
+        .unwrap();
+    for (idx, slug) in [(1u8, "sf-note-a"), (2u8, "sf-note-b")] {
+        fixture
+            .canonical
+            .create_note_at(
+                stale_foreign.clone(),
+                mutation(
+                    &stale_foreign,
+                    CreateNoteAt {
+                        note: scoped_note(8, 20 + idx),
+                        destination: NoteDestination::Existing(Some(
+                            stale_proj_ref.folder_id.clone(),
+                        )),
+                        slug: slug.into(),
+                        class: DocClass::UserDoc,
+                        carrier: format!("# {slug}\n\nBody.\n"),
+                        folder_page: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let stale_projections = Arc::new(engine::ProjectionFixtures::default());
+    stale_projections.install(engine::ProjectionFixture {
+        view_owner: notarium_core::model::NoteRef {
+            space_id: stale_foreign_id.clone(),
+            note_id: scoped_note(8, 21),
+        },
+        notes: vec![scoped_note(8, 21), scoped_note(8, 22)],
+    });
+    let stale_proj_handle = format!("{}/sf-proj", stale_foreign_space.slug);
+    for (slot, target) in [
+        (
+            90u8,
+            ProviderAttachmentTarget::Space(stale_foreign_id.clone()),
+        ),
+        (
+            92u8,
+            ProviderAttachmentTarget::Personal {
+                owner: stale_human.auth().principal().clone(),
+                space: stale_foreign_id.clone(),
+            },
+        ),
+    ] {
+        let consent = || {
+            ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                classes: [DocClass::UserDoc].into(),
+            })
+        };
+        let mut req_id = identity(fixture, &stale_human, 1).await;
+        req_id.key = scoped_key(8, slot);
+        let attachment = foreign_prov
+            .provider
+            .request_attachment(
+                stale_human.clone(),
+                AccountMutation {
+                    identity: req_id,
+                    input: RequestProviderAttachment {
+                        id: RequestId::from_bytes([
+                            0x44, 8, slot, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+                        ]),
+                        expected: None,
+                        resource: foreign_prov.resource.id.clone(),
+                        resource_consent_epoch: foreign_prov.resource.consent_epoch,
+                        credential_consent_epoch: None,
+                        target,
+                        consent: consent(),
+                        expires_at_ms: None,
+                    },
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+        if attachment.state != ProviderAttachmentState::Approved {
+            let mut app_id = identity(fixture, &stale_human, 1).await;
+            app_id.key = scoped_key(8, slot + 1);
+            foreign_prov
+                .provider
+                .approve_attachment(
+                    stale_human.clone(),
+                    AccountMutation {
+                        identity: app_id,
+                        input: ApproveProviderAttachment {
+                            id: attachment.id,
+                            expected: attachment.revision,
+                            resource_consent_epoch: attachment.resource_consent_epoch,
+                            credential_consent_epoch: attachment.credential_consent_epoch,
+                            consent: consent(),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let stale_run = stale_foreign
+        .auth()
+        .for_agent_run(
+            scoped_run(8, 4),
+            case.scope.scope().space_id.clone(),
+            ChatAudience::Personal,
+            stale_foreign.auth().spaces().clone(),
+        )
+        .unwrap();
+    let stale_control = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+        project_only: peer.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: Some(100),
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let stale_reg = ToolRegistry::new(
+        stale_control.clone(),
+        Arc::new(SystemAbilityCatalog::new(Arc::new(
+            fixture.canonical.clone(),
+        ))),
+        Arc::new(TestEngine(fixture.canonical.clone(), stale_projections)),
+        fixture.control.clone(),
+    );
+    let stale_p1 = stale_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(stale_run.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: foreign_prov.resource.id.clone(),
+                    model: foreign_prov.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(8, 4),
+            },
+            "list_notes",
+            json!({"project": stale_proj_handle, "limit": 1}),
+        )
+        .await
+        .unwrap();
+    let stale_cursor = stale_p1.structured_content["nextCursor"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "foreign page 1 must emit cursor, got: {:?}",
+                stale_p1.structured_content
+            )
+        });
+    // Prime counter so page 2 passes initial `session::space` (call 99 < 100) and flips on
+    // `foreign_cursor_incarnation`'s live recheck (call 100 >= 100).
+    stale_control.select_calls.store(99, Ordering::SeqCst);
+    restore_space(case, &stale_foreign_id, 171).await;
+    let (inc_err, inc_egress) = *stale_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(stale_run, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: foreign_prov.resource.id.clone(),
+                    model: foreign_prov.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(8, 5),
+            },
+            "list_notes",
+            json!({
+                "project": stale_proj_handle,
+                "limit": 1,
+                "cursor": stale_cursor,
+            }),
+        )
+        .await
+        .err()
+        .expect("revoked foreign cursor incarnation mismatch must fail closed");
+    assert_eq!(inc_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        inc_egress.is_empty(),
+        "revoked foreign cursor incarnation mismatch must emit empty egress: {inc_egress:?}"
+    );
+
+    // 5. `organize/links/proposal.rs`: non-committing operational errors (`Unavailable`) during
+    // `link_many` proposal planning must propagate as `Unavailable` with empty egress instead of
+    // being masked as `ResourceNotFound`.
+    let link_unavail_id = scoped_note(8, 6);
+    case.note(
+        work,
+        link_unavail_id.clone(),
+        "link-prop-unavail",
+        DocClass::UserDoc,
+    )
+    .await;
+    let unavail_reg = case.registry_with_fault(
+        &case.local,
+        SettlementFault::LocateNoteTransient(link_unavail_id.clone()),
+    );
+    let unavail_auth = case.run(PROPOSAL);
+    unavail_auth.taint().mark_external_read();
+    let (unavail_err, unavail_egress) = *unavail_reg
+        .call_personal_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(unavail_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(8, 6),
+            },
+            binding.clone(),
+            "link_many",
+            json!({
+                "links": [{"from": link_unavail_id, "relation": "references", "toTitle": "Later"}]
+            }),
+        )
+        .await
+        .err()
+        .expect("transient locate_notes error in link_many proposal must fail");
+    assert!(
+        matches!(unavail_err, PortError::Unavailable(_)),
+        "transient operational error in link_many proposal must not collapse to ResourceNotFound: {unavail_err:?}"
+    );
+    assert!(
+        unavail_egress.is_empty(),
+        "non-committing operational error must emit empty egress: {unavail_egress:?}"
+    );
+
+    // 6(a). `note_tools.rs::witness_commit_note_error` (`SpaceReadOnly` arm): concurrently
+    // write-locking the note's folder after `route_inner` passes and narrowing consent to `peer`
+    // while `witness_commit_note_error` reads folder disclosure must fail closed with
+    // `ResourceNotFound` + empty egress.
+    let ro_arm3_dir = case.folder("work/ro-arm3-narrow").await;
+    let ro_arm3_note = scoped_note(8, 7);
+    case.note(
+        &ro_arm3_dir,
+        ro_arm3_note.clone(),
+        "ro-arm3-note",
+        DocClass::UserDoc,
+    )
+    .await;
+    let (ro_reg, ro_active) = registry_with_project_only_flip(fixture, &case.local, peer.clone());
+    let (ro_del_arr, ro_del_rel) = reads.pause_note_delete();
+    let mut ro_pending = Box::pin(ro_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(case.run(250), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(8, 7),
+        },
+        "delete_note",
+        json!({"ref": ro_arm3_note}),
+    ));
+    tokio::select! {
+        res = &mut ro_pending => panic!("delete_note finished before before_note_delete pause: {:?}", res.err()),
+        arrived = ro_del_arr => { arrived.unwrap(); }
+    }
+    fixture
+        .canonical
+        .set_folder_write_lock(case.scope.clone(), ro_arm3_dir.folder_id.clone(), true)
+        .await
+        .unwrap();
+    let (ro_rx, ro_release) = reads.pause_note_metadata();
+    ro_del_rel.send(()).unwrap();
+    tokio::select! {
+        res = &mut ro_pending => panic!("delete_note SpaceReadOnly finished before witness_commit_note_error pause: {:?}", res.err()),
+        arrived = ro_rx => { arrived.unwrap(); }
+    }
+    ro_active.store(true, Ordering::SeqCst);
+    ro_release.send(()).unwrap();
+    let (ro_err, ro_egress) = *ro_pending
+        .await
+        .err()
+        .expect("narrowed SpaceReadOnly witness must fail closed");
+    fixture
+        .canonical
+        .set_folder_write_lock(case.scope.clone(), ro_arm3_dir.folder_id.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(ro_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        ro_egress.is_empty(),
+        "narrowed SpaceReadOnly witness must emit empty egress: {ro_egress:?}"
+    );
+
+    // 6(b). `organize/folders.rs::map_folder_error`: narrowing consent to `peer` while
+    // `map_folder_error` reads folder disclosure on `PathConflict` must fail closed with
+    // `ResourceNotFound` + empty egress.
+    let mf_a = case.folder("work/mf-err-a").await;
+    let _mf_b = case.folder("work/mf-err-b").await;
+    let mf_cat = Arc::new(super::review_regressions::PausingSpaceCatalog::tracking(
+        fixture,
+        Vec::new(),
+    ));
+    let (mf_rx1, mf_rel1) = mf_cat.pause_folder_disclosure(mf_a.clone());
+    let mf_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mf_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: peer.clone(),
+        active: mf_active.clone(),
+        flip_after_selects: None,
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let mf_reg = ToolRegistry::new(
+        mf_ctrl,
+        mf_cat.clone(),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let mut mf_pending = Box::pin(mf_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(case.run(251), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(8, 8),
+        },
+        "rename_folder",
+        json!({"project": work_handle, "folder": "mf-err-a", "name": "mf-err-b"}),
+    ));
+    // Release pre-write folder disclosure, then pause the post-error disclosure inside
+    // `map_folder_error` and narrow consent to `peer`.
+    tokio::select! {
+        res = &mut mf_pending => panic!("rename_folder PathConflict finished before pre-write pause: {:?}", res.err()),
+        arrived = mf_rx1 => { arrived.unwrap(); }
+    }
+    let (mf_rx2, mf_rel2) = mf_cat.pause_folder_disclosure(work.clone());
+    mf_rel1.send(()).unwrap();
+    tokio::select! {
+        res = &mut mf_pending => panic!("rename_folder PathConflict finished before map_folder_error pause: {:?}", res.err()),
+        arrived = mf_rx2 => { arrived.unwrap(); }
+    }
+    mf_active.store(true, Ordering::SeqCst);
+    mf_rel2.send(()).unwrap();
+    let (mf_err, mf_egress) = *mf_pending
+        .await
+        .err()
+        .expect("narrowed map_folder_error PathConflict must fail closed");
+    assert_eq!(mf_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        mf_egress.is_empty(),
+        "narrowed map_folder_error PathConflict must emit empty egress: {mf_egress:?}"
+    );
+
+    // 6(c). `memory.rs`: narrowing consent to `peer` while `witness_memory_revision` reads note
+    // metadata on a `RevisionConflict` must fail closed with `ResourceNotFound` + empty egress.
+    let mem_v1 = call(
+        fixture,
+        &fixture.human,
+        138,
+        "remember_about_project",
+        json!({"project": work_handle, "category": "rev-narrow", "observation": "V1"}),
+    )
+    .await
+    .unwrap();
+    let mem_stale_tok = mem_v1.structured_content["versionToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    call(
+        fixture,
+        &fixture.human,
+        139,
+        "remember_about_project",
+        json!({
+            "project": work_handle,
+            "category": "rev-narrow",
+            "observation": "V2",
+            "versionToken": mem_stale_tok,
+        }),
+    )
+    .await
+    .unwrap();
+    let (mem_reg, mem_flip) = registry_with_project_only_flip(fixture, &case.local, peer.clone());
+    let (mem_arr, mem_res) = reads.pause_note_metadata();
+    let mut mem_pending = Box::pin(mem_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(case.run(252), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(8, 9),
+        },
+        "remember_about_project",
+        json!({
+            "project": work_handle,
+            "category": "rev-narrow",
+            "observation": "Stale",
+            "versionToken": mem_stale_tok,
+        }),
+    ));
+    tokio::select! {
+        res = &mut mem_pending => panic!("remember_about_project RevisionConflict finished before metadata pause: {:?}", res.err()),
+        arrived = mem_arr => { arrived.unwrap(); }
+    }
+    mem_flip.store(true, Ordering::SeqCst);
+    mem_res.send(()).unwrap();
+    let (mem_err, mem_egress) = *mem_pending
+        .await
+        .err()
+        .expect("narrowed memory RevisionConflict must fail closed");
+    assert_eq!(mem_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        mem_egress.is_empty(),
+        "narrowed memory RevisionConflict must emit empty egress: {mem_egress:?}"
+    );
+
+    // 7(a). `organize/folders.rs::witness_hidden_folder_receipt`: post-fence `project_root`
+    // narrowing (`restrict_project_on_fence = Some(work)`) must be preserved when `folder_receipt`
+    // falls back to `witness_hidden_folder_receipt` after the folder becomes a nested project
+    // (never re-widening back to Space-wide `call.auth`).
+    let hid_fr = case.folder("work/hid-fr-a").await;
+    let hid_fr_args = json!({"project": work_handle, "folder": "hid-fr-a", "name": "hid-fr-b"});
+    case.local
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(case.run(253), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(8, 10),
+            },
+            "rename_folder",
+            hid_fr_args.clone(),
+        )
+        .await
+        .unwrap();
+    let (hfr_reg, _, _, hfr_restrict) =
+        registry_with_fault_flips(fixture, &case.local, work.clone());
+    hfr_restrict.store(true, Ordering::SeqCst);
+    let (hfr_arr, hfr_res) = reads.pause_after_folder_write();
+    let mut hfr_pending = Box::pin(hfr_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(case.run(253), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(8, 10),
+        },
+        "rename_folder",
+        hid_fr_args,
+    ));
+    tokio::select! {
+        res = &mut hfr_pending => panic!("rename_folder replay finished before after_folder_write pause: {:?}", res.err()),
+        arrived = hfr_arr => { arrived.unwrap(); }
+    }
+    case.mark(&hid_fr, "hid-fr-b").await;
+    hfr_res.send(()).unwrap();
+    let (hfr_err, hfr_egress) = *hfr_pending
+        .await
+        .err()
+        .expect("witness_hidden_folder_receipt must preserve post-fence project_root narrowing");
+    hfr_restrict.store(false, Ordering::SeqCst);
+    assert_eq!(hfr_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        hfr_egress.is_empty(),
+        "witness_hidden_folder_receipt under post-fence narrowing must emit empty egress: {hfr_egress:?}"
+    );
+
+    // 7(b). `note_tools.rs::read_confined_note_receipt`: narrowing consent to `peer` while
+    // `read_confined_note_receipt` reads post-commit metadata must re-confine after the read and
+    // fail closed (returning `CommitEffect::Unknown` on fresh commit and `ResourceNotFound` +
+    // empty egress on replay).
+    let rcn_id = scoped_note(8, 11);
+    case.note(work, rcn_id.clone(), "rcn-narrow", DocClass::UserDoc)
+        .await;
+    let rcn_args = json!({"ref": rcn_id, "operation": "append", "content": "Receipt narrow."});
+    let (rcn_reg, rcn_flip) = registry_with_project_only_flip(fixture, &case.local, peer.clone());
+    let (rcn_arr1, rcn_res1) = reads.pause_after_note_write();
+    let mut rcn_pending = Box::pin(rcn_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(case.run(254), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(8, 11),
+        },
+        "edit_note",
+        rcn_args.clone(),
+    ));
+    tokio::select! {
+        res = &mut rcn_pending => panic!("edit_note finished before after_note_write pause: {:?}", res.err()),
+        arrived = rcn_arr1 => { arrived.unwrap(); }
+    }
+    let (rcn_arr2, rcn_res2) = reads.pause_note_metadata();
+    rcn_res1.send(()).unwrap();
+    tokio::select! {
+        res = &mut rcn_pending => panic!("edit_note finished before receipt metadata pause: {:?}", res.err()),
+        arrived = rcn_arr2 => { arrived.unwrap(); }
+    }
+    rcn_flip.store(true, Ordering::SeqCst);
+    rcn_res2.send(()).unwrap();
+    let (rcn_err, _) = *rcn_pending
+        .await
+        .err()
+        .expect("narrowed post-commit read_confined_note_receipt must fail closed");
+    assert_unknown_commit(rcn_err);
+    let (rcn_rep_err, rcn_rep_egress) = *rcn_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(case.run(254), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(8, 11),
+            },
+            "edit_note",
+            rcn_args,
+        )
+        .await
+        .err()
+        .expect("narrowed replay of edit_note must fail closed");
+    assert_eq!(
+        rcn_rep_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert!(
+        rcn_rep_egress.is_empty(),
+        "narrowed replay must emit empty egress: {rcn_rep_egress:?}"
+    );
+
+    // 8. `read_tools/directory.rs`: `mismatch || previous.placement != placement` must enforce the
+    // Space-wide boundary check when `witness_cursor_error` reports `!folder_visible` (nested
+    // project created + consent narrowed to `project_only = Some(work)`).
+    let _pl_outer = case.folder("work/pl-guard-outer").await;
+    let pl_inner = case.folder("work/pl-guard-outer/inner").await;
+    for sub in ["a", "b"] {
+        let _ = case
+            .folder(&format!("work/pl-guard-outer/inner/{sub}"))
+            .await;
+    }
+    let pl2_cat = Arc::new(super::review_regressions::PausingSpaceCatalog::tracking(
+        fixture,
+        Vec::new(),
+    ));
+    let pl2_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pl2_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(case.local.provider.clone())),
+        project_only: work.clone(),
+        active: pl2_active.clone(),
+        flip_after_selects: None,
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let pl2_reg = ToolRegistry::new(
+        pl2_ctrl,
+        pl2_cat.clone(),
+        Arc::new(TestEngine(
+            fixture.canonical.clone(),
+            fixture.projections.clone(),
+        )),
+        fixture.control.clone(),
+    );
+    let pl_in_p1 = pl2_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(case.run(255), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(8, 13),
+            },
+            "list_notes",
+            json!({"project": work_handle, "path": "pl-guard-outer/inner", "limit": 1}),
+        )
+        .await
+        .unwrap();
+    let (pl2_rx, pl2_rel) = pl2_cat.pause_folder_disclosure(pl_inner.clone());
+    // Rename the parent folder to trigger `previous.placement != placement` while `pl_inner` is
+    // still reachable under `work`, then mark `pl_inner` as a nested project and narrow consent
+    // to `work` during `witness_cursor_error`'s folder disclosure pause so `folder_visible == false`.
+    call(
+        fixture,
+        &fixture.human,
+        140,
+        "rename_folder",
+        json!({"project": work_handle, "folder": "pl-guard-outer", "name": "pl-guard-moved"}),
+    )
+    .await
+    .unwrap();
+    let mut pl2_pending = Box::pin(pl2_reg.call_tool_with_egress_for_test(
+        McpInvocationContext {
+            account: AccountContext::new(case.run(255), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(8, 14),
+        },
+        "list_notes",
+        json!({
+            "project": work_handle,
+            "path": "pl-guard-moved/inner",
+            "limit": 1,
+            "cursor": pl_in_p1.structured_content["nextCursor"],
+        }),
+    ));
+    tokio::select! {
+        res = &mut pl2_pending => panic!("list_notes placement mismatch finished before witness_cursor_error pause: {:?}", res.err()),
+        arrived = pl2_rx => { arrived.unwrap(); }
+    }
+    case.mark(&pl_inner, "pl-guard-inner").await;
+    pl2_active.store(true, Ordering::SeqCst);
+    pl2_rel.send(()).unwrap();
+    let (pl2_err, pl2_egress) = *pl2_pending
+        .await
+        .err()
+        .expect("narrowed placement mismatch with !folder_visible must fail closed");
+    assert_eq!(pl2_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        pl2_egress.is_empty(),
+        "narrowed placement mismatch with !folder_visible must emit empty egress: {pl2_egress:?}"
+    );
+    let _ = peer_handle;
 }
 
 async fn revoked_readonly_witnesses(case: &Case<'_>, listener: &TcpListener) {

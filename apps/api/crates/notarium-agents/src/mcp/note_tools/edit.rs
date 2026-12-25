@@ -483,10 +483,13 @@ async fn plan_view_edit_for_direct_edit(
     .await
     {
         Ok(planned) => Ok(planned),
-        Err(SchemaJournalError::Engine(error)) => {
-            call.rollback_uncommitted_hidden(pre_commit.clone(), &error);
-            Err(error)
-        }
+        Err(SchemaJournalError::Engine(error)) => Err(call
+            .settle_pre_commit_error_delta(
+                pre_commit.clone(),
+                Some((scope.scope(), Some(route.class), Some(required_project))),
+                error,
+            )
+            .await),
         Err(SchemaJournalError::Apply(error)) => {
             // Re-check live note read confinement and witness freshness after
             // any async schema lookup so a content-match or view validation
@@ -738,15 +741,40 @@ pub(super) async fn edit_note(
     } else {
         crate::mcp::RequiredProjectScope::from_option(route.project.as_ref())
     };
-    if fresh_edit.is_none()
-        && let EditReplaySchema::Ready(schema_revision) =
-            lookup_edit_schema_revision(call, input.edits_view().then_some("edit-note-view-schema"))
-                .await?
-    {
-        let scope = call
-            .confined_space(route.scope.clone())
-            .await
-            .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+    let replay_schema = if fresh_edit.is_none() {
+        match lookup_edit_schema_revision(
+            call,
+            input.edits_view().then_some("edit-note-view-schema"),
+        )
+        .await
+        {
+            Ok(schema) => Some(schema),
+            Err(err) => {
+                return Err(call
+                    .settle_pre_commit_error_delta(
+                        pre_commit,
+                        Some((&route.scope, Some(route.class), Some(required_project))),
+                        err,
+                    )
+                    .await);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(EditReplaySchema::Ready(schema_revision)) = replay_schema {
+        let scope = match call.confined_space(route.scope.clone()).await {
+            Ok(scope) => scope,
+            Err(err) => {
+                return Err(call
+                    .settle_pre_commit_error_delta(
+                        pre_commit,
+                        Some((&route.scope, Some(route.class), Some(required_project))),
+                        err,
+                    )
+                    .await);
+            }
+        };
         let writer = call
             .settled_corpus_writer(
                 scope.clone(),
@@ -819,29 +847,62 @@ pub(super) async fn edit_note(
             (scope, fresh.plan, None)
         }
     } else {
-        let (scope, observed) = route_snapshot(call, &route)
-            .await
-            .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+        let (scope, observed) = match route_snapshot(call, &route).await {
+            Ok(ok) => ok,
+            Err(err) => {
+                return Err(call
+                    .settle_pre_commit_error_delta(
+                        pre_commit,
+                        Some((&route.scope, Some(route.class), Some(required_project))),
+                        err,
+                    )
+                    .await);
+            }
+        };
         let scope = if call.is_in_app() {
-            call.confine_post_write_scope(scope)
-                .await
-                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?
+            match call.confine_post_write_scope(scope).await {
+                Ok(scope) => scope,
+                Err(err) => {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            Some((&route.scope, Some(route.class), Some(required_project))),
+                            err,
+                        )
+                        .await);
+                }
+            }
         } else {
             scope
         };
         let metadata = observed.document.metadata();
         let source = if trashed_replay {
-            corpus::admit_note_metadata_write(call, &scope, &metadata)
-                .await
-                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
+            if let Err(err) = corpus::admit_note_metadata_write(call, &scope, &metadata).await {
+                return Err(call
+                    .settle_pre_commit_error_delta(
+                        pre_commit,
+                        Some((&route.scope, Some(route.class), Some(required_project))),
+                        err,
+                    )
+                    .await);
+            }
             observed.document.explicit_read(scope.auth())?.to_owned()
         } else {
             let strip_set: std::collections::BTreeSet<NoteId> =
                 [route.note.clone()].into_iter().collect();
             call.strip_egress_notes_since(&pre_commit, &strip_set);
-            corpus::note_document(call, &scope, &observed.document)
-                .await
-                .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?
+            match corpus::note_document(call, &scope, &observed.document).await {
+                Ok(source) => source,
+                Err(err) => {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            Some((&route.scope, Some(route.class), Some(required_project))),
+                            err,
+                        )
+                        .await);
+                }
+            }
         };
         let (plan, expected_schema_revision) = if input.edits_view() {
             let (plan, schema_rev) = plan_view_edit_for_direct_edit(
@@ -1044,9 +1105,15 @@ async fn preserve_edit_body_witness_on_error(
             if !scope_allowed(&confined) {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            super::witness_hidden_note_container(call, &confined, &observed.metadata)
-                .await
-                .map_err(|err| call.collapse_hidden(err))?
+            let (live_project, next_scope) =
+                super::witness_hidden_note_container(call, &confined, &observed.metadata)
+                    .await
+                    .map_err(|err| call.collapse_hidden(err))?;
+            confined = next_scope;
+            if !scope_allowed(&confined) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            live_project
         }
         Err(err) => return Err(call.collapse_hidden(err)),
     };

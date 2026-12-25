@@ -301,11 +301,16 @@ pub(in super::super) async fn resolve_project_in(
     let project = match lookup.await {
         Ok(project) => project,
         Err(err) => {
-            if foreign_in_app && notarium_core::auth::PendingTaint::commits_on_error(&err) {
-                call.witness_foreign_space_error(
-                    &scope.scope().space_id,
-                    super::super::ForeignSpaceWitnessKind::Projects,
-                )?;
+            if foreign_in_app
+                && notarium_core::auth::PendingTaint::commits_on_error(&err)
+                && !call
+                    .witness_foreign_space_error_if_live(
+                        &scope.scope().space_id,
+                        super::super::ForeignSpaceWitnessKind::Projects,
+                    )
+                    .await?
+            {
+                return Err(DomainError::ResourceNotFound.into());
             }
             return Err(err);
         }
@@ -343,11 +348,16 @@ pub(in super::super) async fn project_for_folder(
     {
         Ok(item) => item,
         Err(err) => {
-            if foreign_in_app && notarium_core::auth::PendingTaint::commits_on_error(&err) {
-                call.witness_foreign_space_error(
-                    &scope.scope().space_id,
-                    super::super::ForeignSpaceWitnessKind::Projects,
-                )?;
+            if foreign_in_app
+                && notarium_core::auth::PendingTaint::commits_on_error(&err)
+                && !call
+                    .witness_foreign_space_error_if_live(
+                        &scope.scope().space_id,
+                        super::super::ForeignSpaceWitnessKind::Projects,
+                    )
+                    .await?
+            {
+                return Err(DomainError::ResourceNotFound.into());
             }
             return Err(err);
         }
