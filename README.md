@@ -13,8 +13,9 @@ account context, schedule claims and content-free telemetry.
 The archive library provides ZIP jobs, paired backup, restore and verification for
 SQLite and PostgreSQL with S3-compatible CAS.
 The hybrid search library provides search and recall. Transport-independent Yrs rooms support live Markdown editing. The agent library shares one MCP tool registry across external clients,
-supervised chat runs and scheduled Keepers. The runnable API and greeting
-screen still serve development examples.
+supervised chat runs and scheduled Keepers. The web and desktop apps render the
+v1 React workspace client backed by offline mock fixtures until live API
+transport wiring lands; the runnable API still serves development examples.
 
 ## Start developing
 
@@ -27,6 +28,7 @@ tooling are needed.
 ```sh
 git clone --branch v1 git@github.com:docouno/notarium.git
 cd notarium
+# On the #30 feature branch, run make setup-unica before preflight.
 sh .devkit/runtime/devkit.sh cli doctor .
 make setup
 make doctor
@@ -45,7 +47,7 @@ Electron 45.0.0. Inspect checkout readiness and leases with `make info` (or
 ```sh
 make up app=web
 make info
-# Open the reported web URL and request a starter API greeting.
+# Open the reported web URL to inspect the v1 workspace client.
 make down
 # Release sticky port leases when finished with this checkout:
 make down cleanup=1
@@ -61,14 +63,16 @@ on the API for the web proxy; the standalone daemon defaults to `PORT=3000`.
 | --- | --- |
 | `apps/api` | Cargo workspace: 12 runtime crates, offline migrator and fitness gates |
 | `packages/api-contract` | `@notarium/package-api-contract`: TypeScript starter contract and OpenAPI 3.1 |
-| `packages/client` | `@notarium/package-client`: shared starter React UI and portable interfaces |
+| `packages/editor` | `@notarium/package-editor`: standalone domain-agnostic Markdown editor package |
+| `packages/client` | `@notarium/package-client`: shared React workspace UI and portable interfaces |
 | `apps/web` | `@notarium/app-web`: browser entry point and HTTP adapter |
 | `apps/desktop` | `@notarium/app-desktop`: Electron main/preload/renderer and platform adapters |
 | `docker/Dockerfile` | Rust-only, non-root server image |
 
-Four Node components share one root `pnpm` workspace (`pnpm-workspace.yaml` and
+Five Node components share one root `pnpm` workspace (`pnpm-workspace.yaml` and
 `pnpm-lock.yaml`) linked via `workspace:*`. Web and desktop consume the client
-library; all three consume api-contract. Each app owns its lifecycle.
+library, client consumes the editor library, and web, desktop and client consume
+api-contract. Each app owns its lifecycle.
 
 The backend targets separate control, canonical and rebuildable derived storage.
 HTTP and agents consume core ports instead of directly importing engine storage

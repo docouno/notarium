@@ -1,0 +1,170 @@
+import type { ActivityAuthor, ArchivedSpaceRecord, NoteDocument } from '../types.js';
+import { FIXTURE_NOW_MS } from './studioFixture.js';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function isoAgo(daysAgo: number, hourUtc = 14, minuteUtc = 15): string {
+  const d = new Date(FIXTURE_NOW_MS - daysAgo * DAY_MS);
+  d.setUTCHours(hourUtc, minuteUtc, 0, 0);
+  return d.toISOString();
+}
+
+const AUTHOR_ALEX: ActivityAuthor = {
+  id: 'usr-me',
+  displayName: 'Alex Rivera',
+  mine: true,
+  agent: false,
+};
+
+const AUTHOR_ELENA: ActivityAuthor = {
+  id: 'usr-elena',
+  displayName: 'Elena Kovacs',
+  mine: false,
+  agent: false,
+};
+
+const AUTHOR_AGENT: ActivityAuthor = {
+  id: 'agt-archivist',
+  displayName: 'Archivist',
+  mine: false,
+  agent: true,
+};
+
+export const INITIAL_TRASHED_NOTES: readonly NoteDocument[] = [
+  {
+    id: 'n-trash-full',
+    space: 'engineering',
+    title: 'Old Node engine migration scratch',
+    slug: 'old-node-engine-migration-scratch',
+    folderPath: 'notes',
+    filePath: 'notes/old-node-engine-migration-scratch.md',
+    noteType: 'note',
+    noteClass: 'user',
+    tags: ['migration', 'archive'],
+    fields: { status: 'deprecated', owner: '@alex', area: 'storage' },
+    createdAt: isoAgo(42, 11, 0),
+    modifiedAt: isoAgo(11, 10, 15),
+    deleted: true,
+    deletedAt: isoAgo(2, 16, 40),
+    deletedBy: AUTHOR_ALEX,
+    restoreAvailability: 'full',
+    excerpt: 'Retired scratchpad tracking the cutover from the v0 Node indexer to pure Rust.',
+    inboundLinks: 0,
+    outboundLinks: 1,
+    body: [],
+    markdown: [
+      'Retired checklist from the pure-Rust cutover. Kept briefly in Trash while verifying no scripts still reference the legacy SQLite schema.',
+      '',
+      '## Removed components',
+      '',
+      '- Legacy `better-sqlite3` FTS5 tokenizer bridge',
+      '- Node sidecar proxy (`v0.1.0`)',
+      '',
+      'See [[Canonical storage and Zstd CAS layout]] for the active storage plane.',
+    ].join('\n'),
+    linksOut: [],
+    backlinks: [],
+  },
+  {
+    id: 'n-trash-partial',
+    space: 'engineering',
+    title: 'Staging proxy rate-limit draft',
+    slug: 'staging-proxy-rate-limit-draft',
+    folderPath: 'runbooks',
+    filePath: 'runbooks/staging-proxy-rate-limit-draft.md',
+    noteType: 'runbook',
+    noteClass: 'user',
+    tags: ['ops', 'proxy'],
+    fields: { status: 'draft', owner: '@elena', area: 'ops' },
+    createdAt: isoAgo(29, 9, 20),
+    modifiedAt: isoAgo(6, 13, 10),
+    deleted: true,
+    deletedAt: isoAgo(4, 9, 15),
+    deletedBy: AUTHOR_ELENA,
+    restoreAvailability: 'partial',
+    excerpt: 'Early v1 snapshot without full frontmatter metadata; body can still be restored.',
+    inboundLinks: 0,
+    outboundLinks: 0,
+    body: [],
+    markdown: [
+      'Preliminary staging rate-limit targets before the token-bucket middleware moved into `notarium-http`.',
+      '',
+      '- Auth login endpoint: `20 req / 15m` per IP',
+      '- Search queries: `60 req / min` per session',
+    ].join('\n'),
+    linksOut: [],
+    backlinks: [],
+  },
+  {
+    id: 'n-trash-opaque',
+    space: 'engineering',
+    title: 'Legacy YAML export manifest',
+    slug: 'legacy-yaml-export-manifest',
+    folderPath: 'notes',
+    filePath: 'notes/legacy-yaml-export-manifest.md',
+    noteType: 'note',
+    noteClass: 'user',
+    tags: ['import'],
+    fields: {},
+    createdAt: isoAgo(55, 17, 5),
+    modifiedAt: isoAgo(19, 14, 0),
+    deleted: true,
+    deletedAt: isoAgo(7, 18, 20),
+    deletedBy: AUTHOR_AGENT,
+    restoreAvailability: 'opaque',
+    deletedSource: [
+      '---',
+      'title: Legacy YAML export manifest',
+      'format: legacy-bundle-v0',
+      'checksum: sha256:88fa10b4c9e20944',
+      '---',
+      '',
+      'Raw source captured before format conversion. Readable verbatim, not auto-restorable into the active vault.',
+    ].join('\n'),
+    excerpt: 'Opaque raw source copy retained for inspection; cannot be restored directly.',
+    inboundLinks: 0,
+    outboundLinks: 0,
+    body: [],
+    markdown: '',
+    linksOut: [],
+    backlinks: [],
+  },
+  {
+    id: 'n-trash-gap',
+    space: 'engineering',
+    title: 'Deleted external sync scratch',
+    slug: 'deleted-external-sync-scratch',
+    folderPath: 'incidents',
+    filePath: 'incidents/deleted-external-sync-scratch.md',
+    noteType: 'incident',
+    noteClass: 'user',
+    tags: ['sync'],
+    fields: {},
+    createdAt: isoAgo(18, 8, 45),
+    modifiedAt: isoAgo(9, 11, 30),
+    deleted: true,
+    deletedAt: isoAgo(9, 12, 5),
+    deletedBy: null,
+    deletedExternal: true,
+    restoreAvailability: 'gap',
+    excerpt: 'File removed outside Notarium before a canonical snapshot was captured.',
+    inboundLinks: 0,
+    outboundLinks: 0,
+    body: [],
+    markdown: '',
+    linksOut: [],
+    backlinks: [],
+  },
+];
+
+export const INITIAL_ARCHIVED_SPACES: readonly ArchivedSpaceRecord[] = [
+  {
+    slug: 'legacy-wiki',
+    name: 'Legacy Wiki',
+    monogram: 'LW',
+    description: 'Archived pre-v1 migration notes and retired sprint retrospectives.',
+    archivedAt: isoAgo(5, 15, 0),
+    archivedBy: AUTHOR_ALEX,
+    noteCount: 14,
+  },
+];

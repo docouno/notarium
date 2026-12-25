@@ -1,0 +1,171 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-24);
+}
+
+.roleSelectWrap {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex: none;
+}
+
+.budgetCard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+  padding: var(--space-16);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--surface-s-radius);
+}
+
+.budgetMeta,
+.budgetUsage,
+.budgetBalance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-8);
+  color: var(--fg-muted);
+  font-size: var(--text-size-caption-l);
+  font-variant-numeric: tabular-nums;
+}
+.budgetMeta {
+  justify-content: space-between;
+}
+.budgetUsage strong {
+  font-size: var(--text-size-heading-l);
+  line-height: 1.15;
+  letter-spacing: -0.035em;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+.budgetBalance {
+  align-items: center;
+  color: var(--fg-secondary);
+}
+.layerPanel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-16);
+}
+.block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.blockHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  min-block-size: var(--size-s-height);
+}
+
+.blockHeadTitle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.blockCount {
+  color: var(--fg-subtle);
+  font-size: var(--text-size-caption-l);
+  font-variant-numeric: tabular-nums;
+}
+
+.blockCaption {
+  margin: 0;
+}
+
+.mutedRow {
+  --meter-fill-opacity: 0.25;
+}
+
+.entryChips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.entryBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.entryExcerpt {
+  margin: 0;
+}
+
+.entryMetaRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+}
+
+.inlineLink {
+  color: var(--accent-soft-fg);
+  font-size: var(--text-size-caption-l);
+  text-decoration: none;
+}
+
+.inlineLink:hover {
+  text-decoration: underline;
+}
+
+.asideStack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+/* Pin picker modal */
+.pickerStack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.pickerToolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.pickerList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-block-size: 280px;
+  overflow-y: auto;
+  padding-inline-end: var(--space-4);
+}
+
+.pickerRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-8);
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+}
+
+.pickerRow:hover {
+  background: var(--bg-surface-subtle);
+}
+
+.pickerRowCopy {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  flex: 1;
+}
+
+.pickerFootCount {
+  margin-inline-end: auto;
+}

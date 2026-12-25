@@ -122,8 +122,9 @@ the planned streaming upload and download routes will define narrow transport
 traits in `notarium-http`. The composition root in `notarium-bin` will connect
 them to `ArchiveJobs`. These routes and product SDK generation are pending.
 
-The shared React client has no Electron privileges. Main/preload/renderer belong
-to one desktop app, which packages the Rust sidecar as an external resource.
+The shared React client (`packages/client`) has no Electron privileges and consumes the
+standalone, domain-agnostic Markdown editor package (`packages/editor`). Main/preload/renderer
+belong to one desktop app, which packages the Rust sidecar as an external resource.
 The target desktop separates user Markdown files from private SQLite/CAS/index
 data. `notarium-vault` implements the capability-scoped Markdown reconciler,
 the loopback perimeter, and the sidecar startup and shutdown protocol.

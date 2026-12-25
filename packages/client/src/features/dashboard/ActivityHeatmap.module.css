@@ -1,0 +1,29 @@
+.heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  margin: 0;
+  margin-block-end: var(--space-4);
+  font-variant-numeric: tabular-nums;
+}
+.inspector {
+  display: none;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  text-align: center;
+  gap: var(--space-8);
+  font-size: var(--text-size-caption-l);
+  color: var(--fg-secondary);
+  font-variant-numeric: tabular-nums;
+  margin-block-start: var(--space-12);
+}
+@media (pointer: coarse) {
+  .inspector {
+    display: grid;
+  }
+}
+@container dashboard (width < 490px) {
+  .inspector {
+    display: grid;
+  }
+}

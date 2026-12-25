@@ -1,0 +1,91 @@
+.frame {
+  position: relative;
+  overflow: hidden;
+  background: var(--bg-surface-subtle);
+}
+
+.svg {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+.gridLine {
+  stroke: var(--border-subtle);
+  stroke-width: 1;
+  opacity: 0.55;
+}
+
+.box {
+  fill: var(--bg-canvas);
+  stroke: var(--border-default);
+  stroke-width: 1.2;
+}
+
+.boxAccent {
+  fill: color-mix(in srgb, var(--accent-soft-bg) 55%, var(--bg-canvas));
+  stroke: color-mix(in srgb, var(--accent-signal) 42%, var(--border-default));
+  stroke-width: 1.2;
+}
+
+.headerBand {
+  fill: var(--bg-shell);
+}
+
+.railBand {
+  fill: var(--bg-shell);
+  stroke: var(--border-subtle);
+  stroke-width: 1;
+}
+
+.asideBand {
+  fill: var(--bg-aside);
+  stroke: var(--border-subtle);
+  stroke-width: 1;
+}
+
+.bar {
+  fill: var(--fg-muted);
+  opacity: 0.65;
+}
+
+.barMuted {
+  fill: var(--fg-subtle);
+  opacity: 0.45;
+}
+
+.barAccent {
+  fill: var(--accent-signal);
+  opacity: 0.75;
+}
+
+.connector {
+  stroke: var(--border-strong);
+  stroke-width: 1.5;
+}
+
+.connectorAccent {
+  stroke: var(--accent-signal);
+  stroke-width: 1.5;
+  opacity: 0.72;
+}
+
+.ringMuted {
+  fill: none;
+  stroke: var(--border-default);
+  stroke-width: 1.5;
+}
+
+.ringAccent {
+  fill: color-mix(in srgb, var(--accent-soft-bg) 45%, transparent);
+  stroke: color-mix(in srgb, var(--accent-signal) 55%, var(--border-default));
+  stroke-width: 1.5;
+}
+
+.node {
+  fill: var(--fg-muted);
+}
+
+.nodeAccent {
+  fill: var(--accent-signal);
+}

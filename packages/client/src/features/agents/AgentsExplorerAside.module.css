@@ -1,0 +1,37 @@
+.scopeButton {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-inline-size: 0;
+  padding: var(--space-4) var(--space-8);
+  margin-inline-start: calc(-1 * var(--space-8));
+  border: 0;
+  border-radius: var(--size-s-radius);
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: var(--font-family-base);
+  font-size: var(--text-size-caption-m);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.scopeButton:hover,
+.scopeButton[aria-expanded='true'] {
+  background: var(--neutral-hover-bg);
+  color: var(--fg-primary);
+}
+
+.scopeButton:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+
+.emptyTree {
+  padding: var(--space-12) var(--space-4);
+}
