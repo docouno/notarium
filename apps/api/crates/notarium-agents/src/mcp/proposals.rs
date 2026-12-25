@@ -113,13 +113,14 @@ async fn admit_proposal_targets(
 ) -> Result<AdmittedProposalTarget, PortError> {
     let record_non_primary =
         |map: &mut std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
-         space_id: &SpaceId,
+         scope: &SpaceContext,
          kind: super::ForeignSpaceWitnessKind| {
+            let space_id = &scope.scope().space_id;
             if call
                 .auth
                 .pinned_write_space()
                 .is_some_and(|pin| pin != space_id)
-                && call.auth.can_access_space_wide(space_id)
+                && scope.auth().can_access_space_wide(space_id)
             {
                 super::merge_foreign_space(map, space_id.clone(), kind);
             }
@@ -141,13 +142,13 @@ async fn admit_proposal_targets(
                 .map_err(|err| call.collapse_hidden(err))?;
             record_non_primary(
                 touched_foreign,
-                &scope.scope().space_id,
+                &scope,
                 super::ForeignSpaceWitnessKind::Metadata,
             );
             if note.facts.class == DocClass::Skill {
                 record_non_primary(
                     touched_foreign,
-                    &scope.scope().space_id,
+                    &scope,
                     super::ForeignSpaceWitnessKind::Skill,
                 );
             }
@@ -172,6 +173,7 @@ async fn admit_proposal_targets(
                 &scope,
                 &note_id,
                 None,
+                corpus::ReadOnlyReconfinement::Immediate,
             )
             .await?;
             if call.tool == ToolName::MoveNote {
@@ -225,7 +227,7 @@ async fn admit_proposal_targets(
             let scope = precheck_project_proposal_space(call, space, required_read).await?;
             record_non_primary(
                 touched_foreign,
-                &scope.scope().space_id,
+                &scope,
                 super::ForeignSpaceWitnessKind::Projects,
             );
             let project = session::resolve_project_in(call, &scope, slug)
@@ -251,6 +253,7 @@ async fn admit_proposal_targets(
                 &project.folder,
                 class,
                 required_read,
+                corpus::ReadOnlyReconfinement::Immediate,
             )
             .await?;
             // Carry the exact FolderRef and provider-visible prefix into the
@@ -300,7 +303,7 @@ async fn admit_proposal_targets(
             };
             record_non_primary(
                 touched_foreign,
-                &snapshot.scope.space_id,
+                &user_scope,
                 super::ForeignSpaceWitnessKind::Metadata,
             );
             call.invalidate_provider_selection(&snapshot.scope.space_id);
@@ -364,7 +367,7 @@ pub(super) async fn prepare(
                 .settle_rejected_error_egress(
                     checkpoint.clone(),
                     checkpoint,
-                    Some(&binding.source),
+                    Some(super::RejectedKnownScope::SpaceOnly(&binding.source)),
                     touched_foreign,
                     error,
                 )
@@ -566,16 +569,13 @@ pub(super) async fn prepare(
         Ok(draft) => Ok(draft),
         Err(error) => {
             for (space, kind) in extra_foreign_spaces {
-                touched_foreign
-                    .entry(space)
-                    .and_modify(|cur| *cur = (*cur).max(kind))
-                    .or_insert(kind);
+                super::merge_foreign_space(&mut touched_foreign, space, kind);
             }
             let settled = call
                 .settle_rejected_error_egress(
                     checkpoint,
                     plan_checkpoint,
-                    Some(&binding.source),
+                    Some(super::RejectedKnownScope::SpaceOnly(&binding.source)),
                     touched_foreign,
                     error,
                 )
@@ -1114,10 +1114,17 @@ pub(super) async fn needs_proposal(
                     }
                 }
                 Err(error) if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) => {
-                    let replayed_primary = if call.tool == ToolName::Link {
-                        organize::has_journaled_direct_link_for_space(call, pin, &note).await?
+                    let replayed_res = if call.tool == ToolName::Link {
+                        organize::has_journaled_direct_link_for_space(call, pin, &note).await
                     } else {
-                        note_tools::has_journaled_direct_note_for_space(call, pin, &note).await?
+                        note_tools::has_journaled_direct_note_for_space(call, pin, &note).await
+                    };
+                    let replayed_primary = match replayed_res {
+                        Ok(replayed) => replayed,
+                        Err(err) => {
+                            call.rollback_egress(pre_needs_checkpoint);
+                            return Err(err);
+                        }
                     };
                     if replayed_primary {
                         false
@@ -1213,7 +1220,7 @@ pub(super) async fn needs_proposal(
                     .settle_rejected_error_egress(
                         pre_needs_checkpoint.clone(),
                         pre_needs_checkpoint,
-                        Some(&binding.source),
+                        Some(super::RejectedKnownScope::SpaceOnly(&binding.source)),
                         std::collections::BTreeMap::new(),
                         error,
                     )
@@ -1231,6 +1238,7 @@ pub(super) async fn needs_proposal(
             trigger_foreign_spaces: spaces,
         })
     } else {
+        call.rollback_egress(pre_needs_checkpoint);
         Ok(ProposalDecision::Direct)
     }
 }

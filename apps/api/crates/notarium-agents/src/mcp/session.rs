@@ -372,6 +372,10 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     let mut pending_taints = Vec::new();
     let mut failed_space: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
         None;
+    let mut failed_scope: Option<(
+        notarium_core::model::HistoryScope,
+        Option<notarium_core::ids::FolderId>,
+    )> = None;
     let err_checkpoint = call.egress_checkpoint();
     let collected: Result<(), PortError> = async {
         for card in readable_spaces(call).await?.into_values() {
@@ -393,6 +397,7 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                             .get(&space.id)
                             .and_then(|grant| grant.project_root.clone())
                     });
+                failed_scope = Some((ctx.scope().clone(), project_root.clone()));
                 let source = match project_root.as_ref() {
                     Some(folder_id) => CatalogDisclosure::Folder(FolderRef {
                         space_id: space.id.clone(),
@@ -439,6 +444,7 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
             err_checkpoint,
             pending_taints,
             failed_space,
+            failed_scope,
             super::ForeignSpaceWitnessKind::Metadata,
             error,
         )
@@ -547,6 +553,10 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
     let mut pending_taints = Vec::new();
     let mut failed_space: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)> =
         None;
+    let mut failed_scope: Option<(
+        notarium_core::model::HistoryScope,
+        Option<notarium_core::ids::FolderId>,
+    )> = None;
     let err_checkpoint = call.egress_checkpoint();
     let collected: Result<(), PortError> = async {
         match call.target.clone() {
@@ -588,6 +598,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                                 .get(&space.space.id)
                                 .and_then(|grant| grant.project_root.clone())
                         });
+                    failed_scope = Some((scope.scope().clone(), project_root.clone()));
                     if let Some(folder_id) = project_root {
                         let folder = FolderRef {
                             space_id: space.space.id.clone(),
@@ -679,6 +690,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
             err_checkpoint,
             pending_taints,
             failed_space,
+            failed_scope,
             super::ForeignSpaceWitnessKind::Projects,
             error,
         )
@@ -714,6 +726,10 @@ async fn settle_catalog_list_error(
     err_checkpoint: notarium_core::ports::BranchEgressScope,
     pending: Vec<PendingMetadataTaint>,
     failed: Option<(notarium_core::ids::SpaceId, super::ForeignSpaceWitnessKind)>,
+    failed_scope: Option<(
+        notarium_core::model::HistoryScope,
+        Option<notarium_core::ids::FolderId>,
+    )>,
     kind: super::ForeignSpaceWitnessKind,
     error: PortError,
 ) -> Result<PortError, PortError> {
@@ -734,10 +750,7 @@ async fn settle_catalog_list_error(
         if pinned.is_some_and(|space| space != space_id)
             && taint.scope.auth().can_access_space_wide(space_id)
         {
-            extra_foreign
-                .entry(space_id.clone())
-                .and_modify(|cur: &mut super::ForeignSpaceWitnessKind| *cur = (*cur).max(kind))
-                .or_insert(kind);
+            super::merge_foreign_space(&mut extra_foreign, space_id.clone(), kind);
         }
     }
     if let Some((space_id, failed_kind)) = failed {
@@ -754,19 +767,22 @@ async fn settle_catalog_list_error(
                 }
             }
         } else {
-            extra_foreign
-                .entry(space_id)
-                .and_modify(|cur: &mut super::ForeignSpaceWitnessKind| {
-                    *cur = (*cur).max(failed_kind);
-                })
-                .or_insert(failed_kind);
+            super::merge_foreign_space(&mut extra_foreign, space_id, failed_kind);
         }
     }
+    let known_scope =
+        failed_scope
+            .as_ref()
+            .map(|(history, project)| super::RejectedKnownScope::Boundary {
+                history,
+                class: None,
+                project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
+            });
     let settled = call
         .settle_rejected_error_egress(
             err_checkpoint.clone(),
             err_checkpoint.clone(),
-            None,
+            known_scope,
             extra_foreign,
             error,
         )

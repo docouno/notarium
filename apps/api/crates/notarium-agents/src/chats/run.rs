@@ -712,7 +712,7 @@ impl AgentRunSupervisor {
                 .await
         };
         if let Err(failure) = &result
-            && (queue::unknown_commit(&failure.error) || failure.egress_overflowed)
+            && should_abort_tool_failure(failure)
         {
             return Err(failure.error.clone());
         }
@@ -743,6 +743,15 @@ impl AgentRunSupervisor {
     }
 }
 
+fn should_abort_tool_failure(failure: &crate::mcp::ToolCallFailure) -> bool {
+    queue::unknown_commit(&failure.error)
+        || failure.egress_overflowed
+        || matches!(
+            failure.error,
+            PortError::Domain(DomainError::AuthenticationFailed)
+        )
+}
+
 struct ToolProposal {
     envelope: String,
     effect: ConfirmedEffectKind,
@@ -752,4 +761,35 @@ struct ToolReply {
     display: String,
     egress: BranchEgressScope,
     proposal: Option<ToolProposal>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notarium_core::error::ValidationReason;
+
+    #[test]
+    fn chat_run_aborts_on_authentication_failed_and_egress_overflowed() {
+        let auth_failure = crate::mcp::ToolCallFailure {
+            error: PortError::Domain(DomainError::AuthenticationFailed),
+            egress: BranchEgressScope::default(),
+            egress_overflowed: false,
+        };
+        assert!(
+            should_abort_tool_failure(&auth_failure),
+            "AuthenticationFailed must abort chat run instead of feeding a tool reply to the model"
+        );
+        let overflow_failure = crate::mcp::ToolCallFailure {
+            error: DomainError::validation(ValidationReason::BudgetExceeded).into(),
+            egress: BranchEgressScope::default(),
+            egress_overflowed: true,
+        };
+        assert!(should_abort_tool_failure(&overflow_failure));
+        let normal_failure = crate::mcp::ToolCallFailure {
+            error: PortError::Domain(DomainError::ResourceNotFound),
+            egress: BranchEgressScope::default(),
+            egress_overflowed: false,
+        };
+        assert!(!should_abort_tool_failure(&normal_failure));
+    }
 }

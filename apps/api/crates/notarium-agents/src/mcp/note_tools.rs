@@ -147,8 +147,17 @@ async fn observe_note_with_class(
         corpus::locate_note_preflight(call, note).await?
     };
     corpus::admit_note_write(call, &scope, &catalog).await?;
-    authorize_note_write_with_witness(&scope, &catalog.facts, false, call, &scope, note, None)
-        .await?;
+    authorize_note_write_with_witness(
+        &scope,
+        &catalog.facts,
+        false,
+        call,
+        &scope,
+        note,
+        None,
+        corpus::ReadOnlyReconfinement::Immediate,
+    )
+    .await?;
     let current = metadata_snapshot(
         call,
         &scope,
@@ -211,6 +220,7 @@ pub(in crate::mcp) fn authorize_note_write(
 /// (`AbilityWriteForbidden`, or `SpaceReadOnly` inside a Space the caller can
 /// otherwise write to), record the corresponding `InAppProvider` egress
 /// witness before returning the error.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::mcp) async fn authorize_note_write_with_witness(
     write_scope: &SpaceContext,
     facts: &ResourceFacts,
@@ -219,6 +229,7 @@ pub(in crate::mcp) async fn authorize_note_write_with_witness(
     provider_scope: &SpaceContext,
     note: &NoteId,
     known_metadata: Option<&notarium_core::classes::ClassifiedMetadata>,
+    reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<(), PortError> {
     let check = || -> Result<(), PortError> {
         if proposal_class_check {
@@ -251,12 +262,13 @@ pub(in crate::mcp) async fn authorize_note_write_with_witness(
     )
     .await
     {
-        if !provider.has_real_commit() {
-            provider.rollback_egress(ro_cp);
-        }
+        provider.rollback_egress(ro_cp);
         return Err(err);
     }
-    if provider.is_in_app() && matches!(error, PortError::Domain(DomainError::SpaceReadOnly)) {
+    if reconfinement == corpus::ReadOnlyReconfinement::Immediate
+        && provider.is_in_app()
+        && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
+    {
         provider.invalidate_provider_selection(&provider_scope.scope().space_id);
         let post_check: Result<(), PortError> = async {
             let fresh = provider
@@ -293,9 +305,7 @@ pub(in crate::mcp) async fn authorize_note_write_with_witness(
         }
         .await;
         if let Err(post_err) = post_check {
-            if !provider.has_real_commit() {
-                provider.rollback_egress(ro_cp);
-            }
+            provider.rollback_egress(ro_cp);
             return Err(post_err);
         }
     }
@@ -313,14 +323,15 @@ pub(in crate::mcp) async fn witness_note_write_rejection(
     if !provider.is_in_app() {
         return Ok(());
     }
-    let is_primary = provider.auth.pinned_write_space() == Some(&provider_scope.scope().space_id);
+    let space_id = &provider_scope.scope().space_id;
+    let is_primary = provider.auth.pinned_write_space() == Some(space_id);
     match error {
         PortError::Domain(DomainError::AbilityWriteForbidden) => {
-            if is_primary {
+            if is_primary || !provider_scope.auth().can_access_space_wide(space_id) {
                 record_known_or_id_note_witness(provider, provider_scope, note, known_metadata)
                     .await?;
             } else {
-                provider.record_skill_space_witness(&provider_scope.scope().space_id)?;
+                provider.record_skill_space_witness(space_id)?;
             }
         }
         PortError::Domain(DomainError::SpaceReadOnly) if space_writable => {
@@ -449,9 +460,15 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                 Some(project) => post_scope.auth().can_access_project(space_id, project),
                 None => post_scope.auth().can_access_space_wide(space_id),
             };
-            let base_allowed = destination
-                .and_then(|dest| dest.base.as_ref())
-                .is_none_or(|base| post_scope.auth().can_access_project(space_id, base));
+            let base_allowed = match destination.and_then(|dest| dest.base.as_ref()) {
+                Some(base) => post_scope.auth().can_access_project(space_id, base),
+                None if destination.is_some()
+                    && fenced_scope.auth().can_access_space_wide(space_id) =>
+                {
+                    post_scope.auth().can_access_space_wide(space_id)
+                }
+                None => true,
+            };
             if !class_allowed || !project_allowed || !base_allowed {
                 return Err(DomainError::ResourceNotFound.into());
             }
@@ -503,7 +520,8 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                         dest.suffix,
                     )
                     .await?;
-                } else if let PortError::Domain(DomainError::PathConflict { target }) = error {
+                }
+                if let PortError::Domain(DomainError::PathConflict { target }) = error {
                     if let Some(parent_id) = &target.parent {
                         let parent_ref = FolderRef {
                             space_id: target.space_id.clone(),
@@ -512,7 +530,7 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                         corpus::record_folder_origin(call, &post_scope, &parent_ref)
                             .await
                             .map_err(|err| call.collapse_hidden(err))?;
-                    } else {
+                    } else if destination.is_none() {
                         corpus::record_nearest_live_folder_origin(call, &post_scope, None, "")
                             .await?;
                     }
@@ -581,6 +599,9 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                         )
                         .await
                         .map_err(|error| call.collapse_hidden(error))?;
+                    let executed_wide = fenced_scope
+                        .auth()
+                        .can_access_space_wide(&fenced_scope.scope().space_id);
                     corpus::witness_destination_readonly_on_writable_space(
                         call,
                         &post_scope,
@@ -588,6 +609,7 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                         dest.suffix,
                         replayed_parent,
                         dest.route.project.as_ref(),
+                        executed_wide,
                     )
                     .await?;
                 }
@@ -723,18 +745,68 @@ pub(in crate::mcp) async fn authorize_metadata_note_write_with_witness(
     scope: &SpaceContext,
     note: &NoteId,
     observed: &NoteMetadataSnapshot,
+    reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<(), PortError> {
     let metadata = &observed.metadata;
     if let Err(error) = authorize_metadata_note_write(scope, metadata) {
+        let ro_cp = call.egress_checkpoint();
         let space_writable = metadata.authorize_current_space_write(scope.auth()).is_ok();
-        if call.is_in_app()
+        let witness_res = if call.is_in_app()
             && space_writable
             && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
         {
-            witness_readonly_note(call, scope, observed).await?;
+            witness_readonly_note(call, scope, observed).await
         } else {
             witness_note_write_rejection(call, scope, note, Some(metadata), space_writable, &error)
-                .await?;
+                .await
+        };
+        if let Err(err) = witness_res {
+            call.rollback_egress(ro_cp);
+            return Err(err);
+        }
+        if reconfinement == corpus::ReadOnlyReconfinement::Immediate
+            && call.is_in_app()
+            && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
+        {
+            call.invalidate_provider_selection(&scope.scope().space_id);
+            let post_check: Result<(), PortError> = async {
+                let fresh = call
+                    .confine_scope(scope.clone())
+                    .await
+                    .map_err(|e| call.collapse_hidden(e))?;
+                metadata
+                    .can_view(fresh.auth())
+                    .map_err(|e| call.collapse_hidden(e.into()))?;
+                if let Some(selection) = call
+                    .provider_selection(&fresh)
+                    .await
+                    .map_err(|e| call.collapse_hidden(e))?
+                {
+                    if !selection
+                        .policy
+                        .allowed_classes
+                        .contains(&metadata.current_class())
+                        || !selection.policy.allowed_classes.contains(&metadata.class())
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    if let Some(confined) = &selection.project_only
+                        && !metadata.in_project(confined)
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                }
+                if !crate::mcp::egress_allowed_under_scope(&fresh, &call.egress_delta_since(&ro_cp))
+                {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(post_err) = post_check {
+                call.rollback_egress(ro_cp);
+                return Err(post_err);
+            }
         }
         return Err(error);
     }
@@ -800,7 +872,14 @@ async fn verify_note_replay_write_inner(
         authorize_proposal_note_class(observed.metadata.class())?;
         authorize_proposal_note_class(observed.metadata.current_class())?;
     }
-    authorize_metadata_note_write_with_witness(call, scope, note, &observed).await?;
+    authorize_metadata_note_write_with_witness(
+        call,
+        scope,
+        note,
+        &observed,
+        corpus::ReadOnlyReconfinement::Immediate,
+    )
+    .await?;
     Ok(true)
 }
 
@@ -938,6 +1017,7 @@ async fn route_inner(
                         base.clone(),
                         &suffix,
                         class,
+                        corpus::ReadOnlyReconfinement::Immediate,
                     )
                     .await
                     {
@@ -1175,6 +1255,7 @@ async fn route_inner(
                             &scope,
                             &saved.route.note,
                             None,
+                            corpus::ReadOnlyReconfinement::Immediate,
                         )
                         .await
                         .or_else(|err| {
@@ -1205,6 +1286,7 @@ async fn route_inner(
                             &scope,
                             &saved.route.note,
                             &observed,
+                            corpus::ReadOnlyReconfinement::Immediate,
                         )
                         .await
                         .or_else(|err| {
@@ -1727,6 +1809,11 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
             return Err(collapsed);
         }
         let witness_res: Result<(), PortError> = async {
+            if !notarium_core::auth::PendingTaint::commits_on_error(&error)
+                || matches!(error, PortError::Domain(DomainError::AuthenticationFailed))
+            {
+                return Ok(());
+            }
             if crate::mcp::is_destination_validation_error(&error) {
                 corpus::note_metadata(call, &scope, &before.metadata)
                     .await
@@ -1742,7 +1829,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         .await;
         if let Err(err) = witness_res {
             call.rollback_egress(pre_commit);
-            return Err(err);
+            return Err(call.preserve_auth_failed(&error, err));
         }
         return Err(call
             .settle_pre_commit_error_delta(
@@ -1871,7 +1958,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                 if !call.has_real_commit() {
                     call.rollback_egress(pre_commit);
                 }
-                return Err(err);
+                return Err(call.preserve_auth_failed(&error, err));
             }
             return Err(error);
         }

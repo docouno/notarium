@@ -613,7 +613,12 @@ fn conflict(thread: &ChatThread) -> PortError {
 }
 
 fn should_abort_tool_failure(failure: &crate::mcp::ToolCallFailure) -> bool {
-    unknown(&failure.error) || failure.egress_overflowed
+    unknown(&failure.error)
+        || failure.egress_overflowed
+        || matches!(
+            failure.error,
+            PortError::Domain(DomainError::AuthenticationFailed)
+        )
 }
 
 fn invalid(reason: ValidationReason) -> PortError {
@@ -635,6 +640,15 @@ mod tests {
         assert!(
             should_abort_tool_failure(&overflow_failure),
             "egress_overflowed must abort KeeperTurn without returning tool error to model"
+        );
+        let auth_failure = crate::mcp::ToolCallFailure {
+            error: PortError::Domain(DomainError::AuthenticationFailed),
+            egress: BranchEgressScope::default(),
+            egress_overflowed: false,
+        };
+        assert!(
+            should_abort_tool_failure(&auth_failure),
+            "AuthenticationFailed must abort KeeperTurn without returning a tool error to the model"
         );
         let normal_budget_failure = crate::mcp::ToolCallFailure {
             error: invalid(ValidationReason::BudgetExceeded),

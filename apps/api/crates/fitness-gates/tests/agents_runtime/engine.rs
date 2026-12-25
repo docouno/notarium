@@ -109,10 +109,12 @@ pub struct ProjectionFixtures {
     fail_nth_link_many_not_committed: Mutex<Option<usize>>,
     pub fail_create_at: Mutex<Option<(NoteId, DomainError)>>,
     pub fail_next_create_domain: Mutex<Option<DomainError>>,
+    pub fail_next_move_domain: Mutex<Option<DomainError>>,
     pub create_note_at_calls: std::sync::atomic::AtomicUsize,
     pub fail_next_edit_domain: Mutex<Option<DomainError>>,
     pub fail_next_link_domain: Mutex<Option<DomainError>>,
     pub fail_link_many_item_domain: Mutex<Option<(usize, DomainError)>>,
+    pub fail_note_metadata_for: Mutex<Option<(NoteId, DomainError)>>,
     lose_chat_append_acks: Mutex<usize>,
     before_chat_consume: Mutex<Option<MutationPause>>,
     before_chat_hydration: Mutex<Option<MutationPause>>,
@@ -716,6 +718,9 @@ canonical_port!(NoteWritePort;
     ) -> PortFuture<'_, Committed<NotePlacement>> {
         Box::pin(async move {
             MutationPause::enter(&self.1.before_note_move, ctx.budget.cancellation.clone()).await;
+            if let Some(error) = self.1.fail_next_move_domain.lock().unwrap().take() {
+                return Err(error.into());
+            }
             if std::mem::take(&mut *self.1.fail_next_move_note_not_committed.lock().unwrap()) {
                 return Err(PortError::DeadlineExceeded(
                     OperationalFailure::new(
@@ -1184,6 +1189,16 @@ impl NoteReadPort for TestEngine {
                 ctx.budget.cancellation.clone(),
             )
             .await;
+            {
+                let mut guard = self.1.fail_note_metadata_for.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|(note, _)| *note == request.note)
+                {
+                    let (_, error) = guard.take().unwrap();
+                    return Err(error.into());
+                }
+            }
             if let Some(real) = self.1.real.get() {
                 return real.notes.get_note_metadata(ctx, request).await;
             }

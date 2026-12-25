@@ -214,7 +214,10 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
             .settle_rejected_error_egress(
                 err_checkpoint.clone(),
                 err_checkpoint,
-                Some(ctx.scope()),
+                Some(super::RejectedKnownScope::NoteFacts {
+                    history: ctx.scope(),
+                    facts: &located.facts,
+                }),
                 extra_foreign,
                 error,
             )

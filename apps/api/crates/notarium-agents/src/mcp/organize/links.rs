@@ -397,11 +397,15 @@ pub(super) fn validate_single_link(source: &NoteId, edge: &LinkArgs) -> Result<(
 
 /// Normalize a link without writing. Confirmation can request a source revision
 /// even when the live batch execution normally uses the canonical implicit base.
+type ObservedLinkScope = (HistoryScope, DocClass, Option<FolderId>);
+
 pub(in super::super) async fn plan_link(
     call: &ToolCallContext<'_>,
     source: NoteId,
     edge: &LinkArgs,
     observe_revision: bool,
+    observed_scope: Option<&mut Option<ObservedLinkScope>>,
+    reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<LinkPlan, PortError> {
     validate_single_link(&source, edge)?;
     let (scope, note) = if let Some(pin) = call.auth.pinned_write_space() {
@@ -412,9 +416,20 @@ pub(in super::super) async fn plan_link(
     } else {
         corpus::locate_note_preflight(call, &source).await?
     };
-    plan_link_located(call, None, scope, note, edge, observe_revision).await
+    plan_link_located(
+        call,
+        None,
+        scope,
+        note,
+        edge,
+        observe_revision,
+        observed_scope,
+        reconfinement,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn plan_link_located(
     call: &ToolCallContext<'_>,
     provider_ctx: Option<(&ToolCallContext<'_>, &SpaceContext)>,
@@ -422,10 +437,19 @@ async fn plan_link_located(
     note: notarium_core::ports::CatalogNote,
     edge: &LinkArgs,
     observe_revision: bool,
+    observed_scope: Option<&mut Option<ObservedLinkScope>>,
+    reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<LinkPlan, PortError> {
     let source = note.reference.note_id.clone();
     validate_single_link(&source, edge)?;
     corpus::admit_note_write(call, &scope, &note).await?;
+    if let Some(slot) = observed_scope {
+        *slot = Some((
+            scope.scope().clone(),
+            note.facts.class,
+            note.facts.project.clone(),
+        ));
+    }
     let (check, check_scope) = provider_ctx.unwrap_or((call, &scope));
     super::super::note_tools::authorize_note_write_with_witness(
         &scope,
@@ -435,6 +459,7 @@ async fn plan_link_located(
         check_scope,
         &source,
         None,
+        reconfinement,
     )
     .await?;
     let provider = provider_ctx.map(|(p, _)| p);
@@ -562,6 +587,7 @@ async fn authorize_trashed_replay_source(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     note: &NoteId,
+    reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<(DocClass, Option<FolderId>), PortError> {
     if scope.auth().taint().is_tainted() {
         return Err(DomainError::CrossSpaceTainted.into());
@@ -595,7 +621,11 @@ async fn authorize_trashed_replay_source(
     observed.metadata.listing(scope.auth())?;
     corpus::admit_note_metadata_write(call, scope, &observed.metadata).await?;
     super::super::note_tools::authorize_metadata_note_write_with_witness(
-        call, scope, note, &observed,
+        call,
+        scope,
+        note,
+        &observed,
+        reconfinement,
     )
     .await?;
     Ok((
@@ -653,6 +683,7 @@ async fn resolve_link_label(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authorize_source(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -661,6 +692,7 @@ async fn authorize_source(
     target_note: Option<&NoteId>,
     allow_trashed_replay: bool,
     plan_checkpoint: Option<&BranchEgressScope>,
+    reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<(DocClass, Option<FolderId>), PortError> {
     call.authorize_space_write(scope)?;
     match corpus::note_in_space_preflight(call, scope, source_id).await {
@@ -674,6 +706,7 @@ async fn authorize_source(
                 scope,
                 source_id,
                 None,
+                reconfinement,
             )
             .await?;
             if !allow_trashed_replay && source.facts.project.as_ref() != source_project {
@@ -707,7 +740,7 @@ async fn authorize_source(
             Ok((source.facts.class, source.facts.project))
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_replay => {
-            authorize_trashed_replay_source(call, scope, source_id).await
+            authorize_trashed_replay_source(call, scope, source_id, reconfinement).await
         }
         Err(error) => Err(error),
     }
@@ -844,6 +877,7 @@ async fn hydrate_journaled(
     edge: &LinkArgs,
     replayed: bool,
     plan_checkpoint: &BranchEgressScope,
+    reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<(LinkPlan, Option<ContentDigest>), PortError> {
     let mut proof = None;
     let mut hydrated_alias = None;
@@ -863,6 +897,7 @@ async fn hydrate_journaled(
         target_note_id,
         replayed,
         Some(plan_checkpoint),
+        reconfinement,
     )
     .await?;
     let target = match journaled.target {
@@ -1499,18 +1534,36 @@ async fn render_batch(
 
 async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
+    let mut observed_scope: Option<ObservedLinkScope> = None;
     let (journaled, replayed): (JournaledLinkPlan, bool) = match call
         .journal_plan("link-route", || async {
             let source = NoteId::parse(&input.source)?;
-            let plan = plan_link(call, source, &input.edge, true).await?;
+            let plan = plan_link(
+                call,
+                source,
+                &input.edge,
+                true,
+                Some(&mut observed_scope),
+                corpus::ReadOnlyReconfinement::Immediate,
+            )
+            .await?;
             Ok(plan.to_journaled())
         })
         .await
     {
         Ok(pair) => pair,
         Err(error) => {
+            let required = observed_scope.as_ref().map(|(scope, class, project)| {
+                (
+                    scope,
+                    Some(*class),
+                    Some(super::super::RequiredProjectScope::from_option(
+                        project.as_ref(),
+                    )),
+                )
+            });
             return Err(call
-                .settle_pre_commit_error_delta(pre_commit, None, error)
+                .settle_pre_commit_error_delta(pre_commit, required, error)
                 .await);
         }
     };
@@ -1533,25 +1586,13 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             &input.edge,
             replayed,
             &pre_commit,
+            corpus::ReadOnlyReconfinement::Immediate,
         )
         .await?;
-        let identity = call.command_identity(&plan.scope, "link", 0);
-        let writer = call
-            .settled_corpus_writer_checked(
-                scope,
-                pre_commit.clone(),
-                Some(plan.source_class),
-                Some(super::super::RequiredProjectScope::from_option(
-                    plan.source_project.as_ref(),
-                )),
-                |live| plan_allowed_post_write(live, &plan),
-            )
-            .await?;
-        let post_scope = call.post_write_scope(&writer)?;
-        Ok((plan, proof, identity, writer, post_scope))
+        Ok((scope, plan, proof))
     }
     .await;
-    let (plan, proof, identity, writer, post_scope) = match prepared {
+    let (scope, plan, proof) = match prepared {
         Ok(tuple) => tuple,
         Err(error) => {
             let required_scope = if static_space_readonly
@@ -1572,6 +1613,19 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 .await);
         }
     };
+    let identity = call.command_identity(&plan.scope, "link", 0);
+    let writer = call
+        .settled_corpus_writer_checked(
+            scope,
+            pre_commit.clone(),
+            Some(plan.source_class),
+            Some(super::super::RequiredProjectScope::from_option(
+                plan.source_project.as_ref(),
+            )),
+            |live| plan_allowed_post_write(live, &plan),
+        )
+        .await?;
+    let post_scope = call.post_write_scope(&writer)?;
     let committed = match if let Some(digest) = proof {
         call.registry
             .engine
@@ -1681,7 +1735,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                             }
                         };
                         let mut reconfined = call
-                            .confine_post_write_scope(post_scope.clone())
+                            .confine_post_write_scope(confined.clone())
                             .await
                             .map_err(|err| call.collapse_hidden(err))?;
                         if !plan_allowed_post_write(&reconfined, &plan) {
@@ -1702,6 +1756,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                                 return Err(DomainError::ResourceNotFound.into());
                             };
                             if is_note_metadata_hidden(meta, false)
+                                || meta.can_view(reconfined.auth()).is_err()
                                 || meta.current_project().map(|p| p.folder_id) != w.project
                                 || meta.current_class() != w.class
                             {
@@ -1816,13 +1871,22 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         let observe_rev = source_counts.get(&input.source).copied().unwrap_or(0) == 1
             && input.edge.to_title.is_some();
         let item_checkpoint = call.egress_checkpoint();
-        let mut post_journal_scope: Option<(HistoryScope, DocClass, Option<FolderId>)> = None;
+        let mut observed_scope: Option<ObservedLinkScope> = None;
+        let mut post_journal_scope: Option<ObservedLinkScope> = None;
         let mut static_space_readonly = false;
         let planned = async {
             let (journaled, replayed): (JournaledLinkPlan, bool) = call
                 .journal_plan(&label, || async {
                     let source = NoteId::parse(&input.source)?;
-                    let plan = plan_link(call, source, &input.edge, observe_rev).await?;
+                    let plan = plan_link(
+                        call,
+                        source,
+                        &input.edge,
+                        observe_rev,
+                        Some(&mut observed_scope),
+                        corpus::ReadOnlyReconfinement::DeferredToBatchCut,
+                    )
+                    .await?;
                     Ok(plan.to_journaled())
                 })
                 .await?;
@@ -1848,6 +1912,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 &input.edge,
                 replayed,
                 &item_checkpoint,
+                corpus::ReadOnlyReconfinement::DeferredToBatchCut,
             )
             .await?;
             Ok::<_, PortError>((plan, proof))
@@ -1871,7 +1936,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     let delta = call.take_egress_since(item_checkpoint);
                     let required_scope = if hidden {
                         None
-                    } else if let Some((scope, class, project)) = post_journal_scope {
+                    } else if let Some((scope, class, project)) =
+                        post_journal_scope.or(observed_scope)
+                    {
                         if static_space_readonly && matches!(error, DomainError::SpaceReadOnly) {
                             Some((scope, None, None))
                         } else {
@@ -1897,7 +1964,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 // are returned; roll back uncommitted buffered item deltas instead
                 // of blindly merging unverified witnesses on fatal errors.
                 call.rollback_egress(plan_checkpoint);
-                return Err(error);
+                return Err(call.collapse_hidden(error));
             }
         }
     }
@@ -1911,7 +1978,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     let mut any_failed_confined_none = false;
     let mut any_succeeded = false;
     let mut all_committed_plans: Vec<LinkPlan> = Vec::new();
-    let mut all_accepted_failed_plans: Vec<(usize, LinkPlan)> = Vec::new();
+    let mut all_accepted_failed: Vec<(usize, LinkPlan, BranchEgressScope)> = Vec::new();
     while let Some((_, batch)) = batches.pop_first() {
         let abort = |error: PortError, current: &[Prepared]| {
             if !call.has_real_commit() {
@@ -2160,11 +2227,16 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         }
         let had_committed_in_space = !committed_items.is_empty();
         any_succeeded |= had_committed_in_space;
-        let space_committed_plans: Vec<LinkPlan> = committed_items
-            .iter()
-            .map(|(_, prepared, _)| prepared.plan.clone())
-            .collect();
-        all_committed_plans.extend(space_committed_plans.iter().cloned());
+        let retain_committed_plans =
+            call.is_in_app() && (!failed_witnesses.is_empty() || !planning_failed.is_empty());
+        let space_committed_plans: Vec<LinkPlan> = if retain_committed_plans {
+            committed_items
+                .iter()
+                .map(|(_, prepared, _)| prepared.plan.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         Box::pin(render_batch(
             call,
             &post_scope,
@@ -2668,8 +2740,11 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         if plan_allowed_post_write(&final_scope, &plan)
                             && crate::mcp::egress_allowed_under_scope(&final_scope, &item_egress)
                         {
-                            survived_egress.merge_from(&item_egress);
-                            all_accepted_failed_plans.push((index, plan));
+                            if planning_failed.is_empty() {
+                                survived_egress.merge_from(&item_egress);
+                            } else {
+                                all_accepted_failed.push((index, plan, item_egress));
+                            }
                         } else {
                             results[index] = Some(json!({
                                 "index": index,
@@ -2678,8 +2753,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             }));
                         }
                     }
-                    call.merge_egress(survived_egress)
-                        .map_err(|err| batch_error(call, err))?;
+                    if !survived_egress.is_empty() {
+                        call.merge_egress(survived_egress)
+                            .map_err(|err| batch_error(call, err))?;
+                    }
                 } else {
                     any_failed_confined_none = true;
                     if had_committed_in_space {
@@ -2713,6 +2790,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         }
+        if !planning_failed.is_empty() && !space_committed_plans.is_empty() {
+            all_committed_plans.extend(space_committed_plans);
+        }
     }
     if call.is_in_app() && !planning_failed.is_empty() {
         let existing_delta = call.egress_delta_since(&plan_checkpoint);
@@ -2720,6 +2800,12 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             .iter()
             .filter(|item| !item.delta.is_empty())
             .map(|item| &item.delta)
+            .chain(
+                all_accepted_failed
+                    .iter()
+                    .filter(|(_, _, egress)| !egress.is_empty())
+                    .map(|(_, _, egress)| egress),
+            )
             .collect();
         if !existing_delta.is_empty() {
             deltas.push(&existing_delta);
@@ -2728,7 +2814,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         for plan in &all_committed_plans {
             extra_spaces.insert(plan.scope.space_id.clone());
         }
-        for (_, plan) in &all_accepted_failed_plans {
+        for (_, plan, _) in &all_accepted_failed {
             extra_spaces.insert(plan.scope.space_id.clone());
         }
         for item in &planning_failed {
@@ -2757,11 +2843,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }
             return Err(batch_error(call, DomainError::ResourceNotFound.into()));
         }
-        for (index, plan) in all_accepted_failed_plans {
-            if !cut
+        for (index, plan, item_egress) in all_accepted_failed {
+            let plan_ok = cut
                 .space_live(&plan.scope.space_id)
-                .is_some_and(|live| plan_allowed_post_write(live, &plan))
-            {
+                .is_some_and(|live| plan_allowed_post_write(live, &plan));
+            let egress_ok = item_egress.is_empty() || cut.delta_allowed(call, &item_egress, None);
+            if plan_ok && egress_ok {
+                if !item_egress.is_empty() {
+                    call.merge_egress(item_egress)
+                        .map_err(|err| batch_error(call, err))?;
+                }
+            } else {
                 results[index] = Some(json!({
                     "index": index,
                     "ok": false,

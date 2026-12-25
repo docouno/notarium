@@ -225,6 +225,7 @@ async fn resolve_target_scope(
         base.clone(),
         directory,
         DocClass::Skill,
+        corpus::ReadOnlyReconfinement::Immediate,
     )
     .await?;
     Ok((

@@ -175,7 +175,11 @@ pub(super) async fn retrieve(
     let mut own_degradation = BTreeSet::new();
     let mut foreign_degradation = BTreeSet::new();
     let mut any_vector_ran = false;
-    let mut observed_scope: Option<notarium_core::model::HistoryScope> = None;
+    let mut observed_scope: Option<(
+        notarium_core::model::HistoryScope,
+        BTreeSet<DocClass>,
+        Option<notarium_core::ids::FolderId>,
+    )> = None;
     let mut observed_foreign_space: Option<notarium_core::ids::SpaceId> = None;
     let mut observed_foreign_skill_space = false;
     let err_checkpoint = call.egress_checkpoint();
@@ -197,7 +201,6 @@ pub(super) async fn retrieve(
             let maybe_scope = if call.is_in_app() {
                 if let Some(narrowed) = call.try_narrowed_space(target.scope.clone()).await? {
                     let scope = narrowed.scope;
-                    observed_scope = Some(scope.scope().clone());
                     if let Some(allowed) = &narrowed.allowed_classes {
                         effective_classes.retain(|class| allowed.contains(class));
                     }
@@ -211,6 +214,15 @@ pub(super) async fn retrieve(
                             effective_project = Some(confined.clone());
                         }
                     }
+                    // Profiles remain Space-wide even when stored inside a project.
+                    if effective_project.is_some() {
+                        effective_classes.remove(&DocClass::Profile);
+                    }
+                    observed_scope = Some((
+                        scope.scope().clone(),
+                        effective_classes.clone(),
+                        effective_project.as_ref().map(|p| p.folder_id.clone()),
+                    ));
                     if run_query {
                         if foreign_space
                             && targeted_project
@@ -234,7 +246,11 @@ pub(super) async fn retrieve(
                 }
             } else {
                 let scope = call.confined_space(target.scope.clone()).await?;
-                observed_scope = Some(scope.scope().clone());
+                observed_scope = Some((
+                    scope.scope().clone(),
+                    effective_classes.clone(),
+                    effective_project.as_ref().map(|p| p.folder_id.clone()),
+                ));
                 Some(scope)
             };
             if let Some(mut scope) = maybe_scope {
@@ -259,6 +275,9 @@ pub(super) async fn retrieve(
                 if effective_project.is_some() {
                     effective_classes.remove(&DocClass::Profile);
                 }
+                if let Some((_, recorded_classes, _)) = &mut observed_scope {
+                    *recorded_classes = effective_classes.clone();
+                }
                 if run_query && !effective_classes.is_empty() {
                     if foreign_space
                         && scope.auth().can_access_space_wide(&scope.scope().space_id)
@@ -276,6 +295,9 @@ pub(super) async fn retrieve(
                             observed_foreign_skill_space = true;
                         } else {
                             effective_classes.remove(&DocClass::Skill);
+                            if let Some((_, recorded_classes, _)) = &mut observed_scope {
+                                *recorded_classes = effective_classes.clone();
+                            }
                             if effective_classes.is_empty()
                                 && !call
                                     .egress_delta_live_allowed_fresh(
@@ -772,11 +794,20 @@ pub(super) async fn retrieve(
             };
             extra_foreign.insert(space_id, kind);
         }
+        let known_scope = observed_scope.as_ref().map(|(history, classes, project)| {
+            super::super::RejectedKnownScope::Classes {
+                history,
+                classes,
+                project: Some(super::super::RequiredProjectScope::from_option(
+                    project.as_ref(),
+                )),
+            }
+        });
         let settled = call
             .settle_rejected_error_egress(
                 err_checkpoint.clone(),
                 err_checkpoint,
-                observed_scope.as_ref(),
+                known_scope,
                 extra_foreign,
                 err,
             )

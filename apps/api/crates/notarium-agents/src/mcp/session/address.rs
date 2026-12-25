@@ -302,6 +302,7 @@ pub(in super::super) async fn resolve_project_in(
         Ok(project) => project,
         Err(err) => {
             if foreign_in_app
+                && !matches!(err, PortError::Domain(DomainError::AuthenticationFailed))
                 && notarium_core::auth::PendingTaint::commits_on_error(&err)
                 && !call
                     .witness_foreign_space_error_if_live(
@@ -349,6 +350,7 @@ pub(in super::super) async fn project_for_folder(
         Ok(item) => item,
         Err(err) => {
             if foreign_in_app
+                && !matches!(err, PortError::Domain(DomainError::AuthenticationFailed))
                 && notarium_core::auth::PendingTaint::commits_on_error(&err)
                 && !call
                     .witness_foreign_space_error_if_live(

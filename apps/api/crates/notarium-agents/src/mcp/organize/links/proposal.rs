@@ -86,7 +86,13 @@ async fn authorize_confirmed_link(
             super::super::super::note_tools::authorize_note_write(scope, &source.facts)?;
         }
         Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-            let (class, _) = authorize_trashed_replay_source(call, scope, &plan.source).await?;
+            let (class, _) = authorize_trashed_replay_source(
+                call,
+                scope,
+                &plan.source,
+                corpus::ReadOnlyReconfinement::Immediate,
+            )
+            .await?;
             super::super::super::note_tools::authorize_proposal_note_class(class)?;
         }
         Err(error) => return Err(error),
@@ -140,16 +146,20 @@ pub(in crate::mcp) async fn plan_links(
         >,
          space_id: SpaceId,
          kind: super::super::super::ForeignSpaceWitnessKind| {
-            map.entry(space_id)
-                .and_modify(|cur| *cur = (*cur).max(kind))
-                .or_insert(kind);
+            super::super::super::merge_foreign_space(map, space_id, kind);
         };
     let mut observed_non_primary_spaces =
         std::collections::BTreeMap::<SpaceId, super::super::super::ForeignSpaceWitnessKind>::new();
+    let mut invalidated_spaces = std::collections::HashSet::<SpaceId>::new();
     let mut observed = BTreeMap::<Source, (RevisionId, Option<FolderId>)>::new();
     let mut planned = Vec::with_capacity(links.len());
     let batch_checkpoint = provider.egress_checkpoint();
     let mut rejected_deltas = Vec::<crate::mcp::RejectedProposalDelta>::new();
+    let reconfinement = if name == ToolName::LinkMany {
+        corpus::ReadOnlyReconfinement::DeferredToBatchCut
+    } else {
+        corpus::ReadOnlyReconfinement::Immediate
+    };
     for link in links {
         let item_checkpoint = provider.egress_checkpoint();
         let mut item_non_primary_space: Option<(
@@ -208,7 +218,9 @@ pub(in crate::mcp) async fn plan_links(
             }
             let scope = call.confined_space(provider_scope.scope().clone()).await?;
             let source_note = corpus::note_in_space(call, &scope, &source).await?;
-            if provider.is_in_app() {
+            if provider.is_in_app()
+                && invalidated_spaces.insert(provider_scope.scope().space_id.clone())
+            {
                 provider.invalidate_provider_selection(&provider_scope.scope().space_id);
             }
             let provider_scope = provider
@@ -236,6 +248,8 @@ pub(in crate::mcp) async fn plan_links(
                 source_note,
                 &link.edge,
                 true,
+                None,
+                reconfinement,
             )
             .await?;
             let revision = plan
@@ -290,11 +304,7 @@ pub(in crate::mcp) async fn plan_links(
                     record_foreign(&mut foreign, id, kind);
                 }
                 let hidden = corpus::provider_hidden(&PortError::Domain(error.clone()));
-                let required_scope = if delta.is_empty() && !hidden {
-                    item_required_scope
-                } else {
-                    None
-                };
+                let required_scope = if !hidden { item_required_scope } else { None };
                 let index = planned.len();
                 if provider.is_in_app()
                     && (!delta.is_empty() || !foreign.is_empty() || required_scope.is_some())
@@ -319,20 +329,18 @@ pub(in crate::mcp) async fn plan_links(
                 for (id, kind) in observed_non_primary_spaces {
                     record_foreign(&mut extra_item_foreign, id, kind);
                 }
-                let single_required = if name == ToolName::Link {
+                let required_scope =
                     item_required_scope
-                } else {
-                    None
-                };
-                let required_scope = single_required.as_ref().map(|(history, class, project)| {
-                    (
-                        history,
-                        Some(*class),
-                        Some(crate::mcp::RequiredProjectScope::from_option(
-                            project.as_ref(),
-                        )),
-                    )
-                });
+                        .as_ref()
+                        .map(|(history, class, project)| {
+                            (
+                                history,
+                                Some(*class),
+                                Some(crate::mcp::RequiredProjectScope::from_option(
+                                    project.as_ref(),
+                                )),
+                            )
+                        });
                 let settled = provider
                     .settle_proposal_fatal_error(
                         batch_checkpoint,
@@ -408,6 +416,7 @@ pub(in crate::mcp) async fn describe_links(
             None,
             false,
             None,
+            corpus::ReadOnlyReconfinement::Immediate,
         )
         .await?;
         authorize_target(call, &scope, &plan.source, &plan.target, false, None, None).await?;

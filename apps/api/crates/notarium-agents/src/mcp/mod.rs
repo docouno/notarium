@@ -2454,7 +2454,9 @@ impl<'a> ToolCallContext<'a> {
         if !self.is_in_app() || self.has_real_commit() {
             return error;
         }
-        if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+        if !notarium_core::auth::PendingTaint::commits_on_error(&error)
+            || matches!(error, PortError::Domain(DomainError::AuthenticationFailed))
+        {
             self.rollback_egress(checkpoint);
             return error;
         }
@@ -2476,14 +2478,11 @@ impl<'a> ToolCallContext<'a> {
                 Ok(true) => {}
                 Ok(false) => {
                     self.rollback_egress(checkpoint);
-                    if matches!(error, PortError::Domain(DomainError::AuthenticationFailed)) {
-                        return error;
-                    }
                     return DomainError::ResourceNotFound.into();
                 }
                 Err(err) => {
                     self.rollback_egress(checkpoint);
-                    return self.collapse_hidden(err);
+                    return self.preserve_auth_failed(&error, err);
                 }
             }
         }
@@ -2491,10 +2490,11 @@ impl<'a> ToolCallContext<'a> {
     }
 
     /// Settle uncommitted pre-commit witnesses accumulated since `checkpoint`
-    /// when a pre-commit error occurs: rolls back non-committing errors,
-    /// verifies live consent + freshness on both `provider_hidden` and
-    /// non-hidden `commits_on_error` failures, and propagates operational or
-    /// cancellation errors without masking them as `ResourceNotFound`.
+    /// when a pre-commit error occurs: rolls back non-committing errors and
+    /// `AuthenticationFailed`, verifies live consent + freshness on both
+    /// `provider_hidden` and non-hidden `commits_on_error` failures, and
+    /// propagates operational or cancellation errors without masking them as
+    /// `ResourceNotFound`.
     pub(super) async fn settle_pre_commit_error_delta(
         &self,
         checkpoint: BranchEgressScope,
@@ -2505,29 +2505,51 @@ impl<'a> ToolCallContext<'a> {
         )>,
         error: PortError,
     ) -> PortError {
+        self.settle_pre_commit_error_delta_checked(checkpoint, required_scope, error, |_| true)
+            .await
+    }
+
+    pub(super) async fn settle_pre_commit_error_delta_checked<
+        F: Fn(&SpaceContext) -> bool + Send,
+    >(
+        &self,
+        checkpoint: BranchEgressScope,
+        required_scope: Option<(
+            &HistoryScope,
+            Option<notarium_core::classes::DocClass>,
+            Option<RequiredProjectScope<'_>>,
+        )>,
+        error: PortError,
+        allow_required_scope: F,
+    ) -> PortError {
         box_future(|| async move {
             if !self.is_in_app() || self.has_real_commit() {
                 return error;
             }
-            if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            if !notarium_core::auth::PendingTaint::commits_on_error(&error)
+                || matches!(error, PortError::Domain(DomainError::AuthenticationFailed))
+            {
                 self.rollback_egress(checkpoint);
                 return error;
             }
             let delta = self.egress_delta_since(&checkpoint);
             let hidden_error = corpus::provider_hidden(&error);
             if !delta.is_empty() || (!hidden_error && required_scope.is_some()) {
-                match Box::pin(self.egress_delta_live_allowed_fresh(&delta, required_scope)).await {
+                match Box::pin(self.egress_delta_live_allowed_with(
+                    &delta,
+                    required_scope,
+                    allow_required_scope,
+                ))
+                .await
+                {
                     Ok(true) => {}
                     Ok(false) => {
                         self.rollback_egress(checkpoint);
-                        if matches!(error, PortError::Domain(DomainError::AuthenticationFailed)) {
-                            return error;
-                        }
                         return DomainError::ResourceNotFound.into();
                     }
                     Err(check_err) => {
                         self.rollback_egress(checkpoint);
-                        return self.collapse_hidden(check_err);
+                        return self.preserve_auth_failed(&error, check_err);
                     }
                 }
             }
@@ -2551,7 +2573,7 @@ impl<'a> ToolCallContext<'a> {
         &self,
         call_checkpoint: BranchEgressScope,
         settle_checkpoint: BranchEgressScope,
-        known_scope: Option<&HistoryScope>,
+        known_scope: Option<RejectedKnownScope<'_>>,
         extra_foreign: std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>,
         error: PortError,
     ) -> Result<PortError, PortError> {
@@ -2570,7 +2592,7 @@ impl<'a> ToolCallContext<'a> {
         &self,
         call_checkpoint: BranchEgressScope,
         settle_checkpoint: BranchEgressScope,
-        known_scope: Option<&HistoryScope>,
+        known_scope: Option<RejectedKnownScope<'_>>,
         mut extra_foreign: std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>,
         options: RejectedEgressSettlementOptions,
         error: PortError,
@@ -2596,14 +2618,14 @@ impl<'a> ToolCallContext<'a> {
             if self.has_real_commit() {
                 return Ok(finalize_error(error));
             }
-            if !options.force_commit && !notarium_core::auth::PendingTaint::commits_on_error(&error)
+            if matches!(error, PortError::Domain(DomainError::AuthenticationFailed))
+                || (!options.force_commit
+                    && !notarium_core::auth::PendingTaint::commits_on_error(&error))
             {
                 self.rollback_egress(call_checkpoint);
                 return Ok(error);
             }
             let is_keeper = matches!(self.auth.kind(), PrincipalKind::Keeper(_));
-            let is_auth_failed =
-                matches!(error, PortError::Domain(DomainError::AuthenticationFailed));
             extra_foreign.retain(|id, _| !is_keeper && self.auth.pinned_write_space() != Some(id));
             let overflowed = self.egress_overflowed();
             let (mut settled_delta, mut delta_foreign) =
@@ -2616,6 +2638,11 @@ impl<'a> ToolCallContext<'a> {
             let mut all_foreign = extra_foreign.clone();
             for (id, kind) in &delta_foreign {
                 merge_foreign_space(&mut all_foreign, id.clone(), *kind);
+            }
+            for (id, kind) in self.foreign_error_spaces(&pre_delta) {
+                if !is_keeper && self.auth.pinned_write_space() != Some(&id) {
+                    merge_foreign_space(&mut all_foreign, id, kind);
+                }
             }
             let mut deltas: Vec<&BranchEgressScope> = Vec::with_capacity(2);
             if !pre_delta.is_empty() {
@@ -2630,6 +2657,7 @@ impl<'a> ToolCallContext<'a> {
                 return Ok(finalize_error(error));
             }
             let known_required = known_scope
+                .map(|scope| scope.history())
                 .filter(|history| {
                     check_known_scope
                         || deltas
@@ -2648,7 +2676,7 @@ impl<'a> ToolCallContext<'a> {
                 Ok(cut) => cut,
                 Err(check_err) => {
                     self.rollback_egress(call_checkpoint);
-                    return Ok(self.collapse_hidden(check_err));
+                    return Ok(self.preserve_auth_failed(&error, check_err));
                 }
             };
             let pre_ok = pre_delta.is_empty() || cut.delta_allowed(self, &pre_delta, None);
@@ -2674,7 +2702,10 @@ impl<'a> ToolCallContext<'a> {
                 .iter()
                 .all(|(id, kind)| cut.foreign_allowed(self, id, *kind));
             let known_scope_ok = !check_known_scope
-                || known_scope.is_none_or(|history| cut.space_live(&history.space_id).is_some());
+                || known_scope.is_none_or(|scope| {
+                    cut.space_live(&scope.history().space_id)
+                        .is_some_and(|live| scope.allowed(live))
+                });
             let emit_foreign = |cut: &EgressBatchCut,
                                 entries: &[(&SpaceId, ForeignSpaceWitnessKind)]|
              -> Result<(), PortError> {
@@ -2695,9 +2726,6 @@ impl<'a> ToolCallContext<'a> {
                 || (!hidden_error && !extra_foreign_ok)
             {
                 self.rollback_egress(call_checkpoint);
-                if is_auth_failed {
-                    return Ok(error);
-                }
                 let fallback: Vec<(&SpaceId, ForeignSpaceWitnessKind)> =
                     all_foreign.iter().map(|(id, kind)| (id, *kind)).collect();
                 emit_foreign(&cut, &fallback)?;
@@ -2706,19 +2734,17 @@ impl<'a> ToolCallContext<'a> {
             if !settled_delta.is_empty() {
                 self.merge_egress(settled_delta)?;
             }
-            if !is_auth_failed {
-                let mut live_on_ok: std::collections::BTreeMap<&SpaceId, ForeignSpaceWitnessKind> =
-                    extra_foreign.iter().map(|(id, kind)| (id, *kind)).collect();
-                for (id, kind) in stripped_skill_foreign {
-                    live_on_ok
-                        .entry(id)
-                        .and_modify(|cur| *cur = (*cur).max(kind))
-                        .or_insert(kind);
-                }
-                let live_entries: Vec<(&SpaceId, ForeignSpaceWitnessKind)> =
-                    live_on_ok.into_iter().collect();
-                emit_foreign(&cut, &live_entries)?;
+            let mut live_on_ok: std::collections::BTreeMap<&SpaceId, ForeignSpaceWitnessKind> =
+                extra_foreign.iter().map(|(id, kind)| (id, *kind)).collect();
+            for (id, kind) in stripped_skill_foreign {
+                live_on_ok
+                    .entry(id)
+                    .and_modify(|cur| *cur = (*cur).max(kind))
+                    .or_insert(kind);
             }
+            let live_entries: Vec<(&SpaceId, ForeignSpaceWitnessKind)> =
+                live_on_ok.into_iter().collect();
+            emit_foreign(&cut, &live_entries)?;
             if options.force_commit {
                 self.preserve_egress_on_transient_error();
             }
@@ -2884,16 +2910,17 @@ impl<'a> ToolCallContext<'a> {
                     cut.foreign_allowed(self, id, *kind)
                 });
                 if delta_ok && item_scope_ok && required_item_foreign_ok {
-                    let skill_spaces = delta.skill_spaces.clone();
+                    let foreign_to_emit: Vec<(SpaceId, ForeignSpaceWitnessKind)> = foreign
+                        .into_iter()
+                        .filter(|(id, kind)| {
+                            !delta_covers_foreign(&delta, &delta_spaces, id, *kind)
+                        })
+                        .collect();
                     if !delta.is_empty() {
                         self.merge_egress(delta)?;
                     }
-                    for (id, kind) in foreign {
-                        let needs_emit = !delta_spaces.contains(&id)
-                            || (kind == ForeignSpaceWitnessKind::Skill
-                                && !skill_spaces.contains(&id));
-                        if needs_emit
-                            && !is_keeper
+                    for (id, kind) in foreign_to_emit {
+                        if !is_keeper
                             && self.auth.pinned_write_space() != Some(&id)
                             && cut.foreign_allowed(self, &id, kind)
                         {
@@ -2951,15 +2978,15 @@ impl<'a> ToolCallContext<'a> {
             if self.has_real_commit() {
                 return error;
             }
-            if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+            if !notarium_core::auth::PendingTaint::commits_on_error(&error)
+                || matches!(error, PortError::Domain(DomainError::AuthenticationFailed))
+            {
                 self.rollback_egress(batch_checkpoint);
                 return error;
             }
             let is_keeper = matches!(self.auth.kind(), PrincipalKind::Keeper(_));
             let overflowed = self.egress_overflowed();
             let hidden_error = corpus::provider_hidden(&error);
-            let is_auth_failed =
-                matches!(error, PortError::Domain(DomainError::AuthenticationFailed));
             let batch_delta = self.egress_delta_since(&batch_checkpoint);
             let batch_delta_spaces = batch_delta.spaces();
             preserved_foreign
@@ -2998,7 +3025,7 @@ impl<'a> ToolCallContext<'a> {
                 Ok(cut) => cut,
                 Err(check_err) => {
                     self.rollback_egress(batch_checkpoint);
-                    return self.collapse_hidden(check_err);
+                    return self.preserve_auth_failed(&error, check_err);
                 }
             };
             let delta_ok = if batch_delta.is_empty() && !check_required {
@@ -3007,10 +3034,7 @@ impl<'a> ToolCallContext<'a> {
                 cut.delta_allowed(self, &batch_delta, required_scope)
             };
             let required_foreign_ok = preserved_foreign.iter().all(|(id, kind)| {
-                if batch_delta_spaces.contains(id)
-                    && (*kind != ForeignSpaceWitnessKind::Skill
-                        || batch_delta.skill_spaces.contains(id))
-                {
+                if delta_covers_foreign(&batch_delta, &batch_delta_spaces, id, *kind) {
                     return true;
                 }
                 cut.foreign_allowed(self, id, *kind)
@@ -3030,9 +3054,6 @@ impl<'a> ToolCallContext<'a> {
             });
             if !delta_ok || (!hidden_error && (!required_foreign_ok || !rejected_skill_ok)) {
                 self.rollback_egress(batch_checkpoint);
-                if is_auth_failed {
-                    return error;
-                }
                 if !overflowed {
                     for (id, kind) in all_foreign {
                         if cut.foreign_allowed(self, &id, kind)
@@ -3044,12 +3065,9 @@ impl<'a> ToolCallContext<'a> {
                 }
                 return DomainError::ResourceNotFound.into();
             }
-            if !overflowed && !is_auth_failed {
+            if !overflowed {
                 for (id, kind) in all_foreign {
-                    let needs_emit = !batch_delta_spaces.contains(&id)
-                        || (kind == ForeignSpaceWitnessKind::Skill
-                            && !batch_delta.skill_spaces.contains(&id));
-                    if needs_emit
+                    if !delta_covers_foreign(&batch_delta, &batch_delta_spaces, &id, kind)
                         && cut.foreign_allowed(self, &id, kind)
                         && let Err(err) = self.witness_foreign_space_error(&id, kind)
                     {
@@ -3119,6 +3137,7 @@ impl<'a> ToolCallContext<'a> {
             class != notarium_core::classes::DocClass::Skill
                 || self.auth.pinned_write_space() == Some(id)
                 || matches!(self.auth.kind(), PrincipalKind::Keeper(_))
+                || !self.auth.can_access_space_wide(id)
         };
         delta.notes.retain(|w| keep(&w.reference.space_id, w.class));
         delta.note_buckets.retain(|w| keep(&w.space_id, w.class));
@@ -3423,7 +3442,7 @@ pub(super) fn egress_allowed_for_space(scope: &SpaceContext, delta: &BranchEgres
         return false;
     }
     if skill_spaces.contains(space_id)
-        && (matches!(auth.kind(), PrincipalKind::Keeper(_))
+        && (is_keeper
             || !grant
                 .read_classes
                 .contains(&notarium_core::classes::DocClass::Skill)
@@ -3478,18 +3497,95 @@ fn foreign_space_error_allowed(
     space_id: &SpaceId,
     kind: ForeignSpaceWitnessKind,
 ) -> bool {
+    if matches!(live.auth().kind(), PrincipalKind::Keeper(_)) {
+        return false;
+    }
     match kind {
         ForeignSpaceWitnessKind::Metadata | ForeignSpaceWitnessKind::Projects => {
             live.auth().can_access_space_wide(space_id)
         }
         ForeignSpaceWitnessKind::Skill => {
-            !matches!(live.auth().kind(), PrincipalKind::Keeper(_))
-                && live.auth().can_access_space_wide(space_id)
+            live.auth().can_access_space_wide(space_id)
                 && live.auth().spaces().get(space_id).is_some_and(|grant| {
                     grant
                         .read_classes
                         .contains(&notarium_core::classes::DocClass::Skill)
                 })
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RejectedKnownScope<'a> {
+    SpaceOnly(&'a HistoryScope),
+    Boundary {
+        history: &'a HistoryScope,
+        class: Option<notarium_core::classes::DocClass>,
+        project: Option<RequiredProjectScope<'a>>,
+    },
+    Classes {
+        history: &'a HistoryScope,
+        classes: &'a std::collections::BTreeSet<notarium_core::classes::DocClass>,
+        project: Option<RequiredProjectScope<'a>>,
+    },
+    NoteFacts {
+        history: &'a HistoryScope,
+        facts: &'a notarium_core::auth::ResourceFacts,
+    },
+}
+
+impl<'a> RejectedKnownScope<'a> {
+    fn history(&self) -> &'a HistoryScope {
+        match self {
+            Self::SpaceOnly(history)
+            | Self::Boundary { history, .. }
+            | Self::Classes { history, .. }
+            | Self::NoteFacts { history, .. } => history,
+        }
+    }
+
+    fn allowed(&self, live: &SpaceContext) -> bool {
+        let space_id = &self.history().space_id;
+        let project_ok = |project: Option<RequiredProjectScope<'_>>| {
+            project.is_none_or(|req| match req {
+                RequiredProjectScope::Project(folder) => {
+                    live.auth().can_access_project(space_id, folder)
+                }
+                RequiredProjectScope::SpaceWide => live.auth().can_access_space_wide(space_id),
+            })
+        };
+        match self {
+            Self::SpaceOnly(_) => true,
+            Self::Boundary { class, project, .. } => {
+                let class_ok = class.is_none_or(|c| {
+                    live.auth()
+                        .spaces()
+                        .get(space_id)
+                        .is_some_and(|grant| grant.read_classes.contains(&c))
+                });
+                let project_ok = match project {
+                    Some(RequiredProjectScope::SpaceWide)
+                        if *class == Some(notarium_core::classes::DocClass::Skill)
+                            && matches!(live.auth().kind(), PrincipalKind::Keeper(_)) =>
+                    {
+                        live.auth().can_access_space_wide(space_id)
+                            || (!live.auth().readonly_abilities().is_empty()
+                                && !live.auth().readonly_abilities_in_project_only())
+                    }
+                    _ => project_ok(*project),
+                };
+                class_ok && project_ok
+            }
+            Self::Classes {
+                classes, project, ..
+            } => {
+                let class_ok = classes.is_empty()
+                    || live.auth().spaces().get(space_id).is_some_and(|grant| {
+                        classes.iter().all(|c| grant.read_classes.contains(c))
+                    });
+                class_ok && project_ok(*project)
+            }
+            Self::NoteFacts { facts, .. } => live.auth().can_view_resource(facts).is_ok(),
         }
     }
 }
@@ -3517,12 +3613,34 @@ pub(super) fn delta_covers_foreign(
     id: &SpaceId,
     kind: ForeignSpaceWitnessKind,
 ) -> bool {
-    delta_spaces.contains(id)
-        && match kind {
-            ForeignSpaceWitnessKind::Metadata => true,
-            ForeignSpaceWitnessKind::Projects => delta.space_projects.contains(id),
-            ForeignSpaceWitnessKind::Skill => delta.skill_spaces.contains(id),
+    if !delta_spaces.contains(id) {
+        return false;
+    }
+    match kind {
+        ForeignSpaceWitnessKind::Metadata => {
+            delta.space_metadata.contains(id)
+                || delta.space_projects.contains(id)
+                || delta.skill_spaces.contains(id)
+                || delta
+                    .notes
+                    .iter()
+                    .any(|w| &w.reference.space_id == id && w.project.is_none())
+                || delta
+                    .note_buckets
+                    .iter()
+                    .any(|b| &b.space_id == id && b.project.is_none())
+                || delta
+                    .folders
+                    .iter()
+                    .any(|w| &w.reference.space_id == id && w.project.is_none())
+                || delta
+                    .folder_buckets
+                    .iter()
+                    .any(|b| &b.space_id == id && b.project.is_none())
         }
+        ForeignSpaceWitnessKind::Projects => delta.space_projects.contains(id),
+        ForeignSpaceWitnessKind::Skill => delta.skill_spaces.contains(id),
+    }
 }
 
 pub(super) struct RejectedProposalDelta {
@@ -4185,5 +4303,102 @@ mod tests {
             MAX_PROVIDER_SOURCE_SPACES - 1,
             "overflowing write must not mutate stored BranchEgressScope"
         );
+    }
+
+    #[test]
+    fn delta_covers_foreign_requires_space_wide_witness_for_metadata() {
+        let space = SpaceId::from_bytes([77; 16]);
+        let project = FolderId::from_bytes([78; 16]);
+        let note_id = NoteId::from_bytes([79; 16]);
+
+        let mut project_only_note = BranchEgressScope::default();
+        project_only_note.notes.insert(NoteEgressWitness {
+            reference: notarium_core::model::NoteRef {
+                space_id: space.clone(),
+                note_id: note_id.clone(),
+            },
+            class: notarium_core::classes::DocClass::UserDoc,
+            project: Some(project.clone()),
+        });
+        let spaces = project_only_note.spaces();
+        assert!(
+            !delta_covers_foreign(
+                &project_only_note,
+                &spaces,
+                &space,
+                ForeignSpaceWitnessKind::Metadata,
+            ),
+            "project-pinned NoteEgressWitness must not cover Space-wide Metadata foreign witness"
+        );
+
+        let mut project_only_folder = BranchEgressScope::default();
+        project_only_folder.folders.insert(FolderEgressWitness {
+            reference: FolderRef {
+                space_id: space.clone(),
+                folder_id: project.clone(),
+            },
+            project: Some(project.clone()),
+        });
+        let spaces = project_only_folder.spaces();
+        assert!(
+            !delta_covers_foreign(
+                &project_only_folder,
+                &spaces,
+                &space,
+                ForeignSpaceWitnessKind::Metadata,
+            ),
+            "project-pinned FolderEgressWitness must not cover Space-wide Metadata foreign witness"
+        );
+
+        let mut root_note = BranchEgressScope::default();
+        root_note.notes.insert(NoteEgressWitness {
+            reference: notarium_core::model::NoteRef {
+                space_id: space.clone(),
+                note_id,
+            },
+            class: notarium_core::classes::DocClass::UserDoc,
+            project: None,
+        });
+        let spaces = root_note.spaces();
+        assert!(delta_covers_foreign(
+            &root_note,
+            &spaces,
+            &space,
+            ForeignSpaceWitnessKind::Metadata,
+        ));
+        assert!(!delta_covers_foreign(
+            &root_note,
+            &spaces,
+            &space,
+            ForeignSpaceWitnessKind::Projects,
+        ));
+        assert!(!delta_covers_foreign(
+            &root_note,
+            &spaces,
+            &space,
+            ForeignSpaceWitnessKind::Skill,
+        ));
+
+        let mut skill_space = BranchEgressScope::default();
+        skill_space.skill_spaces.insert(space.clone());
+        let spaces = skill_space.spaces();
+        assert!(delta_covers_foreign(
+            &skill_space,
+            &spaces,
+            &space,
+            ForeignSpaceWitnessKind::Metadata,
+        ));
+        assert!(delta_covers_foreign(
+            &skill_space,
+            &spaces,
+            &space,
+            ForeignSpaceWitnessKind::Skill,
+        ));
+        assert!(!delta_covers_foreign(
+            &skill_space,
+            &spaces,
+            &space,
+            ForeignSpaceWitnessKind::Projects,
+        ));
     }
 }

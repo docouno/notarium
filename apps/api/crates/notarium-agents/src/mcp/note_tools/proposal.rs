@@ -1620,6 +1620,11 @@ pub(super) async fn resolve_destination(
     // project-boundary checks precede write-lock checks.
     let anchor = folder_base(owner, anchor_scope, &visible_anchor.reference.folder_id).await?;
     let before = provider.egress_checkpoint();
+    let reconfinement = if provider.tool == ToolName::CreateNotes {
+        corpus::ReadOnlyReconfinement::DeferredToBatchCut
+    } else {
+        corpus::ReadOnlyReconfinement::Immediate
+    };
     if let Err(error) = corpus::authorize_folder_direct_write_with_witness(
         owner,
         write_scope,
@@ -1627,6 +1632,7 @@ pub(super) async fn resolve_destination(
         &anchor.reference,
         class,
         Some(class),
+        reconfinement,
     )
     .await
     {
@@ -1878,6 +1884,9 @@ async fn observe_note_for_proposal(
 > {
     let scope = owner.confined_space(target_scope).await?;
     let catalog = corpus::note_in_space_preflight(owner, &scope, note).await?;
+    if provider.is_in_app() {
+        provider.invalidate_provider_selection(&scope.scope().space_id);
+    }
     let provider_scope = provider
         .confined_space(scope.scope().clone())
         .await
@@ -1963,6 +1972,7 @@ async fn observe_note_for_proposal(
         &provider_scope,
         note,
         Some(current_meta),
+        corpus::ReadOnlyReconfinement::Immediate,
     )
     .await?;
     if expected.is_some_and(|expected| expected != &revision) {

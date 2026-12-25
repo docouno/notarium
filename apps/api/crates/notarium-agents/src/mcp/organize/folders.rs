@@ -461,16 +461,11 @@ async fn witness_ability_write_forbidden(
 async fn witness_space_wide_folder_projects(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
+    executed_space_wide: bool,
 ) -> Result<(), PortError> {
     let id = &scope.scope().space_id;
-    if call.is_in_app() && scope.auth().can_access_space_wide(id) {
-        if call
-            .provider_selection(scope)
-            .await?
-            .is_none_or(|sel| sel.project_only.is_some())
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
+    if call.is_in_app() && executed_space_wide {
+        authorize_space_wide_project_folder_op(call, scope).await?;
         call.record_space_projects_witness(id)?;
     }
     Ok(())
@@ -554,11 +549,15 @@ async fn map_folder_error(
         };
         Ok::<_, PortError>(pair)
     };
+    let executed_space_wide = scope.auth().can_access_space_wide(&scope.scope().space_id);
     // Keep the witness future out of each folder planning and write branch.
     let witness = super::super::box_future(|| async {
         match &error {
             PortError::Domain(DomainError::AbilityWriteForbidden) => {
                 let (scope, project) = confined().await?;
+                if executed_space_wide {
+                    authorize_space_wide_project_folder_op(call, &scope).await?;
+                }
                 let result = witness_ability_write_forbidden(call, &scope, folder).await;
                 if !matches!(
                     result,
@@ -571,7 +570,7 @@ async fn map_folder_error(
             PortError::Domain(DomainError::RevisionConflict { .. }) => {
                 let (scope, project) = confined().await?;
                 if call.tool == ToolName::RenameProject {
-                    witness_space_wide_folder_projects(call, &scope).await?;
+                    witness_space_wide_folder_projects(call, &scope, executed_space_wide).await?;
                 }
                 witness_folder_pair(call, &scope, folder, dest_folder, project).await?;
             }
@@ -600,13 +599,13 @@ async fn map_folder_error(
                         )
                         .await?;
                     }
-                    witness_space_wide_folder_projects(call, &scope).await?;
+                    witness_space_wide_folder_projects(call, &scope, executed_space_wide).await?;
                 }
             }
             PortError::Domain(DomainError::PathConflict { target }) => {
                 let (scope, project) = confined().await?;
                 // A conflicting sibling may itself be a nested project.
-                witness_space_wide_folder_projects(call, &scope).await?;
+                witness_space_wide_folder_projects(call, &scope, executed_space_wide).await?;
                 let parent = target.parent.as_ref().map(|id| FolderRef {
                     space_id: target.space_id.clone(),
                     folder_id: id.clone(),
@@ -629,7 +628,7 @@ async fn map_folder_error(
                 let (scope, project) = confined().await?;
                 witness_folder_pair(call, &scope, folder, dest_folder, project).await?;
                 if diagnostic.reason == ValidationReason::InvalidState {
-                    witness_space_wide_folder_projects(call, &scope).await?;
+                    witness_space_wide_folder_projects(call, &scope, executed_space_wide).await?;
                 }
             }
             _ => {}
@@ -1314,7 +1313,12 @@ pub(super) async fn handle(
         if name == ToolName::RenameProject || (is_project_folder_op && target_is_project) {
             authorize_space_wide_project_folder_op(call, &scope).await?;
             if name == ToolName::RenameProject {
-                witness_space_wide_folder_projects(call, &scope).await?;
+                witness_space_wide_folder_projects(
+                    call,
+                    &scope,
+                    scope.auth().can_access_space_wide(space_id),
+                )
+                .await?;
             }
         }
         let dest_parent = match &route.operation {

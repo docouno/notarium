@@ -125,22 +125,12 @@ pub(super) async fn locate_note_preflight(
                     notarium_core::auth::PrincipalKind::Keeper(_)
                 );
                 let mut extra_foreign = std::collections::BTreeMap::new();
-                let mut witness_err = None;
-                let mut failed_scope = None;
                 for (scope, note) in &admitted {
                     let space_id = &scope.scope().space_id;
-                    if call.auth.pinned_write_space() == Some(space_id)
-                        || is_keeper
-                        || !scope.auth().can_access_space_wide(space_id)
+                    if call.auth.pinned_write_space() != Some(space_id)
+                        && !is_keeper
+                        && scope.auth().can_access_space_wide(space_id)
                     {
-                        if let Err(err) =
-                            record_note_origin_by_id(call, scope, &note.reference.note_id).await
-                        {
-                            failed_scope = Some(scope.scope());
-                            witness_err = Some(call.collapse_hidden(err));
-                            break;
-                        }
-                    } else {
                         let kind = if note.facts.class == DocClass::Skill {
                             super::ForeignSpaceWitnessKind::Skill
                         } else {
@@ -149,12 +139,30 @@ pub(super) async fn locate_note_preflight(
                         super::merge_foreign_space(&mut extra_foreign, space_id.clone(), kind);
                     }
                 }
+                let mut witness_err = None;
+                let mut failed_target = None;
+                for (scope, note) in &admitted {
+                    let space_id = &scope.scope().space_id;
+                    if (call.auth.pinned_write_space() == Some(space_id)
+                        || is_keeper
+                        || !scope.auth().can_access_space_wide(space_id))
+                        && let Err(err) =
+                            record_note_origin_by_id(call, scope, &note.reference.note_id).await
+                    {
+                        failed_target = Some(super::RejectedKnownScope::NoteFacts {
+                            history: scope.scope(),
+                            facts: &note.facts,
+                        });
+                        witness_err = Some(call.collapse_hidden(err));
+                        break;
+                    }
+                }
                 let final_err = witness_err.unwrap_or(error);
                 let settled = call
                     .settle_rejected_error_egress(
                         cp.clone(),
                         cp,
-                        failed_scope,
+                        failed_target,
                         extra_foreign,
                         final_err,
                     )
@@ -1446,13 +1454,62 @@ pub(super) fn sanitize_activation(display: &mut Value) {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ReadOnlyReconfinement {
+    Immediate,
+    DeferredToBatchCut,
+}
+
+pub(super) async fn reconfine_folder_readonly_witness(
+    witness_call: &ToolCallContext<'_>,
+    witness_scope: &SpaceContext,
+    target: &FolderRef,
+    folder_project: Option<&FolderId>,
+    required_read: Option<DocClass>,
+    ro_cp: &notarium_core::ports::BranchEgressScope,
+) -> Result<(), PortError> {
+    if !witness_call.is_in_app() {
+        return Ok(());
+    }
+    witness_call.invalidate_provider_selection(&witness_scope.scope().space_id);
+    let post_check: Result<(), PortError> = async {
+        let fresh = witness_call
+            .confine_scope(witness_scope.clone())
+            .await
+            .map_err(|e| witness_call.collapse_hidden(e))?;
+        admit_folder_boundary(witness_call, &fresh, target, folder_project, required_read)
+            .await
+            .map_err(|e| witness_call.collapse_hidden(e))?;
+        if !crate::mcp::egress_allowed_under_scope(&fresh, &witness_call.egress_delta_since(ro_cp))
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(post_err) = post_check {
+        witness_call.rollback_egress(ro_cp.clone());
+        return Err(post_err);
+    }
+    Ok(())
+}
+
 pub(super) async fn authorize_folder_direct_write(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     target: &FolderRef,
     class: DocClass,
 ) -> Result<CatalogFolder, PortError> {
-    authorize_folder_direct_write_with_witness(call, scope, None, target, class, Some(class)).await
+    authorize_folder_direct_write_with_witness(
+        call,
+        scope,
+        None,
+        target,
+        class,
+        Some(class),
+        ReadOnlyReconfinement::Immediate,
+    )
+    .await
 }
 
 pub(super) async fn witness_folder_readonly_in_writable_space(
@@ -1576,6 +1633,7 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
     suffix: &str,
     replayed_parent: Option<FolderRef>,
     expected_project: Option<&FolderId>,
+    executed_wide: bool,
 ) -> Result<(), PortError> {
     if !call.is_in_app() {
         return Ok(());
@@ -1620,10 +1678,17 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
         let origin = record_folder_origin_info(call, post_scope, &folder)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
-        if can_wide && origin.project.as_ref() != expected_project {
-            witness_folder_project_change(call, post_scope)?;
+        if origin.project.as_ref() != expected_project {
+            if can_wide {
+                witness_folder_project_change(call, post_scope)?;
+            } else if executed_wide {
+                return Err(DomainError::ResourceNotFound.into());
+            }
         }
         return Ok(());
+    }
+    if executed_wide && !can_wide {
+        return Err(DomainError::ResourceNotFound.into());
     }
     if can_wide {
         witness_folder_project_change(call, post_scope)?;
@@ -1666,6 +1731,9 @@ pub(super) async fn witness_nearest_live_folder_readonly(
                 )
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            let executed_wide = origin_scope
+                .auth()
+                .can_access_space_wide(&origin_scope.scope().space_id);
             witness_destination_readonly_on_writable_space(
                 call,
                 origin_scope,
@@ -1673,6 +1741,7 @@ pub(super) async fn witness_nearest_live_folder_readonly(
                 suffix,
                 replayed_parent,
                 Some(project),
+                executed_wide,
             )
             .await?;
         }
@@ -1738,6 +1807,7 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
     target: &FolderRef,
     class: DocClass,
     required_read: Option<DocClass>,
+    reconfinement: ReadOnlyReconfinement,
 ) -> Result<CatalogFolder, PortError> {
     let (witness_call, witness_scope) = provider_ctx.unwrap_or((write_call, write_scope));
     let ro_cp = witness_call.egress_checkpoint();
@@ -1755,42 +1825,19 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
             )
             .await
             {
-                if !witness_call.has_real_commit() {
-                    witness_call.rollback_egress(ro_cp);
-                }
+                witness_call.rollback_egress(ro_cp);
                 return Err(err);
             }
-            if witness_call.is_in_app() {
-                witness_call.invalidate_provider_selection(&witness_scope.scope().space_id);
-                let post_check: Result<(), PortError> = async {
-                    let fresh = witness_call
-                        .confine_scope(witness_scope.clone())
-                        .await
-                        .map_err(|e| witness_call.collapse_hidden(e))?;
-                    admit_folder_boundary(
-                        witness_call,
-                        &fresh,
-                        target,
-                        folder.project.as_ref(),
-                        required_read,
-                    )
-                    .await
-                    .map_err(|e| witness_call.collapse_hidden(e))?;
-                    if !crate::mcp::egress_allowed_under_scope(
-                        &fresh,
-                        &witness_call.egress_delta_since(&ro_cp),
-                    ) {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    Ok(())
-                }
-                .await;
-                if let Err(post_err) = post_check {
-                    if !witness_call.has_real_commit() {
-                        witness_call.rollback_egress(ro_cp);
-                    }
-                    return Err(post_err);
-                }
+            if reconfinement == ReadOnlyReconfinement::Immediate {
+                reconfine_folder_readonly_witness(
+                    witness_call,
+                    witness_scope,
+                    target,
+                    folder.project.as_ref(),
+                    required_read,
+                    &ro_cp,
+                )
+                .await?;
             }
         }
         return Err(error.into());
@@ -1906,6 +1953,7 @@ pub(super) async fn authorize_nearest_folder_write(
     base: Option<FolderId>,
     path: &str,
     class: DocClass,
+    reconfinement: ReadOnlyReconfinement,
 ) -> Result<(FolderSnapshot, String), PortError> {
     let confined_write = call.confine_scope(write_scope.clone()).await?;
     let (anchor, tail) = resolve_nearest_live_folder(call, &confined_write, base, path).await?;
@@ -1924,6 +1972,7 @@ pub(super) async fn authorize_nearest_folder_write(
         &anchor.reference,
         class,
         Some(class),
+        reconfinement,
     )
     .await?;
     Ok((anchor, tail))

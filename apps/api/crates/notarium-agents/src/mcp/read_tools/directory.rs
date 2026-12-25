@@ -1020,7 +1020,13 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             .settle_rejected_error_egress(
                 err_checkpoint.clone(),
                 err_checkpoint,
-                Some(scope.scope()),
+                Some(super::super::RejectedKnownScope::Boundary {
+                    history: scope.scope(),
+                    class: allow_user_doc.then_some(DocClass::UserDoc),
+                    project: Some(super::super::RequiredProjectScope::from_option(
+                        target.project.as_ref().map(|p| &p.folder_id),
+                    )),
+                }),
                 extra_foreign,
                 error,
             )
