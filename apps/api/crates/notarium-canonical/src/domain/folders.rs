@@ -159,10 +159,21 @@ async fn submit(
         execute: Box::new(move |tx, item| {
             Box::pin(async move {
                 let live = load_space_record(tx, &item.scope.space_id).await?;
-                let (before, after, _) =
+                let (before, after, _, contains_project) =
                     apply_change(tx, &live, &auth, &folder, expected, request.input).await?;
                 let seq = item.alloc_next_seq()?;
-                commit_change(tx, &live, &auth, before, after, seq, kind, op).await
+                commit_change(
+                    tx,
+                    &live,
+                    &auth,
+                    before,
+                    after,
+                    contains_project,
+                    seq,
+                    kind,
+                    op,
+                )
+                .await
             })
         }),
     };
@@ -213,7 +224,7 @@ async fn apply_change(
     folder: &FolderId,
     expected: Option<RevisionId>,
     change: FolderChange,
-) -> Result<(PreviousAddress, FolderHeadRow, bool), PortError> {
+) -> Result<(PreviousAddress, FolderHeadRow, bool, bool), PortError> {
     let space = &live.space;
     // P1: Static caller authority before loading target rows.
     let class = match change {
@@ -437,7 +448,7 @@ async fn apply_change(
         && after.display_name == prev_display_name
         && after.project_slug == prev_project_slug
         && (!after.is_root || after_root_name == prev_root_name);
-    Ok((prev, after, unchanged))
+    Ok((prev, after, unchanged, subtree.contains_project))
 }
 
 pub(crate) async fn preflight_folder_change_tx(
@@ -470,11 +481,12 @@ pub(crate) async fn preflight_folder_change_tx(
             display_name,
         }),
     };
-    let (_, _, unchanged) = apply_change(tx, live, auth, folder, Some(expected), change).await?;
+    let (_, _, unchanged, contains_project) =
+        apply_change(tx, live, auth, folder, Some(expected), change).await?;
     Ok(if unchanged {
-        notarium_core::ports::FolderPreflightOutcome::Unchanged
+        notarium_core::ports::FolderPreflightOutcome::Unchanged { contains_project }
     } else {
-        notarium_core::ports::FolderPreflightOutcome::WouldApply
+        notarium_core::ports::FolderPreflightOutcome::WouldApply { contains_project }
     })
 }
 
@@ -854,6 +866,7 @@ async fn commit_change(
     auth: &EngineAuthContext,
     before: PreviousAddress,
     after: FolderHeadRow,
+    contains_project: bool,
     seq: SpaceSeq,
     kind: &'static str,
     op: &'static str,
@@ -927,6 +940,7 @@ async fn commit_change(
                 folder_id: folder.clone(),
             },
             revision: revision.clone(),
+            contains_project,
         },
         receipt: MutationReceiptToken::new(scope.clone(), seq)?,
     };
@@ -1728,7 +1742,7 @@ pub mod measurements;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SubtreeFacts {
-    contains_project: bool,
+    pub(crate) contains_project: bool,
     /// Edges from the subtree root to its deepest non-purged descendant.
     height: usize,
 }

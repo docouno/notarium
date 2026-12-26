@@ -113,6 +113,9 @@ pub struct ProjectionFixtures {
     pub create_note_at_calls: std::sync::atomic::AtomicUsize,
     pub fail_next_edit_domain: Mutex<Option<DomainError>>,
     pub fail_next_link_domain: Mutex<Option<DomainError>>,
+    pub fail_next_folder_domain: Mutex<Option<DomainError>>,
+    pub fail_next_memory_domain: Mutex<Option<DomainError>>,
+    pub fail_next_delete_domain: Mutex<Option<DomainError>>,
     pub fail_link_many_item_domain: Mutex<Option<(usize, DomainError)>>,
     pub fail_note_metadata_for: Mutex<Option<(NoteId, DomainError)>>,
     lose_chat_append_acks: Mutex<usize>,
@@ -478,6 +481,9 @@ canonical_port!(NoteWritePort;
         Box::pin(async move {
             let cancellation = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_folder_write, cancellation.clone()).await;
+            if let Some(err) = self.1.fail_next_folder_domain.lock().unwrap().take() {
+                return Err(err.into());
+            }
             let result = NoteWritePort::rename_folder(&self.0, ctx, request).await;
             MutationPause::enter(&self.1.after_folder_write, cancellation).await;
             result
@@ -508,6 +514,9 @@ canonical_port!(NoteWritePort;
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         Box::pin(async move {
             MutationPause::enter(&self.1.before_note_delete, ctx.budget.cancellation.clone()).await;
+            if let Some(err) = self.1.fail_next_delete_domain.lock().unwrap().take() {
+                return Err(err.into());
+            }
             NoteWritePort::delete_note(&self.0, ctx, request).await
         })
     }
@@ -790,6 +799,9 @@ canonical_port!(NoteWritePort;
         Box::pin(async move {
             let cancel = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_memory_append, cancel.clone()).await;
+            if let Some(err) = self.1.fail_next_memory_domain.lock().unwrap().take() {
+                return Err(err.into());
+            }
             let result = NoteWritePort::append_memory(&self.0, ctx, request).await;
             MutationPause::enter(&self.1.after_memory_append, cancel).await;
             result

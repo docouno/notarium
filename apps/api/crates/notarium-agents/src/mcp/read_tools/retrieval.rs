@@ -218,10 +218,16 @@ pub(super) async fn retrieve(
                     if effective_project.is_some() {
                         effective_classes.remove(&DocClass::Profile);
                     }
+                    let observed_project =
+                        if scope.auth().can_access_space_wide(&scope.scope().space_id) {
+                            None
+                        } else {
+                            effective_project.as_ref().map(|p| p.folder_id.clone())
+                        };
                     observed_scope = Some((
                         scope.scope().clone(),
                         effective_classes.clone(),
-                        effective_project.as_ref().map(|p| p.folder_id.clone()),
+                        observed_project,
                     ));
                     if run_query {
                         if foreign_space
@@ -246,6 +252,9 @@ pub(super) async fn retrieve(
                 }
             } else {
                 let scope = call.confined_space(target.scope.clone()).await?;
+                if effective_project.is_some() {
+                    effective_classes.remove(&DocClass::Profile);
+                }
                 observed_scope = Some((
                     scope.scope().clone(),
                     effective_classes.clone(),
@@ -271,13 +280,6 @@ pub(super) async fn retrieve(
                         .expect("fixed digest"),
                 );
                 delivery_scope = Some(scope.clone());
-                // Profiles remain Space-wide even when stored inside a project.
-                if effective_project.is_some() {
-                    effective_classes.remove(&DocClass::Profile);
-                }
-                if let Some((_, recorded_classes, _)) = &mut observed_scope {
-                    *recorded_classes = effective_classes.clone();
-                }
                 if run_query && !effective_classes.is_empty() {
                     if foreign_space
                         && scope.auth().can_access_space_wide(&scope.scope().space_id)
@@ -794,20 +796,24 @@ pub(super) async fn retrieve(
             };
             extra_foreign.insert(space_id, kind);
         }
-        let known_scope = observed_scope.as_ref().map(|(history, classes, project)| {
-            super::super::RejectedKnownScope::Classes {
-                history,
-                classes,
-                project: Some(super::super::RequiredProjectScope::from_option(
-                    project.as_ref(),
-                )),
-            }
-        });
+        let known_scopes: Vec<_> = observed_scope
+            .as_ref()
+            .map(
+                |(history, classes, project)| super::super::RejectedKnownScope::Classes {
+                    history,
+                    classes,
+                    project: Some(super::super::RequiredProjectScope::from_option(
+                        project.as_ref(),
+                    )),
+                },
+            )
+            .into_iter()
+            .collect();
         let settled = call
             .settle_rejected_error_egress(
                 err_checkpoint.clone(),
                 err_checkpoint,
-                known_scope,
+                &known_scopes,
                 extra_foreign,
                 err,
             )

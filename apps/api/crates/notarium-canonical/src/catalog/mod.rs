@@ -483,7 +483,7 @@ impl ControlCatalogPort for CanonicalStore {
         ctx: SpaceContext,
         folder: FolderId,
         check: FolderWriteCheck,
-    ) -> PortFuture<'_, ()> {
+    ) -> PortFuture<'_, bool> {
         Box::pin(async move {
             if let Some(effect) = ctx.canonical_effect() {
                 effect.check()?;
@@ -531,7 +531,7 @@ impl ControlCatalogPort for CanonicalStore {
                         }
                         .into());
                     }
-                    crate::domain::folders::authorize_folder_subtree_tx(
+                    let subtree = crate::domain::folders::authorize_folder_subtree_tx(
                         tx,
                         &space,
                         &folder,
@@ -542,7 +542,7 @@ impl ControlCatalogPort for CanonicalStore {
                     if let Some(effect) = ctx.canonical_effect() {
                         effect.check()?;
                     }
-                    Ok(())
+                    Ok(subtree.contains_project)
                 })
             })
             .await

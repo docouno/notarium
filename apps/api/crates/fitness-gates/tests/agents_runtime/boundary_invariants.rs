@@ -6633,7 +6633,7 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
                 ctx: SpaceContext,
                 folder: FolderId,
                 check: notarium_core::ports::FolderWriteCheck,
-            ) -> notarium_core::ports::PortFuture<'_, ()> {
+            ) -> notarium_core::ports::PortFuture<'_, bool> {
                 self.inner
                     .authorize_folder_subtree_write(ctx, folder, check)
             }
@@ -8123,7 +8123,7 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         ctx: SpaceContext,
         folder: FolderId,
         check: notarium_core::ports::FolderWriteCheck,
-    ) -> notarium_core::ports::PortFuture<'_, ()> {
+    ) -> notarium_core::ports::PortFuture<'_, bool> {
         self.inner
             .authorize_folder_subtree_write(ctx, folder, check)
     }

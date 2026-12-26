@@ -314,14 +314,16 @@ impl PendingTaint {
 
     /// Returns `true` when `error` is a post-boundary `DomainError` that may
     /// reflect live Space state (and therefore requires committing staged taint),
-    /// and `false` for transient operational, backpressure, concurrency, or resync errors.
+    /// and `false` for caller authentication failures and transient operational,
+    /// backpressure, concurrency, or resync errors.
     pub fn commits_on_error(error: &crate::error::PortError) -> bool {
         matches!(
             error,
             crate::error::PortError::Domain(err)
                 if !matches!(
                     err,
-                    DomainError::RateLimited { .. }
+                    DomainError::AuthenticationFailed
+                        | DomainError::RateLimited { .. }
                         | DomainError::ValidationFailed {
                             diagnostic: crate::error::Diagnostic {
                                 reason: ValidationReason::HistoryIncarnationMismatch
@@ -3552,6 +3554,9 @@ mod keeper_narrowing_tests {
 
     #[test]
     fn pending_taint_does_not_commit_on_rate_limited_backpressure() {
+        assert!(!PendingTaint::commits_on_error(
+            &crate::error::PortError::Domain(DomainError::AuthenticationFailed)
+        ));
         assert!(!PendingTaint::commits_on_error(
             &crate::error::PortError::Domain(DomainError::RateLimited {
                 retry_after_ms: 100,

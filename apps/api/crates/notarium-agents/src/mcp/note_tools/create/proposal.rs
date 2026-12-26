@@ -250,6 +250,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                     batch_checkpoint,
                     Some(required_scope),
                     &[],
+                    &[],
                     std::collections::BTreeMap::new(),
                     error,
                 )
@@ -265,6 +266,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
     let mut steps = Vec::with_capacity(drafts.len());
     for (index, draft) in drafts.into_iter().enumerate() {
         let item_checkpoint = provider.egress_checkpoint();
+        let mut item_target_scopes = super::LinkTargetScopes::new();
         let proposed = async {
             let draft = PreparedDraft::new(owner, &place, draft?, folder_page, index as u16, None)?;
             assert_absent_id(
@@ -310,7 +312,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 &place.read_scope,
                 Some(&place.project.reference.folder_id),
                 &draft,
-                None,
+                Some(&mut item_target_scopes),
             )
             .await?;
             let mut link_targets = BTreeMap::new();
@@ -335,24 +337,31 @@ pub(in crate::mcp::note_tools) async fn prepare(
             })
         }
         .await;
+        let item_required_scopes: Vec<_> = item_target_scopes
+            .into_iter()
+            .map(|(project, class)| (place.project.scope.clone(), class, project))
+            .collect();
         steps.push(match proposed {
             Ok(draft) => CreateStep::Ready(Box::new(draft)),
             Err(PortError::Domain(error))
                 if batch
                     && !provider.egress_overflowed()
-                    && PendingTaint::commits_on_error(&PortError::Domain(error.clone()))
-                    && !matches!(
-                        error,
-                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                    ) =>
+                    && PendingTaint::commits_on_error(&PortError::Domain(error.clone())) =>
             {
-                let (delta, foreign) = provider.take_settled_rejected_egress_since(item_checkpoint);
-                if provider.is_in_app() && (!delta.is_empty() || !foreign.is_empty()) {
+                let delta = provider.take_egress_since(item_checkpoint);
+                let hidden = corpus::provider_hidden(&PortError::Domain(error.clone()));
+                let required_scopes = if hidden {
+                    Vec::new()
+                } else {
+                    item_required_scopes
+                };
+                if provider.is_in_app() && (!delta.is_empty() || !required_scopes.is_empty()) {
                     invalid_deltas.push(crate::mcp::RejectedProposalDelta {
                         index,
                         delta,
-                        foreign,
-                        required_scope: None,
+                        foreign: std::collections::BTreeMap::new(),
+                        required_scopes,
+                        known_notes: Vec::new(),
                     });
                 }
                 let code = provider.batch_domain_error_code(&error);
@@ -365,6 +374,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                     .settle_proposal_fatal_error(
                         batch_checkpoint,
                         Some(required_scope),
+                        &item_required_scopes,
                         &invalid_deltas,
                         std::collections::BTreeMap::new(),
                         error,
@@ -429,6 +439,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
             .settle_proposal_fatal_error(
                 batch_checkpoint,
                 Some(required_scope),
+                &[],
                 &invalid_deltas,
                 std::collections::BTreeMap::new(),
                 error,
@@ -600,6 +611,7 @@ pub(in crate::mcp::note_tools) async fn apply(
                 value["ok"] = json!(true);
                 results.push(value);
             }
+            Err(error @ PortError::Domain(DomainError::AuthenticationFailed)) => return Err(error),
             Err(error) if !PendingTaint::commits_on_error(&error) => {
                 return Err(if owner.has_committed() {
                     super::super::finish_commit_receipt_error(
@@ -612,7 +624,7 @@ pub(in crate::mcp::note_tools) async fn apply(
                 });
             }
             Err(error) => match owner.map_write_error(LABEL, error) {
-                PortError::Domain(domain) if domain != DomainError::AuthenticationFailed => {
+                PortError::Domain(domain) => {
                     results.push(json!({"index": index, "ok": false, "error": domain.code()}));
                 }
                 operational => return Err(operational),

@@ -587,7 +587,7 @@ impl ControlCatalogPort for Catalog {
         ctx: SpaceContext,
         folder: FolderId,
         check: FolderWriteCheck,
-    ) -> PortFuture<'_, ()> {
+    ) -> PortFuture<'_, bool> {
         Box::pin(async move {
             let reference = FolderRef {
                 space_id: ctx.scope().space_id.clone(),
@@ -633,7 +633,7 @@ impl ControlCatalogPort for Catalog {
                 note: None,
             };
             ctx.auth().authorize_direct_write(&resource, &resource)?;
-            Ok(())
+            Ok(false)
         })
     }
     fn preflight_folder_change(

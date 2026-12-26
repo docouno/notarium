@@ -105,11 +105,64 @@ enum AdmittedProposalTarget {
     Note(HistoryScope),
 }
 
+enum OwnedProposalProjectScope {
+    Project(FolderId),
+    SpaceWide,
+}
+
+enum ObservedProposalScope {
+    Boundary {
+        history: HistoryScope,
+        class: Option<DocClass>,
+        project: Option<OwnedProposalProjectScope>,
+    },
+    NoteFacts {
+        history: HistoryScope,
+        facts: notarium_core::auth::ResourceFacts,
+    },
+}
+
+fn build_proposal_known_scopes<'a>(
+    source: &'a HistoryScope,
+    observed: Option<&'a ObservedProposalScope>,
+) -> Vec<super::RejectedKnownScope<'a>> {
+    let mut scopes = Vec::with_capacity(2);
+    let covers_source = match observed {
+        Some(ObservedProposalScope::Boundary {
+            history,
+            class,
+            project,
+        }) => {
+            scopes.push(super::RejectedKnownScope::Boundary {
+                history,
+                class: *class,
+                project: project.as_ref().map(|p| match p {
+                    OwnedProposalProjectScope::Project(id) => {
+                        super::RequiredProjectScope::Project(id)
+                    }
+                    OwnedProposalProjectScope::SpaceWide => super::RequiredProjectScope::SpaceWide,
+                }),
+            });
+            history.space_id == source.space_id
+        }
+        Some(ObservedProposalScope::NoteFacts { history, facts }) => {
+            scopes.push(super::RejectedKnownScope::NoteFacts { history, facts });
+            history.space_id == source.space_id
+        }
+        None => false,
+    };
+    if !covers_source {
+        scopes.push(super::RejectedKnownScope::SpaceOnly(source));
+    }
+    scopes
+}
+
 async fn admit_proposal_targets(
     call: &ToolCallContext<'_>,
     planning: &ToolCallContext<'_>,
     args: &Value,
     touched_foreign: &mut std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
+    observed_scope: &mut Option<ObservedProposalScope>,
 ) -> Result<AdmittedProposalTarget, PortError> {
     let record_non_primary =
         |map: &mut std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
@@ -140,6 +193,10 @@ async fn admit_proposal_targets(
             let (scope, note) = corpus::locate_note_preflight(call, &note_id)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            *observed_scope = Some(ObservedProposalScope::NoteFacts {
+                history: scope.scope().clone(),
+                facts: note.facts.clone(),
+            });
             record_non_primary(
                 touched_foreign,
                 &scope,
@@ -165,6 +222,10 @@ async fn admit_proposal_targets(
             corpus::admit_provider_note_read(call, &scope, &owner_note)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            *observed_scope = Some(ObservedProposalScope::NoteFacts {
+                history: scope.scope().clone(),
+                facts: owner_note.facts.clone(),
+            });
             note_tools::authorize_note_write_with_witness(
                 &owner_scope,
                 &owner_note.facts,
@@ -233,6 +294,13 @@ async fn admit_proposal_targets(
             let project = session::resolve_project_in(call, &scope, slug)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
+            *observed_scope = Some(ObservedProposalScope::Boundary {
+                history: scope.scope().clone(),
+                class: required_read,
+                project: Some(OwnedProposalProjectScope::Project(
+                    project.folder.folder_id.clone(),
+                )),
+            });
             corpus::admit_folder_boundary(
                 call,
                 &scope,
@@ -273,6 +341,11 @@ async fn admit_proposal_targets(
                 )
             })
             .await?;
+            *observed_scope = Some(ObservedProposalScope::Boundary {
+                history: user_scope.scope().clone(),
+                class: parsed.has_version_token().then_some(DocClass::AgentMemory),
+                project: Some(OwnedProposalProjectScope::SpaceWide),
+            });
             let target = parsed.user_target(call)?;
             let snapshot = match call
                 .registry
@@ -356,18 +429,27 @@ pub(super) async fn prepare(
         }
     }
     let checkpoint = call.egress_checkpoint();
+    let mut observed_scope: Option<ObservedProposalScope> = None;
     let admitted_target = match super::box_future(|| {
-        admit_proposal_targets(call, &planning, &args, &mut touched_foreign)
+        admit_proposal_targets(
+            call,
+            &planning,
+            &args,
+            &mut touched_foreign,
+            &mut observed_scope,
+        )
     })
     .await
     {
         Ok(target) => target,
         Err(error) => {
+            let known_scopes =
+                build_proposal_known_scopes(&binding.source, observed_scope.as_ref());
             let settled = call
                 .settle_rejected_error_egress(
                     checkpoint.clone(),
                     checkpoint,
-                    Some(super::RejectedKnownScope::SpaceOnly(&binding.source)),
+                    &known_scopes,
                     touched_foreign,
                     error,
                 )
@@ -571,11 +653,13 @@ pub(super) async fn prepare(
             for (space, kind) in extra_foreign_spaces {
                 super::merge_foreign_space(&mut touched_foreign, space, kind);
             }
+            let known_scopes =
+                build_proposal_known_scopes(&binding.source, observed_scope.as_ref());
             let settled = call
                 .settle_rejected_error_egress(
                     checkpoint,
                     plan_checkpoint,
-                    Some(super::RejectedKnownScope::SpaceOnly(&binding.source)),
+                    &known_scopes,
                     touched_foreign,
                     error,
                 )
@@ -1139,7 +1223,8 @@ pub(super) async fn needs_proposal(
             let items = args["links"]
                 .as_array()
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
-            let mut deferred_collision: Option<PortError> = None;
+            let mut seen_from = std::collections::BTreeSet::new();
+            let mut deferred_collision: Option<corpus::DeferredNoteCollision> = None;
             for item in items {
                 if !organize::is_valid_link_item(item) {
                     continue;
@@ -1147,8 +1232,15 @@ pub(super) async fn needs_proposal(
                 let Ok(note) = reference(item, "from") else {
                     continue;
                 };
-                match corpus::locate_note_preflight(call, &note).await {
-                    Ok((scope, located)) if external(&scope.scope().space_id) => {
+                if !seen_from.insert(note.clone()) {
+                    continue;
+                }
+                let item_cp = call.egress_checkpoint();
+                match corpus::locate_note_preflight_deferred(call, &note).await {
+                    Ok(corpus::PreflightNoteLocation::Single(found))
+                        if external(&found.0.scope().space_id) =>
+                    {
+                        let (scope, located) = *found;
                         match corpus::admit_provider_note_read(call, &scope, &located).await {
                             Ok(_) => {
                                 let writable =
@@ -1191,38 +1283,63 @@ pub(super) async fn needs_proposal(
                             }
                         }
                     }
-                    Ok(_) => (),
-                    Err(error) if corpus::hidden(&error) => (),
-                    Err(error)
-                        if matches!(
-                            error,
-                            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                                if diagnostic.reason == ValidationReason::ScopeMismatch
-                        ) =>
-                    {
-                        deferred_collision.get_or_insert(error);
+                    Ok(corpus::PreflightNoteLocation::Single(_)) => (),
+                    Ok(corpus::PreflightNoteLocation::Collision(collision)) => {
+                        if deferred_collision.is_none() {
+                            for (space_id, kind) in &collision.foreign {
+                                super::merge_foreign_space(
+                                    &mut trigger_foreign_spaces,
+                                    space_id.clone(),
+                                    *kind,
+                                );
+                            }
+                            deferred_collision = Some(collision);
+                        } else {
+                            call.rollback_egress(item_cp);
+                        }
                     }
+                    Err(error) if corpus::hidden(&error) => (),
                     Err(error) => {
                         call.rollback_egress(pre_needs_checkpoint);
                         return Err(error);
                     }
                 }
             }
-            if let Some(error) = deferred_collision {
-                if call.auth.taint().is_tainted() {
+            if let Some(collision) = deferred_collision {
+                let touches_foreign_non_instance = collision
+                    .foreign
+                    .keys()
+                    .any(|space_id| !call.auth.is_instance_space(space_id))
+                    || collision.known_notes.iter().any(|(history, _)| {
+                        external(&history.space_id)
+                            && !call.auth.is_instance_space(&history.space_id)
+                    });
+                if call.auth.taint().is_tainted() || touches_foreign_non_instance {
                     let spaces = harvest_and_rollback(&trigger_foreign_spaces, None);
                     return Ok(ProposalDecision::Proposal {
                         prebound_exceeded,
                         trigger_foreign_spaces: spaces,
                     });
                 }
+                let mut known_scopes: Vec<super::RejectedKnownScope<'_>> = collision
+                    .known_notes
+                    .iter()
+                    .map(|(history, facts)| super::RejectedKnownScope::NoteFacts { history, facts })
+                    .collect();
+                if !collision
+                    .known_notes
+                    .iter()
+                    .any(|(history, _)| history.space_id == binding.source.space_id)
+                {
+                    known_scopes.push(super::RejectedKnownScope::SpaceOnly(&binding.source));
+                }
                 let settled = call
                     .settle_rejected_error_egress(
                         pre_needs_checkpoint.clone(),
                         pre_needs_checkpoint,
-                        Some(super::RejectedKnownScope::SpaceOnly(&binding.source)),
-                        std::collections::BTreeMap::new(),
-                        error,
+                        &known_scopes,
+                        collision.foreign,
+                        collision.error,
                     )
                     .await?;
                 return Err(settled);
@@ -1367,16 +1484,25 @@ async fn plan_memory(
         .confined_space(current.scope.clone())
         .await
         .map_err(|err| provider.collapse_hidden(err))?;
+    let required_class = input
+        .version_token
+        .is_some()
+        .then_some(DocClass::AgentMemory);
     if let Some(project) = &project {
         project
             .scope
             .check(&current.scope)
             .map_err(|e| provider.collapse_hidden(e.into()))?;
+        corpus::admit_folder_boundary(
+            provider,
+            &provider_scope,
+            &project.reference,
+            Some(&project.reference.folder_id),
+            required_class,
+        )
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
     } else {
-        let required_class = input
-            .version_token
-            .is_some()
-            .then_some(DocClass::AgentMemory);
         corpus::admit_space_root_boundary(provider, &provider_scope, required_class)
             .await
             .map_err(|err| provider.collapse_hidden(err))?;

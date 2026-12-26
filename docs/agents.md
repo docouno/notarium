@@ -271,17 +271,22 @@ hidden disclosure/consent failures (`ClassEgressForbidden`,
 `ProviderConsentRequired`, `AccessDenied`, `SpaceReadOnly`,
 `Provider::Unavailable`) to `ResourceNotFound` to eliminate existence oracles.
 A domain error for which `PendingTaint::commits_on_error` holds retains every
-admitted disclosure. This includes primary Space metadata and project listings,
+admitted disclosure. `DomainError::AuthenticationFailed` is excluded from
+`PendingTaint::commits_on_error`: uncommitted authentication failures discard
+pending error egress and taint without collapsing to `ResourceNotFound`, and
+both `AgentRunSupervisor` and `KeeperTurn` abort immediately instead of
+returning a tool error reply to the model. This includes primary Space metadata and project listings,
 resolved link targets, historical paths, and Space-wide probes of nested project
 prefixes or aliases, even on a miss or a rejected batch item. Folder origins
 track the owning project. A visible path above that project also requires
-`space_metadata`. A Space-wide folder conflict can involve a nested project
-and conservatively requires `space_projects`.
+`space_metadata`. A Space-wide folder conflict or a Space-wide folder move or
+rename spanning a nested project conservatively requires `space_projects`.
 Rejected foreign Skills use `skill_spaces` in place of exact Skill witnesses
-and redundant Space metadata. Ready items retain their exact targets.
+and redundant Space metadata when the caller holds Space-wide consent, and keep
+exact project-pinned witnesses under project-confined consent. Ready items retain their exact targets.
 Foreign reads commit external-read taint except for the Instance Space.
-Transient errors discard pending egress and taint at tool exit unless the
-tool explicitly preserves completed reads. Witness overflow fails closed.
+Transient and authentication errors discard pending egress and taint at tool exit unless the
+tool explicitly preserves completed reads (non-auth transient failures only). Witness overflow fails closed.
 Encrypted notes are excluded from both surfaces.
 
 Search and recall use the configured embedding provider for clean query text

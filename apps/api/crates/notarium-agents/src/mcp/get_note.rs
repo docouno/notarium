@@ -200,7 +200,16 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
     .await;
     if let Err(error) = outcome {
         let mut extra_foreign = std::collections::BTreeMap::new();
-        if !body_recorded && ctx.auth().can_access_space_wide(&ctx.scope().space_id) {
+        let is_keeper = matches!(
+            call.auth.kind(),
+            notarium_core::auth::PrincipalKind::Keeper(_)
+        );
+        let is_foreign_wide = call.is_in_app()
+            && call.auth.pinned_write_space() != Some(&ctx.scope().space_id)
+            && !is_keeper
+            && ctx.auth().can_access_space_wide(&ctx.scope().space_id);
+        let mut final_error = error;
+        if !body_recorded && is_foreign_wide {
             extra_foreign.insert(
                 ctx.scope().space_id.clone(),
                 if located.facts.class == notarium_core::classes::DocClass::Skill {
@@ -209,17 +218,24 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
                     super::ForeignSpaceWitnessKind::Metadata
                 },
             );
+        } else if call.is_in_app()
+            && !body_recorded
+            && notarium_core::auth::PendingTaint::commits_on_error(&final_error)
+            && !corpus::provider_hidden(&final_error)
+            && let Err(witness_err) = corpus::record_note_origin_by_id(call, &ctx, &note).await
+        {
+            final_error = call.collapse_hidden(witness_err);
         }
         let settled = call
             .settle_rejected_error_egress(
                 err_checkpoint.clone(),
                 err_checkpoint,
-                Some(super::RejectedKnownScope::NoteFacts {
+                &[super::RejectedKnownScope::NoteFacts {
                     history: ctx.scope(),
                     facts: &located.facts,
-                }),
+                }],
                 extra_foreign,
-                error,
+                final_error,
             )
             .await?;
         return Err(settled);

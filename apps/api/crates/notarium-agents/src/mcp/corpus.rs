@@ -67,10 +67,24 @@ pub(super) async fn note_in_space_preflight(
     Ok(note)
 }
 
-pub(super) async fn locate_note_preflight(
+pub(super) struct DeferredNoteCollision {
+    pub(super) foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
+    pub(super) known_notes: Vec<(
+        notarium_core::model::HistoryScope,
+        notarium_core::auth::ResourceFacts,
+    )>,
+    pub(super) error: PortError,
+}
+
+pub(super) enum PreflightNoteLocation {
+    Single(Box<(SpaceContext, CatalogNote)>),
+    Collision(DeferredNoteCollision),
+}
+
+pub(super) async fn locate_note_preflight_deferred(
     call: &ToolCallContext<'_>,
     id: &NoteId,
-) -> Result<(SpaceContext, CatalogNote), PortError> {
+) -> Result<PreflightNoteLocation, PortError> {
     let candidates = call
         .registry
         .catalog
@@ -115,61 +129,93 @@ pub(super) async fn locate_note_preflight(
     }
     match admitted.len() {
         0 => Err(DomainError::ResourceNotFound.into()),
-        1 => Ok(admitted.into_iter().next().expect("checked single match")),
+        1 => {
+            let (scope, note) = admitted.into_iter().next().expect("checked single match");
+            Ok(PreflightNoteLocation::Single(Box::new((scope, note))))
+        }
         _ => {
             let error = invalid(ValidationReason::ScopeMismatch);
-            if call.is_in_app() {
-                let cp = call.egress_checkpoint();
-                let is_keeper = matches!(
-                    call.auth.kind(),
-                    notarium_core::auth::PrincipalKind::Keeper(_)
-                );
-                let mut extra_foreign = std::collections::BTreeMap::new();
-                for (scope, note) in &admitted {
-                    let space_id = &scope.scope().space_id;
-                    if call.auth.pinned_write_space() != Some(space_id)
-                        && !is_keeper
-                        && scope.auth().can_access_space_wide(space_id)
-                    {
-                        let kind = if note.facts.class == DocClass::Skill {
-                            super::ForeignSpaceWitnessKind::Skill
-                        } else {
-                            super::ForeignSpaceWitnessKind::Metadata
-                        };
-                        super::merge_foreign_space(&mut extra_foreign, space_id.clone(), kind);
-                    }
-                }
-                let mut witness_err = None;
-                let mut failed_target = None;
-                for (scope, note) in &admitted {
-                    let space_id = &scope.scope().space_id;
-                    if (call.auth.pinned_write_space() == Some(space_id)
-                        || is_keeper
-                        || !scope.auth().can_access_space_wide(space_id))
-                        && let Err(err) =
-                            record_note_origin_by_id(call, scope, &note.reference.note_id).await
-                    {
-                        failed_target = Some(super::RejectedKnownScope::NoteFacts {
-                            history: scope.scope(),
-                            facts: &note.facts,
-                        });
-                        witness_err = Some(call.collapse_hidden(err));
-                        break;
-                    }
-                }
-                let final_err = witness_err.unwrap_or(error);
-                let settled = call
-                    .settle_rejected_error_egress(
-                        cp.clone(),
-                        cp,
-                        failed_target,
-                        extra_foreign,
-                        final_err,
-                    )
-                    .await?;
-                return Err(settled);
+            if !call.is_in_app() {
+                return Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
+                    foreign: std::collections::BTreeMap::new(),
+                    known_notes: Vec::new(),
+                    error,
+                }));
             }
-            Err(error)
+            let cp = call.egress_checkpoint();
+            let is_keeper = matches!(
+                call.auth.kind(),
+                notarium_core::auth::PrincipalKind::Keeper(_)
+            );
+            let is_foreign_wide = |scope: &SpaceContext| {
+                let space_id = &scope.scope().space_id;
+                call.auth.pinned_write_space() != Some(space_id)
+                    && !is_keeper
+                    && scope.auth().can_access_space_wide(space_id)
+            };
+            let mut foreign = std::collections::BTreeMap::new();
+            let mut known_notes = Vec::with_capacity(admitted.len());
+            for (scope, note) in &admitted {
+                known_notes.push((scope.scope().clone(), note.facts.clone()));
+                if is_foreign_wide(scope) {
+                    let kind = if note.facts.class == DocClass::Skill {
+                        super::ForeignSpaceWitnessKind::Skill
+                    } else {
+                        super::ForeignSpaceWitnessKind::Metadata
+                    };
+                    super::merge_foreign_space(&mut foreign, scope.scope().space_id.clone(), kind);
+                }
+            }
+            let mut witness_err = None;
+            for (scope, note) in &admitted {
+                if !is_foreign_wide(scope)
+                    && let Err(err) =
+                        record_note_origin_by_id(call, scope, &note.reference.note_id).await
+                {
+                    let collapsed = call.collapse_hidden(err);
+                    if !notarium_core::auth::PendingTaint::commits_on_error(&collapsed) {
+                        call.rollback_egress(cp);
+                        return Err(collapsed);
+                    }
+                    witness_err = Some(collapsed);
+                    break;
+                }
+            }
+            Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
+                foreign,
+                known_notes,
+                error: witness_err.unwrap_or(error),
+            }))
+        }
+    }
+}
+
+pub(super) async fn locate_note_preflight(
+    call: &ToolCallContext<'_>,
+    id: &NoteId,
+) -> Result<(SpaceContext, CatalogNote), PortError> {
+    let cp = call.egress_checkpoint();
+    match locate_note_preflight_deferred(call, id).await? {
+        PreflightNoteLocation::Single(found) => Ok(*found),
+        PreflightNoteLocation::Collision(collision) => {
+            if !call.is_in_app() {
+                return Err(collision.error);
+            }
+            let known_scopes: Vec<_> = collision
+                .known_notes
+                .iter()
+                .map(|(history, facts)| super::RejectedKnownScope::NoteFacts { history, facts })
+                .collect();
+            let settled = call
+                .settle_rejected_error_egress(
+                    cp.clone(),
+                    cp,
+                    &known_scopes,
+                    collision.foreign,
+                    collision.error,
+                )
+                .await?;
+            Err(settled)
         }
     }
 }
@@ -322,6 +368,11 @@ pub(super) fn project_prefix_digest(
     Ok((count, normalized_prefix_digest(&segments)))
 }
 
+pub(super) fn project_leaf_prefix_digest(path: &str) -> Option<notarium_core::ids::ContentDigest> {
+    let leaf = path.split('/').rfind(|seg| !seg.is_empty())?;
+    Some(normalized_prefix_digest(&[leaf]))
+}
+
 pub(super) fn witness_space_metadata(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -335,6 +386,17 @@ pub(super) fn witness_space_metadata(
 
 fn probes_prefix(count: usize, path: &str) -> bool {
     count > 1 && path.split('/').count() >= count
+}
+
+fn probes_create_prefix(project: &super::note_tools::ProjectRoute, path: &str) -> bool {
+    let count = usize::from(project.project_prefix_digest.0);
+    if count <= 1 || path.is_empty() {
+        return false;
+    }
+    if path.contains('/') {
+        return true;
+    }
+    project.leaf_prefix_digest == Some(normalized_prefix_digest(&[path]))
 }
 
 // A multi-component visible prefix includes ancestors above the project.
@@ -357,9 +419,12 @@ pub(super) async fn witness_create_prefix_probe(
     project: &super::note_tools::ProjectRoute,
     path: &str,
 ) -> Result<bool, PortError> {
+    if !probes_create_prefix(project, path) {
+        return Ok(false);
+    }
     let scope = call.confined_space(project.scope.clone()).await?;
-    let count = usize::from(project.project_prefix_digest.0);
-    witness_prefix_probe(call, &scope, count, path)
+    witness_space_metadata(call, &scope)?;
+    Ok(true)
 }
 
 pub(super) async fn lookup_folder_path(
@@ -511,11 +576,22 @@ pub(super) async fn resolve_create_project_path_suffix(
     }
     let parts: Vec<_> = raw_path.split('/').collect();
     let count = usize::from(count);
+    let probes = probes_create_prefix(project, raw_path);
     let Some((prefix, suffix)) = parts.split_at_checked(count) else {
+        if probes {
+            let scope = call.confined_space(project.scope.clone()).await?;
+            witness_space_metadata(call, &scope)?;
+            return Ok((raw_path.to_owned(), true));
+        }
         return Ok((raw_path.to_owned(), false));
     };
     let scope = call.confined_space(project.scope.clone()).await?;
-    let mut probed = witness_prefix_probe(call, &scope, count, raw_path)?;
+    let mut probed = if probes {
+        witness_space_metadata(call, &scope)?;
+        true
+    } else {
+        false
+    };
     if normalized_prefix_digest(prefix) != expected {
         return Ok((raw_path.to_owned(), probed));
     }
@@ -1703,6 +1779,7 @@ pub(super) async fn witness_nearest_live_folder_readonly(
     project: &FolderId,
     suffix: &str,
     proof: notarium_core::ports::Mutation<notarium_core::ports::CreateNoteAtProof>,
+    executed_wide: bool,
 ) -> Result<(), PortError> {
     let space = call
         .registry
@@ -1731,9 +1808,6 @@ pub(super) async fn witness_nearest_live_folder_readonly(
                 )
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
-            let executed_wide = origin_scope
-                .auth()
-                .can_access_space_wide(&origin_scope.scope().space_id);
             witness_destination_readonly_on_writable_space(
                 call,
                 origin_scope,

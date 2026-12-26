@@ -2,7 +2,7 @@ use notarium_core::{
     DomainError,
     classes::{ClassEgressFence, DocClass},
     error::{PortError, ValidationReason},
-    ids::{NoteId, RevisionId},
+    ids::{FolderId, NoteId, RevisionId},
     model::{HistoryScope, NoteRef},
     ports::{
         AccountContext, AppendMemory, Committed, ControlPort, GetNote, MemoryAppendResult,
@@ -72,6 +72,7 @@ impl MemoryArgs {
         call: &ToolCallContext<'_>,
         target: &MemoryTarget,
         expected: Option<&HistoryScope>,
+        observed_scope: Option<&mut Option<(HistoryScope, bool, Option<FolderId>)>>,
     ) -> Result<MemoryTargetSnapshot, PortError> {
         let read = self.has_version_token().then_some(DocClass::AgentMemory);
         let boundary_scope = match target {
@@ -102,6 +103,16 @@ impl MemoryArgs {
             ),
             MemoryTarget::User { .. } => None,
         };
+        if let (Some(slot), Some(scope)) = (observed_scope, &boundary_scope) {
+            *slot = Some((
+                scope.scope().clone(),
+                matches!(target, MemoryTarget::User { .. }),
+                match target {
+                    MemoryTarget::Project { folder } => Some(folder.folder_id.clone()),
+                    MemoryTarget::User { .. } => None,
+                },
+            ));
+        }
         let snapshot = match call
             .registry
             .control
@@ -435,6 +446,8 @@ pub(super) async fn handle(
     // concurrent winner or retry must recheck the saved target by identity.
     let mut resolved = None;
     let conditional = args.has_version_token();
+    let mut observed_scope: Option<(HistoryScope, bool, Option<FolderId>)> = None;
+    let observed_slot = &mut observed_scope;
     let (route, replayed): (MemoryRoute, bool) = match call
         .journal_plan("memory_route", || async {
             let (target, history) = match (name, args.project.as_deref()) {
@@ -448,6 +461,11 @@ pub(super) async fn handle(
                         },
                     )
                     .await?;
+                    *observed_slot = Some((
+                        scope.scope().clone(),
+                        false,
+                        Some(project.folder.folder_id.clone()),
+                    ));
                     (
                         MemoryTarget::Project {
                             folder: project.folder,
@@ -457,7 +475,17 @@ pub(super) async fn handle(
                 }
                 _ => return Err(invalid(ValidationReason::InvalidQuery)),
             };
-            let snapshot = args.inspect_direct(call, &target, history.as_ref()).await?;
+            let snapshot = args
+                .inspect_direct(call, &target, history.as_ref(), Some(observed_slot))
+                .await?;
+            *observed_slot = Some((
+                snapshot.scope.clone(),
+                matches!(target, MemoryTarget::User { .. }),
+                match &target {
+                    MemoryTarget::Project { folder } => Some(folder.folder_id.clone()),
+                    MemoryTarget::User { .. } => None,
+                },
+            ));
             resolved = Some(snapshot.resolved);
             Ok(MemoryRoute {
                 scope: snapshot.scope,
@@ -468,8 +496,26 @@ pub(super) async fn handle(
     {
         Ok(ok) => ok,
         Err(err) => {
+            let required = observed_scope.as_ref().map(|(history, is_user, project)| {
+                let req_proj = if *is_user {
+                    super::RequiredProjectScope::SpaceWide
+                } else {
+                    super::RequiredProjectScope::from_option(project.as_ref())
+                };
+                if matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
+                    && call.egress_delta_since(&pre_commit).is_empty()
+                {
+                    (history, None, None)
+                } else {
+                    (
+                        history,
+                        conditional.then_some(DocClass::AgentMemory),
+                        Some(req_proj),
+                    )
+                }
+            });
             return Err(call
-                .settle_pre_commit_error_delta(pre_commit, None, err)
+                .settle_pre_commit_error_delta(pre_commit, required, err)
                 .await);
         }
     };
@@ -484,7 +530,7 @@ pub(super) async fn handle(
     );
     let resolved = if replayed {
         match args
-            .inspect_direct(call, &route.target, Some(&route.scope))
+            .inspect_direct(call, &route.target, Some(&route.scope), None)
             .await
         {
             Ok(snapshot) => snapshot.resolved,
@@ -548,6 +594,12 @@ pub(super) async fn handle(
                     call.rollback_egress(pre_commit);
                 }
                 return Err(collapsed);
+            }
+            if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                if !call.has_real_commit() {
+                    call.rollback_egress(pre_commit);
+                }
+                return Err(error);
             }
             if let Some(provider_scope) = post_scope {
                 let witness_result: Result<(), PortError> = async {
@@ -629,7 +681,7 @@ pub(super) async fn handle(
                     if !call.has_real_commit() {
                         call.rollback_egress(pre_commit);
                     }
-                    return Err(call.preserve_auth_failed(&error, err));
+                    return Err(call.collapse_hidden(err));
                 }
             }
             return Err(error);

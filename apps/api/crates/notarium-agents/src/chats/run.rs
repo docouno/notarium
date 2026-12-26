@@ -712,7 +712,7 @@ impl AgentRunSupervisor {
                 .await
         };
         if let Err(failure) = &result
-            && should_abort_tool_failure(failure)
+            && failure.aborts_runtime()
         {
             return Err(failure.error.clone());
         }
@@ -743,15 +743,6 @@ impl AgentRunSupervisor {
     }
 }
 
-fn should_abort_tool_failure(failure: &crate::mcp::ToolCallFailure) -> bool {
-    queue::unknown_commit(&failure.error)
-        || failure.egress_overflowed
-        || matches!(
-            failure.error,
-            PortError::Domain(DomainError::AuthenticationFailed)
-        )
-}
-
 struct ToolProposal {
     envelope: String,
     effect: ConfirmedEffectKind,
@@ -776,7 +767,7 @@ mod tests {
             egress_overflowed: false,
         };
         assert!(
-            should_abort_tool_failure(&auth_failure),
+            auth_failure.aborts_runtime(),
             "AuthenticationFailed must abort chat run instead of feeding a tool reply to the model"
         );
         let overflow_failure = crate::mcp::ToolCallFailure {
@@ -784,12 +775,12 @@ mod tests {
             egress: BranchEgressScope::default(),
             egress_overflowed: true,
         };
-        assert!(should_abort_tool_failure(&overflow_failure));
+        assert!(overflow_failure.aborts_runtime());
         let normal_failure = crate::mcp::ToolCallFailure {
             error: PortError::Domain(DomainError::ResourceNotFound),
             egress: BranchEgressScope::default(),
             egress_overflowed: false,
         };
-        assert!(!should_abort_tool_failure(&normal_failure));
+        assert!(!normal_failure.aborts_runtime());
     }
 }

@@ -289,6 +289,7 @@ async fn metadata_snapshot(
     Ok(found)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve(
     call: &ToolCallContext<'_>,
     provider: Option<&ToolCallContext<'_>>,
@@ -297,6 +298,7 @@ async fn resolve(
     source_project: Option<&FolderId>,
     to: Option<&str>,
     to_title: Option<&str>,
+    mut observed_targets: Option<&mut BTreeSet<(Option<FolderId>, DocClass)>>,
 ) -> Result<Target, PortError> {
     match (to, to_title) {
         (None, Some(name)) => Ok(Target::Authored {
@@ -319,6 +321,9 @@ async fn resolve(
             corpus::admit_provider_note_read(check, &check_scope, &target_note)
                 .await
                 .map_err(|err| check.collapse_hidden(err))?;
+            if let Some(targets) = observed_targets.as_deref_mut() {
+                targets.insert((target_note.facts.project.clone(), target_note.facts.class));
+            }
             if provider.is_some() {
                 corpus::note_in_space(call, scope, &note).await?;
             }
@@ -329,6 +334,9 @@ async fn resolve(
                 .map_err(|err| check.collapse_hidden(err))?;
             let project = current.metadata.current_project().map(|p| p.folder_id);
             let class = current.metadata.current_class();
+            if let Some(targets) = observed_targets {
+                targets.insert((project.clone(), class));
+            }
             let allow_alias = class == source_class && project.as_ref() == source_project;
             let alias = if allow_alias {
                 current
@@ -355,6 +363,7 @@ async fn resolve(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) async fn resolve_target(
     call: &ToolCallContext<'_>,
     provider: Option<&ToolCallContext<'_>>,
@@ -363,6 +372,7 @@ pub(in super::super) async fn resolve_target(
     source_project: Option<&FolderId>,
     to: Option<&str>,
     to_title: Option<&str>,
+    observed_targets: Option<&mut BTreeSet<(Option<FolderId>, DocClass)>>,
 ) -> Result<(LinkTarget, Option<FolderId>, Option<DocClass>), PortError> {
     let target = resolve(
         call,
@@ -372,6 +382,7 @@ pub(in super::super) async fn resolve_target(
         source_project,
         to,
         to_title,
+        observed_targets,
     )
     .await?;
     Ok(match target {
@@ -399,12 +410,15 @@ pub(super) fn validate_single_link(source: &NoteId, edge: &LinkArgs) -> Result<(
 /// even when the live batch execution normally uses the canonical implicit base.
 type ObservedLinkScope = (HistoryScope, DocClass, Option<FolderId>);
 
-pub(in super::super) async fn plan_link(
+#[allow(clippy::too_many_arguments)]
+async fn plan_link(
     call: &ToolCallContext<'_>,
     source: NoteId,
     edge: &LinkArgs,
     observe_revision: bool,
-    observed_scope: Option<&mut Option<ObservedLinkScope>>,
+    observed_scope: &mut Option<ObservedLinkScope>,
+    observed_targets: &mut BTreeSet<(Option<FolderId>, DocClass)>,
+    deferred_collision: Option<&mut Option<corpus::DeferredNoteCollision>>,
     reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<LinkPlan, PortError> {
     validate_single_link(&source, edge)?;
@@ -413,6 +427,15 @@ pub(in super::super) async fn plan_link(
         scope.auth().authorize_space_write_static(pin)?;
         let note = corpus::note_in_space_preflight(call, &scope, &source).await?;
         (scope, note)
+    } else if let Some(collision_slot) = deferred_collision {
+        match corpus::locate_note_preflight_deferred(call, &source).await? {
+            corpus::PreflightNoteLocation::Single(found) => *found,
+            corpus::PreflightNoteLocation::Collision(collision) => {
+                let error = collision.error.clone();
+                *collision_slot = Some(collision);
+                return Err(error);
+            }
+        }
     } else {
         corpus::locate_note_preflight(call, &source).await?
     };
@@ -423,7 +446,8 @@ pub(in super::super) async fn plan_link(
         note,
         edge,
         observe_revision,
-        observed_scope,
+        Some(observed_scope),
+        Some(observed_targets),
         reconfinement,
     )
     .await
@@ -438,6 +462,7 @@ async fn plan_link_located(
     edge: &LinkArgs,
     observe_revision: bool,
     observed_scope: Option<&mut Option<ObservedLinkScope>>,
+    observed_targets: Option<&mut BTreeSet<(Option<FolderId>, DocClass)>>,
     reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<LinkPlan, PortError> {
     let source = note.reference.note_id.clone();
@@ -472,6 +497,7 @@ async fn plan_link_located(
         note.facts.project.as_ref(),
         edge.to.as_deref(),
         edge.to_title.as_deref(),
+        observed_targets,
     )
     .await?;
     let (link_target, title) = target.link_parts();
@@ -1535,6 +1561,7 @@ async fn render_batch(
 async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
     let mut observed_scope: Option<ObservedLinkScope> = None;
+    let mut observed_targets = BTreeSet::new();
     let (journaled, replayed): (JournaledLinkPlan, bool) = match call
         .journal_plan("link-route", || async {
             let source = NoteId::parse(&input.source)?;
@@ -1543,7 +1570,9 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 source,
                 &input.edge,
                 true,
-                Some(&mut observed_scope),
+                &mut observed_scope,
+                &mut observed_targets,
+                None,
                 corpus::ReadOnlyReconfinement::Immediate,
             )
             .await?;
@@ -1563,7 +1592,19 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 )
             });
             return Err(call
-                .settle_pre_commit_error_delta(pre_commit, required, error)
+                .settle_pre_commit_error_delta_checked(pre_commit, required, error, |live| {
+                    let space_id = &live.scope().space_id;
+                    let Some(grant) = live.auth().spaces().get(space_id) else {
+                        return false;
+                    };
+                    observed_targets.iter().all(|(project, class)| {
+                        grant.read_classes.contains(class)
+                            && match project {
+                                Some(project) => live.auth().can_access_project(space_id, project),
+                                None => live.auth().can_access_space_wide(space_id),
+                            }
+                    })
+                })
                 .await);
         }
     };
@@ -1647,6 +1688,12 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 let collapsed = call.collapse_hidden(error);
                 call.rollback_uncommitted_hidden(pre_commit, &collapsed);
                 return Err(collapsed);
+            }
+            if !PendingTaint::commits_on_error(&error) {
+                if !call.has_real_commit() {
+                    call.rollback_egress(pre_commit);
+                }
+                return Err(error);
             }
             let witness: Result<(), PortError> = async {
                 super::super::note_tools::witness_commit_note_error(
@@ -1826,7 +1873,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 if !call.has_real_commit() {
                     call.rollback_egress(pre_commit);
                 }
-                return Err(call.preserve_auth_failed(&error, err));
+                return Err(call.collapse_hidden(err));
             }
             return Err(error);
         }
@@ -1854,14 +1901,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     for input in &inputs {
         *source_counts.entry(input.source.clone()).or_default() += 1;
     }
-    let item_error = |error: &DomainError| {
-        !matches!(error, DomainError::AuthenticationFailed)
-            && PendingTaint::commits_on_error(&PortError::Domain(error.clone()))
-    };
+    let item_error =
+        |error: &DomainError| PendingTaint::commits_on_error(&PortError::Domain(error.clone()));
     struct PlanningFailedItem {
         index: usize,
         delta: BranchEgressScope,
         required_scope: Option<(HistoryScope, Option<DocClass>, Option<Option<FolderId>>)>,
+        target_scopes: BTreeSet<(Option<FolderId>, DocClass)>,
+        known_notes: Vec<(HistoryScope, notarium_core::auth::ResourceFacts)>,
     }
     let plan_checkpoint = call.egress_checkpoint();
     let mut planning_failed: Vec<PlanningFailedItem> = Vec::new();
@@ -1872,6 +1919,8 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             && input.edge.to_title.is_some();
         let item_checkpoint = call.egress_checkpoint();
         let mut observed_scope: Option<ObservedLinkScope> = None;
+        let mut observed_targets = BTreeSet::new();
+        let mut deferred_collision: Option<corpus::DeferredNoteCollision> = None;
         let mut post_journal_scope: Option<ObservedLinkScope> = None;
         let mut static_space_readonly = false;
         let planned = async {
@@ -1883,7 +1932,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         source,
                         &input.edge,
                         observe_rev,
-                        Some(&mut observed_scope),
+                        &mut observed_scope,
+                        &mut observed_targets,
+                        Some(&mut deferred_collision),
                         corpus::ReadOnlyReconfinement::DeferredToBatchCut,
                     )
                     .await?;
@@ -1947,11 +1998,31 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     } else {
                         None
                     };
-                    if !hidden && (!delta.is_empty() || required_scope.is_some()) {
+                    let known_notes = if hidden {
+                        Vec::new()
+                    } else {
+                        deferred_collision
+                            .take()
+                            .map(|c| c.known_notes)
+                            .unwrap_or_default()
+                    };
+                    let target_scopes = if hidden {
+                        BTreeSet::new()
+                    } else {
+                        observed_targets
+                    };
+                    if !hidden
+                        && (!delta.is_empty()
+                            || required_scope.is_some()
+                            || !target_scopes.is_empty()
+                            || !known_notes.is_empty())
+                    {
                         planning_failed.push(PlanningFailedItem {
                             index,
                             delta,
                             required_scope,
+                            target_scopes,
+                            known_notes,
                         });
                     }
                 }
@@ -2817,20 +2888,38 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         for (_, plan, _) in &all_accepted_failed {
             extra_spaces.insert(plan.scope.space_id.clone());
         }
+        let mut known_scopes: Vec<crate::mcp::RejectedKnownScope<'_>> = Vec::new();
         for item in &planning_failed {
             if let Some((history, _, _)) = &item.required_scope {
                 extra_spaces.insert(history.space_id.clone());
+                for (project, class) in &item.target_scopes {
+                    known_scopes.push(crate::mcp::RejectedKnownScope::Boundary {
+                        history,
+                        class: Some(*class),
+                        project: Some(super::super::RequiredProjectScope::from_option(
+                            project.as_ref(),
+                        )),
+                    });
+                }
+            }
+            for (history, facts) in &item.known_notes {
+                known_scopes.push(crate::mcp::RejectedKnownScope::NoteFacts { history, facts });
             }
         }
         let extra_spaces: Vec<SpaceId> = extra_spaces.into_iter().collect();
-        let cut = Box::pin(call.verify_egress_batch_fresh(&deltas, &extra_spaces, None))
-            .await
-            .map_err(|err| {
-                if !call.has_real_commit() {
-                    call.rollback_egress(plan_checkpoint.clone());
-                }
-                batch_error(call, err)
-            })?;
+        let cut = Box::pin(call.verify_egress_batch_fresh_with_known(
+            &deltas,
+            &extra_spaces,
+            None,
+            &known_scopes,
+        ))
+        .await
+        .map_err(|err| {
+            if !call.has_real_commit() {
+                call.rollback_egress(plan_checkpoint.clone());
+            }
+            batch_error(call, err)
+        })?;
         let committed_plans_ok = all_committed_plans.iter().all(|plan| {
             cut.space_live(&plan.scope.space_id)
                 .is_some_and(|live| plan_allowed_post_write(live, plan))
@@ -2868,6 +2957,8 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             index,
             delta,
             required_scope,
+            target_scopes,
+            known_notes,
         } in planning_failed
         {
             let req_tuple = required_scope.as_ref().map(|(history, class, project)| {
@@ -2879,7 +2970,25 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         .map(|p| super::super::RequiredProjectScope::from_option(p.as_ref())),
                 )
             });
-            if cut.delta_allowed(call, &delta, req_tuple) {
+            let targets_ok = match required_scope.as_ref() {
+                Some((history, _, _)) => target_scopes.iter().all(|(project, class)| {
+                    cut.known_scope_allowed(&crate::mcp::RejectedKnownScope::Boundary {
+                        history,
+                        class: Some(*class),
+                        project: Some(super::super::RequiredProjectScope::from_option(
+                            project.as_ref(),
+                        )),
+                    })
+                }),
+                None => true,
+            };
+            let known_notes_ok = known_notes.iter().all(|(history, facts)| {
+                cut.known_scope_allowed(&crate::mcp::RejectedKnownScope::NoteFacts {
+                    history,
+                    facts,
+                })
+            });
+            if cut.delta_allowed(call, &delta, req_tuple) && targets_ok && known_notes_ok {
                 if !delta.is_empty() {
                     call.merge_egress(delta)
                         .map_err(|err| batch_error(call, err))?;

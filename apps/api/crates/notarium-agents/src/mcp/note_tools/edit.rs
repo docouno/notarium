@@ -986,6 +986,12 @@ async fn settle_edit_commit_error(
     error: PortError,
 ) -> PortError {
     call.rollback_egress(pre_commit.clone());
+    if call.is_in_app() && corpus::provider_hidden(&error) {
+        return call.collapse_hidden(error);
+    }
+    if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+        return error;
+    }
     if let Err(err) = super::witness_commit_note_error(
         call,
         post_scope,
@@ -1002,12 +1008,9 @@ async fn settle_edit_commit_error(
         if !call.has_real_commit() {
             call.rollback_egress(pre_commit);
         }
-        return call.preserve_auth_failed(&error, err);
+        return call.collapse_hidden(err);
     }
-    if had_body_read
-        && notarium_core::auth::PendingTaint::commits_on_error(&error)
-        && !corpus::provider_hidden(&error)
-    {
+    if had_body_read {
         let delta = call.egress_delta_since(&pre_commit);
         if delta.notes.is_empty()
             && delta.folders.is_empty()
@@ -1023,7 +1026,7 @@ async fn settle_edit_commit_error(
             if !call.has_real_commit() {
                 call.rollback_egress(pre_commit);
             }
-            return call.preserve_auth_failed(&error, err);
+            return call.collapse_hidden(err);
         }
     }
     error

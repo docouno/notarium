@@ -383,7 +383,14 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
             let slug = if external {
                 card.slug
             } else {
+                let grant_project = call
+                    .auth
+                    .spaces()
+                    .get(&space.id)
+                    .and_then(|grant| grant.project_root.clone());
+                failed_scope = Some((card.history.clone(), grant_project));
                 let Some(narrowed) = call.try_narrowed_space(card.history).await? else {
+                    failed_scope = None;
                     continue;
                 };
                 let ctx = narrowed.scope;
@@ -408,6 +415,7 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                 let Some((proof, taint)) =
                     project_metadata(call, ctx, source, &mut failed_space).await?
                 else {
+                    failed_scope = None;
                     continue;
                 };
                 pending_taints.push(taint);
@@ -434,6 +442,7 @@ async fn whoami(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                 "kind": space_kind,
                 "role": role,
             }));
+            failed_scope = None;
         }
         Ok(())
     }
@@ -582,8 +591,15 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                     if space.space.kind == SpaceKind::Instance {
                         continue;
                     }
+                    let grant_project = call
+                        .auth
+                        .spaces()
+                        .get(&space.space.id)
+                        .and_then(|grant| grant.project_root.clone());
+                    failed_scope = Some((space.history.clone(), grant_project));
                     let Some(narrowed) = call.try_narrowed_space(space.history.clone()).await?
                     else {
+                        failed_scope = None;
                         continue;
                     };
                     let scope = narrowed.scope;
@@ -614,6 +630,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                             .existing_projects(call.account(), vec![folder.clone()])
                             .await?;
                         if existing.is_empty() {
+                            failed_scope = None;
                             continue;
                         }
                         if let Some((value, taint)) = project_metadata(
@@ -634,6 +651,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                                 &value,
                             )?;
                         }
+                        failed_scope = None;
                         continue;
                     }
                     let space_wide_proof = match call.provider_selection(&scope).await {
@@ -674,6 +692,7 @@ async fn projects(call: &mut ToolCallContext<'_>) -> Result<Value, PortError> {
                             )?;
                         }
                     }
+                    failed_scope = None;
                 }
             }
         }
@@ -770,19 +789,20 @@ async fn settle_catalog_list_error(
             super::merge_foreign_space(&mut extra_foreign, space_id, failed_kind);
         }
     }
-    let known_scope =
-        failed_scope
-            .as_ref()
-            .map(|(history, project)| super::RejectedKnownScope::Boundary {
-                history,
-                class: None,
-                project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
-            });
+    let known_scopes: Vec<_> = failed_scope
+        .as_ref()
+        .map(|(history, project)| super::RejectedKnownScope::Boundary {
+            history,
+            class: None,
+            project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
+        })
+        .into_iter()
+        .collect();
     let settled = call
         .settle_rejected_error_egress(
             err_checkpoint.clone(),
             err_checkpoint.clone(),
-            known_scope,
+            &known_scopes,
             extra_foreign,
             error,
         )

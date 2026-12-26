@@ -812,7 +812,10 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
                         .await
                 };
                 if !occupied && blocker.is_none() {
-                    assert_eq!(preview.unwrap(), FolderPreflightOutcome::WouldApply);
+                    assert!(matches!(
+                        preview.unwrap(),
+                        FolderPreflightOutcome::WouldApply { .. }
+                    ));
                     result.unwrap();
                     continue;
                 }

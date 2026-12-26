@@ -524,7 +524,7 @@ impl KeeperTurn<'_> {
             )
             .await;
         if let Err(failure) = &result
-            && should_abort_tool_failure(failure)
+            && failure.aborts_runtime()
         {
             return Err(failure.error.clone());
         }
@@ -612,15 +612,6 @@ fn conflict(thread: &ChatThread) -> PortError {
     .into()
 }
 
-fn should_abort_tool_failure(failure: &crate::mcp::ToolCallFailure) -> bool {
-    unknown(&failure.error)
-        || failure.egress_overflowed
-        || matches!(
-            failure.error,
-            PortError::Domain(DomainError::AuthenticationFailed)
-        )
-}
-
 fn invalid(reason: ValidationReason) -> PortError {
     DomainError::validation(reason).into()
 }
@@ -638,7 +629,7 @@ mod tests {
             egress_overflowed: true,
         };
         assert!(
-            should_abort_tool_failure(&overflow_failure),
+            overflow_failure.aborts_runtime(),
             "egress_overflowed must abort KeeperTurn without returning tool error to model"
         );
         let auth_failure = crate::mcp::ToolCallFailure {
@@ -647,7 +638,7 @@ mod tests {
             egress_overflowed: false,
         };
         assert!(
-            should_abort_tool_failure(&auth_failure),
+            auth_failure.aborts_runtime(),
             "AuthenticationFailed must abort KeeperTurn without returning a tool error to the model"
         );
         let normal_budget_failure = crate::mcp::ToolCallFailure {
@@ -656,7 +647,7 @@ mod tests {
             egress_overflowed: false,
         };
         assert!(
-            !should_abort_tool_failure(&normal_budget_failure),
+            !normal_budget_failure.aborts_runtime(),
             "ordinary non-overflow BudgetExceeded should return bounded tool error to model"
         );
     }

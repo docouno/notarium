@@ -2842,7 +2842,7 @@ impl notarium_core::ports::ControlCatalogPort for PausingSpaceCatalog {
         ctx: SpaceContext,
         folder: FolderId,
         check: notarium_core::ports::FolderWriteCheck,
-    ) -> notarium_core::ports::PortFuture<'_, ()> {
+    ) -> notarium_core::ports::PortFuture<'_, bool> {
         self.inner
             .authorize_folder_subtree_write(ctx, folder, check)
     }
@@ -15808,7 +15808,7 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
             _: SpaceContext,
             _: FolderId,
             _: notarium_core::ports::FolderWriteCheck,
-        ) -> PortFuture<'_, ()> {
+        ) -> PortFuture<'_, bool> {
             unimplemented!("unused in runtime_abilities::interactive stale-snapshot test")
         }
         fn preflight_folder_change(

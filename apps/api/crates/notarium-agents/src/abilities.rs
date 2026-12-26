@@ -331,7 +331,7 @@ impl<C: ControlCatalogPort + ?Sized> ControlCatalogPort for SystemAbilityCatalog
         ctx: SpaceContext,
         folder: FolderId,
         check: FolderWriteCheck,
-    ) -> PortFuture<'_, ()> {
+    ) -> PortFuture<'_, bool> {
         self.owned
             .authorize_folder_subtree_write(ctx, folder, check)
     }

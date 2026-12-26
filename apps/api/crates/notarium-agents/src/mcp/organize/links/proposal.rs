@@ -139,15 +139,6 @@ pub(in crate::mcp) async fn plan_links(
     if links.is_empty() || links.len() > 100 {
         return Err(invalid(ValidationReason::InvalidLimit));
     }
-    let record_foreign =
-        |map: &mut std::collections::BTreeMap<
-            SpaceId,
-            super::super::super::ForeignSpaceWitnessKind,
-        >,
-         space_id: SpaceId,
-         kind: super::super::super::ForeignSpaceWitnessKind| {
-            super::super::super::merge_foreign_space(map, space_id, kind);
-        };
     let mut observed_non_primary_spaces =
         std::collections::BTreeMap::<SpaceId, super::super::super::ForeignSpaceWitnessKind>::new();
     let mut invalidated_spaces = std::collections::HashSet::<SpaceId>::new();
@@ -166,11 +157,19 @@ pub(in crate::mcp) async fn plan_links(
             SpaceId,
             super::super::super::ForeignSpaceWitnessKind,
         )> = None;
-        let mut item_required_scope: Option<(
+        let mut item_extra_foreign = std::collections::BTreeMap::<
+            SpaceId,
+            super::super::super::ForeignSpaceWitnessKind,
+        >::new();
+        let mut item_required_scopes: Vec<(
             notarium_core::model::HistoryScope,
             DocClass,
             Option<FolderId>,
-        )> = None;
+        )> = Vec::new();
+        let mut item_known_notes: Vec<(
+            notarium_core::model::HistoryScope,
+            notarium_core::auth::ResourceFacts,
+        )> = Vec::new();
         let attempted = async {
             let source = NoteId::parse(&link.source)?;
             super::validate_single_link(&source, &link.edge)?;
@@ -185,9 +184,23 @@ pub(in crate::mcp) async fn plan_links(
                         .map_err(|err| provider.collapse_hidden(err))?;
                 (provider_scope, provider_note)
             } else {
-                corpus::locate_note_preflight(provider, &source)
+                match corpus::locate_note_preflight_deferred(provider, &source)
                     .await
                     .map_err(|err| provider.collapse_hidden(err))?
+                {
+                    corpus::PreflightNoteLocation::Single(found) => *found,
+                    corpus::PreflightNoteLocation::Collision(collision) => {
+                        for (id, kind) in collision.foreign {
+                            super::super::super::merge_foreign_space(
+                                &mut item_extra_foreign,
+                                id,
+                                kind,
+                            );
+                        }
+                        item_known_notes.extend(collision.known_notes);
+                        return Err(collision.error);
+                    }
+                }
             };
             let is_non_primary_space_wide = provider
                 .auth
@@ -205,7 +218,7 @@ pub(in crate::mcp) async fn plan_links(
             corpus::admit_provider_note_read(provider, &provider_scope, &provider_note)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            item_required_scope = Some((
+            item_required_scopes.push((
                 provider_scope.scope().clone(),
                 provider_note.facts.class,
                 provider_note.facts.project.clone(),
@@ -230,7 +243,7 @@ pub(in crate::mcp) async fn plan_links(
             corpus::admit_provider_note_read(provider, &provider_scope, &source_note)
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
-            item_required_scope = Some((
+            item_required_scopes.push((
                 provider_scope.scope().clone(),
                 source_note.facts.class,
                 source_note.facts.project.clone(),
@@ -241,7 +254,8 @@ pub(in crate::mcp) async fn plan_links(
                     super::super::super::ForeignSpaceWitnessKind::Skill,
                 ));
             }
-            let plan = plan_link_located(
+            let mut target_scopes = std::collections::BTreeSet::new();
+            let plan_res = plan_link_located(
                 call,
                 Some((provider, &provider_scope)),
                 scope,
@@ -249,9 +263,24 @@ pub(in crate::mcp) async fn plan_links(
                 &link.edge,
                 true,
                 None,
+                Some(&mut target_scopes),
                 reconfinement,
             )
-            .await?;
+            .await;
+            for (target_project, target_class) in target_scopes {
+                item_required_scopes.push((
+                    provider_scope.scope().clone(),
+                    target_class,
+                    target_project,
+                ));
+                if is_non_primary_space_wide && target_class == DocClass::Skill {
+                    item_non_primary_space = Some((
+                        provider_scope.scope().space_id.clone(),
+                        super::super::super::ForeignSpaceWitnessKind::Skill,
+                    ));
+                }
+            }
+            let plan = plan_res?;
             let revision = plan
                 .expected_revision
                 .clone()
@@ -283,37 +312,46 @@ pub(in crate::mcp) async fn plan_links(
         match attempted {
             Ok(plan) => {
                 if let Some((space_id, kind)) = item_non_primary_space {
-                    record_foreign(&mut observed_non_primary_spaces, space_id, kind);
+                    super::super::super::merge_foreign_space(
+                        &mut observed_non_primary_spaces,
+                        space_id,
+                        kind,
+                    );
                 }
                 planned.push(ProposalLink::Ready(Box::new(plan)));
             }
             Err(PortError::Domain(error))
                 if name == ToolName::LinkMany
                     && !provider.egress_overflowed()
-                    && !matches!(
-                        error,
-                        DomainError::AuthenticationFailed | DomainError::RateLimited { .. }
-                    )
                     && notarium_core::auth::PendingTaint::commits_on_error(&PortError::Domain(
                         error.clone(),
                     )) =>
             {
-                let (delta, mut foreign) =
-                    provider.take_settled_rejected_egress_since(item_checkpoint);
+                let delta = provider.take_egress_since(item_checkpoint);
+                let mut foreign = item_extra_foreign;
                 if let Some((id, kind)) = item_non_primary_space {
-                    record_foreign(&mut foreign, id, kind);
+                    super::super::super::merge_foreign_space(&mut foreign, id, kind);
                 }
                 let hidden = corpus::provider_hidden(&PortError::Domain(error.clone()));
-                let required_scope = if !hidden { item_required_scope } else { None };
+                let required_scopes = if hidden {
+                    Vec::new()
+                } else {
+                    item_required_scopes
+                };
+                let known_notes = if hidden { Vec::new() } else { item_known_notes };
                 let index = planned.len();
                 if provider.is_in_app()
-                    && (!delta.is_empty() || !foreign.is_empty() || required_scope.is_some())
+                    && (!delta.is_empty()
+                        || !foreign.is_empty()
+                        || !required_scopes.is_empty()
+                        || !known_notes.is_empty())
                 {
                     rejected_deltas.push(crate::mcp::RejectedProposalDelta {
                         index,
                         delta,
                         foreign,
-                        required_scope,
+                        required_scopes,
+                        known_notes,
                     });
                 }
                 let code = provider.batch_domain_error_code(&error);
@@ -322,29 +360,18 @@ pub(in crate::mcp) async fn plan_links(
                 });
             }
             Err(error) => {
-                let mut extra_item_foreign = std::collections::BTreeMap::new();
+                let mut extra_item_foreign = item_extra_foreign;
                 if let Some((id, kind)) = item_non_primary_space {
-                    record_foreign(&mut extra_item_foreign, id, kind);
+                    super::super::super::merge_foreign_space(&mut extra_item_foreign, id, kind);
                 }
                 for (id, kind) in observed_non_primary_spaces {
-                    record_foreign(&mut extra_item_foreign, id, kind);
+                    super::super::super::merge_foreign_space(&mut extra_item_foreign, id, kind);
                 }
-                let required_scope =
-                    item_required_scope
-                        .as_ref()
-                        .map(|(history, class, project)| {
-                            (
-                                history,
-                                Some(*class),
-                                Some(crate::mcp::RequiredProjectScope::from_option(
-                                    project.as_ref(),
-                                )),
-                            )
-                        });
                 let settled = provider
                     .settle_proposal_fatal_error(
                         batch_checkpoint,
-                        required_scope,
+                        None,
+                        &item_required_scopes,
                         &rejected_deltas,
                         extra_item_foreign,
                         error,
@@ -362,6 +389,7 @@ pub(in crate::mcp) async fn plan_links(
             .settle_proposal_fatal_error(
                 batch_checkpoint,
                 None,
+                &[],
                 &rejected_deltas,
                 observed_non_primary_spaces,
                 DomainError::ResourceNotFound.into(),
@@ -379,7 +407,7 @@ pub(in crate::mcp) async fn plan_links(
         )
         .await?;
     for (id, kind) in live_foreign {
-        record_foreign(&mut observed_non_primary_spaces, id, kind);
+        super::super::super::merge_foreign_space(&mut observed_non_primary_spaces, id, kind);
     }
     for index in collapse_indices {
         planned[index] = ProposalLink::Rejected {
@@ -590,6 +618,7 @@ pub(in crate::mcp) async fn apply_links(
                 output.push(result);
                 applied.insert(source, revision);
             }
+            Err(error @ PortError::Domain(DomainError::AuthenticationFailed)) => return Err(error),
             Err(error) if single || !PendingTaint::commits_on_error(&error) => {
                 return Err(if call.has_committed() {
                     finish_commit_receipt_error(LABEL, !call.has_real_commit(), error)
@@ -598,7 +627,7 @@ pub(in crate::mcp) async fn apply_links(
                 });
             }
             Err(error) => match call.map_write_error(LABEL, error) {
-                PortError::Domain(domain) if domain != DomainError::AuthenticationFailed => {
+                PortError::Domain(domain) => {
                     output.push(json!({"index": index, "ok": false, "error": domain.code()}));
                 }
                 other => return Err(other),

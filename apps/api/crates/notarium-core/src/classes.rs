@@ -377,6 +377,17 @@ impl ClassifiedMetadata {
             .as_deref()
             .map_or(self.lifecycle, |(_, lc)| *lc)
     }
+    /// The nearest project recorded at this snapshot's revision.
+    pub fn project(&self) -> Option<FolderRef> {
+        self.facts
+            .recorded
+            .project
+            .clone()
+            .map(|folder_id| FolderRef {
+                space_id: self.reference.space_id.clone(),
+                folder_id,
+            })
+    }
     /// The nearest project in the current facts bound by the canonical reader.
     pub fn current_project(&self) -> Option<FolderRef> {
         self.facts

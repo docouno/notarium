@@ -390,6 +390,7 @@ impl NotePlacement {
 pub struct FolderRevision {
     pub folder: FolderRef,
     pub revision: RevisionId,
+    pub contains_project: bool,
 }
 #[derive(Clone, Debug)]
 pub enum BatchItem {

@@ -1010,23 +1010,29 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
             return Err(DomainError::ResourceNotFound.into());
         }
         let mut extra_foreign = std::collections::BTreeMap::new();
-        if foreign_space && scope.auth().can_access_space_wide(&scope.scope().space_id) {
+        let executed_space_wide = scope.auth().can_access_space_wide(&scope.scope().space_id);
+        if foreign_space && executed_space_wide {
             extra_foreign.insert(
                 scope.scope().space_id.clone(),
                 super::super::ForeignSpaceWitnessKind::Metadata,
             );
         }
+        let required_project = if target.project.is_none() || executed_space_wide {
+            super::super::RequiredProjectScope::SpaceWide
+        } else {
+            super::super::RequiredProjectScope::from_option(
+                target.project.as_ref().map(|p| &p.folder_id),
+            )
+        };
         let settled = call
             .settle_rejected_error_egress(
                 err_checkpoint.clone(),
                 err_checkpoint,
-                Some(super::super::RejectedKnownScope::Boundary {
+                &[super::super::RejectedKnownScope::Boundary {
                     history: scope.scope(),
                     class: allow_user_doc.then_some(DocClass::UserDoc),
-                    project: Some(super::super::RequiredProjectScope::from_option(
-                        target.project.as_ref().map(|p| &p.folder_id),
-                    )),
-                }),
+                    project: Some(required_project),
+                }],
                 extra_foreign,
                 error,
             )

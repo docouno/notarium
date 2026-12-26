@@ -67,8 +67,8 @@ pub enum FolderChangePreflight {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FolderPreflightOutcome {
-    WouldApply,
-    Unchanged,
+    WouldApply { contains_project: bool },
+    Unchanged { contains_project: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -653,7 +653,7 @@ pub trait ControlCatalogPort: Send + Sync {
         ctx: SpaceContext,
         folder: FolderId,
         check: FolderWriteCheck,
-    ) -> PortFuture<'_, ()>;
+    ) -> PortFuture<'_, bool>;
     /// Preflight a folder move, rename, or project rename against the same
     /// canonical validation and authorization pipeline as the writer.
     fn preflight_folder_change(
