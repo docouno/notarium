@@ -649,8 +649,8 @@ impl ControlService {
             command.save(tx.inner_mut(), revision, &SavedResult { value: meta.clone(), events: vec![] }, self.clock.now_ms()?).await?;
             Ok((revision, ctx.clone(), meta, false))
         }, CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
         let value = if !replayed {
+            budget.commit_tx(tx).await?;
             ContextSetInfo {
                 id: request.input.id,
                 owner: saved_meta.owner,
@@ -661,6 +661,12 @@ impl ControlService {
                 revision: saved_meta.revision,
             }
         } else {
+            // Pure replay wrote nothing in this transaction; release the write
+            // lock without committing an empty transaction and keep subsequent
+            // visibility filtering under `CommitEffect::NotCommitted`.
+            budget
+                .run(tx.rollback(), CommitEffect::NotCommitted)
+                .await?;
             budget
                 .run(
                     async {
@@ -686,10 +692,9 @@ impl ControlService {
                             revision: saved_meta.revision,
                         })
                     },
-                    CommitEffect::Unknown,
+                    CommitEffect::NotCommitted,
                 )
-                .await
-                .map_err(post_commit_context_set_read_error)?
+                .await?
         };
         Ok(ControlCommit {
             revision,
@@ -763,58 +768,17 @@ impl ControlService {
             command.save(tx.inner_mut(), revision, &SavedResult { value: (), events: vec![] }, self.clock.now_ms()?).await?;
             Ok((revision, false))
         }, CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget
+                .run(tx.rollback(), CommitEffect::NotCommitted)
+                .await?;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
         Ok(ControlCommit {
             revision,
             value: (),
             replayed,
         })
-    }
-}
-
-fn post_commit_context_set_read_error(error: PortError) -> PortError {
-    let diagnostic = ContentDigest::from_bytes(
-        *blake3::hash(format!("context-set-post-commit-read:{}", error.code()).as_bytes())
-            .as_bytes(),
-    );
-    let make = || {
-        notarium_core::error::OperationalFailure::new(
-            diagnostic,
-            CommitEffect::Unknown,
-            notarium_core::error::RetryAdvice::RetrySameCommand,
-            true,
-        )
-        .expect("same-command retry has durable identity")
-    };
-    match error {
-        PortError::Cancelled(f)
-            if f.effect() == CommitEffect::Unknown
-                && f.retry() == notarium_core::error::RetryAdvice::RetrySameCommand =>
-        {
-            PortError::Cancelled(f)
-        }
-        PortError::DeadlineExceeded(f)
-            if f.effect() == CommitEffect::Unknown
-                && f.retry() == notarium_core::error::RetryAdvice::RetrySameCommand =>
-        {
-            PortError::DeadlineExceeded(f)
-        }
-        PortError::Unavailable(f)
-            if f.effect() == CommitEffect::Unknown
-                && f.retry() == notarium_core::error::RetryAdvice::RetrySameCommand =>
-        {
-            PortError::Unavailable(f)
-        }
-        PortError::Internal(f)
-            if f.effect() == CommitEffect::Unknown
-                && f.retry() == notarium_core::error::RetryAdvice::RetrySameCommand =>
-        {
-            PortError::Internal(f)
-        }
-        PortError::Cancelled(_) => PortError::Cancelled(make()),
-        PortError::DeadlineExceeded(_) => PortError::DeadlineExceeded(make()),
-        PortError::Unavailable(_) => PortError::Unavailable(make()),
-        PortError::Internal(_) => PortError::Internal(make()),
-        PortError::Domain(_) => PortError::Unavailable(make()),
     }
 }

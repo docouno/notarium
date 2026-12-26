@@ -1612,6 +1612,7 @@ async fn offline_case_rename_after_project_swap_reports_canonical_diverged_witho
             note_a.clone(),
             live_head.revision.clone(),
             vec![team_b.folder_id.clone()],
+            live_head.folder_path.clone(),
             Mutation {
                 identity: identity(&fixture.scope, 97),
                 preconditions: Preconditions {
@@ -1634,6 +1635,83 @@ async fn offline_case_rename_after_project_swap_reports_canonical_diverged_witho
             ) if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
         ),
         "rename_vault_folder_for_note must reject mismatched ancestor prefix inside write tx: {tx_guard_err:?}"
+    );
+
+    // Matching ancestor prefix `[archive, team_a]` with stale folded folder path
+    // `"org/team"` (instead of live `"archive/team"`) must also fail `CursorStale`.
+    let team_a_snap = fixture
+        .store
+        .resolve_folder_path(ctx.clone(), Some(team_a.folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let path_guard_err = fixture
+        .store
+        .rename_vault_folder_for_note(
+            ctx.clone(),
+            &binding,
+            note_a.clone(),
+            live_head.revision.clone(),
+            vec![archive.folder_id.clone(), team_a.folder_id.clone()],
+            "org/team".into(),
+            Mutation {
+                identity: identity(&fixture.scope, 108),
+                preconditions: Preconditions {
+                    revision: Some(team_a_snap.revision.clone()),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::RenameFolder {
+                    folder: team_a.folder_id.clone(),
+                    name: "Team".into(),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            path_guard_err,
+            notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::ValidationFailed { ref diagnostic }
+            ) if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "rename_vault_folder_for_note must reject mismatched expected_folder_path: {path_guard_err:?}"
+    );
+
+    // A binding from another history incarnation must be rejected upfront before submit/replay.
+    let mut wrong_binding = binding.clone();
+    wrong_binding.scope.incarnation = notarium_core::ids::HistoryIncarnation::from_bytes([99; 16]);
+    let scope_guard_err = fixture
+        .store
+        .rename_vault_folder_for_note(
+            ctx.clone(),
+            &wrong_binding,
+            note_a.clone(),
+            live_head.revision.clone(),
+            vec![archive.folder_id.clone(), team_a.folder_id.clone()],
+            live_head.folder_path.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 109),
+                preconditions: Preconditions {
+                    revision: Some(team_a_snap.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::RenameFolder {
+                    folder: team_a.folder_id.clone(),
+                    name: "Team".into(),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            scope_guard_err,
+            notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::ValidationFailed { ref diagnostic }
+            ) if diagnostic.reason == notarium_core::error::ValidationReason::HistoryIncarnationMismatch
+        ),
+        "rename_vault_folder_for_note must reject mismatched binding.scope: {scope_guard_err:?}"
     );
 
     // Offline case-only rename `team -> Team` on disk before restarting the vault.
@@ -1806,6 +1884,270 @@ async fn stale_revision_move_under_case_renamed_folder_reconciles_spelling_witho
             .unwrap()
             .contains("v2")
     );
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn move_vault_note_rejects_mismatched_ancestors_even_when_path_and_revision_match() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let (archive, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([195; 16]),
+            parent: None,
+            slug: "archive".into(),
+            display_name: "archive".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let (team_a, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([196; 16]),
+            parent: Some(archive.folder_id.clone()),
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let (other_folder, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([197; 16]),
+            parent: None,
+            slug: "other".into(),
+            display_name: "other".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let note = NoteId::from_bytes([198; 16]);
+    fixture
+        .store
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 198),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: note.clone(),
+                    parent: Some(team_a.folder_id.clone()),
+                    slug: "guide".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Guide\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&fixture.root.join("archive/team/guide.md")) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let obs = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .expect("synced observation for archive/team/guide.md");
+    assert_eq!(obs.path.key, "archive/team/guide.md");
+    let err = fixture
+        .store
+        .move_vault_note(
+            ctx.clone(),
+            &binding,
+            obs.clone(),
+            vec![archive.folder_id.clone(), other_folder.folder_id.clone()],
+            notarium_canonical::vault::VaultPath {
+                relative: "archive/team/renamed.md".into(),
+                key: "archive/team/renamed.md".into(),
+            },
+            Mutation {
+                identity: identity(&fixture.scope, 199),
+                preconditions: Preconditions {
+                    revision: Some(obs.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::MoveNote {
+                    note: note.clone(),
+                    parent: Some(team_a.folder_id.clone()),
+                    slug: "renamed".into(),
+                },
+            },
+            || true,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::ValidationFailed { ref diagnostic }
+            ) if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "move_vault_note must reject mismatched expected_ancestors even with matching path/revision: {err:?}"
+    );
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn convergent_offline_ancestor_rename_without_note_revision_change_converges_cleanly() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let (org, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([201; 16]),
+            parent: None,
+            slug: "org".into(),
+            display_name: "org".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let (team, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([202; 16]),
+            parent: Some(org.folder_id.clone()),
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let note = NoteId::from_bytes([203; 16]);
+    fixture
+        .store
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 203),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: note.clone(),
+                    parent: Some(team.folder_id.clone()),
+                    slug: "guide".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Guide\n\nsteady\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&fixture.root.join("org/team/guide.md")) == Some(note.clone())
+    })
+    .await;
+    worker.shutdown().await.unwrap();
+
+    // Rename `org -> archive` both canonically (leaving `note`'s revision
+    // unchanged) and offline on disk.
+    let org_snap = fixture
+        .store
+        .resolve_folder_path(ctx.clone(), Some(org.folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let renamed = fixture
+        .store
+        .rename_folder(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 204),
+                preconditions: Preconditions {
+                    revision: Some(org_snap.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::RenameFolder {
+                    folder: org.folder_id.clone(),
+                    name: "archive".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fs::rename(fixture.root.join("org"), fixture.root.join("archive")).unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            state.cursor >= renamed.receipt.seq()
+                && disk_id(&fixture.root.join("archive/team/guide.md")) == Some(note.clone())
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "expected convergent archive/team/guide.md: {:?}",
+            status.borrow()
+        )
+    });
+    assert!(
+        settled.conflicts.is_empty(),
+        "convergent offline ancestor rename must not emit CanonicalDiverged: {settled:?}"
+    );
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let obs = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .expect("updated observation at archive/team/guide.md");
+    assert_eq!(obs.path.key, "archive/team/guide.md");
+
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

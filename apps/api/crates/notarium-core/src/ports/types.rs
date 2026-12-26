@@ -1743,6 +1743,8 @@ pub struct ViewResult {
     pub groups: Vec<GroupCount>,
     pub effective_read: EffectiveReadId,
     pub view_revision: RevisionId,
+    /// Folder whose read authority admitted this view query, when resolved.
+    pub source_folder: Option<FolderRef>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GroupCount {

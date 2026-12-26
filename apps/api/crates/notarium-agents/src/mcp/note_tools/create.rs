@@ -417,6 +417,7 @@ async fn project_placement(
                     &write_scope,
                     &facts.space,
                     &project.reference,
+                    Some(&project.reference.folder_id),
                     DocClass::UserDoc,
                 )
                 .await
@@ -2212,6 +2213,8 @@ async fn render_created_batch(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
     items: Vec<(usize, CreatedDraft, Option<&'static str>)>,
+    any_space_probe: bool,
+    all_target_scopes: &LinkTargetScopes,
     results: &mut [Option<Value>],
     pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<(), PortError> {
@@ -2260,13 +2263,8 @@ async fn render_created_batch(
     }
     Box::pin(async {
         let expected_project = &placement.project.reference.folder_id;
-        let any_space_probe = items
-            .iter()
-            .any(|(_, draft, _)| draft.space_metadata_probed);
-        let mut all_target_scopes = LinkTargetScopes::new();
         let mut all_target_notes = LinkTargetNotes::new();
         for (_, draft, _) in &items {
-            all_target_scopes.extend(draft.link_target_scopes.iter().cloned());
             for (note, projects) in &draft.link_target_notes {
                 all_target_notes
                     .entry(note.clone())
@@ -2299,7 +2297,7 @@ async fn render_created_batch(
             placement,
             batch_unpinned,
             any_space_probe,
-            &all_target_scopes,
+            all_target_scopes,
         )
         .await
         .map_err(receipt_error)?;
@@ -2337,7 +2335,7 @@ async fn render_created_batch(
             placement,
             freshest_wide,
             any_space_probe,
-            &all_target_scopes,
+            all_target_scopes,
         )
         .await
         .map_err(receipt_error)?;
@@ -2463,7 +2461,7 @@ async fn render_created_batch(
             }
         }
         if !has_user_doc_read_class(&freshest_wide)
-            || !link_targets_allowed(&freshest_wide, &all_target_scopes)
+            || !link_targets_allowed(&freshest_wide, all_target_scopes)
             || (any_space_probe
                 && !freshest_wide
                     .auth()
@@ -2598,15 +2596,19 @@ pub(super) async fn create_many(
     let any_succeeded = !ready_to_render.is_empty();
     let mut succeeded_target_scopes: LinkTargetScopes = BTreeSet::new();
     let mut succeeded_space_probed = false;
-    for (_, draft, _) in &ready_to_render {
-        succeeded_space_probed |= draft.space_metadata_probed;
-        succeeded_target_scopes.extend(draft.link_target_scopes.iter().cloned());
+    if call.is_in_app() {
+        for (_, draft, _) in &ready_to_render {
+            succeeded_space_probed |= draft.space_metadata_probed;
+            succeeded_target_scopes.extend(draft.link_target_scopes.iter().cloned());
+        }
     }
     if any_succeeded {
         Box::pin(render_created_batch(
             call,
             &placement,
             ready_to_render,
+            succeeded_space_probed,
+            &succeeded_target_scopes,
             &mut results,
             &pre_commit,
         ))

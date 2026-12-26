@@ -1424,6 +1424,291 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         "reusing list_notes folder cursor after adding sibling folder must return CursorStale: {stale_dir:?}"
     );
 
+    // 6. Empty folder-scoped view (`status: "ready", rows: []`) must still emit a
+    //    `FolderEgressWitness` for its authorized source folder so marking that folder
+    //    as a nested project invalidates egress re-authorization and degrades subsequent
+    //    project-pinned `get_note` views to `"incomplete"`.
+    let atlas_ref = FolderRef {
+        space_id: space.scope().space_id.clone(),
+        folder_id: project_id.clone(),
+    };
+    let empty_view_id = FolderId::from_bytes([88; 16]);
+    let empty_view_ref = FolderRef {
+        space_id: space.scope().space_id.clone(),
+        folder_id: empty_view_id.clone(),
+    };
+    fixture
+        .canonical
+        .create_folder(CreateFolderSpec {
+            scope: space.scope().clone(),
+            active_epoch: home.active_epoch,
+            folder_id: empty_view_id.clone(),
+            parent: Some(project_id.clone()),
+            slug: "empty-view-dir".into(),
+            display_name: "Empty View Dir".into(),
+            is_project: false,
+            project_slug: None,
+            actor: fixture.human.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let empty_view_key = ViewKey::from_bytes([88; 16]);
+    let empty_view_note_created = call(
+        &fixture,
+        &fixture.human,
+        88,
+        "create_note",
+        json!({
+            "project": project,
+            "title": "Empty Folder View",
+            "body": format!(
+                "# Empty View\n\n```nota\nid: {empty_view_key}\ntype: table\nsource: {{scope: folder, folder: \"/atlas/empty-view-dir\"}}\n```\n"
+            ),
+        }),
+    )
+    .await
+    .unwrap();
+    let empty_view_note = NoteId::parse(
+        empty_view_note_created.structured_content["noteId"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    wait_projected(&fixture, &space).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let human_acct = AccountContext::new(fixture.human.auth().clone(), budget());
+    let local_provider =
+        super::runtime_ability_cases::loopback_provider(&fixture, &human_acct, &listener, 89, true)
+            .await;
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human_acct,
+        &local_provider,
+        94,
+        notarium_core::ports::ProviderAttachmentTarget::Personal {
+            owner: human_acct.auth().principal().clone(),
+            space: space.scope().space_id.clone(),
+        },
+        [notarium_core::classes::DocClass::UserDoc].into(),
+    )
+    .await;
+    super::runtime_ability_cases::approve_disclosure(
+        &fixture,
+        &human_acct,
+        &local_provider,
+        95,
+        notarium_core::ports::ProviderAttachmentTarget::Project(atlas_ref.clone()),
+        [notarium_core::classes::DocClass::UserDoc].into(),
+    )
+    .await;
+    let pinned_auth = fixture
+        .human
+        .auth()
+        .restrict_to_project(&atlas_ref)
+        .unwrap()
+        .for_agent_run(
+            notarium_core::ids::AgentRunId::from_bytes([89; 16]),
+            space.scope().space_id.clone(),
+            notarium_core::auth::ChatAudience::Personal,
+            fixture
+                .human
+                .auth()
+                .restrict_to_project(&atlas_ref)
+                .unwrap()
+                .spaces()
+                .clone(),
+        )
+        .unwrap();
+    let empty_get = local_provider
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(pinned_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local_provider.resource.id.clone(),
+                    model: local_provider.model.clone(),
+                    primary_project: Some(atlas_ref.clone()),
+                },
+                request_key: CommandKey::from_bytes([89; 16]),
+            },
+            "get_note",
+            json!({"ref": empty_view_note}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_get.structured_content["views"][0]["status"], "ready");
+    assert_eq!(empty_get.structured_content["views"][0]["rows"], json!([]));
+    assert!(
+        empty_get
+            .egress
+            .folders
+            .contains(&notarium_core::ports::FolderEgressWitness {
+                reference: empty_view_ref.clone(),
+                project: Some(project_id.clone()),
+            }),
+        "empty folder-scoped view must witness its authorized source folder: {:?}",
+        empty_get.egress
+    );
+
+    // Record the captured `empty_get.egress` on a chat branch before `empty-view-dir`
+    // becomes a nested project, then verify live `acquire_egress` rejects it afterward.
+    let thread = notarium_core::ids::ChatThreadId::from_bytes([91; 16]);
+    fixture
+        .canonical
+        .create_chat(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([91; 16]),
+                    hash: ContentDigest::from_bytes([91; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::CreateChat {
+                    thread: thread.clone(),
+                    kind: notarium_core::ports::ChatThreadKind::Personal,
+                    owner: fixture.human.auth().principal().clone(),
+                    project_folder: Some(project_id.clone()),
+                    title: "Empty View Egress".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let pinned_run_scope =
+        SpaceContext::new(pinned_auth.clone(), space.scope().clone(), budget()).unwrap();
+    let claim = fixture
+        .canonical
+        .claim_active_run(
+            pinned_run_scope.clone(),
+            notarium_core::ports::ClaimChatRun {
+                thread: thread.clone(),
+                run: notarium_core::ids::AgentRunId::from_bytes([89; 16]),
+                expected_leaf: notarium_core::ids::ThreadEntrySeq::ZERO,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim, notarium_core::ports::ClaimChatRunOutcome::Claimed);
+    let appended = fixture
+        .canonical
+        .append_chat(
+            pinned_run_scope,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: pinned_auth.principal().clone(),
+                    key: CommandKey::from_bytes([92; 16]),
+                    hash: ContentDigest::from_bytes([92; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: notarium_core::ports::AppendChat {
+                    thread: thread.clone(),
+                    parent: notarium_core::ids::ThreadEntrySeq::ZERO,
+                    kind: notarium_core::ports::ChatEntryKind::Model,
+                    body: notarium_core::ports::ChatInputBody::Text("recorded".into()),
+                    tool_calls: vec![],
+                    compacts_through: None,
+                    egress_delta: Some(empty_get.egress.clone()),
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: vec![],
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // Mark `empty-view-dir` as a nested project: live folder disclosure under `atlas`
+    // must now reject the folder and a fresh `get_note` must degrade the view to `"incomplete"`.
+    let empty_snap = fixture
+        .canonical
+        .resolve_folder_path(space.clone(), Some(empty_view_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .canonical
+        .mark_project(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([90; 16]),
+                    hash: ContentDigest::from_bytes([90; 32]),
+                },
+                preconditions: Preconditions {
+                    revision: Some(empty_snap.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::MarkProject {
+                    folder: empty_view_id.clone(),
+                    project_slug: "empty-nested".into(),
+                    display_name: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    wait_projected(&fixture, &space).await;
+
+    let entry_origin = notarium_core::classes::ProviderOrigin::Chat {
+        space: space.scope().space_id.clone(),
+        thread,
+        entry: appended.value.seq,
+        digest: ContentDigest::from_bytes(*blake3::hash(b"recorded").as_bytes()),
+        project: Some(project_id.clone()),
+    };
+    let reauth = fixture
+        .canonical
+        .acquire_egress(
+            AccountContext::new(pinned_auth.clone(), budget()),
+            notarium_core::ports::ProviderEgressRequest {
+                origins: vec![entry_origin],
+                primary: space.scope().clone(),
+                project: Some(atlas_ref.clone()),
+                extra_spaces: std::collections::BTreeSet::new(),
+                project_folders: std::collections::BTreeSet::new(),
+                approved_abilities: None,
+            },
+            notarium_core::ports::Cancellation::default(),
+        )
+        .await;
+    assert!(
+        reauth.is_err(),
+        "acquire_egress must reject empty-view FolderEgressWitness after folder becomes nested project"
+    );
+
+    let after_mark_get = local_provider
+        .registry
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(pinned_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local_provider.resource.id.clone(),
+                    model: local_provider.model.clone(),
+                    primary_project: Some(atlas_ref),
+                },
+                request_key: CommandKey::from_bytes([93; 16]),
+            },
+            "get_note",
+            json!({"ref": empty_view_note}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_mark_get.structured_content["views"][0]["status"], "incomplete",
+        "project-pinned get_note must degrade view targeting newly nested project to incomplete: {}",
+        after_mark_get.structured_content
+    );
+
     search.shutdown().await;
     projector.shutdown().await.unwrap();
     if let Some(pool) = pg_pool {

@@ -189,13 +189,17 @@ pub(crate) async fn require_vault_note_ancestors_tx(
     note: &NoteId,
     expected_revision: &notarium_core::ids::RevisionId,
     expected_prefix: &[FolderId],
+    expected_folder_path_key: &str,
 ) -> Result<(), PortError> {
-    let Some((head, _, live_ancestors, _, _, _)) =
+    let Some((head, live_folder_path, live_ancestors, _, _, _)) =
         load_active_note_tx(tx, space, ctx, note, VaultRead::Document).await?
     else {
         return Err(observation_changed());
     };
-    if &head.head_rev_id != expected_revision || !live_ancestors.starts_with(expected_prefix) {
+    if &head.head_rev_id != expected_revision
+        || !live_ancestors.starts_with(expected_prefix)
+        || lookup_key(&live_folder_path) != expected_folder_path_key
+    {
         return Err(observation_changed());
     }
     Ok(())

@@ -1053,7 +1053,7 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
             },
         )
         .await?;
-    call.mark_committed();
+    call.mark_write_outcome(opened.replayed);
     let (episode, state) = match opened.value {
         EpisodeStartResult::New(episode) => (episode, "new"),
         EpisodeStartResult::Resumed(episode) => (episode, "resumed"),
@@ -1181,7 +1181,13 @@ async fn start(call: &mut ToolCallContext<'_>, args: StartArgs) -> Result<Value,
         Ok(output)
     }
     .await
-    .map_err(|error| super::note_tools::post_commit_error(SESSION_LABEL, error))
+    .map_err(|error| {
+        super::note_tools::finish_commit_receipt_error(
+            SESSION_LABEL,
+            !call.has_real_commit(),
+            error,
+        )
+    })
 }
 
 fn empty_profile(truncated: bool) -> Value {

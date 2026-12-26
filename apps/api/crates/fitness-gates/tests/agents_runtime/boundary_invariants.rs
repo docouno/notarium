@@ -6466,7 +6466,7 @@ async fn exercise_authored_link_sec7_f4(env: &AuthoredLinkEnv<'_>) -> NoteId {
                     && target == &space
                 {
                     let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if n >= threshold {
+                    if n == threshold {
                         let domain_budget_error = self.domain_budget_error;
                         return Box::pin(async move {
                             if domain_budget_error {
@@ -7865,16 +7865,33 @@ pub(super) enum SettlementFault {
     FolderDisclosureBudget(notarium_core::model::FolderRef),
     ProjectBySlugAuthFailed(SpaceId),
     ProjectAuthFailed(notarium_core::model::FolderRef),
+    ProjectBudget(notarium_core::model::FolderRef),
+    ProjectCursorStale(notarium_core::model::FolderRef),
     ProjectBySlugCursorStale {
         space: SpaceId,
         flip: Arc<std::sync::atomic::AtomicBool>,
         fired: Arc<std::sync::atomic::AtomicBool>,
     },
     CountLocateNotes(Arc<std::sync::atomic::AtomicUsize>),
+    TrackLocateNotes(Arc<std::sync::Mutex<Vec<NoteId>>>),
     CountFolderDisclosure(
         notarium_core::model::FolderRef,
         Arc<std::sync::atomic::AtomicUsize>,
     ),
+    PauseBeforeFolderDisclosure {
+        folder: notarium_core::model::FolderRef,
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    },
+    ArchiveSpaceOnCall {
+        space: SpaceId,
+        target_call: usize,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    },
+    SwapSpaceIncarnationAfterN {
+        space: SpaceId,
+        skip: Arc<std::sync::atomic::AtomicUsize>,
+    },
     NoteBudgetAfterN {
         note: NoteId,
         skip: Arc<std::sync::atomic::AtomicUsize>,
@@ -7933,6 +7950,24 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
+        if let Some(SettlementFault::PauseBeforeFolderDisclosure {
+            folder,
+            entered,
+            release,
+        }) = &self.settlement
+            && matches!(&source, CatalogDisclosure::Folder(target) if target == folder)
+            && let (Some(tx), Some(rx)) = (
+                entered.lock().unwrap().take(),
+                release.lock().unwrap().take(),
+            )
+        {
+            let inner = Arc::clone(&self.inner);
+            return Box::pin(async move {
+                let _ = tx.send(());
+                let _ = rx.await;
+                inner.disclosure(ctx, source).await
+            });
+        }
         if let Some(SettlementFault::FolderDisclosureBudget(folder)) = &self.settlement
             && matches!(&source, CatalogDisclosure::Folder(target) if target == folder)
         {
@@ -7982,6 +8017,44 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         budget: CallBudget,
         space: SpaceId,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
+        if let Some(SettlementFault::ArchiveSpaceOnCall {
+            space: target,
+            target_call,
+            calls,
+        }) = &self.settlement
+            && target == &space
+        {
+            let call_idx = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call_idx == *target_call {
+                let inner = Arc::clone(&self.inner);
+                return Box::pin(async move {
+                    let mut cat = inner.space(budget, space).await?;
+                    cat.space.lifecycle = notarium_core::auth::SpaceLifecycle::Archived;
+                    Ok(cat)
+                });
+            }
+        }
+        if let Some(SettlementFault::SwapSpaceIncarnationAfterN {
+            space: target,
+            skip,
+        }) = &self.settlement
+            && target == &space
+        {
+            let prev = skip.try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| Some(n.saturating_sub(1)),
+            );
+            if prev == Ok(0) {
+                let inner = Arc::clone(&self.inner);
+                return Box::pin(async move {
+                    let mut cat = inner.space(budget, space).await?;
+                    cat.history.incarnation =
+                        notarium_core::ids::HistoryIncarnation::from_bytes([0xFE; 16]);
+                    Ok(cat)
+                });
+            }
+        }
         self.inner.space(budget, space)
     }
     fn agent_run_has_head(
@@ -8014,6 +8087,20 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
             && target == &folder
         {
             return Box::pin(async { Err(DomainError::AuthenticationFailed.into()) });
+        }
+        if let Some(SettlementFault::ProjectBudget(ref target)) = self.settlement
+            && target == &folder
+        {
+            return Box::pin(async {
+                Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
+            });
+        }
+        if let Some(SettlementFault::ProjectCursorStale(ref target)) = self.settlement
+            && target == &folder
+        {
+            return Box::pin(async {
+                Err(DomainError::validation(ValidationReason::CursorStale).into())
+            });
         }
         self.inner.project(ctx, folder)
     }
@@ -8147,6 +8234,9 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
     ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::CatalogNote>> {
         if let Some(SettlementFault::CountLocateNotes(calls)) = &self.settlement {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(SettlementFault::TrackLocateNotes(seen)) = &self.settlement {
+            seen.lock().unwrap().push(note.clone());
         }
         if let Some(SettlementFault::LocateNoteAuthFailed(ref target)) = self.settlement
             && target == &note

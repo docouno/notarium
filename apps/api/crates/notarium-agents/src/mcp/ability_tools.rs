@@ -433,7 +433,10 @@ struct AbilityErrorWitnesses {
     skill_spaces: BTreeSet<SpaceId>,
     system_ability: bool,
     observed_scopes: Vec<(HistoryScope, Option<DocClass>, Option<FolderId>)>,
-    observed_notes: Vec<(HistoryScope, notarium_core::auth::ResourceFacts)>,
+    observed_notes: BTreeMap<
+        (SpaceId, NoteId, Option<FolderId>),
+        (HistoryScope, notarium_core::classes::ClassifiedMetadata),
+    >,
 }
 
 impl AbilityErrorWitnesses {
@@ -462,15 +465,14 @@ impl AbilityErrorWitnesses {
         if !call.is_in_app() {
             return;
         }
-        let facts = meta.current_facts().clone();
-        let exists = self.observed_notes.iter().any(|(h, f)| {
-            h.space_id == scope.scope().space_id
-                && f.note == facts.note
-                && f.project == facts.project
-        });
-        if !exists {
-            self.observed_notes.push((scope.scope().clone(), facts));
-        }
+        let key = (
+            scope.scope().space_id.clone(),
+            meta.reference().note_id.clone(),
+            meta.current_project().map(|project| project.folder_id),
+        );
+        self.observed_notes
+            .entry(key)
+            .or_insert_with(|| (scope.scope().clone(), meta.clone()));
     }
 
     fn record_skill_space(&mut self, call: &ToolCallContext<'_>, space_id: &SpaceId) {
@@ -563,8 +565,8 @@ impl AbilityErrorWitnesses {
                         project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
                     },
                 )
-                .chain(self.observed_notes.iter().map(|(history, facts)| {
-                    super::RejectedKnownScope::NoteFacts { history, facts }
+                .chain(self.observed_notes.values().map(|(history, meta)| {
+                    super::RejectedKnownScope::NoteMetadata { history, meta }
                 }))
                 .collect()
         };
@@ -855,6 +857,7 @@ async fn resolve_ability_target_scope(
                 .and_then(|ep| ep.project_hint.as_ref())
                 .filter(|hint| hint.space_id == space_id);
             if let Some(hint) = same_space_hint {
+                err_witnesses.record_observed_scope(call, &resolved, None, Some(&hint.folder_id));
                 Some(session::project_for_folder(call, hint).await?.folder)
             } else {
                 in_app_primary.or(grant_root)

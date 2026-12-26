@@ -1284,7 +1284,7 @@ impl<'a> ToolCallContext<'a> {
         }
     }
 
-    pub(super) fn mark_committed(&self) {
+    fn mark_committed(&self) {
         self.committed
             .store(true, std::sync::atomic::Ordering::Release);
         self.selection_cache
@@ -2165,7 +2165,6 @@ impl<'a> ToolCallContext<'a> {
             return Ok(cut);
         }
         let mut spaces = std::collections::BTreeSet::<SpaceId>::new();
-        let mut known_histories = std::collections::BTreeMap::<SpaceId, &HistoryScope>::new();
         let mut notes_by_space = std::collections::BTreeMap::<
             SpaceId,
             std::collections::BTreeSet<notarium_core::ids::NoteId>,
@@ -2197,95 +2196,149 @@ impl<'a> ToolCallContext<'a> {
         for known in known_scopes {
             let history = known.history();
             spaces.insert(history.space_id.clone());
-            known_histories
-                .entry(history.space_id.clone())
-                .or_insert(history);
-            if let RejectedKnownScope::NoteFacts { history, facts } = known
-                && let Some(note_id) = &facts.note
-            {
-                notes_by_space
-                    .entry(history.space_id.clone())
-                    .or_default()
-                    .insert(note_id.clone());
+            match known {
+                RejectedKnownScope::NoteFacts { history, facts } => {
+                    if let Some(note_id) = &facts.note {
+                        notes_by_space
+                            .entry(history.space_id.clone())
+                            .or_default()
+                            .insert(note_id.clone());
+                    }
+                }
+                RejectedKnownScope::NoteMetadata { history, meta } => {
+                    notes_by_space
+                        .entry(history.space_id.clone())
+                        .or_default()
+                        .insert(meta.reference().note_id.clone());
+                }
+                RejectedKnownScope::SpaceOnly(_)
+                | RejectedKnownScope::Boundary { .. }
+                | RejectedKnownScope::Classes { .. } => {}
             }
         }
         if any_system_ability && let Some(pin) = self.auth.pinned_write_space() {
             spaces.insert(pin.clone());
         }
-        let mut any_async_reads = false;
+        const MAX_VERIFY_ATTEMPTS: usize = 2;
         let multi_space = spaces.len() > 1;
-        for space_id in &spaces {
-            self.invalidate_provider_selection(space_id);
-            let live = if let Some(history) = known_histories.get(space_id) {
-                let base = SpaceContext::new(self.auth.clone(), (*history).clone(), self.budget())?;
-                match self.confine_scope(base).await {
+        for attempt in 0..MAX_VERIFY_ATTEMPTS {
+            cut.spaces.clear();
+            let mut snapshots = std::collections::BTreeMap::<
+                SpaceId,
+                (HistoryScope, notarium_core::ids::SpaceSeq),
+            >::new();
+            let mut spaces_with_async_reads = std::collections::BTreeSet::<SpaceId>::new();
+            for space_id in &spaces {
+                self.invalidate_provider_selection(space_id);
+                let live_space = match session::readable_space(self, space_id).await {
+                    Ok(space) => space,
+                    Err(err) if corpus::hidden(&err) => {
+                        cut.spaces.insert(
+                            space_id.clone(),
+                            SpaceFreshCut {
+                                live: None,
+                                notes: std::collections::BTreeMap::new(),
+                                folders: std::collections::BTreeMap::new(),
+                            },
+                        );
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let pre_snapshot = (live_space.history.clone(), live_space.last_seq);
+                let live = match self.confined_space(live_space.history).await {
                     Ok(scope) => Some(scope),
                     Err(err) if corpus::hidden(&err) => None,
                     Err(err) => return Err(err),
-                }
-            } else {
-                match session::space(self, space_id).await {
-                    Ok(scope) => Some(scope),
-                    Err(err) if corpus::hidden(&err) => None,
-                    Err(err) => return Err(err),
-                }
-            };
-            let mut live_notes = std::collections::BTreeMap::new();
-            let mut live_folders = std::collections::BTreeMap::new();
-            if let Some(scope) = &live {
-                if let Some(note_set) = notes_by_space.get(space_id)
-                    && !note_set.is_empty()
-                {
-                    any_async_reads = true;
-                    let ids: Vec<_> = note_set.iter().cloned().collect();
-                    match self.fetch_live_note_metadata_chunked(scope, &ids).await {
-                        Ok(metas) => {
-                            for (id, meta) in metas {
-                                if !note_tools::is_note_metadata_hidden(&meta, false) {
-                                    live_notes.insert(id, meta);
+                };
+                let mut live_notes = std::collections::BTreeMap::new();
+                let mut live_folders = std::collections::BTreeMap::new();
+                if let Some(scope) = &live {
+                    if let Some(note_set) = notes_by_space.get(space_id)
+                        && !note_set.is_empty()
+                    {
+                        spaces_with_async_reads.insert(space_id.clone());
+                        let ids: Vec<_> = note_set.iter().cloned().collect();
+                        match self.fetch_live_note_metadata_chunked(scope, &ids).await {
+                            Ok(metas) => {
+                                for (id, meta) in metas {
+                                    if !note_tools::is_note_metadata_hidden(&meta, false) {
+                                        live_notes.insert(id, meta);
+                                    }
                                 }
                             }
+                            Err(err) if corpus::hidden(&err) => {}
+                            Err(err) => return Err(err),
                         }
-                        Err(err) if corpus::hidden(&err) => {}
-                        Err(err) => return Err(err),
+                    }
+                    if let Some(folder_set) = folders_by_space.get(space_id)
+                        && !folder_set.is_empty()
+                    {
+                        spaces_with_async_reads.insert(space_id.clone());
+                        let fids: Vec<_> = folder_set.iter().cloned().collect();
+                        match self.fetch_live_folder_projects(scope, &fids).await {
+                            Ok(folders) => live_folders = folders,
+                            Err(err) if corpus::hidden(&err) => {}
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
-                if let Some(folder_set) = folders_by_space.get(space_id)
-                    && !folder_set.is_empty()
-                {
-                    any_async_reads = true;
-                    let fids: Vec<_> = folder_set.iter().cloned().collect();
-                    match self.fetch_live_folder_projects(scope, &fids).await {
-                        Ok(folders) => live_folders = folders,
-                        Err(err) if corpus::hidden(&err) => {}
+                snapshots.insert(space_id.clone(), pre_snapshot);
+                cut.spaces.insert(
+                    space_id.clone(),
+                    SpaceFreshCut {
+                        live,
+                        notes: live_notes,
+                        folders: live_folders,
+                    },
+                );
+            }
+            // Re-verify space incarnation, sequence stability across async
+            // reads, and live provider confinement after all async fetches
+            // complete. Retry once if any Space moved concurrently, otherwise
+            // fail closed on the drifting Space.
+            let any_async_reads = !spaces_with_async_reads.is_empty();
+            let mut need_retry = false;
+            if any_async_reads || multi_space {
+                for (space_id, entry) in &mut cut.spaces {
+                    let Some(prev) = entry.live.take() else {
+                        continue;
+                    };
+                    self.invalidate_provider_selection(space_id);
+                    let post_space = match session::readable_space(self, space_id).await {
+                        Ok(space) => space,
+                        Err(err) if corpus::hidden(&err) => {
+                            entry.live = None;
+                            continue;
+                        }
                         Err(err) => return Err(err),
+                    };
+                    let Some((prev_history, prev_seq)) = snapshots.get(space_id) else {
+                        entry.live = None;
+                        continue;
+                    };
+                    let history_drifted = post_space.history != *prev_history;
+                    let seq_drifted = spaces_with_async_reads.contains(space_id)
+                        && post_space.last_seq != *prev_seq;
+                    if history_drifted || seq_drifted {
+                        if attempt + 1 < MAX_VERIFY_ATTEMPTS {
+                            need_retry = true;
+                            break;
+                        }
+                        entry.live = None;
+                        continue;
                     }
+                    let base =
+                        SpaceContext::new(self.auth.clone(), prev.scope().clone(), self.budget())?;
+                    entry.live = match self.confine_scope(base).await {
+                        Ok(scope) => Some(scope),
+                        Err(err) if corpus::hidden(&err) => None,
+                        Err(err) => return Err(err),
+                    };
                 }
             }
-            cut.spaces.insert(
-                space_id.clone(),
-                SpaceFreshCut {
-                    live,
-                    notes: live_notes,
-                    folders: live_folders,
-                },
-            );
-        }
-        // Re-confine once after all async fetches (or across multiple spaces)
-        // reusing the already-loaded `HistoryScope` without a second `catalog.space` read.
-        if any_async_reads || multi_space {
-            for (space_id, entry) in &mut cut.spaces {
-                let Some(prev) = entry.live.take() else {
-                    continue;
-                };
-                self.invalidate_provider_selection(space_id);
-                let base =
-                    SpaceContext::new(self.auth.clone(), prev.scope().clone(), self.budget())?;
-                entry.live = match self.confine_scope(base).await {
-                    Ok(scope) => Some(scope),
-                    Err(err) if corpus::hidden(&err) => None,
-                    Err(err) => return Err(err),
-                };
+            if !need_retry {
+                break;
             }
         }
         Ok(cut)
@@ -2797,10 +2850,10 @@ impl<'a> ToolCallContext<'a> {
             if !ready_delta.is_empty() {
                 deltas.push(&ready_delta);
             }
-            let mut foreign_checks: Vec<SpaceId> = Vec::new();
+            let mut foreign_checks = std::collections::BTreeSet::<SpaceId>::new();
             let mut push_foreign = |id: &SpaceId| {
                 if !is_keeper && self.auth.pinned_write_space() != Some(id) {
-                    foreign_checks.push(id.clone());
+                    foreign_checks.insert(id.clone());
                 }
             };
             for id in rollback_foreign.keys() {
@@ -2824,6 +2877,7 @@ impl<'a> ToolCallContext<'a> {
                 }
             }
             drop(push_foreign);
+            let foreign_checks: Vec<SpaceId> = foreign_checks.into_iter().collect();
             let mut known_scopes: Vec<RejectedKnownScope<'_>> = Vec::new();
             if let Some((history, class, project)) = required_scope {
                 known_scopes.push(RejectedKnownScope::Boundary {
@@ -2840,8 +2894,10 @@ impl<'a> ToolCallContext<'a> {
                         project: Some(RequiredProjectScope::from_option(project.as_ref())),
                     });
                 }
-                for (history, facts) in &rejected.known_notes {
-                    known_scopes.push(RejectedKnownScope::NoteFacts { history, facts });
+                if let Some(known_notes) = &rejected.known_notes {
+                    for (history, facts) in known_notes.iter() {
+                        known_scopes.push(RejectedKnownScope::NoteFacts { history, facts });
+                    }
                 }
             }
             if deltas.is_empty() && foreign_checks.is_empty() && known_scopes.is_empty() {
@@ -2920,8 +2976,13 @@ impl<'a> ToolCallContext<'a> {
                             project: Some(RequiredProjectScope::from_option(project.as_ref())),
                         })
                     })
-                    && item_known_notes.iter().all(|(history, facts)| {
-                        cut.known_scope_allowed(&RejectedKnownScope::NoteFacts { history, facts })
+                    && item_known_notes.as_deref().is_none_or(|notes| {
+                        notes.iter().all(|(history, facts)| {
+                            cut.known_scope_allowed(&RejectedKnownScope::NoteFacts {
+                                history,
+                                facts,
+                            })
+                        })
                     });
                 let required_item_foreign_ok = foreign.iter().all(|(id, kind)| {
                     if is_keeper || self.auth.pinned_write_space() == Some(id) {
@@ -3613,6 +3674,10 @@ pub(super) enum RejectedKnownScope<'a> {
         history: &'a HistoryScope,
         facts: &'a notarium_core::auth::ResourceFacts,
     },
+    NoteMetadata {
+        history: &'a HistoryScope,
+        meta: &'a notarium_core::classes::ClassifiedMetadata,
+    },
 }
 
 impl<'a> RejectedKnownScope<'a> {
@@ -3621,7 +3686,8 @@ impl<'a> RejectedKnownScope<'a> {
             Self::SpaceOnly(history)
             | Self::Boundary { history, .. }
             | Self::Classes { history, .. }
-            | Self::NoteFacts { history, .. } => history,
+            | Self::NoteFacts { history, .. }
+            | Self::NoteMetadata { history, .. } => history,
         }
     }
 
@@ -3662,6 +3728,7 @@ impl<'a> RejectedKnownScope<'a> {
                 class_ok && project_ok(*project)
             }
             Self::NoteFacts { facts, .. } => live.auth().can_view_resource(facts).is_ok(),
+            Self::NoteMetadata { meta, .. } => meta.can_view(live.auth()).is_ok(),
         }
     }
 }
@@ -3728,7 +3795,8 @@ pub(super) struct RejectedProposalDelta {
         notarium_core::classes::DocClass,
         Option<FolderId>,
     )>,
-    pub(super) known_notes: Vec<(HistoryScope, notarium_core::auth::ResourceFacts)>,
+    pub(super) known_notes:
+        Option<std::sync::Arc<[(HistoryScope, notarium_core::auth::ResourceFacts)]>>,
 }
 
 struct SpaceFreshCut {
@@ -3758,21 +3826,40 @@ impl EgressBatchCut {
         let Some(live) = &entry.live else {
             return false;
         };
+        if live.scope() != scope.history() {
+            return false;
+        }
         if !scope.allowed(live) {
             return false;
         }
-        if let RejectedKnownScope::NoteFacts { facts, .. } = scope
-            && let Some(note_id) = &facts.note
-        {
-            let Some(meta) = entry.notes.get(note_id) else {
-                return false;
-            };
-            if meta.can_view(live.auth()).is_err()
-                || meta.current_project().map(|p| p.folder_id) != facts.project
-                || meta.current_class() != facts.class
-            {
-                return false;
+        match scope {
+            RejectedKnownScope::NoteFacts { facts, .. } => {
+                if let Some(note_id) = &facts.note {
+                    let Some(meta) = entry.notes.get(note_id) else {
+                        return false;
+                    };
+                    if meta.can_view(live.auth()).is_err()
+                        || meta.current_project().map(|p| p.folder_id) != facts.project
+                        || meta.current_class() != facts.class
+                    {
+                        return false;
+                    }
+                }
             }
+            RejectedKnownScope::NoteMetadata { meta, .. } => {
+                let Some(live_meta) = entry.notes.get(&meta.reference().note_id) else {
+                    return false;
+                };
+                if live_meta.can_view(live.auth()).is_err()
+                    || live_meta.current_project() != meta.current_project()
+                    || live_meta.current_class() != meta.current_class()
+                {
+                    return false;
+                }
+            }
+            RejectedKnownScope::SpaceOnly(_)
+            | RejectedKnownScope::Boundary { .. }
+            | RejectedKnownScope::Classes { .. } => {}
         }
         true
     }
@@ -3841,9 +3928,12 @@ impl EgressBatchCut {
             if !egress_allowed_for_space(live, delta) {
                 return false;
             }
-            if let Some((_, required_class, required_project)) =
+            if let Some((history, required_class, required_project)) =
                 required_scope.filter(|(history, _, _)| history.space_id == space_id)
             {
+                if live.scope() != history {
+                    return false;
+                }
                 let Some(grant) = live.auth().spaces().get(&space_id) else {
                     return false;
                 };

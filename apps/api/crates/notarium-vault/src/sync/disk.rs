@@ -1894,24 +1894,21 @@ impl Worker<'_> {
         if !head.writable {
             return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
         }
-        let moved = if head.revision != old.revision {
+        let old_parent_key = old.path.key.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let same_folder_path = if head.folder_path.is_empty() {
+            old_parent_key.is_empty()
+        } else {
+            vault_path(Path::new(&head.folder_path)).is_ok_and(|live| live.key == old_parent_key)
+        };
+        let moved = if head.revision != old.revision || !same_folder_path {
             None
         } else {
-            let old_parent_key = old.path.key.rsplit_once('/').map_or("", |(dir, _)| dir);
-            let same_folder_path = if head.folder_path.is_empty() {
-                old_parent_key.is_empty()
-            } else {
-                vault_path(Path::new(&head.folder_path))
-                    .is_ok_and(|live| live.key == old_parent_key)
-            };
-            if !same_folder_path {
-                return self.conflict(&relative, ConflictReason::CanonicalDiverged, None);
-            }
             if !self
                 .reconcile_folder_spelling_or_conflict(
                     &old.note,
                     &head.revision,
                     &head.ancestors,
+                    &head.folder_path,
                     &old.path,
                     &path,
                     &relative,
@@ -2078,11 +2075,13 @@ impl Worker<'_> {
         if !self.verify_move_current(&old, relative, stamp, loss, watched)? {
             return Ok(None);
         }
+        let current_folder_path = current.folders.join("/");
         if !self
             .reconcile_folder_spelling_or_conflict(
                 &old.note,
                 &current.note.revision,
                 &current.ancestors,
+                &current_folder_path,
                 &old.path,
                 &path,
                 relative,
@@ -2713,6 +2712,7 @@ impl Worker<'_> {
         note: &NoteId,
         expected_note_revision: &RevisionId,
         note_ancestors: &[FolderId],
+        expected_folder_path: &str,
         old: &VaultPath,
         path: &VaultPath,
         relative: &Path,
@@ -2723,6 +2723,7 @@ impl Worker<'_> {
                 note,
                 expected_note_revision,
                 note_ancestors,
+                expected_folder_path,
                 old,
                 path,
                 sibling_cache,
@@ -2745,11 +2746,13 @@ impl Worker<'_> {
         Ok(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn reconcile_folder_spelling(
         &mut self,
         note: &NoteId,
         expected_note_revision: &RevisionId,
         note_ancestors: &[FolderId],
+        expected_folder_path: &str,
         old: &VaultPath,
         new: &VaultPath,
         sibling_cache: &mut SiblingCache,
@@ -2782,13 +2785,17 @@ impl Worker<'_> {
             let new = new.as_os_str().to_str().ok_or(SpellingError::Collision)?;
             let expected_id = note_ancestors.get(depth).ok_or(SpellingError::Diverged)?;
             new_prefix.push(new);
-            let Some(folder) = self
+            let Some(folder) = (match self
                 .store
                 .vault_folder_at(&self.config.context, &self.binding, parent.as_ref(), new)
                 .await
-                .map_err(VaultError::from)
-                .map_err(SpellingError::Vault)?
-            else {
+            {
+                Ok(folder) => folder,
+                Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                    return Err(SpellingError::Diverged);
+                }
+                Err(error) => return Err(SpellingError::Vault(error.into())),
+            }) else {
                 return Err(SpellingError::Diverged);
             };
             if &folder.id != expected_id {
@@ -2839,17 +2846,12 @@ impl Worker<'_> {
                     if folder.name != previous {
                         return Err(SpellingError::Diverged);
                     }
-                    planned.push((
-                        folder.id.clone(),
-                        folder.revision,
-                        new.to_owned(),
-                        note_ancestors[..=depth].to_vec(),
-                    ));
+                    planned.push((folder.id.clone(), folder.revision, new.to_owned(), depth));
                 }
             }
             parent = Some(folder.id);
         }
-        for (folder_id, revision, new, expected_prefix) in planned {
+        for (folder_id, revision, new, depth) in planned {
             let identity = self.command(
                 "folder spelling",
                 &[
@@ -2865,7 +2867,8 @@ impl Worker<'_> {
                     &self.binding,
                     note.clone(),
                     expected_note_revision.clone(),
-                    expected_prefix,
+                    note_ancestors[..=depth].to_vec(),
+                    expected_folder_path.to_owned(),
                     Mutation {
                         identity,
                         preconditions: Preconditions {

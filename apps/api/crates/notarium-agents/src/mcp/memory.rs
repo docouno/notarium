@@ -101,11 +101,10 @@ impl MemoryArgs {
                 Some(confined)
             }
             MemoryTarget::User { .. } if call.is_in_app() => Some(
-                admit_user_boundary_with_flag(
+                admit_user_boundary(
                     call,
                     self.has_version_token(),
-                    UserMemoryAccess::Direct,
-                    Some(static_space_readonly),
+                    UserMemoryAccess::Direct(static_space_readonly),
                 )
                 .await?,
             ),
@@ -371,24 +370,15 @@ pub(super) async fn witness_memory_readonly(
     outcome
 }
 
-pub(super) enum UserMemoryAccess {
-    Direct,
+pub(super) enum UserMemoryAccess<'a> {
+    Direct(&'a mut bool),
     Proposal,
 }
 
 pub(super) async fn admit_user_boundary(
     call: &ToolCallContext<'_>,
     has_version_token: bool,
-    access: UserMemoryAccess,
-) -> Result<SpaceContext, PortError> {
-    admit_user_boundary_with_flag(call, has_version_token, access, None).await
-}
-
-async fn admit_user_boundary_with_flag(
-    call: &ToolCallContext<'_>,
-    has_version_token: bool,
-    access: UserMemoryAccess,
-    mut static_space_readonly: Option<&mut bool>,
+    access: UserMemoryAccess<'_>,
 ) -> Result<SpaceContext, PortError> {
     let pin = call
         .auth
@@ -408,16 +398,12 @@ async fn admit_user_boundary_with_flag(
         return Err(DomainError::ResourceNotFound.into());
     }
     // Proposals check write authority on the detached human account.
-    if matches!(access, UserMemoryAccess::Direct) {
-        if let Some(flag) = static_space_readonly.as_deref_mut() {
-            *flag = true;
-        }
+    if let UserMemoryAccess::Direct(static_space_readonly) = access {
+        *static_space_readonly = true;
         scope
             .auth()
             .authorize_memory_write_static(&scope.scope().space_id, has_version_token)?;
-        if let Some(flag) = static_space_readonly {
-            *flag = false;
-        }
+        *static_space_readonly = false;
     }
     corpus::admit_space_root_boundary(
         call,

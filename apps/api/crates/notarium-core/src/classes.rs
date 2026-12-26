@@ -371,9 +371,6 @@ impl ClassifiedMetadata {
     pub fn current_class(&self) -> DocClass {
         self.facts.current().class
     }
-    pub fn current_facts(&self) -> &ResourceFacts {
-        self.facts.current()
-    }
     pub fn current_lifecycle(&self) -> Lifecycle {
         self.facts
             .current

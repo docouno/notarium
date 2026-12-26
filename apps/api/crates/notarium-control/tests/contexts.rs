@@ -1548,8 +1548,8 @@ async fn context_set_visibility_batches(pg: bool) {
     assert!(first.continuation.is_some());
     let rest = service
         .list_context_sets(
-            ctx,
-            home,
+            ctx.clone(),
+            home.clone(),
             ControlPageRequest::new(10, first.continuation).unwrap(),
         )
         .await
@@ -1561,6 +1561,71 @@ async fn context_set_visibility_batches(pg: bool) {
         assert_eq!(actual.notes, expected.notes);
         assert_eq!(actual.unavailable, 0);
     }
+
+    // Pure replay of `put_context_set` must preserve `AuthenticationFailed` and
+    // `CommitEffect::NotCommitted` operational errors from post-replay visibility
+    // filtering without wrapping them as `Unavailable(CommitEffect::Unknown)`.
+    let replay_note = note_with_id(&fixture, &space, NoteId::from_bytes([77; 16]), None);
+    let replay_mutation = AccountMutation {
+        identity: identity(&service, &ctx, 77).await,
+        input: PutContextSet {
+            id: ContextSetId::from_bytes([77; 16]),
+            home: home.clone(),
+            name: "Replay Set".into(),
+            notes: vec![replay_note],
+            expected: None,
+        },
+    };
+    let fresh = service
+        .put_context_set(ctx.clone(), replay_mutation.clone())
+        .await
+        .unwrap();
+    assert!(!fresh.replayed);
+
+    *fixture
+        .catalog
+        .fail_next_visible_notes_batch
+        .lock()
+        .unwrap() = Some((1, PortError::Domain(DomainError::AuthenticationFailed)));
+    let auth_err = service
+        .put_context_set(ctx.clone(), replay_mutation.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        auth_err,
+        PortError::Domain(DomainError::AuthenticationFailed),
+        "put_context_set pure replay must not mask AuthenticationFailed as Unavailable(Unknown)"
+    );
+
+    let transient_nc = PortError::Unavailable(
+        notarium_core::error::OperationalFailure::new(
+            notarium_core::ids::ContentDigest::from_bytes([88; 32]),
+            notarium_core::error::CommitEffect::NotCommitted,
+            notarium_core::error::RetryAdvice::After(std::time::Duration::from_millis(5)),
+            true,
+        )
+        .unwrap(),
+    );
+    *fixture
+        .catalog
+        .fail_next_visible_notes_batch
+        .lock()
+        .unwrap() = Some((1, transient_nc));
+    let op_err = service
+        .put_context_set(ctx.clone(), replay_mutation.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            op_err,
+            PortError::Unavailable(ref failure)
+                if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ),
+        "put_context_set pure replay must preserve NotCommitted operational error: {op_err:?}"
+    );
+    let replayed_ok = service.put_context_set(ctx, replay_mutation).await.unwrap();
+    assert!(replayed_ok.replayed);
+
     drop(service);
     fixture.close().await;
 }

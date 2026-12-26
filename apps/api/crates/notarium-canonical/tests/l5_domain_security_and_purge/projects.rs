@@ -829,10 +829,14 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
                         FolderPreflightOutcome::WouldApply { contains_project } => contains_project,
                         FolderPreflightOutcome::Unchanged { contains_project } => contains_project,
                     };
+                    assert!(
+                        !preview_contains,
+                        "plain subtree without child project must report contains_project == false"
+                    );
                     let committed = result.unwrap();
-                    assert_eq!(
-                        committed.value.contains_project, preview_contains,
-                        "committed FolderRevision.contains_project must match preflight"
+                    assert!(
+                        !committed.value.contains_project,
+                        "committed plain subtree must report contains_project == false"
                     );
                     continue;
                 }
@@ -856,6 +860,50 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
             }
         }
     }
+
+    // Explicitly verify `contains_project == true` on a successful preflight + rename
+    // for a folder containing a nested project so both boolean branches are pinned
+    // independently of each other.
+    let parent_with_proj = create(140, Some(&origin), "has-nested", false).await;
+    create(141, Some(&parent_with_proj), "nested-child", true).await;
+    let nested_rev = get(store, ctx, &parent_with_proj).await.revision;
+    let nested_preview = store
+        .preflight_folder_change(
+            ctx.clone(),
+            parent_with_proj.clone(),
+            nested_rev.clone(),
+            FolderChangePreflight::Rename {
+                name: "has-nested-renamed".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        nested_preview,
+        FolderPreflightOutcome::WouldApply {
+            contains_project: true,
+        },
+        "subtree containing a nested project must report contains_project == true in preflight"
+    );
+    let nested_committed = store
+        .rename_folder(
+            ctx.clone(),
+            next_mutation_rev(
+                scope,
+                owner,
+                nested_rev,
+                RenameFolder {
+                    folder: parent_with_proj,
+                    name: "has-nested-renamed".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        nested_committed.value.contains_project,
+        "committed rename of subtree containing a nested project must report contains_project == true"
+    );
 }
 
 async fn nested_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &FolderId) {
@@ -3150,6 +3198,7 @@ async fn cut_and_fingerprint_regressions(
         std::sync::Arc::new(FlagLease(std::sync::Arc::clone(&active))),
     );
     let revoked_ctx = cred_ctx
+        .clone()
         .with_canonical_effect(&account, revoked_guard)
         .unwrap();
     active.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -3165,12 +3214,19 @@ async fn cut_and_fingerprint_regressions(
         PortError::Domain(DomainError::AccessDenied),
         "authorize_folder_subtree_write must fail closed when canonical_effect is revoked"
     );
+    let live_alias_rev = get(store, ctx, &alias_folders[0].0.folder_id)
+        .await
+        .revision;
+    assert_ne!(
+        live_alias_rev, alias_folders[0].1,
+        "trash+restore must have advanced alias_folders[0] revision"
+    );
     assert_eq!(
         store
             .preflight_folder_change(
                 revoked_ctx,
                 alias_folders[0].0.folder_id.clone(),
-                alias_folders[0].1.clone(),
+                live_alias_rev.clone(),
                 notarium_core::ports::FolderChangePreflight::Rename {
                     name: "revoked-preflight".into(),
                 },
@@ -3178,7 +3234,118 @@ async fn cut_and_fingerprint_regressions(
             .await
             .unwrap_err(),
         PortError::Domain(DomainError::AccessDenied),
-        "preflight_folder_change must fail closed when canonical_effect is revoked"
+        "preflight_folder_change must fail closed when canonical_effect is revoked before entry"
+    );
+
+    // Mid-read revocation: a lease that passes the entry check and revokes
+    // before the exit check must reject BOTH successful preflight and
+    // `RevisionConflict` error exits without leaking the current revision.
+    struct CountdownLease {
+        remaining: std::sync::atomic::AtomicUsize,
+        checks: std::sync::atomic::AtomicUsize,
+    }
+    impl notarium_core::ports::RevocationLease for CountdownLease {
+        fn check(&self) -> Result<(), PortError> {
+            self.checks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let prev = self
+                .remaining
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| Some(n.saturating_sub(1)),
+                )
+                .unwrap();
+            if prev > 0 {
+                Ok(())
+            } else {
+                Err(DomainError::AccessDenied.into())
+            }
+        }
+    }
+    let make_mid_revoked_ctx = || {
+        let lease = std::sync::Arc::new(CountdownLease {
+            remaining: std::sync::atomic::AtomicUsize::new(1),
+            checks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let guard = notarium_core::ports::AuthorityGuard::new(
+            notarium_core::ports::Cancellation::default(),
+            None,
+            std::sync::Arc::clone(&lease)
+                as std::sync::Arc<dyn notarium_core::ports::RevocationLease>,
+        );
+        let fenced = cred_ctx
+            .clone()
+            .with_canonical_effect(&account, guard)
+            .unwrap();
+        (fenced, lease)
+    };
+
+    let (mid_ok_ctx, mid_ok_lease) = make_mid_revoked_ctx();
+    assert_eq!(
+        store
+            .preflight_folder_change(
+                mid_ok_ctx,
+                alias_folders[0].0.folder_id.clone(),
+                live_alias_rev,
+                notarium_core::ports::FolderChangePreflight::Rename {
+                    name: "mid-revoked-ok".into(),
+                },
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AccessDenied),
+        "preflight_folder_change must recheck canonical_effect after successful read tx"
+    );
+    assert_eq!(
+        mid_ok_lease
+            .checks
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "preflight_folder_change must execute both entry and exit canonical_effect checks"
+    );
+
+    let (mid_err_ctx, mid_err_lease) = make_mid_revoked_ctx();
+    assert_eq!(
+        store
+            .preflight_folder_change(
+                mid_err_ctx,
+                alias_folders[0].0.folder_id.clone(),
+                alias_folders[0].1.clone(),
+                notarium_core::ports::FolderChangePreflight::Rename {
+                    name: "mid-revoked-stale".into(),
+                },
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AccessDenied),
+        "preflight_folder_change must not leak RevisionConflict after mid-read revocation"
+    );
+    assert_eq!(
+        mid_err_lease
+            .checks
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+
+    let (mid_sub_ctx, mid_sub_lease) = make_mid_revoked_ctx();
+    assert_eq!(
+        store
+            .authorize_folder_subtree_write(
+                mid_sub_ctx,
+                alias_folders[0].0.folder_id.clone(),
+                notarium_core::ports::FolderWriteCheck::Live(alias_folders[0].1.clone()),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AccessDenied),
+        "authorize_folder_subtree_write must not leak RevisionConflict after mid-read revocation"
+    );
+    assert_eq!(
+        mid_sub_lease
+            .checks
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
     );
 
     // 1. `mark_project` on a plain folder without child projects must return

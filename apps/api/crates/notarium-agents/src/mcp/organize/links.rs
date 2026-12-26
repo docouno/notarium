@@ -770,7 +770,7 @@ async fn authorize_target(
     allow_trashed_replay: bool,
     hydrated_alias: Option<NoteMetadataSnapshot>,
     plan_checkpoint: Option<&BranchEgressScope>,
-    observed_targets: &mut BTreeSet<(Option<FolderId>, DocClass)>,
+    mut observed_targets: Option<&mut BTreeSet<(Option<FolderId>, DocClass)>>,
     reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<Option<(Option<FolderId>, DocClass)>, PortError> {
     if let Target::Stable {
@@ -780,13 +780,16 @@ async fn authorize_target(
         alias,
     } = target
     {
-        observed_targets.insert((project.clone(), *class));
+        if let Some(targets) = observed_targets.as_deref_mut() {
+            targets.insert((project.clone(), *class));
+        }
         let mut target_trashed = false;
         let live_scope = match corpus::note_in_space(call, scope, note).await {
             Ok(target_note) => {
                 corpus::admit_provider_note_read(call, scope, &target_note).await?;
-                observed_targets
-                    .insert((target_note.facts.project.clone(), target_note.facts.class));
+                if let Some(targets) = observed_targets.as_deref_mut() {
+                    targets.insert((target_note.facts.project.clone(), target_note.facts.class));
+                }
                 if !allow_trashed_replay
                     && (target_note.facts.project != *project || target_note.facts.class != *class)
                 {
@@ -845,15 +848,17 @@ async fn authorize_target(
                 }
                 live.metadata.listing(scope.auth())?;
                 corpus::admit_note_metadata_write(call, scope, &live.metadata).await?;
+                let live_project = live.metadata.current_project().map(|p| p.folder_id);
+                let live_class = live.metadata.current_class();
+                if let Some(targets) = observed_targets {
+                    targets.insert((live_project.clone(), live_class));
+                }
                 if call.is_in_app() {
                     let _ =
                         witness_hidden_note_container(call, scope, &live.metadata, reconfinement)
                             .await?;
                 }
                 target_trashed = true;
-                let live_project = live.metadata.current_project().map(|p| p.folder_id);
-                let live_class = live.metadata.current_class();
-                observed_targets.insert((live_project.clone(), live_class));
                 (live_project, live_class)
             }
             Err(error) => return Err(error),
@@ -928,6 +933,7 @@ async fn hydrate_journaled(
         reconfinement,
     )
     .await?;
+    observed_targets.insert((live_source_project.clone(), source_class));
     let target = match journaled.target {
         JournaledTarget::Authored { name_digest } => {
             let raw = edge
@@ -1010,7 +1016,7 @@ async fn hydrate_journaled(
         replayed,
         hydrated_alias,
         Some(plan_checkpoint),
-        observed_targets,
+        Some(observed_targets),
         reconfinement,
     )
     .await?
@@ -1929,9 +1935,22 @@ struct Prepared {
     egress: BranchEgressScope,
 }
 
+const LINKS_MANY_LABEL: &str = "notarium.mcp.link-many-batch.v1";
+
+fn links_many_batch_error(call: &ToolCallContext<'_>, error: PortError) -> PortError {
+    if call.has_committed() {
+        finish_commit_receipt_error(
+            LINKS_MANY_LABEL,
+            !call.has_real_commit(),
+            call.collapse_hidden(error),
+        )
+    } else {
+        super::super::note_tools::batch_operational_error(LINKS_MANY_LABEL, error, false)
+    }
+}
+
 async fn abort_links_many_batch(
     call: &ToolCallContext<'_>,
-    label: &'static str,
     plan_checkpoint: &BranchEgressScope,
     current: &[Prepared],
     remaining: &BTreeMap<SpaceId, Vec<Prepared>>,
@@ -1940,39 +1959,30 @@ async fn abort_links_many_batch(
     if crate::mcp::should_abort_tentative_plans(&error) {
         call.abort_tentative_plans().await;
     }
-    let finish = |err| {
-        if call.has_committed() {
-            finish_commit_receipt_error(label, !call.has_real_commit(), call.collapse_hidden(err))
-        } else {
-            super::super::note_tools::batch_operational_error(label, err, false)
-        }
-    };
     if !call.has_real_commit() {
         call.rollback_egress(plan_checkpoint.clone());
     } else if !call.egress_overflowed() && PendingTaint::commits_on_error(&error) {
         for ready in current.iter().chain(remaining.values().flatten()) {
             if let Err(overflow) = call.merge_egress(ready.egress.clone()) {
-                return finish(overflow);
+                return links_many_batch_error(call, overflow);
             }
         }
     }
-    finish(error)
+    links_many_batch_error(call, error)
 }
 
 async fn abort_links_many_item(
     call: &ToolCallContext<'_>,
-    label: &'static str,
     plan_checkpoint: &BranchEgressScope,
     item_cp: BranchEgressScope,
     remaining: &BTreeMap<SpaceId, Vec<Prepared>>,
     error: PortError,
 ) -> PortError {
     call.restore_egress(item_cp);
-    abort_links_many_batch(call, label, plan_checkpoint, &[], remaining, error).await
+    abort_links_many_batch(call, plan_checkpoint, &[], remaining, error).await
 }
 
 async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<Value, PortError> {
-    const LABEL: &str = "notarium.mcp.link-many-batch.v1";
     if let Some(pin) = call.auth.pinned_write_space() {
         let scope = super::super::session::space(call, pin).await?;
         scope.auth().authorize_space_write_static(pin)?;
@@ -2111,13 +2121,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }
         }
     }
-    let batch_error = |call: &ToolCallContext<'_>, error| {
-        if call.has_committed() {
-            finish_commit_receipt_error(LABEL, !call.has_real_commit(), call.collapse_hidden(error))
-        } else {
-            super::super::note_tools::batch_operational_error(LABEL, error, false)
-        }
-    };
     let mut any_failed_confined_none = false;
     let mut any_succeeded = false;
     let mut all_committed_plans: Vec<LinkPlan> = Vec::new();
@@ -2152,7 +2155,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             Err(error) => {
                 return Err(abort_links_many_batch(
                     call,
-                    LABEL,
                     &plan_checkpoint,
                     &batch,
                     &batches,
@@ -2171,7 +2173,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 if !item_error(&error) {
                     return Err(abort_links_many_batch(
                         call,
-                        LABEL,
                         &plan_checkpoint,
                         &batch,
                         &batches,
@@ -2199,7 +2200,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     Err(error) => {
                         return Err(abort_links_many_batch(
                             call,
-                            LABEL,
                             &plan_checkpoint,
                             &batch,
                             &batches,
@@ -2210,7 +2210,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 };
                 post_scope = call
                     .post_write_scope(&writer)
-                    .map_err(|err| batch_error(call, err))?;
+                    .map_err(|err| links_many_batch_error(call, err))?;
                 if call.is_in_app()
                     && (!plan_allowed_post_write(&writer, &prepared.plan)
                         || !crate::mcp::egress_allowed_under_scope(&writer, &prepared.egress))
@@ -2240,7 +2240,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     Err(error) => {
                         return Err(abort_links_many_batch(
                             call,
-                            LABEL,
                             &plan_checkpoint,
                             &batch,
                             &batches,
@@ -2273,7 +2272,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     Err(error) => {
                         return Err(abort_links_many_batch(
                             call,
-                            LABEL,
                             &plan_checkpoint,
                             &batch,
                             &batches,
@@ -2286,7 +2284,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             if let Some(writer) = writer {
                 post_scope = call
                     .post_write_scope(&writer)
-                    .map_err(|err| batch_error(call, err))?;
+                    .map_err(|err| links_many_batch_error(call, err))?;
                 if call.is_in_app() {
                     let mut kept_positions = Vec::with_capacity(live_positions.len());
                     let mut kept_mutations = Vec::with_capacity(mutations.len());
@@ -2332,7 +2330,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                     }
                                 }
                                 return Err(post_commit_error(
-                                    LABEL,
+                                    LINKS_MANY_LABEL,
                                     invalid(ValidationReason::SourceMismatch),
                                 ));
                             }
@@ -2349,7 +2347,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         Err(error) => {
                             return Err(abort_links_many_batch(
                                 call,
-                                LABEL,
                                 &plan_checkpoint,
                                 &batch,
                                 &batches,
@@ -2364,7 +2361,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         let items = outcomes
             .into_iter()
             .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| post_commit_error(LABEL, invalid(ValidationReason::SourceMismatch)))?;
+            .ok_or_else(|| {
+                post_commit_error(LINKS_MANY_LABEL, invalid(ValidationReason::SourceMismatch))
+            })?;
         // Finalize every item's tentative dedup state before performing
         // response-rendering reads so a deadline/error while rendering one
         // committed item cannot strand another failed item's tentative route.
@@ -2410,17 +2409,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     abort_egress.merge_from(&prepared.egress);
                 }
                 call.merge_egress(abort_egress)
-                    .map_err(|err| batch_error(call, err))?;
+                    .map_err(|err| links_many_batch_error(call, err))?;
             }
-            return Err(abort_links_many_batch(
-                call,
-                LABEL,
-                &plan_checkpoint,
-                &[],
-                &batches,
-                error,
-            )
-            .await);
+            return Err(abort_links_many_batch(call, &plan_checkpoint, &[], &batches, error).await);
         }
         let had_committed_in_space = !committed_items.is_empty();
         any_succeeded |= had_committed_in_space;
@@ -2449,7 +2440,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 Err(error) => {
                     return Err(abort_links_many_batch(
                         call,
-                        LABEL,
                         &plan_checkpoint,
                         &[],
                         &batches,
@@ -2541,7 +2531,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         Err(err) => {
                             return Err(abort_links_many_batch(
                                 call,
-                                LABEL,
                                 &plan_checkpoint,
                                 &[],
                                 &batches,
@@ -2563,7 +2552,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         Err(err) => {
                             return Err(abort_links_many_batch(
                                 call,
-                                LABEL,
                                 &plan_checkpoint,
                                 &[],
                                 &batches,
@@ -2583,7 +2571,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         Err(err) => {
                             return Err(abort_links_many_batch(
                                 call,
-                                LABEL,
                                 &plan_checkpoint,
                                 &[],
                                 &batches,
@@ -2644,7 +2631,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             Err(err) => {
                                 return Err(abort_links_many_batch(
                                     call,
-                                    LABEL,
                                     &plan_checkpoint,
                                     &[],
                                     &batches,
@@ -2660,7 +2646,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                 Err(err) => {
                                     return Err(abort_links_many_batch(
                                         call,
-                                        LABEL,
                                         &plan_checkpoint,
                                         &[],
                                         &batches,
@@ -2677,7 +2662,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         if !call.has_real_commit() {
                             call.rollback_egress(plan_checkpoint);
                         }
-                        return Err(batch_error(call, DomainError::ResourceNotFound.into()));
+                        return Err(links_many_batch_error(
+                            call,
+                            DomainError::ResourceNotFound.into(),
+                        ));
                     }
                     for (index, _, _) in active_failed {
                         results[index] = Some(json!({
@@ -2727,7 +2715,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                         Err(err) => {
                                             return Err(abort_links_many_item(
                                                 call,
-                                                LABEL,
                                                 &plan_checkpoint,
                                                 item_cp,
                                                 &batches,
@@ -2758,7 +2745,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                         Err(err) => {
                                             return Err(abort_links_many_item(
                                                 call,
-                                                LABEL,
                                                 &plan_checkpoint,
                                                 item_cp,
                                                 &batches,
@@ -2805,14 +2791,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                         any_mid_loop_async = true;
                                                         false
                                                     }
-                                                    Err(e) => return Err(abort_links_many_item(call, LABEL, &plan_checkpoint, item_cp, &batches, e).await),
+                                                    Err(e) => return Err(abort_links_many_item(call, &plan_checkpoint, item_cp, &batches, e).await),
                                                 },
                                                 Err(e) if corpus::hidden(&e) => false,
-                                                Err(e) => return Err(abort_links_many_item(call, LABEL, &plan_checkpoint, item_cp, &batches, e).await),
+                                                Err(e) => return Err(abort_links_many_item(call, &plan_checkpoint, item_cp, &batches, e).await),
                                             }
                                         }
                                         Err(err) if corpus::hidden(&err) => false,
-                                        Err(err) => return Err(abort_links_many_item(call, LABEL, &plan_checkpoint, item_cp, &batches, err).await),
+                                        Err(err) => return Err(abort_links_many_item(call, &plan_checkpoint, item_cp, &batches, err).await),
                                     }
                                 }
                                 None => false,
@@ -2833,7 +2819,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             Err(err) => {
                                 return Err(abort_links_many_item(
                                     call,
-                                    LABEL,
                                     &plan_checkpoint,
                                     item_cp,
                                     &batches,
@@ -2899,7 +2884,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                             Err(err) => {
                                                 return Err(abort_links_many_item(
                                                     call,
-                                                    LABEL,
                                                     &plan_checkpoint,
                                                     item_cp,
                                                     &batches,
@@ -2924,7 +2908,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                     Err(err) => {
                                                         return Err(abort_links_many_item(
                                                             call,
-                                                            LABEL,
                                                             &plan_checkpoint,
                                                             item_cp,
                                                             &batches,
@@ -2941,7 +2924,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                         Err(err) => {
                                             return Err(abort_links_many_item(
                                                 call,
-                                                LABEL,
                                                 &plan_checkpoint,
                                                 item_cp,
                                                 &batches,
@@ -2984,7 +2966,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                         Err(err) => {
                                                             return Err(abort_links_many_item(
                                                                 call,
-                                                                LABEL,
                                                                 &plan_checkpoint,
                                                                 item_cp,
                                                                 &batches,
@@ -3004,7 +2985,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                             Err(err) => {
                                                 return Err(abort_links_many_item(
                                                     call,
-                                                    LABEL,
                                                     &plan_checkpoint,
                                                     item_cp,
                                                     &batches,
@@ -3018,7 +2998,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                     Err(err) => {
                                         return Err(abort_links_many_item(
                                             call,
-                                            LABEL,
                                             &plan_checkpoint,
                                             item_cp,
                                             &batches,
@@ -3063,7 +3042,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         Err(err) => {
                             return Err(abort_links_many_batch(
                                 call,
-                                LABEL,
                                 &plan_checkpoint,
                                 &[],
                                 &batches,
@@ -3088,7 +3066,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         if !call.has_real_commit() {
                             call.rollback_egress(plan_checkpoint);
                         }
-                        return Err(batch_error(call, DomainError::ResourceNotFound.into()));
+                        return Err(links_many_batch_error(
+                            call,
+                            DomainError::ResourceNotFound.into(),
+                        ));
                     }
                     let mut survived_egress = BranchEgressScope::default();
                     for (index, plan, item_egress) in accepted_failed {
@@ -3110,7 +3091,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     }
                     if !survived_egress.is_empty() {
                         call.merge_egress(survived_egress)
-                            .map_err(|err| batch_error(call, err))?;
+                            .map_err(|err| links_many_batch_error(call, err))?;
                     }
                 } else {
                     any_failed_confined_none = true;
@@ -3118,7 +3099,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         if !call.has_real_commit() {
                             call.rollback_egress(plan_checkpoint);
                         }
-                        return Err(batch_error(call, DomainError::ResourceNotFound.into()));
+                        return Err(links_many_batch_error(
+                            call,
+                            DomainError::ResourceNotFound.into(),
+                        ));
                     }
                     for (index, _, _) in accepted_failed {
                         results[index] = Some(json!({
@@ -3134,7 +3118,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     if !call.has_real_commit() {
                         call.rollback_egress(plan_checkpoint);
                     }
-                    return Err(batch_error(call, DomainError::ResourceNotFound.into()));
+                    return Err(links_many_batch_error(
+                        call,
+                        DomainError::ResourceNotFound.into(),
+                    ));
                 }
                 for (index, _, _) in failed_witnesses {
                     results[index] = Some(json!({
@@ -3165,17 +3152,16 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         if !existing_delta.is_empty() {
             deltas.push(&existing_delta);
         }
-        let mut extra_spaces: BTreeSet<SpaceId> = BTreeSet::new();
+        let mut known_scopes: Vec<crate::mcp::RejectedKnownScope<'_>> = Vec::new();
         for plan in &all_committed_plans {
-            extra_spaces.insert(plan.scope.space_id.clone());
+            known_scopes.push(crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope));
         }
         for (_, plan, _) in &all_accepted_failed {
-            extra_spaces.insert(plan.scope.space_id.clone());
+            known_scopes.push(crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope));
         }
-        let mut known_scopes: Vec<crate::mcp::RejectedKnownScope<'_>> = Vec::new();
         for item in &planning_failed {
             if let Some((history, _, _)) = &item.required_scope {
-                extra_spaces.insert(history.space_id.clone());
+                known_scopes.push(crate::mcp::RejectedKnownScope::SpaceOnly(history));
                 for (project, class) in &item.target_scopes {
                     known_scopes.push(crate::mcp::RejectedKnownScope::Boundary {
                         history,
@@ -3187,18 +3173,18 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
             }
         }
-        let extra_spaces: Vec<SpaceId> = extra_spaces.into_iter().collect();
-        let cut = Box::pin(call.verify_egress_batch_fresh(&deltas, &extra_spaces, &known_scopes))
+        let cut = Box::pin(call.verify_egress_batch_fresh(&deltas, &[], &known_scopes))
             .await
             .map_err(|err| {
                 if !call.has_real_commit() {
                     call.rollback_egress(plan_checkpoint.clone());
                 }
-                batch_error(call, err)
+                links_many_batch_error(call, err)
             })?;
         let committed_plans_ok = all_committed_plans.iter().all(|plan| {
-            cut.space_live(&plan.scope.space_id)
-                .is_some_and(|live| plan_allowed_post_write(live, plan))
+            cut.space_live(&plan.scope.space_id).is_some_and(|live| {
+                live.scope() == &plan.scope && plan_allowed_post_write(live, plan)
+            })
         });
         if (!existing_delta.is_empty() && !cut.delta_allowed(call, &existing_delta, None))
             || !committed_plans_ok
@@ -3206,17 +3192,20 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             if !call.has_real_commit() {
                 call.rollback_egress(plan_checkpoint);
             }
-            return Err(batch_error(call, DomainError::ResourceNotFound.into()));
+            return Err(links_many_batch_error(
+                call,
+                DomainError::ResourceNotFound.into(),
+            ));
         }
         for (index, plan, item_egress) in all_accepted_failed {
-            let plan_ok = cut
-                .space_live(&plan.scope.space_id)
-                .is_some_and(|live| plan_allowed_post_write(live, &plan));
+            let plan_ok = cut.space_live(&plan.scope.space_id).is_some_and(|live| {
+                live.scope() == &plan.scope && plan_allowed_post_write(live, &plan)
+            });
             let egress_ok = item_egress.is_empty() || cut.delta_allowed(call, &item_egress, None);
             if plan_ok && egress_ok {
                 if !item_egress.is_empty() {
                     call.merge_egress(item_egress)
-                        .map_err(|err| batch_error(call, err))?;
+                        .map_err(|err| links_many_batch_error(call, err))?;
                 }
             } else {
                 results[index] = Some(json!({
@@ -3260,7 +3249,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             if cut.delta_allowed(call, &delta, req_tuple) && targets_ok {
                 if !delta.is_empty() {
                     call.merge_egress(delta)
-                        .map_err(|err| batch_error(call, err))?;
+                        .map_err(|err| links_many_batch_error(call, err))?;
                 }
             } else {
                 results[index] = Some(json!({

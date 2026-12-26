@@ -124,6 +124,7 @@ pub struct Catalog {
     pub project_calls: AtomicUsize,
     pub space_read_fault: AtomicU8,
     pub advance_on_full_batch: AtomicBool,
+    pub fail_next_visible_notes_batch: Mutex<Option<(usize, PortError)>>,
     pub space_reads: AtomicUsize,
     lifecycle_receipts:
         Mutex<BTreeMap<CommandKey, (ContentDigest, HistoryScope, SpaceLifecycle, CatalogSpace)>>,
@@ -506,6 +507,20 @@ impl ControlCatalogPort for Catalog {
         notes: Vec<NoteRef>,
     ) -> PortFuture<'_, std::collections::BTreeSet<NoteRef>> {
         Box::pin(async move {
+            let injected = {
+                let mut guard = self.fail_next_visible_notes_batch.lock().unwrap();
+                match guard.as_mut() {
+                    Some((skip, _)) if *skip > 0 => {
+                        *skip -= 1;
+                        None
+                    }
+                    Some(_) => guard.take().map(|(_, error)| error),
+                    None => None,
+                }
+            };
+            if let Some(error) = injected {
+                return Err(error);
+            }
             if notes.len() == MAX_CATALOG_VISIBILITY_BATCH
                 && self.advance_on_full_batch.swap(false, Ordering::SeqCst)
             {

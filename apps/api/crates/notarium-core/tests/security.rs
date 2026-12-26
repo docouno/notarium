@@ -5669,3 +5669,47 @@ fn canonical_metadata_content_in_project_rejects_exposed_parent_ancestors() {
         "project-confined folder metadata must pass CanonicalMetadataContent::in_project"
     );
 }
+
+#[test]
+fn ability_mute_and_version_reject_unknown_fields() {
+    use notarium_core::ports::{AbilityIdentity, AbilityScope, AbilityVersion, SetAbilityMute};
+
+    let valid_version = serde_json::json!({
+        "scope": AbilityScope::System,
+        "revision": RevisionId::from_bytes([1; 16]),
+    });
+    let parsed_version: AbilityVersion = serde_json::from_value(valid_version).unwrap();
+    assert_eq!(parsed_version.scope, AbilityScope::System);
+
+    let extra_version = serde_json::json!({
+        "scope": AbilityScope::System,
+        "revision": RevisionId::from_bytes([1; 16]),
+        "legacy": true,
+    });
+    assert!(
+        serde_json::from_value::<AbilityVersion>(extra_version).is_err(),
+        "AbilityVersion must reject unknown fields"
+    );
+
+    let valid_mute = serde_json::json!({
+        "ability": AbilityIdentity::System { name: "helper".into() },
+        "muted": true,
+        "expected": {
+            "scope": AbilityScope::System,
+            "revision": RevisionId::from_bytes([2; 16]),
+        },
+    });
+    let parsed_mute: SetAbilityMute = serde_json::from_value(valid_mute).unwrap();
+    assert!(parsed_mute.muted);
+
+    let legacy_mute = serde_json::json!({
+        "ability": AbilityIdentity::System { name: "helper".into() },
+        "muted": true,
+        "expected": null,
+        "expected_revision": RevisionId::from_bytes([2; 16]),
+    });
+    assert!(
+        serde_json::from_value::<SetAbilityMute>(legacy_mute).is_err(),
+        "SetAbilityMute must reject legacy expected_revision field"
+    );
+}

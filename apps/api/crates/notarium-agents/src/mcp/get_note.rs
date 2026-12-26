@@ -416,6 +416,20 @@ async fn describe_view(
             return Ok(item);
         }
         if page_idx == 0 {
+            if let Some(folder) = &page.source_folder {
+                if folder.space_id != query_scope.scope().space_id {
+                    return Err(invalid(ValidationReason::SourceMismatch));
+                }
+                if let Err(error) = corpus::record_folder_origin(call, &query_scope, folder).await {
+                    match view_error_status(&error) {
+                        Some(status) => {
+                            item["status"] = json!(status);
+                            return Ok(item);
+                        }
+                        None => return Err(error),
+                    }
+                }
+            }
             projected_seq = page.rows.projected_seq;
             canonical_seq = page.rows.canonical_seq;
             // Bound large strings while building a single block. Only append_view

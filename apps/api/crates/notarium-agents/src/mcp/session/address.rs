@@ -275,20 +275,75 @@ pub(in super::super) async fn resolve_project(
     resolve_project_in(call, &space_by_slug(call, space).await?, slug).await
 }
 
+async fn settle_project_lookup_error(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    foreign_in_app: bool,
+    was_wide: bool,
+    initial_pin: Option<&notarium_core::ids::FolderId>,
+    err: PortError,
+) -> Result<PortError, PortError> {
+    let err = if !was_wide
+        && matches!(
+            &err,
+            PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                if diagnostic.reason == ValidationReason::CursorStale
+        ) {
+        DomainError::ResourceNotFound.into()
+    } else {
+        err
+    };
+    if notarium_core::auth::PendingTaint::commits_on_error(&err) {
+        let space_id = &scope.scope().space_id;
+        if foreign_in_app {
+            if !call
+                .witness_foreign_space_error_if_live(
+                    space_id,
+                    super::super::ForeignSpaceWitnessKind::Projects,
+                )
+                .await?
+            {
+                return Ok(DomainError::ResourceNotFound.into());
+            }
+        } else if call.is_in_app() && !scope.auth().is_instance_space(space_id) {
+            call.invalidate_provider_selection(space_id);
+            let live = match call.confine_scope(call.refresh_space(scope)?).await {
+                Ok(live) => live,
+                Err(recheck_err) if super::super::corpus::hidden(&recheck_err) => {
+                    return Ok(DomainError::ResourceNotFound.into());
+                }
+                Err(recheck_err) => return Err(recheck_err),
+            };
+            let live_wide = live.auth().can_access_space_wide(space_id);
+            if was_wide {
+                if !live_wide {
+                    return Ok(DomainError::ResourceNotFound.into());
+                }
+                call.record_space_projects_witness(space_id)?;
+            } else if initial_pin.is_none_or(|pin| !live.auth().can_access_project(space_id, pin)) {
+                return Ok(DomainError::ResourceNotFound.into());
+            }
+        }
+    }
+    Ok(err)
+}
+
 /// Resolve the project segment of a parsed handle in its admitted Space.
 pub(in super::super) async fn resolve_project_in(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     slug: Option<&str>,
 ) -> Result<ProjectInfo, PortError> {
+    if scope.auth().is_instance_space(&scope.scope().space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let foreign_in_app = matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
-    ) && !scope.auth().is_instance_space(&scope.scope().space_id)
-        && scope
-            .auth()
-            .pinned_write_space()
-            .is_some_and(|pin| pin != &scope.scope().space_id);
+    ) && scope
+        .auth()
+        .pinned_write_space()
+        .is_some_and(|pin| pin != &scope.scope().space_id);
     if foreign_in_app {
         admit_in_app_address(call, scope, None).await?;
     }
@@ -307,41 +362,15 @@ pub(in super::super) async fn resolve_project_in(
     let project = match lookup.await {
         Ok(project) => project,
         Err(err) => {
-            if notarium_core::auth::PendingTaint::commits_on_error(&err) {
-                if foreign_in_app {
-                    if !call
-                        .witness_foreign_space_error_if_live(
-                            &scope.scope().space_id,
-                            super::super::ForeignSpaceWitnessKind::Projects,
-                        )
-                        .await?
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                } else if call.is_in_app() {
-                    let space_id = &scope.scope().space_id;
-                    call.invalidate_provider_selection(space_id);
-                    let live = match call.confine_scope(call.refresh_space(scope)?).await {
-                        Ok(live) => live,
-                        Err(recheck_err) if super::super::corpus::hidden(&recheck_err) => {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        Err(recheck_err) => return Err(recheck_err),
-                    };
-                    let live_wide = live.auth().can_access_space_wide(space_id);
-                    if was_wide {
-                        if !live_wide {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        call.record_space_projects_witness(space_id)?;
-                    } else if let Some(pin) = initial_pin.as_ref()
-                        && !live.auth().can_access_project(space_id, pin)
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                }
-            }
-            return Err(err);
+            return Err(settle_project_lookup_error(
+                call,
+                scope,
+                foreign_in_app,
+                was_wide,
+                initial_pin.as_ref(),
+                err,
+            )
+            .await?);
         }
     };
     if project.folder.space_id != scope.scope().space_id || (slug.is_none() && !project.is_root) {
@@ -355,20 +384,28 @@ pub(in super::super) async fn project_for_folder(
     call: &ToolCallContext<'_>,
     project: &FolderRef,
 ) -> Result<ProjectInfo, PortError> {
+    if call.auth.is_instance_space(&project.space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
     let live_space = readable_space(call, &project.space_id).await?;
     let scope = call.confined_space(live_space.history).await?;
     let foreign_in_app = matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
-    ) && !scope.auth().is_instance_space(&scope.scope().space_id)
-        && scope
-            .auth()
-            .pinned_write_space()
-            .is_some_and(|pin| pin != &scope.scope().space_id);
+    ) && scope
+        .auth()
+        .pinned_write_space()
+        .is_some_and(|pin| pin != &scope.scope().space_id);
     if foreign_in_app {
         admit_in_app_address(call, &scope, None).await?;
     }
     admit_in_app_address(call, &scope, Some(project)).await?;
+    let was_wide = scope.auth().can_access_space_wide(&scope.scope().space_id);
+    let initial_pin = scope
+        .auth()
+        .spaces()
+        .get(&scope.scope().space_id)
+        .and_then(|grant| grant.project_root.clone());
     let item = match call
         .registry
         .catalog
@@ -377,18 +414,15 @@ pub(in super::super) async fn project_for_folder(
     {
         Ok(item) => item,
         Err(err) => {
-            if foreign_in_app
-                && notarium_core::auth::PendingTaint::commits_on_error(&err)
-                && !call
-                    .witness_foreign_space_error_if_live(
-                        &scope.scope().space_id,
-                        super::super::ForeignSpaceWitnessKind::Projects,
-                    )
-                    .await?
-            {
-                return Err(DomainError::ResourceNotFound.into());
-            }
-            return Err(err);
+            return Err(settle_project_lookup_error(
+                call,
+                &scope,
+                foreign_in_app,
+                was_wide,
+                initial_pin.as_ref(),
+                err,
+            )
+            .await?);
         }
     };
     if item.folder != *project {

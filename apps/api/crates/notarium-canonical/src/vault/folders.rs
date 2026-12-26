@@ -177,8 +177,9 @@ impl CanonicalStore {
     }
 
     /// Renames a vault ancestor folder only while the active binding and the
-    /// note's live ancestor chain still match the observed prefix inside the
-    /// write transaction.
+    /// note's live ancestor chain and folded folder path still match the
+    /// observed state inside the write transaction.
+    #[allow(clippy::too_many_arguments)]
     pub async fn rename_vault_folder_for_note(
         &self,
         ctx: SpaceContext,
@@ -186,6 +187,7 @@ impl CanonicalStore {
         note: notarium_core::ids::NoteId,
         expected_note_revision: notarium_core::ids::RevisionId,
         expected_ancestors: Vec<FolderId>,
+        expected_folder_path: String,
         request: notarium_core::ports::Mutation<notarium_core::ports::RenameFolder>,
     ) -> Result<notarium_core::ports::Committed<notarium_core::ports::FolderRevision>, PortError>
     {
@@ -198,6 +200,7 @@ impl CanonicalStore {
                 note,
                 expected_note_revision,
                 expected_ancestors,
+                expected_folder_path,
             },
         )
         .await

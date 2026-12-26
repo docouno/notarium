@@ -1996,4 +1996,43 @@ mod tests {
         assert_eq!(strip_folder_prefix("shared-other/a", "Shared"), None);
         assert_eq!(strip_folder_prefix("", "Shared"), None);
     }
+
+    #[test]
+    fn folder_route_requires_space_wide_when_subtree_contains_project() {
+        use super::{FolderOperation, FolderRoute, ToolName};
+        use notarium_core::{
+            classes::DocClass,
+            ids::{FolderId, HistoryIncarnation, RevisionId, SpaceId},
+            model::HistoryScope,
+        };
+
+        let scope = HistoryScope {
+            space_id: SpaceId::from_bytes([1; 16]),
+            incarnation: HistoryIncarnation::from_bytes([2; 16]),
+        };
+        let project = FolderId::from_bytes([3; 16]);
+        let mut route = FolderRoute {
+            scope,
+            folder: FolderId::from_bytes([4; 16]),
+            revision: RevisionId::from_bytes([5; 16]),
+            mutation_class: DocClass::UserDoc,
+            addressed_project: Some(project.clone()),
+            planned_project: Some(project),
+            is_project: false,
+            contains_project: false,
+            space_metadata_probed: false,
+            operation: FolderOperation::Rename,
+            ancestor_revisions: Vec::new(),
+        };
+        assert!(!route.requires_space_wide_post_write(ToolName::RenameFolder));
+        assert!(!route.requires_space_wide_post_write(ToolName::MoveFolder));
+        assert!(route.requires_space_wide_post_write(ToolName::RenameProject));
+
+        route.contains_project = true;
+        assert!(route.requires_space_wide_post_write(ToolName::RenameFolder));
+        assert!(route.requires_space_wide_post_write(ToolName::MoveFolder));
+        let err_scope = route.error_scope(ToolName::RenameFolder);
+        assert!(err_scope.requires_space_wide);
+        assert!(err_scope.record_space_metadata);
+    }
 }

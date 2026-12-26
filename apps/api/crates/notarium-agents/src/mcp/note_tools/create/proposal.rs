@@ -361,7 +361,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                         delta,
                         foreign: std::collections::BTreeMap::new(),
                         required_scopes,
-                        known_notes: Vec::new(),
+                        known_notes: None,
                     });
                 }
                 let code = provider.batch_domain_error_code(&error);

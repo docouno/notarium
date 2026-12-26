@@ -1214,6 +1214,7 @@ pub(super) async fn needs_proposal(
             let mut seen_from = std::collections::BTreeSet::new();
             let mut deferred_collision: Option<corpus::DeferredNoteCollision> = None;
             let mut any_collision_touches_foreign_non_instance = false;
+            let mut requires_proposal = false;
             for item in items {
                 if !organize::is_valid_link_item(item) {
                     continue;
@@ -1246,23 +1247,19 @@ pub(super) async fn needs_proposal(
                                                         .contains(&located.facts.class)
                                             });
                                 if writable {
-                                    let extra = scope
-                                        .auth()
-                                        .can_access_space_wide(&scope.scope().space_id)
-                                        .then(|| {
-                                            let kind = if located.facts.class == DocClass::Skill {
-                                                super::ForeignSpaceWitnessKind::Skill
-                                            } else {
-                                                super::ForeignSpaceWitnessKind::Metadata
-                                            };
-                                            (scope.scope().space_id.clone(), kind)
-                                        });
-                                    let spaces =
-                                        harvest_and_rollback(&trigger_foreign_spaces, extra);
-                                    return Ok(ProposalDecision::Proposal {
-                                        prebound_exceeded,
-                                        trigger_foreign_spaces: spaces,
-                                    });
+                                    requires_proposal = true;
+                                    if scope.auth().can_access_space_wide(&scope.scope().space_id) {
+                                        let kind = if located.facts.class == DocClass::Skill {
+                                            super::ForeignSpaceWitnessKind::Skill
+                                        } else {
+                                            super::ForeignSpaceWitnessKind::Metadata
+                                        };
+                                        super::merge_foreign_space(
+                                            &mut trigger_foreign_spaces,
+                                            scope.scope().space_id.clone(),
+                                            kind,
+                                        );
+                                    }
                                 }
                             }
                             Err(error) if corpus::hidden(&error) => (),
@@ -1302,6 +1299,13 @@ pub(super) async fn needs_proposal(
                         return Err(error);
                     }
                 }
+            }
+            if requires_proposal {
+                let spaces = harvest_and_rollback(&trigger_foreign_spaces, None);
+                return Ok(ProposalDecision::Proposal {
+                    prebound_exceeded,
+                    trigger_foreign_spaces: spaces,
+                });
             }
             if let Some(collision) = deferred_collision {
                 if call.auth.taint().is_tainted() || any_collision_touches_foreign_non_instance {

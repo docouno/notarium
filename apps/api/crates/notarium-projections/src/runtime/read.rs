@@ -933,10 +933,11 @@ impl ProjectionEngine {
             .map_err(|error| if after.is_some() { stale() } else { error })?;
         let scoped_folder =
             folder.is_some() && !ctx.auth().can_access_space_wide(&cut.cut.scope.space_id);
-        let (mut candidates, head, origins) = {
+        let (mut candidates, head, origins, source_folder) = {
             let permit = cut.live.try_read()?;
             let entry = query::view_authorization_folder(source, folder.as_ref());
-            authorize_query(&permit, ctx, &cut.root_folder_id, entry, true)?;
+            let authorized_folder =
+                authorize_query(&permit, ctx, &cut.root_folder_id, entry, true)?;
             let mut universe = query::structural_universe(&index, permit.space(), ctx.auth())?;
             if scoped_folder {
                 query::exclude_space_service(&index, &mut universe)?;
@@ -958,7 +959,15 @@ impl ProjectionEngine {
             let head = permit.head();
             self.authorize_view_revision(ctx, cut, permit, &request.view.note, view_revision)
                 .await?;
-            (candidates, head, origins)
+            (
+                candidates,
+                head,
+                origins,
+                FolderRef {
+                    space_id: cut.cut.scope.space_id.clone(),
+                    folder_id: authorized_folder,
+                },
+            )
         };
         let mut exact = BTreeMap::new();
         for (id, row) in &state.overlay {
@@ -1069,6 +1078,7 @@ impl ProjectionEngine {
             groups: selection.groups,
             effective_read: state.read.id.clone(),
             view_revision: view_revision.clone(),
+            source_folder: Some(source_folder),
         })
     }
 

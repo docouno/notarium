@@ -69,10 +69,12 @@ pub(super) async fn note_in_space_preflight(
 
 pub(super) struct DeferredNoteCollision {
     pub(super) foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
-    pub(super) known_notes: Vec<(
-        notarium_core::model::HistoryScope,
-        notarium_core::auth::ResourceFacts,
-    )>,
+    pub(super) known_notes: std::sync::Arc<
+        [(
+            notarium_core::model::HistoryScope,
+            notarium_core::auth::ResourceFacts,
+        )],
+    >,
     pub(super) error: PortError,
 }
 
@@ -138,7 +140,7 @@ pub(super) async fn locate_note_preflight_deferred(
             if !call.is_in_app() {
                 return Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
                     foreign: std::collections::BTreeMap::new(),
-                    known_notes: Vec::new(),
+                    known_notes: std::sync::Arc::from([]),
                     error,
                 }));
             }
@@ -183,7 +185,7 @@ pub(super) async fn locate_note_preflight_deferred(
             }
             Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
                 foreign,
-                known_notes,
+                known_notes: known_notes.into(),
                 error: witness_err.unwrap_or(error),
             }))
         }
@@ -1606,6 +1608,7 @@ pub(super) async fn witness_folder_readonly_in_writable_space(
     write_scope: &SpaceContext,
     space: &notarium_core::auth::Space,
     target: &FolderRef,
+    expected_project: Option<&FolderId>,
     class: DocClass,
 ) -> Result<(), PortError> {
     if witness_call.is_in_app()
@@ -1614,9 +1617,16 @@ pub(super) async fn witness_folder_readonly_in_writable_space(
             .authorize_direct_class_write(space, class, false)
             .is_ok()
     {
-        record_folder_origin(witness_call, witness_scope, target)
+        let origin = record_folder_origin_info(witness_call, witness_scope, target)
             .await
             .map_err(|err| witness_call.collapse_hidden(err))?;
+        if origin
+            .as_ref()
+            .is_some_and(|info| info.project.as_ref() != expected_project)
+        {
+            witness_folder_project_change(witness_call, witness_scope)
+                .map_err(|err| witness_call.collapse_hidden(err))?;
+        }
     }
     Ok(())
 }
@@ -1907,6 +1917,7 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
                 write_scope,
                 &folder.space,
                 target,
+                folder.project.as_ref(),
                 class,
             )
             .await
@@ -2153,5 +2164,57 @@ mod tests {
                 && sanitize_text("a < b").is_none(),
             "benign markup without control tags must not allocate or escape"
         );
+    }
+
+    #[test]
+    fn leaf_prefix_probes_distinguish_leaf_from_non_leaf_in_nested_projects() {
+        use super::{probes_create_prefix, probes_prefix};
+        use crate::mcp::note_tools::ProjectRoute;
+        use notarium_core::{
+            ids::{FolderId, HistoryIncarnation, SpaceId},
+            model::{FolderRef, HistoryScope},
+        };
+
+        assert!(!probes_prefix("work", "work"));
+        assert!(!probes_prefix("work", "docs"));
+        assert!(!probes_prefix("work/leaf-proj", ""));
+        assert!(!probes_prefix("work/leaf-proj", "docs"));
+        assert!(probes_prefix("work/leaf-proj", "leaf-proj"));
+        assert!(probes_prefix("work/leaf-proj", "LEAF-PROJ"));
+        assert!(probes_prefix("work/leaf-proj", "docs/sub"));
+
+        let space_id = SpaceId::from_bytes([1; 16]);
+        let scope = HistoryScope {
+            space_id: space_id.clone(),
+            incarnation: HistoryIncarnation::from_bytes([2; 16]),
+        };
+        let nested_route = ProjectRoute {
+            scope: scope.clone(),
+            reference: FolderRef {
+                space_id: space_id.clone(),
+                folder_id: FolderId::from_bytes([3; 16]),
+            },
+            space_metadata_probed: false,
+            project_prefix_digest: (2, super::normalized_prefix_digest(&["work", "leaf-proj"])),
+            leaf_prefix_digest: super::normalized_prefix_digest(&["leaf-proj"]),
+        };
+        assert!(!probes_create_prefix(&nested_route, ""));
+        assert!(!probes_create_prefix(&nested_route, "docs"));
+        assert!(probes_create_prefix(&nested_route, "leaf-proj"));
+        assert!(probes_create_prefix(&nested_route, "LEAF-PROJ"));
+        assert!(probes_create_prefix(&nested_route, "docs/sub"));
+
+        let top_route = ProjectRoute {
+            scope,
+            reference: FolderRef {
+                space_id,
+                folder_id: FolderId::from_bytes([4; 16]),
+            },
+            space_metadata_probed: false,
+            project_prefix_digest: (1, super::normalized_prefix_digest(&["work"])),
+            leaf_prefix_digest: super::normalized_prefix_digest(&["work"]),
+        };
+        assert!(!probes_create_prefix(&top_route, "work"));
+        assert!(!probes_create_prefix(&top_route, "docs/sub"));
     }
 }

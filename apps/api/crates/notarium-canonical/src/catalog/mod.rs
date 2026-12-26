@@ -485,67 +485,70 @@ impl ControlCatalogPort for CanonicalStore {
         check: FolderWriteCheck,
     ) -> PortFuture<'_, bool> {
         Box::pin(async move {
-            if let Some(effect) = ctx.canonical_effect() {
+            let effect = ctx.canonical_effect().cloned();
+            if let Some(effect) = &effect {
                 effect.check()?;
             }
             let inner = std::sync::Arc::clone(&self.inner);
             let budget = ctx.budget.clone();
-            self.with_read_tx_budget(Some(&budget), move |tx| {
-                Box::pin(async move {
-                    let space = load_space_record(tx, &ctx.scope().space_id).await?;
-                    ctx.check_current(&space.scope)?;
-                    inner.check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
-                    ctx.auth().authorize_space_write(&space.space)?;
-                    let class = ctx.auth().folder_mutation_class(&space.space.id)?;
-                    let anc = crate::domain::common::load_folder_ancestry_tx(
-                        tx,
-                        &space.space.id,
-                        &folder,
-                        matches!(check, FolderWriteCheck::Live(_)),
-                    )
-                    .await?;
-                    if anc.folder_lifecycle == Lifecycle::Purged {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    ctx.auth()
-                        .can_view_folder(&space.space, anc.project.as_ref())?;
-                    if anc.project.as_ref() == Some(&folder) {
-                        crate::domain::folders::authorize_project_space_write(
-                            ctx.auth(),
-                            &space.space,
-                        )?;
-                    }
-                    let facts = anc.for_folder(&space.space, class);
-                    ctx.auth().authorize_direct_write(&facts, &facts)?;
-                    let current = anc
-                        .ancestor_revisions
-                        .into_iter()
-                        .next()
-                        .ok_or(DomainError::ResourceNotFound)?;
-                    if let FolderWriteCheck::Live(expected) = check
-                        && current != expected
-                    {
-                        return Err(DomainError::RevisionConflict {
-                            current,
-                            lineage: None,
+            let result = self
+                .with_read_tx_budget(Some(&budget), move |tx| {
+                    Box::pin(async move {
+                        let space = load_space_record(tx, &ctx.scope().space_id).await?;
+                        ctx.check_current(&space.scope)?;
+                        inner.check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
+                        ctx.auth().authorize_space_write(&space.space)?;
+                        let class = ctx.auth().folder_mutation_class(&space.space.id)?;
+                        let anc = crate::domain::common::load_folder_ancestry_tx(
+                            tx,
+                            &space.space.id,
+                            &folder,
+                            matches!(check, FolderWriteCheck::Live(_)),
+                        )
+                        .await?;
+                        if anc.folder_lifecycle == Lifecycle::Purged {
+                            return Err(DomainError::ResourceNotFound.into());
                         }
-                        .into());
-                    }
-                    let subtree = crate::domain::folders::authorize_folder_subtree_tx(
-                        tx,
-                        &space,
-                        &folder,
-                        ctx.auth(),
-                        true,
-                    )
-                    .await?;
-                    if let Some(effect) = ctx.canonical_effect() {
-                        effect.check()?;
-                    }
-                    Ok(subtree.contains_project)
+                        ctx.auth()
+                            .can_view_folder(&space.space, anc.project.as_ref())?;
+                        if anc.project.as_ref() == Some(&folder) {
+                            crate::domain::folders::authorize_project_space_write(
+                                ctx.auth(),
+                                &space.space,
+                            )?;
+                        }
+                        let facts = anc.for_folder(&space.space, class);
+                        ctx.auth().authorize_direct_write(&facts, &facts)?;
+                        let current = anc
+                            .ancestor_revisions
+                            .into_iter()
+                            .next()
+                            .ok_or(DomainError::ResourceNotFound)?;
+                        if let FolderWriteCheck::Live(expected) = check
+                            && current != expected
+                        {
+                            return Err(DomainError::RevisionConflict {
+                                current,
+                                lineage: None,
+                            }
+                            .into());
+                        }
+                        let subtree = crate::domain::folders::authorize_folder_subtree_tx(
+                            tx,
+                            &space,
+                            &folder,
+                            ctx.auth(),
+                            true,
+                        )
+                        .await?;
+                        Ok(subtree.contains_project)
+                    })
                 })
-            })
-            .await
+                .await;
+            if let Some(effect) = &effect {
+                effect.check()?;
+            }
+            result
         })
     }
     fn preflight_folder_change(
@@ -556,30 +559,32 @@ impl ControlCatalogPort for CanonicalStore {
         change: FolderChangePreflight,
     ) -> PortFuture<'_, FolderPreflightOutcome> {
         Box::pin(async move {
-            if let Some(effect) = ctx.canonical_effect() {
+            let effect = ctx.canonical_effect().cloned();
+            if let Some(effect) = &effect {
                 effect.check()?;
             }
             let budget = ctx.budget.clone();
-            self.with_read_tx_budget(Some(&budget), move |tx| {
-                Box::pin(async move {
-                    let space = load_space_record(tx, &ctx.scope().space_id).await?;
-                    ctx.check_current(&space.scope)?;
-                    let outcome = crate::domain::folders::preflight_folder_change_tx(
-                        tx,
-                        &space,
-                        ctx.auth(),
-                        &folder,
-                        expected_revision,
-                        change,
-                    )
-                    .await?;
-                    if let Some(effect) = ctx.canonical_effect() {
-                        effect.check()?;
-                    }
-                    Ok(outcome)
+            let result = self
+                .with_read_tx_budget(Some(&budget), move |tx| {
+                    Box::pin(async move {
+                        let space = load_space_record(tx, &ctx.scope().space_id).await?;
+                        ctx.check_current(&space.scope)?;
+                        crate::domain::folders::preflight_folder_change_tx(
+                            tx,
+                            &space,
+                            ctx.auth(),
+                            &folder,
+                            expected_revision,
+                            change,
+                        )
+                        .await
+                    })
                 })
-            })
-            .await
+                .await;
+            if let Some(effect) = &effect {
+                effect.check()?;
+            }
+            result
         })
     }
     fn note(&self, ctx: AccountContext, reference: NoteRef) -> PortFuture<'_, CatalogNote> {

@@ -81,7 +81,9 @@ pub struct ProjectionFixtures {
     pub(super) swap_next_note_metadata_batch_for_test: AtomicBool,
     pub(super) fail_next_project_counts: Mutex<Option<DomainError>>,
     pub(super) fail_next_query_graph: Mutex<Option<DomainError>>,
+    pub(super) fail_next_query_view: Mutex<Option<DomainError>>,
     pub(super) fail_next_search: Mutex<Option<DomainError>>,
+    pub(super) note_delete_calls: AtomicUsize,
     pub(super) project_bootstraps: AtomicUsize,
     after_project_bootstrap: Mutex<Option<MutationPause>>,
     before_child_folders: Mutex<Option<MutationPause>>,
@@ -91,6 +93,7 @@ pub struct ProjectionFixtures {
     directory: Mutex<BTreeMap<EffectiveReadId, NoteQuery>>,
     before_note_read: Mutex<Option<MutationPause>>,
     before_note_metadata: Mutex<Option<MutationPause>>,
+    before_note_metadata_for: Mutex<Option<(NoteId, MutationPause)>>,
     before_note_metadata_batch: Mutex<Option<MutationPause>>,
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
@@ -106,6 +109,7 @@ pub struct ProjectionFixtures {
     lose_note_create_acks: Mutex<usize>,
     fail_nth_create_note_not_committed: Mutex<Option<usize>>,
     fail_next_move_note_not_committed: Mutex<bool>,
+    fail_next_link_not_committed: Mutex<bool>,
     fail_nth_link_many_not_committed: Mutex<Option<usize>>,
     pub fail_create_at: Mutex<Option<(NoteId, DomainError)>>,
     pub fail_next_create_domain: Mutex<Option<DomainError>>,
@@ -207,6 +211,22 @@ impl ProjectionFixtures {
 
     pub fn pause_note_metadata(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_note_metadata)
+    }
+
+    pub fn pause_note_metadata_for(
+        &self,
+        note: NoteId,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        let (entered, observed) = oneshot::channel();
+        let (resume, release) = oneshot::channel();
+        assert!(
+            self.before_note_metadata_for
+                .lock()
+                .unwrap()
+                .replace((note, MutationPause { entered, release }))
+                .is_none()
+        );
+        (observed, resume)
     }
 
     pub fn pause_note_metadata_batch(
@@ -314,6 +334,10 @@ impl ProjectionFixtures {
     /// Fail the next `move_note` call with `DeadlineExceeded(NotCommitted)`.
     pub fn fail_next_move_note_not_committed(&self) {
         *self.fail_next_move_note_not_committed.lock().unwrap() = true;
+    }
+
+    pub fn fail_next_link_not_committed(&self) {
+        *self.fail_next_link_not_committed.lock().unwrap() = true;
     }
 
     /// Fail the 1-based `nth` `link_many` call with `DeadlineExceeded(NotCommitted)`.
@@ -503,6 +527,17 @@ canonical_port!(NoteWritePort;
         request: Mutation<Link>,
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         Box::pin(async move {
+            if std::mem::take(&mut *self.1.fail_next_link_not_committed.lock().unwrap()) {
+                return Err(PortError::DeadlineExceeded(
+                    OperationalFailure::new(
+                        ContentDigest::from_bytes([173; 32]),
+                        CommitEffect::NotCommitted,
+                        RetryAdvice::RetrySameCommand,
+                        true,
+                    )
+                    .unwrap(),
+                ));
+            }
             if let Some(err) = self.1.fail_next_link_domain.lock().unwrap().take() {
                 if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
                     hook();
@@ -523,6 +558,7 @@ canonical_port!(NoteWritePort;
         request: Mutation<DeleteNote>,
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         Box::pin(async move {
+            self.1.note_delete_calls.fetch_add(1, Ordering::SeqCst);
             MutationPause::enter(&self.1.before_note_delete, ctx.budget.cancellation.clone()).await;
             if let Some(err) = self.1.fail_next_delete_domain.lock().unwrap().take() {
                 if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
@@ -1249,6 +1285,18 @@ impl NoteReadPort for TestEngine {
                 ctx.budget.cancellation.clone(),
             )
             .await;
+            let note_pause = {
+                let mut slot = self.1.before_note_metadata_for.lock().unwrap();
+                if slot.as_ref().is_some_and(|(id, _)| *id == request.note) {
+                    slot.take().map(|(_, pause)| pause)
+                } else {
+                    None
+                }
+            };
+            if let Some(pause) = note_pause {
+                let _ = pause.entered.send(ctx.budget.cancellation.clone());
+                let _ = pause.release.await;
+            }
             {
                 let mut guard = self.1.fail_note_metadata_for.lock().unwrap();
                 if guard
@@ -1330,6 +1378,9 @@ impl ViewGraphPort for TestEngine {
         ctx: SpaceContext,
         request: ReadRequest<ViewQuery>,
     ) -> PortFuture<'_, ViewResult> {
+        if let Some(error) = self.1.fail_next_query_view.lock().unwrap().take() {
+            return Box::pin(async move { Err(error.into()) });
+        }
         if let Some(real) = self.1.real.get() {
             let required = match &request {
                 ReadRequest::Open {
@@ -1407,6 +1458,7 @@ impl ViewGraphPort for TestEngine {
                 }],
                 effective_read: read,
                 view_revision: view_meta.metadata.revision().clone(),
+                source_folder: None,
             })
         })
     }

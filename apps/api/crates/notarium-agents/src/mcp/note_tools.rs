@@ -422,7 +422,17 @@ async fn record_known_or_id_note_witness(
     if let Some(meta) = known_metadata {
         corpus::note_metadata(provider, provider_scope, meta)
             .await
-            .map_err(|err| provider.collapse_hidden(err))
+            .map_err(|err| provider.collapse_hidden(err))?;
+        if meta
+            .current_project()
+            .map(|project| project.folder_id)
+            .as_ref()
+            != expected_project
+        {
+            corpus::witness_folder_project_change(provider, provider_scope)
+                .map_err(|err| provider.collapse_hidden(err))?;
+        }
+        Ok(())
     } else {
         let live_project = corpus::record_note_origin_by_id(provider, provider_scope, note)
             .await

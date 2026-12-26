@@ -304,12 +304,14 @@ pub enum AbilitySkillLink {
 pub const MAX_ATTACHED_SKILLS: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AbilityVersion {
     pub scope: AbilityScope,
     pub revision: RevisionId,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetAbilityMute {
     pub ability: AbilityIdentity,
     pub muted: bool,

@@ -996,7 +996,7 @@ async fn edit_mute(
             },
         )
         .await?;
-    call.mark_committed();
+    call.mark_write_outcome(res.replayed);
     payload["muted"] = json!(res.value.muted);
     Ok(payload)
 }

@@ -66,6 +66,7 @@ pub(crate) struct VaultFolderRenameGuard {
     pub(crate) note: NoteId,
     pub(crate) expected_note_revision: RevisionId,
     pub(crate) expected_ancestors: Vec<FolderId>,
+    pub(crate) expected_folder_path: String,
 }
 
 pub(super) fn write<T>(
@@ -90,11 +91,13 @@ pub(crate) async fn rename_for_vault_note(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<RenameFolder>,
-    guard: VaultFolderRenameGuard,
+    mut guard: VaultFolderRenameGuard,
 ) -> Result<Committed<FolderRevision>, PortError> {
+    ctx.scope().check(&guard.binding.scope)?;
     if guard.expected_ancestors.last() != Some(&request.input.folder) {
         return Err(crate::vault::observation_changed());
     }
+    guard.expected_folder_path = notarium_syntax::unicode::lookup_key(&guard.expected_folder_path);
     submit(
         store,
         ctx,
@@ -196,6 +199,7 @@ async fn submit(
             &guard.note,
             &guard.expected_note_revision,
             &guard.expected_ancestors,
+            &guard.expected_folder_path,
         ))?;
         let mut hash = blake3::Hasher::new();
         hash.update(b"vault-folder-rename-v1");
@@ -233,6 +237,7 @@ async fn submit(
                         &guard.note,
                         &guard.expected_note_revision,
                         &guard.expected_ancestors,
+                        &guard.expected_folder_path,
                     )
                     .await?;
                 }
