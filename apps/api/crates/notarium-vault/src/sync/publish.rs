@@ -7,7 +7,7 @@ use notarium_canonical::vault::{VaultHandoff, VaultNote, VaultObservation};
 use notarium_core::{
     classes::DocClass,
     error::PortError,
-    ids::{ContentDigest, NoteId, RevisionId},
+    ids::{ContentDigest, FolderId, NoteId, RevisionId},
     ports::{FilenamePin, RoomFenceState},
 };
 
@@ -46,14 +46,23 @@ impl Worker<'_> {
         expected: Option<VaultObservation>,
         actual: VaultObservation,
     ) -> Result<(), VaultError> {
-        self.store
-            .put_vault_observation(
-                self.config.context.clone(),
-                &self.binding,
-                expected.clone(),
-                actual.clone(),
-            )
-            .await?;
+        Box::pin(self.confirm_observation_fenced(expected, actual, None)).await
+    }
+
+    pub(super) async fn confirm_observation_fenced(
+        &mut self,
+        expected: Option<VaultObservation>,
+        actual: VaultObservation,
+        watch_fence: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<(), VaultError> {
+        Box::pin(self.store.put_vault_observation_fenced(
+            self.config.context.clone(),
+            &self.binding,
+            expected.clone(),
+            actual.clone(),
+            watch_fence,
+        ))
+        .await?;
         self.clear_move_claims(&actual.note)?;
         if let Some(expected) = expected
             && expected.path.key != actual.path.key
@@ -501,7 +510,13 @@ impl Worker<'_> {
                 }
                 if old_path == target {
                     if observed.bytes == bytes.as_bytes() {
-                        let actual = observation(&current, &target, &observed.stamp)?;
+                        let ancestors = published_ancestors(
+                            &target,
+                            Some(&preferred),
+                            previous.as_ref(),
+                            &current,
+                        );
+                        let actual = observation(&current, &target, ancestors, &observed.stamp)?;
                         if &actual == old {
                             return Ok(());
                         }
@@ -530,9 +545,13 @@ impl Worker<'_> {
                 return Ok(());
             }
         }
-        self.place_note(target, &current, bytes, previous, expected, retire)
-            .await
-            .map(|_| ())
+        let ancestors =
+            published_ancestors(&target, Some(&preferred), previous.as_ref(), &current).to_vec();
+        Box::pin(self.place_note(
+            target, &current, ancestors, bytes, previous, expected, retire,
+        ))
+        .await
+        .map(|_| ())
     }
 
     // A series of canonical renames can exchange names while the vault
@@ -764,16 +783,18 @@ impl Worker<'_> {
             && self.vault.recovered_capture(&slot)?.is_none())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn place_note(
         &mut self,
         target: PathBuf,
         current: &VaultNote,
+        ancestors: Vec<FolderId>,
         bytes: String,
         previous: Option<VaultObservation>,
         expected: Option<FileStamp>,
         retire: Option<(PathBuf, FileStamp)>,
     ) -> Result<bool, VaultError> {
-        let desired = desired(current, bytes.as_bytes());
+        let desired = desired(current, ancestors, bytes.as_bytes());
         // Even a no-replace stage with both names missing can have a SQL
         // confirmation. Resolve it before taking the local rename guard.
         if let Ok(Some(mut intent)) = self.placement_intent(&target)
@@ -2002,7 +2023,10 @@ impl Worker<'_> {
             .unwrap_or("note");
         let filename = carrier::conflict_filename(slug, &current.note.revision)?;
         let conflict = target.with_file_name(filename.as_str());
-        let copy = desired(current, source.as_bytes());
+        let preferred = note_path(&current.folders, &current.slug).ok();
+        let ancestors =
+            published_ancestors(target, preferred.as_deref(), Some(old), current).to_vec();
+        let copy = desired(current, ancestors.clone(), source.as_bytes());
         let copy_exists = if self.journal.has_conflict_copy(&conflict, &copy) {
             match self.read_disk(&conflict) {
                 Ok(file) => file.is_some_and(|observed| observed.stamp.digest == copy.disk_digest),
@@ -2043,16 +2067,16 @@ impl Worker<'_> {
         } else {
             (None, Some((relative.to_owned(), stamp.clone())))
         };
-        if self
-            .place_note(
-                target.to_owned(),
-                current,
-                bytes,
-                Some(old.clone()),
-                expected,
-                retire,
-            )
-            .await?
+        if Box::pin(self.place_note(
+            target.to_owned(),
+            current,
+            ancestors,
+            bytes,
+            Some(old.clone()),
+            expected,
+            retire,
+        ))
+        .await?
         {
             // The input is now safe at its last witnessed name. A newer
             // canonical placement still needs normal pin and owner checks.
@@ -2475,8 +2499,11 @@ impl Worker<'_> {
             self.conflict(target, ConflictReason::InvalidCarrier, None)?;
             return Ok(ConversionPublication::Pending);
         };
-        let mut desired = desired(&current, bytes.as_bytes());
-        desired.ancestors = handoff.observation.ancestors.clone();
+        let mut desired = desired(
+            &current,
+            handoff.observation.ancestors.clone(),
+            bytes.as_bytes(),
+        );
         desired.conversion_path = note_path(&current.folders, &current.slug).ok();
         // The worker may have replaced the source just before the writer
         // converted the previous binding, or previous conversion intents
@@ -3108,11 +3135,27 @@ impl Worker<'_> {
     }
 }
 
-fn desired(current: &VaultNote, bytes: &[u8]) -> DesiredFile {
+fn published_ancestors<'a>(
+    target: &Path,
+    preferred: Option<&Path>,
+    previous: Option<&'a VaultObservation>,
+    current: &'a VaultNote,
+) -> &'a [FolderId] {
+    if let Some(old) = previous
+        && Path::new(&old.path.relative) == target
+        && preferred.is_none_or(|pref| pref != target)
+    {
+        &old.ancestors
+    } else {
+        &current.ancestors
+    }
+}
+
+fn desired(current: &VaultNote, ancestors: Vec<FolderId>, bytes: &[u8]) -> DesiredFile {
     DesiredFile {
         note: current.note.note.clone(),
         revision: current.note.revision.clone(),
-        ancestors: current.ancestors.clone(),
+        ancestors,
         carrier_digest: current.carrier_digest,
         disk_digest: digest(bytes),
         conversion_path: None,
@@ -3122,13 +3165,14 @@ fn desired(current: &VaultNote, bytes: &[u8]) -> DesiredFile {
 fn observation(
     current: &VaultNote,
     target: &Path,
+    ancestors: &[FolderId],
     stamp: &FileStamp,
 ) -> Result<VaultObservation, VaultError> {
     Ok(VaultObservation {
         note: current.note.note.clone(),
         revision: current.note.revision.clone(),
         path: vault_path(target)?,
-        ancestors: current.ancestors.clone(),
+        ancestors: ancestors.to_vec(),
         file: file_stamp(stamp),
         carrier_digest: current.carrier_digest,
     })

@@ -122,6 +122,13 @@ impl ControlPort for ControlPlane {
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode> {
         Box::pin(self.control.get_episode(ctx, episode))
     }
+    fn episode_project_hint(
+        &self,
+        ctx: AccountContext,
+        episode: EpisodeId,
+    ) -> PortFuture<'_, Option<FolderRef>> {
+        Box::pin(self.control.episode_project_hint(ctx, episode))
+    }
     fn get_episode_by_name(
         &self,
         ctx: AccountContext,

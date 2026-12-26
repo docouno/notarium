@@ -313,6 +313,9 @@ retries the recorded deletion with backoff.
   The owner, kind and project of a thread must agree across all revisions. A folder must have an acyclic path to its Space
   root within the depth limit throughout each visibility interval. An ancestor
   move can change that path even when no descendant has a new revision.
+  Vault observation and handoff rows (`vault_observations`, `vault_handoffs`)
+  must carry an acyclic `ancestors_json` chain whose depth matches `rel_path`
+  and whose JSON payload stays within bounded size.
   Verification splits the interval at parent changes and rejects historical
   projects under reserved folders. Siblings can share verified intervals.
   The PostgreSQL verifier indexes unordered historical edges in a temporary

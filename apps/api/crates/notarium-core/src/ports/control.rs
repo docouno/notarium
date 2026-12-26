@@ -149,6 +149,7 @@ where
 pub struct MembershipResult {
     pub space: SpaceId,
     pub member: PrincipalId,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub role: Option<SpaceRole>,
 }
 #[derive(Clone, Debug)]
@@ -414,9 +415,11 @@ pub struct StartEpisode {
     /// Initial hint for a new session. Resume retains the stored selection;
     /// changing an existing selection requires `EpisodeMutation::Full` or
     /// `EpisodeMutation::BindRole`.
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub project_hint: Option<FolderRef>,
     /// Optional role to bind atomically in the same write transaction when
     /// starting or resuming this session (forbidden for `BearerScope::Read`).
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub active_role: Option<AbilityRef>,
     /// Optimistic precondition on the session's stored `project_hint` so
     /// bare-name role resolution cannot race a concurrent project switch.
@@ -602,6 +605,11 @@ pub trait ControlPort: Send + Sync {
         request: AccountMutation<StartEpisode>,
     ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>>;
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode>;
+    fn episode_project_hint(
+        &self,
+        ctx: AccountContext,
+        episode: EpisodeId,
+    ) -> PortFuture<'_, Option<FolderRef>>;
     fn get_episode_by_name(
         &self,
         ctx: AccountContext,

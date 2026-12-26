@@ -30,6 +30,7 @@ pub(crate) const SESSION_BY_OWNER_NAME_POSTGRES_SQL: &str =
     "SELECT * FROM v1_control.agent_sessions WHERE owner_id=$1 AND name=$2";
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Started {
     New(EpisodeId),
     Resumed(EpisodeId),
@@ -477,6 +478,30 @@ impl ControlService {
         budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
         self.finish_episode_projection(&budget, CommitEffect::NotCommitted, &current, loaded?)
             .await
+    }
+
+    pub async fn episode_project_hint(
+        &self,
+        ctx: AccountContext,
+        id: EpisodeId,
+    ) -> Result<Option<FolderRef>, PortError> {
+        let budget = OperationBudget::new(ctx.budget.clone());
+        let (mut rtx, auth) = self
+            .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+            .await?;
+        let current = AccountContext::new(auth, budget.context(ctx.budget.request.clone()));
+        let loaded = budget
+            .run(
+                self.load_episode_db(rtx.inner_mut(), &current, &id),
+                CommitEffect::NotCommitted,
+            )
+            .await;
+        budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
+        let loaded = loaded?;
+        if loaded.row.owner_id != current.auth().principal().as_str() {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        stored_project_ref(&loaded.row)
     }
 
     pub async fn get_episode_by_name(

@@ -1076,9 +1076,11 @@ impl ControlService {
                 Ok(Vec::new())
             }
         },CommitEffect::NotCommitted).await?;
-        self.commit_revocations(tx, &budget, &enqueued).await?;
         if enqueued.is_empty() {
+            budget.rollback_tx(tx).await;
             let _ = self.flush_event(&budget, &event).await?;
+        } else {
+            self.commit_revocations(tx, &budget, &enqueued).await?;
         }
         Ok(())
     }

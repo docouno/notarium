@@ -1885,7 +1885,6 @@ impl EngineAuthContext {
         self.visible_folder_path(&facts.space.id, &facts.ancestor_folders, path)
     }
 
-    /// Retain the credential and its existing ceilings in one admitted Space.
     /// Produce an `O(1)` single-Space view of this context for retained cuts
     /// and collision metadata without cloning unrelated Space grants.
     pub fn compact_for_space(&self, space: &SpaceId) -> DomainResult<Self> {
@@ -1911,11 +1910,27 @@ impl EngineAuthContext {
                 spaces.insert(ws.clone(), ws_grant.clone());
             }
         }
+        let mut version_spaces = BTreeMap::new();
+        for id in spaces.keys() {
+            if let Some(&ver) = self.observed_versions.spaces.get(id) {
+                version_spaces.insert(id.clone(), ver);
+            }
+        }
+        if let Some(inactive) = self.inactive_management_space.as_ref()
+            && let Some(&ver) = self.observed_versions.spaces.get(inactive)
+        {
+            version_spaces.insert(inactive.clone(), ver);
+        }
+        let observed_versions = ObservedVersions {
+            principal: self.observed_versions.principal,
+            schedule: self.observed_versions.schedule,
+            spaces: version_spaces,
+        };
         let spaces_narrowed = self.spaces_narrowed || spaces.len() < self.spaces.len();
         let explicit_project_pinned = self.explicit_project_pinned
             || Self::has_project_pin(&spaces, self.instance_space.as_ref());
         let ability_write = self.ability_write && Self::has_writable_space(&spaces);
-        let compacted = Self {
+        let mut compacted = Self {
             principal: self.principal.clone(),
             grant: self.grant.clone(),
             kind: self.kind.clone(),
@@ -1935,12 +1950,13 @@ impl EngineAuthContext {
             in_app_provider: self.in_app_provider.clone(),
             credential: self.credential.clone(),
             bearer_scope: self.bearer_scope,
-            observed_versions: self.observed_versions.clone(),
+            observed_versions,
         };
-        compacted.debug_assert_invariants();
+        compacted.normalize(false);
         Ok(compacted)
     }
 
+    /// Retain the credential and its existing ceilings in one admitted Space.
     pub fn restrict_to_space(&self, space: &SpaceId) -> DomainResult<Self> {
         let grant = self
             .spaces

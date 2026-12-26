@@ -75,6 +75,7 @@ impl DesiredFile {
     pub fn same_revision_bytes(&self, other: &Self) -> bool {
         self.note == other.note
             && self.revision == other.revision
+            && self.ancestors == other.ancestors
             && self.carrier_digest == other.carrier_digest
             && self.disk_digest == other.disk_digest
     }
@@ -1810,7 +1811,7 @@ mod tests {
                     desired: DesiredFile {
                         note: NoteId::from_bytes([23; 16]),
                         revision: RevisionId::from_bytes([23; 16]),
-                        ancestors: vec![],
+                        ancestors: vec![FolderId::from_bytes([23; 16])],
                         carrier_digest: ContentDigest::from_bytes([23; 32]),
                         disk_digest: ContentDigest::from_bytes([24; 32]),
                         conversion_path: None,
@@ -1903,6 +1904,21 @@ mod tests {
                 .conflicts_for_key(Path::new("notes/other.md"))
                 .next()
                 .is_none()
+        );
+        let base_desired = DesiredFile {
+            note: NoteId::from_bytes([25; 16]),
+            revision: RevisionId::from_bytes([25; 16]),
+            ancestors: vec![FolderId::from_bytes([25; 16])],
+            carrier_digest: ContentDigest::from_bytes([25; 32]),
+            disk_digest: ContentDigest::from_bytes([26; 32]),
+            conversion_path: None,
+        };
+        let mut moved_ancestors = base_desired.clone();
+        moved_ancestors.ancestors = vec![FolderId::from_bytes([26; 16])];
+        assert!(base_desired.same_revision_bytes(&base_desired));
+        assert!(
+            !base_desired.same_revision_bytes(&moved_ancestors),
+            "same_revision_bytes must reject intents whose ancestor chains diverge"
         );
     }
 }

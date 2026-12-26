@@ -429,7 +429,7 @@ fn in_app_allows_system_abilities(call: &ToolCallContext<'_>) -> bool {
 /// `call.auth.taint()` and settled only on `Ok` or `commits_on_error` /
 /// forced-cursor exits so transient failures roll back cleanly.
 #[derive(Default)]
-struct AbilityErrorWitnesses {
+pub(super) struct AbilityErrorWitnesses {
     skill_spaces: BTreeSet<SpaceId>,
     system_ability: bool,
     observed_scopes: Vec<(HistoryScope, Option<DocClass>, Option<FolderId>)>,
@@ -724,6 +724,7 @@ async fn admit_and_witness_foreign_ability_target(
         Err(err) if corpus::hidden(&err) => return Err(DomainError::ResourceNotFound.into()),
         Err(err) => return Err(err),
     }
+    err_witnesses.record_observed_scope(call, &scope, Some(DocClass::Skill), None);
     err_witnesses.skill_spaces.insert(space_id.clone());
     if !matches!(call.auth.kind(), PrincipalKind::Keeper(_)) {
         call.auth.taint().mark_external_read();
@@ -739,6 +740,43 @@ async fn admit_and_witness_foreign_ability_target(
         });
     }
     Ok(scope)
+}
+
+async fn load_episode_for_ability(
+    call: &ToolCallContext<'_>,
+    space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+    episode: &EpisodeId,
+    explicit_space_id: Option<&SpaceId>,
+    err_witnesses: &mut AbilityErrorWitnesses,
+) -> Result<Option<notarium_core::ports::AgentEpisode>, PortError> {
+    if !matches!(call.target, EgressTarget::ExternalMcp) {
+        let stored_hint = call
+            .registry
+            .control
+            .episode_project_hint(call.account(), episode.clone())
+            .await?;
+        if let Some(hint) = stored_hint {
+            if let Some(target_space) = explicit_space_id {
+                if &hint.space_id != target_space {
+                    return Ok(None);
+                }
+            } else if is_foreign_non_instance(call, &hint.space_id) {
+                let _ = admit_and_witness_foreign_ability_target(
+                    call,
+                    space_cache,
+                    &hint.space_id,
+                    None,
+                    err_witnesses,
+                )
+                .await?;
+            }
+        }
+    }
+    call.registry
+        .control
+        .get_episode(call.account(), episode.clone())
+        .await
+        .map(Some)
 }
 
 struct AbilityTargetScope {
@@ -791,22 +829,6 @@ async fn resolve_ability_target_scope(
     } else {
         None
     };
-    let fetched_episode = if project_ref.is_none()
-        && preloaded_episode.is_none()
-        && let Some(id) = episode
-    {
-        Some(
-            call.registry
-                .control
-                .get_episode(call.account(), id.clone())
-                .await?,
-        )
-    } else {
-        None
-    };
-    let loaded_episode = preloaded_episode.or(fetched_episode.as_ref());
-    let implicit_chat_episode_primary =
-        loaded_episode.is_some_and(|ep| call.is_implicit_chat_project(ep));
     if !explicit_project_constraint && let Some(sp) = explicit_space {
         let resolved = session::resolve_space_raw(call, sp).await?;
         let space_id = resolved.scope().space_id.clone();
@@ -822,6 +844,17 @@ async fn resolve_ability_target_scope(
             )
             .await?;
         }
+        let fetched_episode = if preloaded_episode.is_none()
+            && let Some(id) = episode
+        {
+            load_episode_for_ability(call, &mut space_cache, id, Some(&space_id), err_witnesses)
+                .await?
+        } else {
+            None
+        };
+        let loaded_episode = preloaded_episode.or(fetched_episode.as_ref());
+        let implicit_chat_episode_primary =
+            loaded_episode.is_some_and(|ep| call.is_implicit_chat_project(ep));
         let grant_root = call
             .auth
             .spaces()
@@ -897,9 +930,20 @@ async fn resolve_ability_target_scope(
         });
     }
 
-    let has_explicit_project = project_ref.is_some()
-        || admitted_project.is_some()
-        || explicit_project.is_some()
+    let explicit_project_target =
+        project_ref.is_some() || admitted_project.is_some() || explicit_project.is_some();
+    let fetched_episode = if !explicit_project_target
+        && preloaded_episode.is_none()
+        && let Some(id) = episode
+    {
+        load_episode_for_ability(call, &mut space_cache, id, None, err_witnesses).await?
+    } else {
+        None
+    };
+    let loaded_episode = preloaded_episode.or(fetched_episode.as_ref());
+    let implicit_chat_episode_primary =
+        loaded_episode.is_some_and(|ep| call.is_implicit_chat_project(ep));
+    let has_explicit_project = explicit_project_target
         || (!implicit_chat_episode_primary
             && loaded_episode.is_some_and(|ep| {
                 ep.project_hint.is_some()
@@ -939,7 +983,7 @@ async fn resolve_ability_target_scope(
                     call,
                     &mut space_cache,
                     &hint.space_id,
-                    Some(hint),
+                    None,
                     err_witnesses,
                 )
                 .await?;
@@ -1315,7 +1359,6 @@ async fn list_with_project(
     let explicit_project_constraint = project_ref.is_some() || args.project.is_some();
     // Stage 1 (zero DB/catalog I/O, zero taint): verify caller authority,
     // credentials, grants, egress target, and pure filter arguments up front.
-    let mut preloaded_episode: Option<notarium_core::ports::AgentEpisode> = None;
     let mut preloaded_default: Option<Option<(SpaceId, Option<FolderId>)>> = None;
     if let Some(saved) = &continuation {
         if saved.static_fingerprint != static_fingerprint {
@@ -1351,16 +1394,16 @@ async fn list_with_project(
         } else {
             None
         };
-        if !explicit_project_constraint
+        let stored_episode_hint = if !explicit_project_constraint
             && let Some(ep_id) = args.session.as_ref()
         {
-            preloaded_episode = Some(
-                call.registry
-                    .control
-                    .get_episode(call.account(), ep_id.clone())
-                    .await?,
-            );
-        }
+            call.registry
+                .control
+                .episode_project_hint(call.account(), ep_id.clone())
+                .await?
+        } else {
+            None
+        };
         let mut has_project_target = false;
         if let Some(proj) = project_ref {
             if cross_space_mismatch(&proj.space_id) {
@@ -1390,42 +1433,22 @@ async fn list_with_project(
                 } if &pp.space_id == space_id
             );
             let same_space_hint = !ignore_session_project_hint
-                && preloaded_episode.as_ref().is_some_and(|ep| {
-                    if ep
-                        .diagnostics
-                        .contains(&EpisodeDiagnostic::ProjectUnavailable)
-                    {
-                        ep.unavailable_project_space.as_ref() == Some(space_id)
-                    } else {
-                        ep.project_hint
-                            .as_ref()
-                            .is_some_and(|hint| &hint.space_id == space_id)
-                    }
-                });
+                && stored_episode_hint
+                    .as_ref()
+                    .is_some_and(|hint| &hint.space_id == space_id);
             has_project_target = if ignore_session_project_hint {
                 grant_root || in_app_primary
             } else {
                 same_space_hint || in_app_primary || grant_root
             };
         } else {
-            if let Some(loaded) = preloaded_episode.as_ref() {
-                if loaded
-                    .diagnostics
-                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
+            if let Some(hint) = stored_episode_hint.as_ref() {
+                if !call.auth.spaces().contains_key(&hint.space_id)
+                    || cross_space_mismatch(&hint.space_id)
                 {
-                    let Some(space_id) = loaded.unavailable_project_space.as_ref() else {
-                        return Err(DomainError::ResourceNotFound.into());
-                    };
-                    if cross_space_mismatch(space_id) {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    has_project_target = true;
-                } else if let Some(hint) = loaded.project_hint.as_ref() {
-                    if cross_space_mismatch(&hint.space_id) {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                    has_project_target = true;
+                    return Err(DomainError::ResourceNotFound.into());
                 }
+                has_project_target = true;
             }
             if !has_project_target
                 && let EgressTarget::InAppProvider {
@@ -1475,7 +1498,7 @@ async fn list_with_project(
         args.project.as_deref(),
         project_ref,
         args.session.as_ref(),
-        preloaded_episode.as_ref(),
+        None,
         preloaded_default,
         ignore_session_project_hint,
         &mut err_witnesses,
@@ -1894,9 +1917,11 @@ pub(super) async fn parse_explicit_identity(
     call: &ToolCallContext<'_>,
     raw: &str,
 ) -> Result<Option<AbilityIdentity>, PortError> {
-    Ok(parse_explicit_identity_scoped(call, raw, None, None, true)
-        .await?
-        .map(ExplicitAbility::into_identity))
+    Ok(
+        parse_explicit_identity_scoped(call, raw, None, None, true, None)
+            .await?
+            .map(ExplicitAbility::into_identity),
+    )
 }
 
 // Filter project membership before picking a Space. A matching ID in an
@@ -1957,6 +1982,7 @@ pub(super) async fn parse_explicit_identity_scoped(
     scoped_space: Option<&SpaceId>,
     project: Option<&FolderRef>,
     allow_any_project: bool,
+    err_witnesses: Option<&mut AbilityErrorWitnesses>,
 ) -> Result<Option<ExplicitAbility>, PortError> {
     let trimmed = raw.trim();
     if let Ok(identity) = AbilityIdentity::parse_mute_key(trimmed) {
@@ -1971,14 +1997,31 @@ pub(super) async fn parse_explicit_identity_scoped(
                 .flatten()
         });
         if let Some(space_id) = target_space {
+            let scanned_instance = std::sync::Mutex::new(None::<SpaceId>);
             let summary = Box::pin(scoped_note_identity(
                 call.registry,
                 |candidate_space| {
                     let candidate_space = candidate_space.clone();
+                    let scanned_instance = &scanned_instance;
                     async move {
                         if call.is_in_app() {
                             match session::space(call, &candidate_space).await {
                                 Ok(ctx) => {
+                                    if call.auth.is_instance_space(&candidate_space) {
+                                        if ctx.auth().spaces().get(&candidate_space).is_none_or(
+                                            |grant| !grant.read_classes.contains(&DocClass::Skill),
+                                        ) {
+                                            return Ok(None);
+                                        }
+                                        *scanned_instance
+                                            .lock()
+                                            .unwrap_or_else(|err| err.into_inner()) =
+                                            Some(candidate_space.clone());
+                                        call.witness_foreign_space_error(
+                                            &candidate_space,
+                                            super::ForeignSpaceWitnessKind::Skill,
+                                        )?;
+                                    }
                                     Ok(Some(AccountContext::new(ctx.auth().clone(), call.budget())))
                                 }
                                 Err(err) if corpus::hidden(&err) => Ok(None),
@@ -1994,8 +2037,15 @@ pub(super) async fn parse_explicit_identity_scoped(
                 call.auth.instance_space(),
                 |id| allow_any_project || project.is_some_and(|p| &p.folder_id == id),
             ))
-            .await?
-            .ok_or(DomainError::ResourceNotFound)?;
+            .await;
+            if let Some(inst_id) = scanned_instance
+                .into_inner()
+                .unwrap_or_else(|err| err.into_inner())
+                && let Some(witnesses) = err_witnesses
+            {
+                witnesses.record_skill_space(call, &inst_id);
+            }
+            let summary = summary?.ok_or(DomainError::ResourceNotFound)?;
             return Ok(Some(ExplicitAbility::Loaded(Box::new(summary))));
         }
         let mut matched: Option<AbilitySummary> = None;
@@ -2105,6 +2155,7 @@ async fn resolve_ability(
         scoped_space,
         target_scope.project.as_ref(),
         allow_any_project,
+        Some(err_witnesses),
     )
     .await?
     {
@@ -3116,16 +3167,16 @@ async fn use_ability(
     let prep_checkpoint = call.egress_checkpoint();
     let mut err_witnesses = AbilityErrorWitnesses::default();
     let mut foreign_observed = false;
-    let preloaded_episode = match args.session.as_ref() {
-        Some(ep_id) => Some(
-            call.registry
-                .control
-                .get_episode(call.account(), ep_id.clone())
-                .await?,
-        ),
-        None => None,
-    };
+    let mut preloaded_episode: Option<notarium_core::ports::AgentEpisode> = None;
     let prepared: Result<PreparedAbilityUse, PortError> = async {
+        if let Some(ep_id) = args.session.as_ref()
+            && (kind == AbilityKind::Role || (args.project.is_none() && args.space.is_none()))
+        {
+            let mut ep_cache = std::collections::HashMap::new();
+            preloaded_episode =
+                load_episode_for_ability(call, &mut ep_cache, ep_id, None, &mut err_witnesses)
+                    .await?;
+        }
         let resolved = resolve_ability(
             call,
             &selector,

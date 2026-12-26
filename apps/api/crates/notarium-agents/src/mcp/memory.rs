@@ -28,6 +28,7 @@ pub(super) struct MemoryArgs {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct MemoryRoute {
     scope: HistoryScope,
     target: MemoryTarget,
@@ -148,7 +149,7 @@ impl MemoryArgs {
                 return Err(error);
             }
         };
-        if let Some(history) = expected {
+        if let Some(history) = expected.or_else(|| boundary_scope.as_ref().map(|s| s.scope())) {
             history.check(&snapshot.scope)?;
         }
         if call.is_in_app() && matches!(target, MemoryTarget::User { .. }) {

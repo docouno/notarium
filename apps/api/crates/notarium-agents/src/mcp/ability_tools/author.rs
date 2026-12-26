@@ -266,7 +266,8 @@ async fn resolve_role_skill_refs(
     for raw in raw_skills {
         let trimmed = raw.trim();
         let summary = if let Some(explicit) =
-            super::parse_explicit_identity_scoped(call, trimmed, space, project, false).await?
+            super::parse_explicit_identity_scoped(call, trimmed, space, project, false, None)
+                .await?
         {
             explicit.into_summary(call).await?
         } else {
@@ -686,6 +687,7 @@ struct EditContentPlan {
     history: HistoryScope,
     kind: AbilityKind,
     version: AbilityVersion,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     resolved_skills: Option<Vec<AbilityIdentity>>,
     rename_file: bool,
     plan_digest: ContentDigest,
@@ -1254,6 +1256,9 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
             saved.resolved_skills.as_deref(),
             validated_inst,
         )?;
+        if notarium_syntax::patch::plan_digest(&plan) != saved.plan_digest {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
         let result = if saved.rename_file
             && let Some(rename_slug) = validated_name.clone()
         {
@@ -1418,4 +1423,54 @@ pub(super) async fn delete(
         "versionToken": committed.value.revision,
         "deleted": true,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_content_plan_requires_resolved_skills_and_denies_unknown_fields() {
+        let space_id = SpaceId::from_bytes([1; 16]);
+        let base = EditContentPlan {
+            identity: AbilityIdentity::Note {
+                note: NoteRef {
+                    space_id: space_id.clone(),
+                    note_id: NoteId::from_bytes([3; 16]),
+                },
+            },
+            history: HistoryScope {
+                space_id: space_id.clone(),
+                incarnation: HistoryIncarnation::from_bytes([2; 16]),
+            },
+            kind: AbilityKind::Skill,
+            version: AbilityVersion {
+                scope: AbilityScope::Space(space_id),
+                revision: RevisionId::from_bytes([4; 16]),
+            },
+            resolved_skills: None,
+            rename_file: false,
+            plan_digest: ContentDigest::from_bytes([5; 32]),
+        };
+        let mut obj = serde_json::to_value(&base).unwrap();
+        // Round-trip with explicit `resolved_skills: null` succeeds.
+        let decoded: EditContentPlan = serde_json::from_value(obj.clone()).unwrap();
+        assert!(decoded.resolved_skills.is_none());
+        // Omitting `resolved_skills` must fail closed.
+        obj.as_object_mut().unwrap().remove("resolved_skills");
+        assert!(
+            serde_json::from_value::<EditContentPlan>(obj).is_err(),
+            "EditContentPlan must reject JSON omitting resolved_skills"
+        );
+        // Unknown field inside nested `history` must fail closed.
+        let mut nested = serde_json::to_value(&base).unwrap();
+        nested["history"]
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".into(), json!(1));
+        assert!(
+            serde_json::from_value::<EditContentPlan>(nested).is_err(),
+            "nested HistoryScope inside EditContentPlan must reject unknown fields"
+        );
+    }
 }

@@ -1928,7 +1928,157 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         "lagged-projection empty moved-folder view must emit space_metadata + space_projects on project drift: {:?}",
         lagged_get.egress
     );
+    // Directly assert `ViewResult.{source_folder, source_project}` on the paused lagging cut.
+    let direct_lagged_view = projector
+        .engine()
+        .query_view(
+            space.clone(),
+            notarium_core::query::ReadRequest::Open {
+                query: notarium_core::ports::ViewQuery {
+                    view: notarium_core::ports::ViewRef {
+                        note: lagged_view_note.clone(),
+                        key: lagged_view_key.clone(),
+                    },
+                    filter: notarium_core::query::FieldFilterAstV1 {
+                        version: 1,
+                        predicate: notarium_core::query::Predicate::All(Vec::new()),
+                    },
+                    sort: None,
+                    group_by: None,
+                    limit: notarium_core::ports::PageLimit::new(20).unwrap(),
+                },
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct_lagged_view.source_folder.folder_id, api_id);
+    assert_eq!(direct_lagged_view.source_project, Some(docs_id.clone()));
     drop(pause_proj);
+
+    // Lagging-cut `project_root`-pinned `view_page` must not leak an enclosing parent
+    // project's `FolderId` via `ViewResult.source_project` when the child folder was
+    // marked as a project after `projected_seq`.
+    let child_proj_id = FolderId::from_bytes([100; 16]);
+    fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: space.scope().clone(),
+            active_epoch: fixture
+                .canonical
+                .read_space(&space.scope().space_id)
+                .await
+                .unwrap()
+                .active_epoch,
+            folder_id: child_proj_id.clone(),
+            parent: Some(docs_id.clone()),
+            slug: "lagged-child".into(),
+            display_name: "lagged-child".into(),
+            is_project: false,
+            project_slug: None,
+            actor: fixture.human.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let child_view_key = ViewKey::from_bytes([101; 16]);
+    let child_view_note = NoteId::from_bytes([101; 16]);
+    fixture
+        .canonical
+        .create_note(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([101; 16]),
+                    hash: ContentDigest::from_bytes([101; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: child_view_note.clone(),
+                    parent: Some(child_proj_id.clone()),
+                    slug: "lagged-child-view".into(),
+                    class: notarium_core::classes::DocClass::UserDoc,
+                    folder_page: false,
+                    carrier: format!(
+                        "# Lagged Child\n\n```nota\nid: {child_view_key}\ntype: table\nsource: {{scope: space}}\n```\n"
+                    ),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    wait_projected(&fixture, &space).await;
+    let pause_child_proj = projector
+        .engine()
+        .pause_before_projection_for_test(space.scope(), 1)
+        .unwrap();
+    let child_snap = fixture
+        .canonical
+        .resolve_folder_path(space.clone(), Some(child_proj_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .canonical
+        .mark_project(
+            space.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: space.scope().clone(),
+                    actor: fixture.human.auth().principal().clone(),
+                    key: CommandKey::from_bytes([102; 16]),
+                    hash: ContentDigest::from_bytes([102; 32]),
+                },
+                preconditions: Preconditions {
+                    revision: Some(child_snap.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::MarkProject {
+                    folder: child_proj_id.clone(),
+                    project_slug: "lagged-child".into(),
+                    display_name: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let pinned_child_space = space
+        .clone()
+        .restrict_to_project(&FolderRef {
+            space_id: space.scope().space_id.clone(),
+            folder_id: child_proj_id.clone(),
+        })
+        .unwrap();
+    let pinned_lag_err = projector
+        .engine()
+        .query_view(
+            pinned_child_space,
+            notarium_core::query::ReadRequest::Open {
+                query: notarium_core::ports::ViewQuery {
+                    view: notarium_core::ports::ViewRef {
+                        note: child_view_note,
+                        key: child_view_key,
+                    },
+                    filter: notarium_core::query::FieldFilterAstV1 {
+                        version: 1,
+                        predicate: notarium_core::query::Predicate::All(Vec::new()),
+                    },
+                    sort: None,
+                    group_by: None,
+                    limit: notarium_core::ports::PageLimit::new(20).unwrap(),
+                },
+                causal: CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .expect_err("project_root-pinned lagging cut view_page must fail closed instead of leaking parent project_folder_id");
+    assert_eq!(
+        pinned_lag_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    drop(pause_child_proj);
 
     search.shutdown().await;
     projector.shutdown().await.unwrap();

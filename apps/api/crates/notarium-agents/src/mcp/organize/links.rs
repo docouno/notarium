@@ -12,7 +12,7 @@ use notarium_core::{
     auth::PendingTaint,
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceId},
+    ids::{ContentDigest, FolderId, NoteId, RevisionId, SpaceId, SpaceSeq},
     model::{HistoryScope, Lifecycle},
     ports::{
         BranchEgressScope, Committed, GetNote, Link, LinkBatch, LinkTarget, Mutation,
@@ -54,6 +54,7 @@ struct LinkManyInput {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(in super::super) struct LinkPlan {
     pub scope: HistoryScope,
     pub source: NoteId,
@@ -67,6 +68,7 @@ pub(in super::super) struct LinkPlan {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 enum Target {
     Stable {
         note: NoteId,
@@ -80,6 +82,7 @@ enum Target {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct TargetAlias {
     title: String,
     revision: RevisionId,
@@ -90,22 +93,29 @@ struct TargetAlias {
 /// the control journal and are re-bound via digests from the caller arguments
 /// and canonical metadata on execution/replay.
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct JournaledLinkPlan {
     scope: HistoryScope,
     source: NoteId,
     source_class: DocClass,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     source_project: Option<FolderId>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     expected_revision: Option<RevisionId>,
     target: JournaledTarget,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 enum JournaledTarget {
     Stable {
         note: NoteId,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         project: Option<FolderId>,
         class: DocClass,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         alias_revision: Option<RevisionId>,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         alias_title_digest: Option<ContentDigest>,
     },
     Authored {
@@ -565,18 +575,24 @@ async fn plan_link_located(
                 .await
                 .map_err(|err| check.collapse_hidden(err))?;
             if self_claimed {
-                corpus::record_note_origin_by_id(check, check_scope, &source)
-                    .await
-                    .map_err(|err| check.collapse_hidden(err))?;
+                if let Some(snapshot) = &source_snapshot {
+                    corpus::note_metadata(check, check_scope, &snapshot.metadata)
+                        .await
+                        .map_err(|err| check.collapse_hidden(err))?;
+                } else {
+                    corpus::record_note_origin_by_id(check, check_scope, &source)
+                        .await
+                        .map_err(|err| check.collapse_hidden(err))?;
+                }
                 return Err(invalid(ValidationReason::InvalidQuery));
             }
         }
         Target::Stable { .. } => (),
     }
     if let Some((provider, provider_scope)) = provider_ctx
-        && source_snapshot.is_some()
+        && let Some(snapshot) = &source_snapshot
     {
-        corpus::record_note_origin_by_id(provider, provider_scope, &source)
+        corpus::note_metadata(provider, provider_scope, &snapshot.metadata)
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
     }
@@ -862,9 +878,12 @@ async fn authorize_target(
                     targets.insert((live_project.clone(), live_class));
                 }
                 if call.is_in_app() {
-                    let _ =
+                    let (container_project, next_scope) =
                         witness_hidden_note_container(call, scope, &live.metadata, reconfinement)
                             .await?;
+                    if live_project != *project || container_project != *project {
+                        corpus::witness_folder_project_change(call, &next_scope)?;
+                    }
                 }
                 target_trashed = true;
                 (live_project, live_class)
@@ -942,7 +961,6 @@ async fn hydrate_journaled(
         reconfinement,
     )
     .await?;
-    observed_targets.insert((live_source_project.clone(), source_class));
     let target = match journaled.target {
         JournaledTarget::Authored { name_digest } => {
             let raw = edge
@@ -1066,20 +1084,28 @@ fn plan_allowed_post_write(scope: &SpaceContext, plan: &LinkPlan) -> bool {
     source_ok && target_ok && extra_ok
 }
 
+type SettledStableTargets = (
+    BTreeSet<NoteId>,
+    Vec<(NoteId, notarium_core::classes::ClassifiedMetadata)>,
+    bool,
+    SpaceContext,
+);
+
 /// Re-verify live metadata for every committed `Target::Stable` note, re-emitting
-/// live `NoteEgressWitness`es (or `witness_hidden_note_container` for trashed
-/// targets) and `witness_folder_project_change` when any target drifted project.
-/// Fails closed if any committed target is missing/purged or hidden batch fails.
+/// live `NoteEgressWitness`es and collecting hidden/trashed targets for deferred
+/// single-batch container witnessing. Fails closed if any committed target is
+/// missing/purged or hidden batch fails.
 async fn settle_committed_stable_targets(
     call: &ToolCallContext<'_>,
     confined: &SpaceContext,
     target_receipts: BTreeMap<NoteId, ReceiptSet>,
     planned_target_projects: &BTreeMap<NoteId, BTreeSet<Option<FolderId>>>,
     label: &str,
-) -> Result<(BTreeSet<NoteId>, SpaceContext), PortError> {
+) -> Result<SettledStableTargets, PortError> {
     let mut witnessed_targets = BTreeSet::new();
+    let mut hidden_targets = Vec::new();
     if target_receipts.is_empty() {
-        return Ok((witnessed_targets, confined.clone()));
+        return Ok((witnessed_targets, hidden_targets, false, confined.clone()));
     }
     let mismatch = || post_commit_error(label, invalid(ValidationReason::SourceMismatch));
     let target_ids: Vec<NoteId> = target_receipts.keys().cloned().collect();
@@ -1102,12 +1128,11 @@ async fn settle_committed_stable_targets(
         Err(error) if corpus::hidden(&error) => return Err(DomainError::ResourceNotFound.into()),
         Err(error) => return Err(error),
     };
-    let mut confined = if call.is_in_app() {
+    let confined = if call.is_in_app() {
         call.confine_post_write_scope(confined.clone()).await?
     } else {
         confined.clone()
     };
-    let mut hidden_targets = Vec::new();
     let mut target_drifted = false;
     for (target_id, maybe_meta) in target_ids.into_iter().zip(target_metas) {
         let current = maybe_meta.ok_or(DomainError::ResourceNotFound)?;
@@ -1136,33 +1161,7 @@ async fn settle_committed_stable_targets(
             Err(error) => return Err(error),
         }
     }
-    if !hidden_targets.is_empty() {
-        let metas: Vec<_> = hidden_targets.iter().map(|(_, m)| m.clone()).collect();
-        preload_hidden_note_containers(call, &confined, &metas).await?;
-        if call.is_in_app() {
-            confined = call.reconfine_post_write_keeping_caches(confined).await?;
-        }
-        for (target_id, current) in hidden_targets {
-            let (live_project, next_confined) = witness_hidden_note_container(
-                call,
-                &confined,
-                &current,
-                corpus::ReadOnlyReconfinement::Immediate,
-            )
-            .await?;
-            confined = next_confined;
-            if planned_target_projects
-                .get(&target_id)
-                .is_some_and(|planned| planned.iter().any(|p| p != &live_project))
-            {
-                target_drifted = true;
-            }
-        }
-    }
-    if target_drifted {
-        corpus::witness_folder_project_change(call, &confined)?;
-    }
-    Ok((witnessed_targets, confined))
+    Ok((witnessed_targets, hidden_targets, target_drifted, confined))
 }
 
 async fn render(
@@ -1203,6 +1202,7 @@ async fn render(
         if !crate::mcp::egress_allowed_under_scope(&confined, &pre_delta) {
             return Err(receipt_error(DomainError::ResourceNotFound.into()));
         }
+        let mut target_drifted = false;
         let target_ok = if let Target::Stable { note, project, .. } = &plan.target {
             if pre_delta
                 .notes
@@ -1221,16 +1221,45 @@ async fn render(
                     .insert(project.clone());
                 let strip_set: BTreeSet<NoteId> = [note.clone()].into_iter().collect();
                 call.strip_egress_notes_since(&pre_commit, &strip_set);
-                let (witnessed, refreshed) = settle_committed_stable_targets(
-                    call,
-                    &confined,
-                    target_receipts,
-                    &planned_projects,
-                    LINK_RECEIPT,
-                )
-                .await
-                .map_err(receipt_error)?;
+                let (witnessed, hidden_targets, drifted, refreshed) =
+                    settle_committed_stable_targets(
+                        call,
+                        &confined,
+                        target_receipts,
+                        &planned_projects,
+                        LINK_RECEIPT,
+                    )
+                    .await
+                    .map_err(receipt_error)?;
                 confined = refreshed;
+                target_drifted |= drifted;
+                if !hidden_targets.is_empty() {
+                    let metas: Vec<_> = hidden_targets.iter().map(|(_, m)| m.clone()).collect();
+                    preload_hidden_note_containers(call, &confined, &metas)
+                        .await
+                        .map_err(receipt_error)?;
+                    confined = call
+                        .reconfine_post_write_keeping_caches(confined)
+                        .await
+                        .map_err(receipt_error)?;
+                    for (target_id, current) in hidden_targets {
+                        let (live_project, next_confined) = witness_hidden_note_container(
+                            call,
+                            &confined,
+                            &current,
+                            corpus::ReadOnlyReconfinement::Immediate,
+                        )
+                        .await
+                        .map_err(receipt_error)?;
+                        confined = next_confined;
+                        if planned_projects
+                            .get(&target_id)
+                            .is_some_and(|planned| planned.iter().any(|p| p != &live_project))
+                        {
+                            target_drifted = true;
+                        }
+                    }
+                }
                 if !plan_allowed_post_write(&confined, plan)
                     || !crate::mcp::egress_allowed_under_scope(
                         &confined,
@@ -1246,7 +1275,7 @@ async fn render(
         } else {
             true
         };
-        let admit: Result<(), PortError> = if target_ok {
+        let admit: Result<(SpaceContext, bool), PortError> = if target_ok {
             async {
                 let current = metadata_snapshot(
                     call,
@@ -1262,37 +1291,17 @@ async fn render(
                     return Err(DomainError::ResourceNotFound.into());
                 }
                 corpus::note_metadata(call, &post_confined, &current.metadata).await?;
-                if current.metadata.current_project().map(|p| p.folder_id) != plan.source_project {
-                    corpus::witness_folder_project_change(call, &post_confined)?;
-                }
-                let delta = call.egress_delta_since(&pre_commit);
-                if !crate::mcp::egress_allowed_under_scope(&post_confined, &delta) {
-                    return Err(DomainError::ResourceNotFound.into());
-                }
-                if matches!(plan.target, Target::Stable { .. }) && !delta.is_empty() {
-                    let known = crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope);
-                    let cut = Box::pin(call.verify_egress_batch_fresh(
-                        &[&delta],
-                        &[],
-                        std::slice::from_ref(&known),
-                    ))
-                    .await?;
-                    if !cut.delta_allowed(call, &delta, None)
-                        || cut.space_live(&plan.scope.space_id).is_none_or(|live| {
-                            live.scope() != &plan.scope || !plan_allowed_post_write(live, plan)
-                        })
-                    {
-                        return Err(DomainError::ResourceNotFound.into());
-                    }
-                }
-                Ok(())
+                let source_drifted =
+                    current.metadata.current_project().map(|p| p.folder_id) != plan.source_project;
+                Ok((post_confined, source_drifted))
             }
             .await
         } else {
             Err(DomainError::ResourceNotFound.into())
         };
-        if let Err(error) = admit {
-            if corpus::hidden(&error) {
+        let (final_confined, source_drifted, hidden_source) = match admit {
+            Ok((post_confined, source_drifted)) => (post_confined, source_drifted, false),
+            Err(error) if corpus::hidden(&error) => {
                 let (live_project, fresh_confined) =
                     super::super::note_tools::witness_hidden_note_receipt(
                         call,
@@ -1305,34 +1314,31 @@ async fn render(
                 if !plan_allowed_post_write(&fresh_confined, plan) {
                     return Err(receipt_error(DomainError::ResourceNotFound.into()));
                 }
-                if live_project != plan.source_project {
-                    corpus::witness_folder_project_change(call, &fresh_confined)
-                        .map_err(receipt_error)?;
-                }
-                let delta = call.egress_delta_since(&pre_commit);
-                if !crate::mcp::egress_allowed_under_scope(&fresh_confined, &delta) {
-                    return Err(receipt_error(DomainError::ResourceNotFound.into()));
-                }
-                if matches!(plan.target, Target::Stable { .. }) && !delta.is_empty() {
-                    let known = crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope);
-                    let cut = Box::pin(call.verify_egress_batch_fresh(
-                        &[&delta],
-                        &[],
-                        std::slice::from_ref(&known),
-                    ))
-                    .await
-                    .map_err(receipt_error)?;
-                    if !cut.delta_allowed(call, &delta, None)
-                        || cut.space_live(&plan.scope.space_id).is_none_or(|live| {
-                            live.scope() != &plan.scope || !plan_allowed_post_write(live, plan)
-                        })
-                    {
-                        return Err(receipt_error(DomainError::ResourceNotFound.into()));
-                    }
-                }
-                return Ok(json!({"ok": true}));
+                (fresh_confined, live_project != plan.source_project, true)
             }
-            return Err(receipt_error(error));
+            Err(error) => return Err(receipt_error(error)),
+        };
+        if target_drifted || source_drifted {
+            corpus::witness_folder_project_change(call, &final_confined).map_err(receipt_error)?;
+        }
+        let delta = call.egress_delta_since(&pre_commit);
+        if !crate::mcp::egress_allowed_under_scope(&final_confined, &delta) {
+            return Err(receipt_error(DomainError::ResourceNotFound.into()));
+        }
+        if matches!(plan.target, Target::Stable { .. }) && !delta.is_empty() {
+            let allowed = Box::pin(call.egress_delta_live_allowed_with(
+                &delta,
+                Some((&plan.scope, None, None)),
+                |live| plan_allowed_post_write(live, plan),
+            ))
+            .await
+            .map_err(receipt_error)?;
+            if !allowed {
+                return Err(receipt_error(DomainError::ResourceNotFound.into()));
+            }
+        }
+        if hidden_source {
+            return Ok(json!({"ok": true}));
         }
     }
     Ok(json!({"ok": true, "noteId": plan.source, "versionToken": exact_rev}))
@@ -1344,6 +1350,7 @@ async fn render_batch(
     committed_items: Vec<(usize, Prepared, Committed<NoteRevision>)>,
     results: &mut [Option<Value>],
     plan_checkpoint: &BranchEgressScope,
+    pre_plan_snap: Option<&(HistoryScope, SpaceSeq)>,
 ) -> Result<bool, PortError> {
     const LABEL: &str = "notarium.mcp.link-many-batch.v1";
     if committed_items.is_empty() {
@@ -1375,6 +1382,11 @@ async fn render_batch(
         committed_egress.merge_from(&prepared.egress);
     }
     if call.is_in_app() {
+        let had_preexisting_folders = !committed_egress.folders.is_empty();
+        let pre_render_space = super::super::session::readable_space(call, &scope.scope().space_id)
+            .await
+            .map_err(receipt_error)?;
+        let pre_render_snap = (pre_render_space.history, pre_render_space.last_seq);
         let mut confined = call
             .confine_post_write_scope(scope.clone())
             .await
@@ -1415,19 +1427,20 @@ async fn render_batch(
                     .insert(project.clone());
             }
         }
-        let (witnessed_targets, refreshed) = settle_committed_stable_targets(
-            call,
-            &confined,
-            target_receipts,
-            &planned_target_projects,
-            LABEL,
-        )
-        .await
-        .map_err(receipt_error)?;
+        let (witnessed_targets, hidden_targets, mut target_drifted, refreshed) =
+            settle_committed_stable_targets(
+                call,
+                &confined,
+                target_receipts,
+                &planned_target_projects,
+                LABEL,
+            )
+            .await
+            .map_err(receipt_error)?;
         confined = refreshed;
         // Strip pre-write target note witnesses from `committed_egress`: live targets
         // were just re-witnessed above (avoiding stale pre-move `SourceMismatch`), and
-        // hidden/trashed targets were just container-witnessed in `settle_committed_stable_targets`.
+        // hidden/trashed targets are container-witnessed in the unified hidden pass below.
         if !planned_target_projects.is_empty() {
             committed_egress.notes.retain(|witness| {
                 !planned_target_projects.contains_key(&witness.reference.note_id)
@@ -1477,6 +1490,7 @@ async fn render_batch(
         let mut hidden_sources = Vec::new();
         let mut fallback_requests = Vec::new();
         let mut source_drifted = false;
+        let mut any_live_source = false;
         for ((index, prepared, committed), maybe_meta) in committed_items.into_iter().zip(metas) {
             let source = prepared.plan.source;
             let source_project = prepared.plan.source_project;
@@ -1497,6 +1511,7 @@ async fn render_batch(
                 if target_ok {
                     match corpus::note_metadata(call, &confined, &current).await {
                         Ok(()) => {
+                            any_live_source = true;
                             if current.current_project().map(|p| p.folder_id) != source_project {
                                 source_drifted = true;
                             }
@@ -1562,8 +1577,13 @@ async fn render_batch(
                 hidden_sources.push((source_project, current));
             }
         }
-        if !hidden_sources.is_empty() {
-            let metas: Vec<_> = hidden_sources.iter().map(|(_, m)| m.clone()).collect();
+        let had_hidden_any = !hidden_targets.is_empty() || !hidden_sources.is_empty();
+        if had_hidden_any {
+            let metas: Vec<_> = hidden_targets
+                .iter()
+                .map(|(_, m)| m.clone())
+                .chain(hidden_sources.iter().map(|(_, m)| m.clone()))
+                .collect();
             preload_hidden_note_containers(call, &confined, &metas)
                 .await
                 .map_err(receipt_error)?;
@@ -1571,6 +1591,23 @@ async fn render_batch(
                 .reconfine_post_write_keeping_caches(confined)
                 .await
                 .map_err(receipt_error)?;
+            for (target_id, current) in hidden_targets {
+                let (live_project, next_confined) = witness_hidden_note_container(
+                    call,
+                    &confined,
+                    &current,
+                    corpus::ReadOnlyReconfinement::Immediate,
+                )
+                .await
+                .map_err(receipt_error)?;
+                confined = next_confined;
+                if planned_target_projects
+                    .get(&target_id)
+                    .is_some_and(|planned| planned.iter().any(|p| p != &live_project))
+                {
+                    target_drifted = true;
+                }
+            }
             for (source_project, current) in hidden_sources {
                 let (live_project, next_confined) = witness_hidden_note_container(
                     call,
@@ -1597,11 +1634,24 @@ async fn render_batch(
         {
             return Err(receipt_error(DomainError::ResourceNotFound.into()));
         }
-        if source_drifted {
+        if target_drifted || source_drifted {
             corpus::witness_folder_project_change(call, &confined).map_err(receipt_error)?;
         }
         call.merge_egress(committed_egress).map_err(receipt_error)?;
-        return Ok(!witnessed_targets.is_empty());
+        if !witnessed_targets.is_empty() {
+            return Ok(true);
+        }
+        if (had_hidden_any && any_live_source) || had_preexisting_folders {
+            let post_render_space =
+                super::super::session::readable_space(call, &scope.scope().space_id)
+                    .await
+                    .map_err(receipt_error)?;
+            let post_render_snap = (post_render_space.history, post_render_space.last_seq);
+            let seq_moved = post_render_snap != pre_render_snap
+                || (had_preexisting_folders && pre_plan_snap != Some(&post_render_snap));
+            return Ok(seq_moved);
+        }
+        return Ok(false);
     } else {
         for (index, prepared, committed) in committed_items {
             let exact_rev = committed.value.revision.clone();
@@ -1670,6 +1720,9 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
         // the single source of live pre-write witnesses and an
         // `authorize_source` `SpaceReadOnly` cannot leak `plan_link`'s target.
         call.rollback_egress(pre_commit.clone());
+    }
+    if journaled.expected_revision.is_none() {
+        return Err(invalid(ValidationReason::InvalidState));
     }
     let mut static_space_readonly = false;
     let prepared: Result<_, PortError> = async {
@@ -2042,6 +2095,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     }
     let plan_checkpoint = call.egress_checkpoint();
     let mut planning_failed: Vec<PlanningFailedItem> = Vec::new();
+    let mut space_pre_plan_snaps: BTreeMap<SpaceId, (HistoryScope, SpaceSeq)> = BTreeMap::new();
     for (index, input) in inputs.into_iter().enumerate() {
         let ordinal = u16::try_from(index).map_err(|_| invalid(ValidationReason::InvalidLimit))?;
         let label = format!("link-route-{ordinal}");
@@ -2084,6 +2138,16 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             static_space_readonly = true;
             call.authorize_space_write(&scope)?;
             static_space_readonly = false;
+            if call.is_in_app()
+                && !space_pre_plan_snaps.contains_key(&journaled.scope.space_id)
+                && let Ok(live) =
+                    super::super::session::readable_space(call, &journaled.scope.space_id).await
+            {
+                space_pre_plan_snaps.insert(
+                    journaled.scope.space_id.clone(),
+                    (live.history, live.last_seq),
+                );
+            }
             let (plan, proof) = hydrate_journaled(
                 call,
                 &scope,
@@ -2165,6 +2229,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     let mut any_succeeded = false;
     let mut any_live_committed_targets = false;
     let mut any_failed_mid_loop_async = false;
+    let mut any_mixed_committed_and_failed = false;
     let mut all_committed_plans: Vec<LinkPlan> = Vec::new();
     let mut all_accepted_failed: Vec<(usize, LinkPlan, BranchEgressScope)> = Vec::new();
     while let Some((_, batch)) = batches.pop_first() {
@@ -2457,14 +2522,8 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         }
         let had_committed_in_space = !committed_items.is_empty();
         any_succeeded |= had_committed_in_space;
-        let retain_committed_plans = call.is_in_app()
-            && (batch_count > 1
-                || !failed_witnesses.is_empty()
-                || !planning_failed.is_empty()
-                || committed_items
-                    .iter()
-                    .any(|(_, prepared, _)| matches!(prepared.plan.target, Target::Stable { .. })));
-        let space_committed_plans: Vec<LinkPlan> = if retain_committed_plans {
+        any_mixed_committed_and_failed |= had_committed_in_space && !failed_witnesses.is_empty();
+        let space_committed_plans: Vec<LinkPlan> = if call.is_in_app() {
             committed_items
                 .iter()
                 .map(|(_, prepared, _)| prepared.plan.clone())
@@ -2472,12 +2531,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         } else {
             Vec::new()
         };
+        let pre_plan_snap = space_pre_plan_snaps.get(&post_scope.scope().space_id);
         any_live_committed_targets |= Box::pin(render_batch(
             call,
             &post_scope,
             committed_items,
             &mut results,
             &plan_checkpoint,
+            pre_plan_snap,
         ))
         .await?;
         if !failed_witnesses.is_empty() {
@@ -2854,7 +2915,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     }
                     if admitted
                         && (origin_only(&error) || matches!(error, DomainError::SpaceReadOnly))
-                        && prepared.plan.source_project.is_some()
                         && failed_metas.get(&prepared.plan.source).is_some_and(|meta| {
                             meta.current_project().map(|p| p.folder_id)
                                 != prepared.plan.source_project
@@ -3179,6 +3239,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         || batch_count > 1
         || any_live_committed_targets
         || any_failed_mid_loop_async
+        || any_mixed_committed_and_failed
         || (!all_committed_plans.is_empty() && !all_accepted_failed.is_empty());
     if call.is_in_app()
         && need_post_batch_cut

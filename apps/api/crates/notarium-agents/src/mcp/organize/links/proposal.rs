@@ -7,7 +7,7 @@ use super::*;
 type Source = (HistoryScope, NoteId);
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub(in crate::mcp) enum ProposalLink {
     Ready(Box<LinkPlan>),
     Rejected { error: String },
@@ -177,6 +177,7 @@ pub(in crate::mcp) async fn plan_links(
                 )],
             >,
         > = None;
+        let mut item_observed_histories: Vec<HistoryScope> = Vec::new();
         let attempted = async {
             let source = NoteId::parse(&link.source)?;
             super::validate_single_link(&source, &link.edge)?;
@@ -184,6 +185,7 @@ pub(in crate::mcp) async fn plan_links(
                 let target_scope = note_scope
                     .as_ref()
                     .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                item_observed_histories.push(target_scope.clone());
                 let provider_scope = provider.confined_space(target_scope.clone()).await?;
                 let provider_note =
                     corpus::note_in_space_preflight(provider, &provider_scope, &source)
@@ -209,6 +211,7 @@ pub(in crate::mcp) async fn plan_links(
                 };
                 match cached.map(std::sync::Arc::as_ref) {
                     Some(corpus::PreflightNoteLocation::Single(found)) => {
+                        item_observed_histories.push(found.0.scope().clone());
                         (found.0.clone(), found.1.clone())
                     }
                     Some(corpus::PreflightNoteLocation::Collision(collision)) => {
@@ -218,6 +221,11 @@ pub(in crate::mcp) async fn plan_links(
                                 id.clone(),
                                 *kind,
                             );
+                        }
+                        for (history, _) in collision.known_notes.iter() {
+                            if !item_observed_histories.contains(history) {
+                                item_observed_histories.push(history.clone());
+                            }
                         }
                         item_known_notes = Some(std::sync::Arc::clone(&collision.known_notes));
                         return Err(collision.error.clone());
@@ -371,7 +379,8 @@ pub(in crate::mcp) async fn plan_links(
                     && (!delta.is_empty()
                         || !foreign.is_empty()
                         || !required_scopes.is_empty()
-                        || known_notes.is_some())
+                        || known_notes.is_some()
+                        || !item_observed_histories.is_empty())
                 {
                     rejected_deltas.push(crate::mcp::RejectedProposalDelta {
                         index,
@@ -379,6 +388,7 @@ pub(in crate::mcp) async fn plan_links(
                         foreign,
                         required_scopes,
                         known_notes,
+                        observed_histories: item_observed_histories,
                     });
                 }
                 let code = provider.batch_domain_error_code(&error);
@@ -395,14 +405,23 @@ pub(in crate::mcp) async fn plan_links(
                     super::super::super::merge_foreign_space(&mut extra_item_foreign, id, kind);
                 }
                 let known_count = item_known_notes.as_deref().map_or(0, |notes| notes.len());
-                let mut extra_known: Vec<crate::mcp::RejectedKnownScope<'_>> =
-                    Vec::with_capacity(item_required_scopes.len() + known_count + planned.len());
+                let mut extra_known: Vec<crate::mcp::RejectedKnownScope<'_>> = Vec::with_capacity(
+                    item_required_scopes.len()
+                        + known_count
+                        + planned.len()
+                        + item_observed_histories.len(),
+                );
                 let mut seen_ready = std::collections::BTreeSet::<&HistoryScope>::new();
                 for item in &planned {
                     if let ProposalLink::Ready(plan) = item
                         && seen_ready.insert(&plan.scope)
                     {
                         extra_known.push(crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope));
+                    }
+                }
+                for history in &item_observed_histories {
+                    if seen_ready.insert(history) {
+                        extra_known.push(crate::mcp::RejectedKnownScope::SpaceOnly(history));
                     }
                 }
                 for (history, class, project) in &item_required_scopes {

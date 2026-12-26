@@ -201,9 +201,13 @@ impl OAuthService {
             if changed!=1 {return Err(invalid_grant());}
             Ok((Some(tokens),vec![],vec![]))
         },CommitEffect::NotCommitted).await?;
-        self.control
-            .commit_revocations(tx, &budget, &enqueued)
-            .await?;
+        if result.is_none() && enqueued.is_empty() {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.control
+                .commit_revocations(tx, &budget, &enqueued)
+                .await?;
+        }
         self.control
             .flush_pending_events(&budget, &events, &enqueued)
             .await?;
@@ -268,9 +272,13 @@ impl OAuthService {
                 Ok((events, enqueued))
             }
         },CommitEffect::NotCommitted).await?;
-        self.control
-            .commit_revocations(tx, &budget, &enqueued)
-            .await?;
+        if enqueued.is_empty() {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.control
+                .commit_revocations(tx, &budget, &enqueued)
+                .await?;
+        }
         self.control
             .flush_pending_events(&budget, &events, &enqueued)
             .await?;

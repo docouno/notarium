@@ -356,7 +356,12 @@ impl ControlService {
                     return Err(err);
                 }
             };
-            self.commit_revocations(tx, &write_budget, &enqueued).await?;
+            if claimed_at.is_none() && enqueued.is_empty() {
+                write_budget.rollback_tx(tx).await;
+            } else {
+                self.commit_revocations(tx, &write_budget, &enqueued)
+                    .await?;
+            }
             self.flush_pending_events(&budget, &events, &enqueued)
                 .await?;
             if let (ScheduleClaim::Claimed { context, .. }, Some(claimed_at)) =

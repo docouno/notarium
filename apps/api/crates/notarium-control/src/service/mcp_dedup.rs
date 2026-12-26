@@ -173,9 +173,7 @@ impl ControlService {
         if mutated {
             budget.commit_tx(tx).await?;
         } else {
-            budget
-                .run(tx.rollback(), CommitEffect::NotCommitted)
-                .await?;
+            budget.rollback_tx(tx).await;
         }
         Ok(shared)
     }
@@ -372,9 +370,7 @@ impl ControlService {
         if mutated {
             budget.commit_tx(tx).await?;
         } else {
-            budget
-                .run(tx.rollback(), CommitEffect::NotCommitted)
-                .await?;
+            budget.rollback_tx(tx).await;
         }
         Ok(hit)
     }

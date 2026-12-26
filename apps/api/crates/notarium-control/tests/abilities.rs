@@ -677,10 +677,24 @@ async fn instance_space_and_ability_mutes(pg: bool) {
         .enabled
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut short_budget = budget();
-    short_budget.remaining = std::time::Duration::from_millis(60);
+    short_budget.remaining = std::time::Duration::from_millis(250);
     let short_ctx = AccountContext::new(owner_auth.clone(), short_budget);
-    let replay_err = service
-        .set_ability_mute(short_ctx, request.clone())
+    let mut replay_fut = std::pin::pin!(service.set_ability_mute(short_ctx, request.clone()));
+    tokio::select! {
+        permit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fixture.catalog.ability_tip_gate.entered.acquire(),
+        ) => {
+            permit
+                .expect("timed out waiting for check_mute_replay to enter ability_tip_gate")
+                .unwrap()
+                .forget();
+        }
+        early = &mut replay_fut => {
+            panic!("check_mute_replay exited before entering ability_tip_gate: {early:?}");
+        }
+    }
+    let replay_err = replay_fut
         .await
         .expect_err("expired deadline during check_mute_replay must fail");
     fixture.catalog.ability_tip_gate.release.add_permits(1);
@@ -693,8 +707,9 @@ async fn instance_space_and_ability_mutes(pg: bool) {
         "pure replay check_mute_replay timeout must report CommitEffect::NotCommitted, got {replay_err:?}"
     );
 
-    // Strict DTO deserialization: `SetAbilityMute` requires an explicit `expected`
-    // field (`null` is allowed, omission is rejected) and rejects unknown nested fields.
+    // Strict DTO deserialization: `SetAbilityMute`, `StartEpisode`, and `MembershipResult`
+    // require explicit optional fields (`null` allowed, omission rejected) and reject
+    // unknown fields across nested types (`NoteRef`, `FolderRef`, `AbilityRef`, `AbilityScope`).
     assert!(
         serde_json::from_str::<SetAbilityMute>(
             r#"{"ability":{"kind":"system","name":"helper"},"muted":true}"#
@@ -714,6 +729,60 @@ async fn instance_space_and_ability_mutes(pg: bool) {
         .is_err(),
         "AbilityIdentity must reject unknown fields"
     );
+    let synthetic_space = SpaceId::from_bytes([6; 16]);
+    let note_ref_json = serde_json::to_string(&NoteRef {
+        space_id: synthetic_space.clone(),
+        note_id: NoteId::from_bytes([7; 16]),
+    })
+    .unwrap();
+    let note_with_extra = note_ref_json.replacen('}', r#","extra":1}"#, 1);
+    assert!(
+        serde_json::from_str::<SetAbilityMute>(&format!(
+            r#"{{"ability":{{"kind":"note","note":{note_with_extra}}},"muted":true,"expected":null}}"#
+        ))
+        .is_err(),
+        "nested NoteRef inside AbilityIdentity::Note must reject unknown fields"
+    );
+    let folder_ref_json = serde_json::to_string(&FolderRef {
+        space_id: synthetic_space.clone(),
+        folder_id: FolderId::from_bytes([8; 16]),
+    })
+    .unwrap();
+    let folder_with_extra = folder_ref_json.replacen('}', r#","extra":1}"#, 1);
+    assert!(
+        serde_json::from_str::<SetAbilityMute>(&format!(
+            r#"{{"ability":{{"kind":"system","name":"helper"}},"muted":true,"expected":{{"scope":{{"Project":{folder_with_extra}}},"revision":null}}}}"#
+        ))
+        .is_err(),
+        "nested FolderRef inside AbilityScope::Project must reject unknown fields"
+    );
+    assert!(
+        serde_json::from_str::<StartEpisode>(
+            r#"{"selector":{"Id":"ses_MissingOpt01"},"project_hint":null}"#
+        )
+        .is_err(),
+        "StartEpisode must reject JSON omitting active_role"
+    );
+    assert!(
+        serde_json::from_str::<StartEpisode>(
+            r#"{"selector":{"Id":"ses_MissingOpt01"},"active_role":null}"#
+        )
+        .is_err(),
+        "StartEpisode must reject JSON omitting project_hint"
+    );
+    let member_id = PrincipalId::from_bytes([9; 16]);
+    assert!(
+        serde_json::from_str::<MembershipResult>(&format!(
+            r#"{{"space":"{synthetic_space}","member":"{member_id}"}}"#,
+        ))
+        .is_err(),
+        "MembershipResult must reject JSON omitting role"
+    );
+    let explicit_removed: MembershipResult = serde_json::from_str(&format!(
+        r#"{{"space":"{synthetic_space}","member":"{member_id}","role":null}}"#,
+    ))
+    .expect("MembershipResult must accept explicit role: null");
+    assert!(explicit_removed.role.is_none());
 
     fixture.close().await;
 }

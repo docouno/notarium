@@ -2109,11 +2109,25 @@ impl Worker<'_> {
         if current.carrier_digest == old.carrier_digest {
             attached.revision = current.note.revision;
         }
-        match self
-            .confirm_observation(Some(old.clone()), attached.clone())
-            .await
+        let watch_fence = self.watcher.path_fence(loss, watched.to_vec());
+        match Box::pin(self.confirm_observation_fenced(
+            Some(old.clone()),
+            attached.clone(),
+            Some(std::sync::Arc::new(watch_fence)),
+        ))
+        .await
         {
             Ok(()) => {}
+            Err(VaultError::Canonical(PortError::Domain(DomainError::ValidationFailed {
+                ref diagnostic,
+            }))) if diagnostic.reason == ValidationReason::CursorStale
+                && (self.git_busy() || !self.watcher.paths_quiet_since(loss, watched)) =>
+            {
+                for watched_path in watched {
+                    self.retry_paths.insert(watched_path.clone());
+                }
+                return Ok(None);
+            }
             Err(VaultError::Canonical(PortError::Domain(_))) => {
                 self.conflict(relative, ConflictReason::CanonicalDiverged, None)?;
                 return Ok(None);

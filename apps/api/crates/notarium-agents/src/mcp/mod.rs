@@ -688,10 +688,8 @@ impl ToolRegistry {
         let caller_was_tainted = caller_taint.is_tainted();
         let mut result = async {
             if let Some(binding) = &personal
-                && let proposals::ProposalDecision::Proposal {
-                    prebound_exceeded,
-                    trigger_foreign_spaces,
-                } = box_future(|| proposals::needs_proposal(&call, binding, &args)).await?
+                && let proposals::ProposalDecision::Proposal(trigger) =
+                    box_future(|| proposals::needs_proposal(&call, binding, &args)).await?
             {
                 let draft = box_future(|| {
                     proposals::prepare(
@@ -699,9 +697,8 @@ impl ToolRegistry {
                         binding,
                         &ctx.request_key,
                         args,
-                        prebound_exceeded,
                         caller_was_tainted,
-                        trigger_foreign_spaces,
+                        trigger,
                     )
                 })
                 .await?;
@@ -2334,17 +2331,13 @@ impl<'a> ToolCallContext<'a> {
                     let post_space = match session::readable_space(self, space_id).await {
                         Ok(space) => space,
                         Err(err) if corpus::hidden(&err) => {
-                            entry.live = None;
-                            entry.notes.clear();
-                            entry.folders.clear();
+                            entry.clear();
                             continue;
                         }
                         Err(err) => return Err(err),
                     };
                     let Some((prev_history, prev_seq)) = snapshots.get(space_id) else {
-                        entry.live = None;
-                        entry.notes.clear();
-                        entry.folders.clear();
+                        entry.clear();
                         continue;
                     };
                     let history_drifted = post_space.history != *prev_history;
@@ -2355,9 +2348,7 @@ impl<'a> ToolCallContext<'a> {
                             need_retry = true;
                             break;
                         }
-                        entry.live = None;
-                        entry.notes.clear();
-                        entry.folders.clear();
+                        entry.clear();
                         continue;
                     }
                     let base =
@@ -2369,13 +2360,11 @@ impl<'a> ToolCallContext<'a> {
                                 need_retry = true;
                                 break;
                             }
-                            entry.notes.clear();
-                            entry.folders.clear();
+                            entry.clear();
                             None
                         }
                         Err(err) if corpus::hidden(&err) => {
-                            entry.notes.clear();
-                            entry.folders.clear();
+                            entry.clear();
                             None
                         }
                         Err(err) => return Err(err),
@@ -2769,13 +2758,13 @@ impl<'a> ToolCallContext<'a> {
             let hint_scopes: Vec<RejectedKnownScope<'_>> = if check_known_scope {
                 Vec::new()
             } else {
+                let delta_spaces: std::collections::BTreeSet<SpaceId> =
+                    deltas.iter().flat_map(|delta| delta.spaces()).collect();
                 known_scopes
                     .iter()
                     .map(|scope| scope.history())
                     .filter(|history| {
-                        deltas
-                            .iter()
-                            .any(|delta| delta.spaces().contains(&history.space_id))
+                        delta_spaces.contains(&history.space_id)
                             || all_foreign.contains_key(&history.space_id)
                     })
                     .map(RejectedKnownScope::SpaceOnly)
@@ -2813,13 +2802,7 @@ impl<'a> ToolCallContext<'a> {
                     .iter()
                     .all(|scope| cut.known_scope_allowed(scope))
             };
-            let foreign_incarnation_ok = |cut: &EgressBatchCut, id: &SpaceId| -> bool {
-                known_scopes
-                    .iter()
-                    .map(|scope| scope.history())
-                    .filter(|history| &history.space_id == id)
-                    .all(|history| cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(history)))
-            };
+            let drifted = cut.drifted_incarnations(known_scopes);
             let emit_foreign = |cut: &EgressBatchCut,
                                 entries: &[(&SpaceId, ForeignSpaceWitnessKind)]|
              -> Result<(), PortError> {
@@ -2827,7 +2810,7 @@ impl<'a> ToolCallContext<'a> {
                     return Ok(());
                 }
                 for (id, kind) in entries {
-                    if cut.foreign_allowed(self, id, *kind) && foreign_incarnation_ok(cut, id) {
+                    if cut.foreign_allowed(self, id, *kind) && !drifted.contains(*id) {
                         self.witness_foreign_space_error(id, *kind)?;
                     }
                 }
@@ -2962,6 +2945,9 @@ impl<'a> ToolCallContext<'a> {
                         known_scopes.push(RejectedKnownScope::NoteFacts { history, facts });
                     }
                 }
+                for history in &rejected.observed_histories {
+                    known_scopes.push(RejectedKnownScope::SpaceOnly(history));
+                }
             }
             if deltas.is_empty() && foreign_checks.is_empty() && known_scopes.is_empty() {
                 return Ok((Vec::new(), std::collections::BTreeMap::new()));
@@ -2979,12 +2965,13 @@ impl<'a> ToolCallContext<'a> {
                     return Err(err);
                 }
             };
+            let drifted = cut.drifted_incarnations(&known_scopes);
             let ready_scopes_ok = ready_known_scopes
                 .iter()
                 .all(|scope| cut.known_scope_allowed(scope));
             let required_foreign_ok = required_foreign
                 .iter()
-                .all(|(id, kind)| cut.foreign_allowed(self, id, *kind));
+                .all(|(id, kind)| cut.foreign_allowed(self, id, *kind) && !drifted.contains(id));
             if !cut.delta_allowed(self, &ready_delta, required_scope)
                 || !ready_scopes_ok
                 || !required_foreign_ok
@@ -3007,17 +2994,10 @@ impl<'a> ToolCallContext<'a> {
                         }
                     }
                     for (id, kind) in all_foreign {
-                        let ready_incarnation_ok = ready_known_scopes
-                            .iter()
-                            .map(|scope| scope.history())
-                            .filter(|history| history.space_id == id)
-                            .all(|history| {
-                                cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(history))
-                            });
                         if !is_keeper
                             && self.auth.pinned_write_space() != Some(&id)
                             && cut.foreign_allowed(self, &id, kind)
-                            && ready_incarnation_ok
+                            && !drifted.contains(&id)
                         {
                             self.witness_foreign_space_error(&id, kind)?;
                         }
@@ -3028,7 +3008,9 @@ impl<'a> ToolCallContext<'a> {
             let mut live_foreign =
                 std::collections::BTreeMap::<SpaceId, ForeignSpaceWitnessKind>::new();
             for (id, kind) in required_foreign {
-                merge_foreign_space(&mut live_foreign, id, kind);
+                if !drifted.contains(&id) {
+                    merge_foreign_space(&mut live_foreign, id, kind);
+                }
             }
             let mut collapse_indices = Vec::new();
             let mut cached_known_notes_ok = std::collections::HashMap::<usize, bool>::new();
@@ -3038,6 +3020,7 @@ impl<'a> ToolCallContext<'a> {
                 mut foreign,
                 required_scopes: item_required_scopes,
                 known_notes: item_known_notes,
+                observed_histories: item_observed_histories,
             } in rejected_deltas
             {
                 let delta_spaces = delta.spaces();
@@ -3056,7 +3039,11 @@ impl<'a> ToolCallContext<'a> {
                         })
                     }
                 };
+                let item_histories_ok = item_observed_histories.iter().all(|history| {
+                    cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(history))
+                });
                 let item_scope_ok = item_notes_ok
+                    && item_histories_ok
                     && item_required_scopes
                         .iter()
                         .all(|(history, class, project)| {
@@ -3073,7 +3060,7 @@ impl<'a> ToolCallContext<'a> {
                     if delta_covers_foreign(&delta, &delta_spaces, id, *kind) {
                         return true;
                     }
-                    cut.foreign_allowed(self, id, *kind)
+                    cut.foreign_allowed(self, id, *kind) && !drifted.contains(id)
                 });
                 if delta_ok && item_scope_ok && required_item_foreign_ok {
                     for id in self.normalize_foreign_skill_delta(&cut, &mut delta) {
@@ -3093,6 +3080,7 @@ impl<'a> ToolCallContext<'a> {
                         if !is_keeper
                             && self.auth.pinned_write_space() != Some(&id)
                             && cut.foreign_allowed(self, &id, kind)
+                            && !drifted.contains(&id)
                         {
                             merge_foreign_space(&mut live_foreign, id, kind);
                         }
@@ -3105,6 +3093,7 @@ impl<'a> ToolCallContext<'a> {
                         if !is_keeper
                             && self.auth.pinned_write_space() != Some(&id)
                             && cut.foreign_allowed(self, &id, kind)
+                            && !drifted.contains(&id)
                         {
                             merge_foreign_space(&mut live_foreign, id, kind);
                         }
@@ -3216,6 +3205,31 @@ impl<'a> ToolCallContext<'a> {
                     hidden_hint_scopes.push(hint);
                 }
             }
+            for rejected in rejected_deltas {
+                for history in rejected
+                    .required_scopes
+                    .iter()
+                    .map(|(h, _, _)| h)
+                    .chain(
+                        rejected
+                            .known_notes
+                            .iter()
+                            .flat_map(|notes| notes.iter().map(|(h, _)| h)),
+                    )
+                    .chain(rejected.observed_histories.iter())
+                {
+                    if check_required
+                        || batch_delta_spaces.contains(&history.space_id)
+                        || all_foreign.contains_key(&history.space_id)
+                    {
+                        let hint = RejectedKnownScope::SpaceOnly(history);
+                        all_known.push(hint);
+                        if !check_required {
+                            hidden_hint_scopes.push(hint);
+                        }
+                    }
+                }
+            }
             let cut = match Box::pin(self.verify_egress_batch_fresh(
                 &deltas,
                 &foreign_checks,
@@ -3229,6 +3243,7 @@ impl<'a> ToolCallContext<'a> {
                     return self.collapse_hidden(check_err);
                 }
             };
+            let drifted = cut.drifted_incarnations(&all_known);
             let delta_ok = if batch_delta.is_empty() && required_scope.is_none() {
                 true
             } else {
@@ -3247,7 +3262,7 @@ impl<'a> ToolCallContext<'a> {
                 if delta_covers_foreign(&batch_delta, &batch_delta_spaces, id, *kind) {
                     return true;
                 }
-                cut.foreign_allowed(self, id, *kind)
+                cut.foreign_allowed(self, id, *kind) && !drifted.contains(id)
             });
             let rejected_skill_ok = rejected_deltas.iter().all(|rejected| {
                 rejected
@@ -3264,16 +3279,9 @@ impl<'a> ToolCallContext<'a> {
                         {
                             return true;
                         }
-                        cut.foreign_allowed(self, &id, kind)
+                        cut.foreign_allowed(self, &id, kind) && !drifted.contains(&id)
                     })
             });
-            let foreign_incarnation_ok = |id: &SpaceId| -> bool {
-                all_known
-                    .iter()
-                    .map(|scope| scope.history())
-                    .filter(|history| &history.space_id == id)
-                    .all(|history| cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(history)))
-            };
             if !delta_ok
                 || !extra_scopes_ok
                 || (!hidden_error && (!required_foreign_ok || !rejected_skill_ok))
@@ -3282,7 +3290,7 @@ impl<'a> ToolCallContext<'a> {
                 if !overflowed {
                     for (id, kind) in all_foreign {
                         if cut.foreign_allowed(self, &id, kind)
-                            && foreign_incarnation_ok(&id)
+                            && !drifted.contains(&id)
                             && let Err(err) = self.witness_foreign_space_error(&id, kind)
                         {
                             return err;
@@ -3295,7 +3303,7 @@ impl<'a> ToolCallContext<'a> {
                 for (id, kind) in all_foreign {
                     if !delta_covers_foreign(&batch_delta, &batch_delta_spaces, &id, kind)
                         && cut.foreign_allowed(self, &id, kind)
-                        && foreign_incarnation_ok(&id)
+                        && !drifted.contains(&id)
                         && let Err(err) = self.witness_foreign_space_error(&id, kind)
                     {
                         return err;
@@ -3337,7 +3345,9 @@ impl<'a> ToolCallContext<'a> {
         self.invalidate_provider_selection(space_id);
         let live = match session::space(self, space_id).await {
             Ok(scope) => scope,
-            Err(err) if corpus::hidden(&err) => return Ok(false),
+            Err(err) if corpus::hidden(&err) || is_history_incarnation_mismatch(&err) => {
+                return Ok(false);
+            }
             Err(err) => return Err(err),
         };
         if !foreign_space_error_allowed(&live, space_id, kind) {
@@ -3906,6 +3916,7 @@ pub(super) struct RejectedProposalDelta {
     )>,
     pub(super) known_notes:
         Option<std::sync::Arc<[(HistoryScope, notarium_core::auth::ResourceFacts)]>>,
+    pub(super) observed_histories: Vec<HistoryScope>,
 }
 
 pub(super) fn is_history_incarnation_mismatch(err: &PortError) -> bool {
@@ -3930,12 +3941,32 @@ struct SpaceFreshCut {
     folders: std::collections::BTreeMap<FolderId, Option<FolderId>>,
 }
 
+impl SpaceFreshCut {
+    fn clear(&mut self) {
+        self.live = None;
+        self.notes.clear();
+        self.folders.clear();
+    }
+}
+
 #[derive(Default)]
 struct EgressBatchCut {
     spaces: std::collections::BTreeMap<SpaceId, SpaceFreshCut>,
 }
 
 impl EgressBatchCut {
+    fn drifted_incarnations(
+        &self,
+        scopes: &[RejectedKnownScope<'_>],
+    ) -> std::collections::BTreeSet<SpaceId> {
+        scopes
+            .iter()
+            .map(|scope| scope.history())
+            .filter(|history| !self.known_scope_allowed(&RejectedKnownScope::SpaceOnly(history)))
+            .map(|history| history.space_id.clone())
+            .collect()
+    }
+
     fn space_live(&self, space_id: &SpaceId) -> Option<&SpaceContext> {
         self.spaces.get(space_id).and_then(|c| c.live.as_ref())
     }

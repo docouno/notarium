@@ -79,6 +79,9 @@ pub struct ProjectionFixtures {
     pub(super) note_metadata_calls: AtomicUsize,
     pub(super) note_metadata_batch_calls: AtomicUsize,
     pub(super) swap_next_note_metadata_batch_for_test: AtomicBool,
+    pub(super) override_metadata_batch_scope:
+        Mutex<Option<(SpaceId, notarium_core::model::HistoryScope)>>,
+    pub(super) override_metadata_batch_hits: AtomicUsize,
     pub(super) fail_next_project_counts: Mutex<Option<DomainError>>,
     pub(super) fail_next_query_graph: Mutex<Option<DomainError>>,
     pub(super) fail_next_query_view: Mutex<Option<DomainError>>,
@@ -1328,6 +1331,18 @@ impl NoteReadPort for TestEngine {
             self.1
                 .note_metadata_batch_calls
                 .fetch_add(1, Ordering::Relaxed);
+            let ctx = if let Some((target_space, real_scope)) =
+                self.1.override_metadata_batch_scope.lock().unwrap().clone()
+                && ctx.scope().space_id == target_space
+                && ctx.scope() != &real_scope
+            {
+                self.1
+                    .override_metadata_batch_hits
+                    .fetch_add(1, Ordering::SeqCst);
+                SpaceContext::new(ctx.auth().clone(), real_scope, ctx.budget).unwrap()
+            } else {
+                ctx
+            };
             let mut rows = if let Some(real) = self.1.real.get() {
                 real.notes.get_note_metadata_batch(ctx, requests).await?
             } else {

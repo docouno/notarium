@@ -32,6 +32,7 @@ pub(super) use proposal::{
 /// Resolve a project once under the grant that supplied the path. Store only
 /// the stable reference, history, prefix digest and Space probe requirement.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ProjectRoute {
     pub(super) reference: FolderRef,
     pub(super) scope: HistoryScope,
@@ -56,6 +57,7 @@ impl ProjectRoute {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(in crate::mcp) struct NoteRoute {
     pub(super) scope: HistoryScope,
     pub(super) note: NoteId,
@@ -65,6 +67,7 @@ pub(in crate::mcp) struct NoteRoute {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct DirectNoteRoute {
     route: NoteRoute,
     // Rooted in the first admitted revision. No user text in the journal.
@@ -72,6 +75,7 @@ struct DirectNoteRoute {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 enum DirectProof {
     None,
     Edit(ContentDigest),
@@ -191,6 +195,9 @@ async fn observe_note_with_class(
     let revision = current.metadata.revision().clone();
     if expected.is_some_and(|expected| expected != &revision) {
         corpus::note_metadata(call, &scope, &current.metadata).await?;
+        if current.metadata.current_project().map(|p| p.folder_id) != catalog.facts.project {
+            corpus::witness_folder_project_change(call, &scope)?;
+        }
         return Err(DomainError::RevisionConflict {
             current: revision,
             lineage: None,
@@ -826,8 +833,13 @@ async fn witness_readonly_note(
             corpus::admit_note_metadata_write(call, scope, &observed.metadata)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
-            let _ = witness_hidden_note_container(call, scope, &observed.metadata, reconfinement)
-                .await?;
+            let (container_project, next_scope) =
+                witness_hidden_note_container(call, scope, &observed.metadata, reconfinement)
+                    .await?;
+            if container_project != observed.metadata.current_project().map(|p| p.folder_id) {
+                corpus::witness_folder_project_change(call, &next_scope)
+                    .map_err(|err| call.collapse_hidden(err))?;
+            }
             Ok(())
         }
         Err(error) => Err(call.collapse_hidden(error)),
@@ -1317,19 +1329,21 @@ async fn route_inner(
             return Err(DomainError::ResourceNotFound.into());
         }
         let in_app = call.is_in_app();
+        let mut project_drift_witnessed = false;
         if in_app || replayed {
-            let is_move = matches!(saved.proof, DirectProof::Move { .. });
+            let is_delete = matches!(saved.proof, DirectProof::None);
             let witness_rejected_probe = |live_project: Option<&FolderId>, error: PortError| {
                 if matches!(
                     error,
                     PortError::Domain(
                         DomainError::SpaceReadOnly | DomainError::AbilityWriteForbidden
                     )
-                ) && (space_metadata_probed
-                    || (live_project != saved.route.project.as_ref()
-                        && (is_move || saved.route.project.is_some())))
-                {
-                    corpus::witness_space_metadata(call, &scope)?;
+                ) {
+                    if live_project != saved.route.project.as_ref() {
+                        corpus::witness_folder_project_change(call, &scope)?;
+                    } else if space_metadata_probed {
+                        corpus::witness_space_metadata(call, &scope)?;
+                    }
                 }
                 Err(error)
             };
@@ -1415,11 +1429,10 @@ async fn route_inner(
                 }
                 Err(error) => return Err(error),
             };
-            if !space_metadata_probed
-                && live_project != saved.route.project
-                && (is_move || saved.route.project.is_some())
+            if live_project != saved.route.project && (!is_delete || saved.route.project.is_some())
             {
                 corpus::witness_folder_project_change(call, &scope)?;
+                project_drift_witnessed = true;
                 space_metadata_probed = true;
                 if let DirectProof::Move {
                     space_metadata_probed: move_probed,
@@ -1430,7 +1443,7 @@ async fn route_inner(
                 }
             }
         }
-        if space_metadata_probed {
+        if space_metadata_probed && !project_drift_witnessed {
             corpus::witness_space_metadata(call, &scope)?;
         }
         Ok::<_, PortError>((trashed_replay, space_metadata_probed))
@@ -2234,7 +2247,7 @@ async fn witness_move_destination(
                             return Err(DomainError::ResourceNotFound.into());
                         }
                         corpus::admit_space_root_boundary(call, &scope, None).await?;
-                        corpus::witness_space_metadata(call, &scope)?;
+                        corpus::witness_folder_project_change(call, &scope)?;
                         if !crate::mcp::egress_allowed_under_scope(
                             &scope,
                             &call.egress_delta_since(pre_commit),
@@ -2266,7 +2279,11 @@ async fn witness_move_destination(
         }
     }
     corpus::admit_space_root_boundary(call, &scope, None).await?;
-    corpus::witness_space_metadata(call, &scope)?;
+    if route.project.is_some() {
+        corpus::witness_folder_project_change(call, &scope)?;
+    } else {
+        corpus::witness_space_metadata(call, &scope)?;
+    }
     if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(pre_commit)) {
         return Err(DomainError::ResourceNotFound.into());
     }
@@ -2943,7 +2960,7 @@ async fn read_note_receipt(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        if project != route.project && (outcome == "moved" || route.project.is_some()) {
+        if project != route.project && (outcome != "trashed" || route.project.is_some()) {
             corpus::witness_folder_project_change(call, &confined)?;
         }
         if !crate::mcp::egress_allowed_under_scope(&confined, &call.egress_delta_since(pre_commit))

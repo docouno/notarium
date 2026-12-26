@@ -3613,6 +3613,18 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
             "UPDATE vault_observations SET note_id='{}'",
             note_purged.as_str()
         );
+        let cycle_id = FolderId::from_bytes([9; 16]);
+        let cycle_ancestors = serde_json::to_string(&vec![cycle_id.clone(), cycle_id]).unwrap();
+        let deep_obs_hash = blake3::hash(b"team/sub/guide.md").as_bytes().to_vec();
+        let deep_obs_hex: String = deep_obs_hash.iter().map(|b| format!("{b:02X}")).collect();
+        let obs_cycle_sql = format!(
+            "UPDATE vault_observations SET rel_path='Team/Sub/Guide.md', path_key='team/sub/guide.md', path_key_blake3=X'{deep_obs_hex}', ancestors_json='{cycle_ancestors}'"
+        );
+        let deep_ho_hash = blake3::hash(b"team/sub/old.md").as_bytes().to_vec();
+        let deep_ho_hex: String = deep_ho_hash.iter().map(|b| format!("{b:02X}")).collect();
+        let ho_cycle_sql = format!(
+            "UPDATE vault_handoffs SET rel_path='Team/Sub/Old.md', path_key='team/sub/old.md', path_key_blake3=X'{deep_ho_hex}', ancestors_json='{cycle_ancestors}'"
+        );
         for (sql, case) in [
             (
                 "UPDATE vault_bindings SET actor_id='not-a-principal'",
@@ -3631,12 +3643,36 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
                 "observation referencing purged note",
             ),
             (
+                "UPDATE vault_observations SET ancestors_json='[]'",
+                "observation ancestors_json depth mismatch",
+            ),
+            (
+                "UPDATE vault_observations SET ancestors_json='not-json'",
+                "observation malformed ancestors_json",
+            ),
+            (
+                obs_cycle_sql.as_str(),
+                "observation duplicate FolderId cycle in ancestors_json",
+            ),
+            (
                 "UPDATE vault_handoffs SET path_key_blake3=zeroblob(32)",
                 "forged handoff path_key_blake3",
             ),
             (
                 "UPDATE vault_handoffs SET successor_note_id='bad-note-id'",
                 "invalid handoff successor_note_id",
+            ),
+            (
+                "UPDATE vault_handoffs SET ancestors_json='[]'",
+                "handoff ancestors_json depth mismatch",
+            ),
+            (
+                "UPDATE vault_handoffs SET ancestors_json='not-json'",
+                "handoff malformed ancestors_json",
+            ),
+            (
+                ho_cycle_sql.as_str(),
+                "handoff duplicate FolderId cycle in ancestors_json",
             ),
         ] {
             db.execute_batch("SAVEPOINT vcheck").unwrap();

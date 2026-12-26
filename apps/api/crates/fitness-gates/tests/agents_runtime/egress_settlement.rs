@@ -444,6 +444,13 @@ macro_rules! delegate_control_port_common {
         ) -> PortFuture<'_, AgentEpisode> {
             self.inner.get_episode(ctx, episode)
         }
+        fn episode_project_hint(
+            &self,
+            ctx: AccountContext,
+            episode: EpisodeId,
+        ) -> PortFuture<'_, Option<FolderRef>> {
+            self.inner.episode_project_hint(ctx, episode)
+        }
         fn get_episode_by_name(
             &self,
             ctx: AccountContext,
@@ -3073,6 +3080,11 @@ async fn fresh_folder_destinations(case: &Case<'_>, root: &FolderRef) {
         let result = result.unwrap();
         assert_eq!(result.structured_content["outcome"], "applied");
         assert!(result.egress.space_metadata.contains(&root.space_id));
+        assert!(
+            result.egress.space_projects.contains(&root.space_id),
+            "{tool} project drift must witness space_projects: {:?}",
+            result.egress
+        );
     }
 
     let (entered, resume) = case.fixture.projections.pause_folder_lookup();
@@ -15717,12 +15729,14 @@ async fn batch_os_and_journal_plan_regressions(
         .map(|i| json!({"title": format!("OS Reconfine Cache {i}"), "body": "Body"}))
         .collect();
     let rec_creates_before = reads.create_note_at_calls.load(Ordering::SeqCst);
-    let work_notes_before = fixture
+    let work_notes_before: std::collections::BTreeSet<_> = fixture
         .canonical
         .vault_folder_notes(&case.scope, &work.folder_id, None, 256)
         .await
         .unwrap()
-        .len();
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     let os_rec_outcome = os_rec_reg
         .call_tool_with_egress_for_test(
             make_settlement_ctx(case, 12, 160, &case.local),
@@ -15739,12 +15753,39 @@ async fn batch_os_and_journal_plan_regressions(
         .canonical
         .vault_folder_notes(&case.scope, &work.folder_id, None, 256)
         .await
-        .unwrap()
-        .len();
+        .unwrap();
+    let newly_created: Vec<_> = work_notes_after
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| !work_notes_before.contains(id))
+        .collect();
     assert!(
-        (1..10).contains(&(work_notes_after - work_notes_before)),
+        (1..10).contains(&newly_created.len()),
         "at least item 0 (and fewer than all 10) must actually exist in work after mid-batch narrowing, got {}",
-        work_notes_after - work_notes_before
+        newly_created.len()
+    );
+    let mut found_item_0 = false;
+    for note_id in &newly_created {
+        let meta = fixture
+            .canonical
+            .get_note_metadata(
+                case.scope.clone(),
+                GetNote {
+                    note: note_id.clone(),
+                    revision: None,
+                    causal: CausalBasis::Await(Default::default()),
+                },
+            )
+            .await
+            .unwrap();
+        if meta.provenance.as_ref().map(|p| p.title.as_str()) == Some("OS Reconfine Cache 0") {
+            found_item_0 = true;
+            break;
+        }
+    }
+    assert!(
+        found_item_0,
+        "item 0 (\"OS Reconfine Cache 0\") must actually exist among the created notes in work"
     );
     let (os_rec_err, _) = *os_rec_outcome
         .err()
@@ -16447,6 +16488,85 @@ async fn multi_scope_drift_and_proposal_regressions(
         !solo_inst_auth.taint().has_external_read(),
         "solo Personal+Instance collision must not mark external read taint"
     );
+
+    // Bare `NoteId` miss under `InAppProvider` with `Instance` `Skill` consent must still
+    // witness `skill_spaces(Instance)` because the Instance Space was actually scanned.
+    let missing_skill_id = NoteId::from_bytes([0xE9; 16]);
+    let (bare_miss_err, bare_miss_egress) = *foreign_prov
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(case.run(PROPOSAL), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: foreign_prov.resource.id.clone(),
+                    model: foreign_prov.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(13, 129),
+            },
+            binding.clone(),
+            "get_ability",
+            json!({"ref": missing_skill_id}),
+        )
+        .await
+        .err()
+        .expect("missing bare NoteId ability lookup must return ResourceNotFound");
+    assert_eq!(
+        bare_miss_err,
+        PortError::Domain(DomainError::ResourceNotFound)
+    );
+    assert!(
+        bare_miss_egress.skill_spaces.contains(&instance_space_id),
+        "bare NoteId miss after scanning Instance Space must witness skill_spaces(Instance): {bare_miss_egress:?}"
+    );
+
+    // `use_skill` with an episode carrying a foreign `project_hint` in `shared` under a
+    // provider lacking `Skill` consent on `shared` must reject fail-closed via
+    // `ControlPort::episode_project_hint` without ever calling `get_episode` or tainting.
+    let foreign_ep_res = call(
+        fixture,
+        &AccountContext::new(case.scope.auth().clone(), budget()),
+        239,
+        "start_session",
+        json!({"project": shared_work_handle}),
+    )
+    .await
+    .unwrap();
+    let foreign_ep_id = foreign_ep_res.structured_content["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fh_auth = case.run(PROPOSAL);
+    assert!(!fh_auth.taint().has_external_read());
+    let (fh_err, fh_egress) = *case
+        .local
+        .registry
+        .call_personal_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(fh_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(13, 131),
+            },
+            binding.clone(),
+            "use_skill",
+            json!({"skill": "nonexistent-skill", "session": foreign_ep_id}),
+        )
+        .await
+        .err()
+        .expect("use_skill with unconsented foreign episode project_hint must fail closed");
+    assert_eq!(fh_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        fh_egress.is_empty(),
+        "unconsented foreign episode project_hint must emit zero egress: {fh_egress:?}"
+    );
+    assert!(
+        !fh_auth.taint().has_external_read(),
+        "unconsented foreign episode project_hint must not commit external-read taint"
+    );
     for (perm_idx, pair) in [(23u8, [&col_inst, &col_sh]), (24u8, [&col_sh, &col_inst])] {
         let perm_auth = case.run(PROPOSAL);
         assert!(!perm_auth.taint().is_tainted());
@@ -16696,20 +16816,137 @@ async fn multi_scope_drift_and_proposal_regressions(
         .unwrap();
 
     // Also exercise `note_tools.rs::record_known_or_id_note_witness` on the `Some(meta)`
-    // branch via a `delete_note` proposal in `shared` using an A -> B -> A move:
-    //   1. `admit_proposal_targets` observes `km_note` in `shared_cp_work` (A).
-    //   2. Before `observe_note_for_proposal` calls `catalog.note`, we move `km_note` to
-    //      `shared_cp_peer` (B), so `catalog.facts` sees `expected_project = Some(B)`.
-    //   3. Before `get_note_metadata`, we move `km_note` back to `shared_cp_work` (A) and
-    //      write-lock `shared_cp_work`, so `known_metadata` sees `current_project = Some(A)`
-    //      (matching `observed_scope` and `project_only = A`, while drifting from `B`) and
-    //      hits `SpaceReadOnly`:
-    //      - with wide consent (`narrow == false`), returns `SpaceReadOnly` with BOTH
-    //        `space_metadata` and `space_projects` witnessed;
-    //      - when narrowed to `shared_cp_work` (`narrow == true`), ONLY
-    //        `witness_folder_project_change` collapses it to `ResourceNotFound` and drops
-    //        the note witness.
-    for (narrow, tag) in [(false, 33u8), (true, 34u8)] {
+    // branch on the PRIMARY Space (`case.scope`, where narrowing to `work` (A) keeps
+    // `confine_scope` passing!) with both a control `A -> A` case (proving `SpaceReadOnly`
+    // survives `confine_scope`) and a drifting `A -> B -> A` case (proving ONLY
+    // `witness_folder_project_change` inside `record_known_or_id_note_witness` collapses
+    // `SpaceReadOnly` to `ResourceNotFound` and drops the note witness).
+    for (drift, tag) in [(false, 33u8), (true, 34u8)] {
+        let km_note = scoped_note(13, tag);
+        case.note(
+            work,
+            km_note.clone(),
+            &format!("km-primary-{tag}"),
+            DocClass::UserDoc,
+        )
+        .await;
+        let km_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let km_ctrl =
+            make_settlement_ctrl(foreign_prov, work.clone(), km_active.clone(), None, None);
+        let (km_note_tx, km_note_arr) = tokio::sync::oneshot::channel();
+        let (km_note_rel, km_note_rx) = tokio::sync::oneshot::channel();
+        let km_reg = make_settlement_reg(
+            fixture,
+            km_ctrl,
+            super::boundary_invariants::settlement_catalog(
+                fixture,
+                SettlementFault::PauseOnNthNoteRead {
+                    note: km_note.clone(),
+                    skip: Arc::new(AtomicUsize::new(1)),
+                    entered: std::sync::Mutex::new(Some(km_note_tx)),
+                    release: std::sync::Mutex::new(Some(km_note_rx)),
+                },
+            ),
+        );
+        let (km_arr, km_rel) = reads.pause_note_metadata_for(km_note.clone());
+        let km_auth = case.run(PROPOSAL);
+        km_auth.taint().mark_external_read();
+        let mut km_pending = Box::pin(km_reg.call_personal_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(km_auth, budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: foreign_prov.resource.id.clone(),
+                    model: foreign_prov.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(13, tag),
+            },
+            binding.clone(),
+            "delete_note",
+            json!({"ref": km_note}),
+        ));
+        tokio::select! {
+            res = &mut km_pending => panic!("delete_note proposal finished before PauseOnNthNoteRead: {:?}", res.err()),
+            arrived = km_note_arr => { arrived.unwrap(); }
+        }
+        if drift {
+            let mut mv_to_peer = mutation(
+                &case.scope,
+                MoveNote {
+                    note: km_note.clone(),
+                    parent: Some(peer.folder_id.clone()),
+                    slug: format!("km-primary-peer-{tag}"),
+                },
+            );
+            mv_to_peer.identity.key = scoped_key(13, tag + 110);
+            fixture
+                .canonical
+                .move_note(case.scope.clone(), mv_to_peer)
+                .await
+                .unwrap();
+        }
+        km_note_rel.send(()).unwrap();
+        tokio::select! {
+            res = &mut km_pending => panic!("delete_note proposal finished before pause_note_metadata_for: {:?}", res.err()),
+            arrived = km_arr => { arrived.unwrap(); }
+        }
+        if drift {
+            let mut mv_back = mutation(
+                &case.scope,
+                MoveNote {
+                    note: km_note.clone(),
+                    parent: Some(work.folder_id.clone()),
+                    slug: format!("km-primary-back-{tag}"),
+                },
+            );
+            mv_back.identity.key = scoped_key(13, tag + 120);
+            fixture
+                .canonical
+                .move_note(case.scope.clone(), mv_back)
+                .await
+                .unwrap();
+        }
+        fixture
+            .canonical
+            .set_folder_write_lock(case.scope.clone(), work.folder_id.clone(), true)
+            .await
+            .unwrap();
+        km_active.store(true, Ordering::SeqCst);
+        km_rel.send(()).unwrap();
+        let (km_err, km_egress) = *km_pending
+            .await
+            .err()
+            .expect("delete_note proposal on write-locked primary note must fail");
+        fixture
+            .canonical
+            .set_folder_write_lock(case.scope.clone(), work.folder_id.clone(), false)
+            .await
+            .unwrap();
+        if drift {
+            assert_eq!(km_err, PortError::Domain(DomainError::ResourceNotFound));
+            assert!(
+                km_egress.notes.is_empty(),
+                "narrowed primary A->B->A drift must collapse via witness_folder_project_change and drop note witness: {km_egress:?}"
+            );
+        } else {
+            assert_eq!(
+                km_err,
+                PortError::Domain(DomainError::SpaceReadOnly),
+                "control primary A->A under narrowed work consent must still reach SpaceReadOnly (proving confine_scope did not mask the drift check)"
+            );
+            assert!(
+                km_egress
+                    .notes
+                    .iter()
+                    .any(|w| w.reference.note_id == km_note),
+                "control primary A->A must retain km_note witness: {km_egress:?}"
+            );
+        }
+    }
+
+    // Wide consent A->B->A drift on `shared` must emit both `space_metadata` and `space_projects`.
+    {
+        let tag = 37u8;
         let km_note = scoped_note(13, tag);
         let mut km_cmd = mutation(
             shared,
@@ -16728,11 +16965,10 @@ async fn multi_scope_drift_and_proposal_regressions(
             .create_note(shared.clone(), km_cmd)
             .await
             .unwrap();
-        let km_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let km_ctrl = make_settlement_ctrl(
             foreign_prov,
             shared_cp_work.clone(),
-            km_active.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             None,
             None,
         );
@@ -16752,9 +16988,11 @@ async fn multi_scope_drift_and_proposal_regressions(
             ),
         );
         let (km_arr, km_rel) = reads.pause_note_metadata_for(km_note.clone());
+        let km_auth = case.run(PROPOSAL);
+        km_auth.taint().mark_external_read();
         let mut km_pending = Box::pin(km_reg.call_personal_tool_with_egress_for_test(
             McpInvocationContext {
-                account: AccountContext::new(case.run(PROPOSAL), budget()),
+                account: AccountContext::new(km_auth, budget()),
                 target: EgressTarget::InAppProvider {
                     provider: foreign_prov.resource.id.clone(),
                     model: foreign_prov.model.clone(),
@@ -16808,9 +17046,6 @@ async fn multi_scope_drift_and_proposal_regressions(
             .set_folder_write_lock(shared.clone(), shared_cp_work.folder_id.clone(), true)
             .await
             .unwrap();
-        if narrow {
-            km_active.store(true, Ordering::SeqCst);
-        }
         km_rel.send(()).unwrap();
         let (km_err, km_egress) = *km_pending
             .await
@@ -16821,20 +17056,12 @@ async fn multi_scope_drift_and_proposal_regressions(
             .set_folder_write_lock(shared.clone(), shared_cp_work.folder_id.clone(), false)
             .await
             .unwrap();
-        if narrow {
-            assert_eq!(km_err, PortError::Domain(DomainError::ResourceNotFound));
-            assert!(
-                km_egress.notes.is_empty(),
-                "narrowed Some(meta) drift must drop note witness: {km_egress:?}"
-            );
-        } else {
-            assert_eq!(km_err, PortError::Domain(DomainError::SpaceReadOnly));
-            assert!(
-                km_egress.space_metadata.contains(&shared.scope().space_id)
-                    && km_egress.space_projects.contains(&shared.scope().space_id),
-                "wide Some(meta) drift must emit both space_metadata and space_projects: {km_egress:?}"
-            );
-        }
+        assert_eq!(km_err, PortError::Domain(DomainError::SpaceReadOnly));
+        assert!(
+            km_egress.space_metadata.contains(&shared.scope().space_id)
+                && km_egress.space_projects.contains(&shared.scope().space_id),
+            "wide Some(meta) drift must emit both space_metadata and space_projects: {km_egress:?}"
+        );
     }
 
     let col_prop_reg = make_settlement_reg(
@@ -17008,12 +17235,22 @@ async fn multi_scope_drift_and_proposal_regressions(
         arrived = ri_arr => { arrived.unwrap(); }
     }
     ready_inc_skip.store(0, Ordering::SeqCst);
+    reads
+        .override_metadata_batch_hits
+        .store(0, Ordering::SeqCst);
+    *reads.override_metadata_batch_scope.lock().unwrap() =
+        Some((space_id.clone(), case.scope.scope().clone()));
     ri_rel.send(()).unwrap();
-    let (ri_err, _) = *ri_pending
-        .await
+    let ri_out = ri_pending.await;
+    *reads.override_metadata_batch_scope.lock().unwrap() = None;
+    let (ri_err, _) = *ri_out
         .err()
         .expect("Ready-item Space incarnation drift must reject proposal instead of returning stale plan.scope");
     assert_eq!(ri_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        reads.override_metadata_batch_hits.load(Ordering::SeqCst) > 0,
+        "get_note_metadata_batch must succeed under the swapped incarnation so ONLY ready_scopes_ok rejects stale plan.scope"
+    );
 
     clean_valid_sh
 }

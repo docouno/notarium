@@ -290,6 +290,11 @@ impl ControlPort for RejectingPorts {
             request: AccountMutation<StartEpisode>,
         ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>>;
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode>;
+    fn episode_project_hint(
+            &self,
+            ctx: AccountContext,
+            episode: EpisodeId,
+        ) -> PortFuture<'_, Option<FolderRef>>;
     fn get_episode_by_name(
             &self,
             ctx: AccountContext,

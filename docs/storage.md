@@ -670,8 +670,11 @@ Irreversible erasure executes as a crash-recoverable 3-phase protocol:
    `change_payloads` (`erased_by_purge = 1`, which surfaces `PurgeResync` to
    lagging consumers without breaking `change_log` continuity), move any
    `vault_observations` witnesses for the purged note into `vault_handoffs`
-   (preserving only the minimal file/path evidence needed for withdrawal or
-   encrypted-successor handoff without retaining carrier bytes), sanitize
+   (preserving only the minimal file/path evidence and `ancestors_json TEXT NOT NULL`
+   folder chain needed for withdrawal, stale-move validation, or
+   encrypted-successor handoff without retaining carrier bytes; folder renames
+   and stale-move observation confirmations guard commit under a synchronous
+   `watch_fence` checked before SQL commit), sanitize
    `command_receipts`, and complete local unlink + `secure_delete = ON`
    overwrite or S3 retirement fencing.
 3. Mark `pending_purges` completed (`revision_purge_fences` remain permanently

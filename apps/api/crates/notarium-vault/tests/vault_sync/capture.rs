@@ -3528,7 +3528,7 @@ async fn chained_conversion_unapplied_note_intent_keeps_cleanup_pending_for_rpc_
         "target": target,
         "disposing": false,
         "action": { "Publish": {
-            "desired": { "ancestors": [], "note": note_a, "revision": base_a.note.revision,
+            "desired": { "ancestors": [FolderId::from_bytes([185; 16])], "note": note_a, "revision": base_a.note.revision,
                 "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest },
             "purpose": "Note", "expected": s0.stamp, "staged": staged,
             "retire": null, "abandoned": false,
@@ -3861,7 +3861,7 @@ async fn chained_conversion_unapplied_moved_note_intent_keeps_cleanup_pending_fo
         "target": moved,
         "disposing": false,
         "action": { "Publish": {
-            "desired": { "ancestors": [], "note": note_a, "revision": base_a.note.revision,
+            "desired": { "ancestors": [FolderId::from_bytes([185; 16])], "note": note_a, "revision": base_a.note.revision,
                 "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest },
             "purpose": "Note", "expected": null, "staged": staged,
             "retire": [origin, s0.stamp], "abandoned": false,
@@ -5036,7 +5036,7 @@ async fn clearing_unsafe_path_on_moved_note_intent_unblocks_live_conversion() {
         "target": after,
         "disposing": false,
         "action": { "Publish": {
-            "desired": { "ancestors": [], "note": note_a, "revision": base_a.note.revision,
+            "desired": { "ancestors": [FolderId::from_bytes([185; 16])], "note": note_a, "revision": base_a.note.revision,
                 "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest },
             "purpose": "Note", "expected": null, "staged": staged,
             "retire": [before, s0.stamp], "abandoned": false,
@@ -5440,7 +5440,7 @@ async fn withdraw_handoff_preserves_unsafe_path_and_recovers_orphan_conversion_o
         "target": target,
         "disposing": false,
         "action": { "Publish": {
-            "desired": { "ancestors": [], "note": NoteId::from_bytes([178; 16]), "revision": base_a.note.revision,
+            "desired": { "ancestors": [FolderId::from_bytes([178; 16])], "note": NoteId::from_bytes([178; 16]), "revision": base_a.note.revision,
                 "carrier_digest": base_a.carrier_digest, "disk_digest": stage_stamp.digest },
             "purpose": "Conversion", "expected": s0.stamp, "staged": stage_stamp,
             "retire": null, "abandoned": false,

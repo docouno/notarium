@@ -985,7 +985,20 @@ impl ProjectionEngine {
                 )
                 .await?
             {
-                Some(recorded) => recorded.project_folder_id,
+                Some(recorded) => {
+                    if !ctx.auth().can_access_space_wide(&cut.cut.scope.space_id)
+                        && !pinned_recorded_folder_matches_cut(
+                            cut,
+                            ctx,
+                            head,
+                            Some(&recorded),
+                            true,
+                        )
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    recorded.project_folder_id
+                }
                 None => live_project,
             }
         } else {

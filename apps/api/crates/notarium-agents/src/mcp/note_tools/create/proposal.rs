@@ -362,6 +362,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                         foreign: std::collections::BTreeMap::new(),
                         required_scopes,
                         known_notes: None,
+                        observed_histories: Vec::new(),
                     });
                 }
                 let code = provider.batch_domain_error_code(&error);
@@ -400,9 +401,16 @@ pub(in crate::mcp::note_tools) async fn prepare(
         .iter()
         .any(|step| matches!(step, CreateStep::Ready(_)));
     let folder_witnesses: Result<(), PortError> = async {
-        corpus::record_folder_origin(provider, &provider_scope, &place.project.reference)
-            .await
-            .map_err(|err| provider.collapse_hidden(err))?;
+        let project_id = &place.project.reference.folder_id;
+        if let Some(origin) =
+            corpus::record_folder_origin_info(provider, &provider_scope, &place.project.reference)
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?
+            && origin.project.as_ref() != Some(project_id)
+        {
+            corpus::witness_folder_project_change(provider, &provider_scope)
+                .map_err(|err| provider.collapse_hidden(err))?;
+        }
         if has_ready && provider.is_in_app() {
             let mut witnessed_anchors =
                 std::collections::BTreeSet::from([place.project.reference.clone()]);
@@ -432,7 +440,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 .await
                 .map_err(|err| provider.collapse_hidden(err))?;
                 for anchor in &extra_anchors {
-                    crate::mcp::note_tools::witness_cached_folder(
+                    let live_project = crate::mcp::note_tools::witness_cached_folder(
                         provider,
                         &provider_scope,
                         &project_pin,
@@ -440,6 +448,10 @@ pub(in crate::mcp::note_tools) async fn prepare(
                     )
                     .await
                     .map_err(|err| provider.collapse_hidden(err))?;
+                    if live_project.as_ref() != Some(project_id) {
+                        corpus::witness_folder_project_change(provider, &provider_scope)
+                            .map_err(|err| provider.collapse_hidden(err))?;
+                    }
                 }
             }
         }

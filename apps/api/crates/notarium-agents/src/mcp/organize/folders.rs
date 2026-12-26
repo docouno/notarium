@@ -47,6 +47,7 @@ struct RenameProjectArgs {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct FolderRoute {
     scope: HistoryScope,
     folder: FolderId,
@@ -93,6 +94,7 @@ impl ObservedFolderScope {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 enum FolderOperation {
     Unchanged { move_parent: Option<FolderId> },
     Move { parent: FolderId },
@@ -203,7 +205,7 @@ impl FolderRoute {
     ) -> Result<(), PortError> {
         if live_project != self.planned_project.as_ref() {
             authorize_space_wide_project_folder_op(call, scope).await?;
-            call.record_space_metadata_witness(&scope.scope().space_id)?;
+            corpus::witness_folder_project_change(call, scope)?;
             self.space_metadata_probed = true;
         }
         Ok(())

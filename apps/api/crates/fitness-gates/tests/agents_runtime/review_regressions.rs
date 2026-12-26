@@ -15504,6 +15504,17 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 self.inner.get_episode(ctx, episode)
             }
         }
+        fn episode_project_hint(
+            &self,
+            ctx: AccountContext,
+            episode: EpisodeId,
+        ) -> PortFuture<'_, Option<FolderRef>> {
+            if let Some(pinned) = self.pinned_episode.clone() {
+                Box::pin(async move { Ok(pinned.project_hint) })
+            } else {
+                self.inner.episode_project_hint(ctx, episode)
+            }
+        }
         fn get_episode_by_name(
             &self,
             _: AccountContext,
@@ -17499,6 +17510,13 @@ async fn exercise_replay_purge_primary_project_and_explicit_space_seams(pg: bool
                 self.get_episode_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.inner.get_episode(ctx, episode)
+            }
+            fn episode_project_hint(
+                &self,
+                ctx: AccountContext,
+                episode: EpisodeId,
+            ) -> PortFuture<'_, Option<FolderRef>> {
+                self.inner.episode_project_hint(ctx, episode)
             }
             fn get_episode_by_name(
                 &self,

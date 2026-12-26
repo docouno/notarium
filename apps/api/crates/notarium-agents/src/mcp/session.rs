@@ -220,13 +220,17 @@ pub(super) async fn witness_unavailable_episode_project(
     call.invalidate_provider_selection(space_id);
     let scope = match space(call, space_id).await {
         Ok(scope) => scope,
-        Err(err) if corpus::hidden(&err) => return Ok(()),
+        Err(err) if corpus::hidden(&err) || super::is_history_incarnation_mismatch(&err) => {
+            return Ok(());
+        }
         Err(err) => return Err(err),
     };
     let selection = match call.provider_selection(&scope).await {
         Ok(Some(sel)) => sel,
         Ok(None) => return Ok(()),
-        Err(err) if corpus::hidden(&err) => return Ok(()),
+        Err(err) if corpus::hidden(&err) || super::is_history_incarnation_mismatch(&err) => {
+            return Ok(());
+        }
         Err(err) => return Err(err),
     };
     let project_pinned_grant = scope

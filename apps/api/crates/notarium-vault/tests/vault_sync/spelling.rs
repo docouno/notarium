@@ -2358,6 +2358,15 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
         .await
         .unwrap()
         .unwrap();
+    let seq_before = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    // Allow upfront, tx-start, and post-apply checks, then invalidate right before SQL COMMIT.
+    let fence_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fence_calls_ref = std::sync::Arc::clone(&fence_calls);
     let fence_err = fixture
         .store
         .rename_vault_folder_for_note(
@@ -2370,7 +2379,7 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
             Mutation {
                 identity: identity(&fixture.scope, 219),
                 preconditions: Preconditions {
-                    revision: Some(b_snap.revision),
+                    revision: Some(b_snap.revision.clone()),
                     ..Default::default()
                 },
                 input: notarium_core::ports::RenameFolder {
@@ -2378,10 +2387,15 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
                     name: "Team".into(),
                 },
             },
-            || false,
+            move || fence_calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3,
         )
         .await
         .unwrap_err();
+    assert_eq!(
+        fence_calls.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "watch_fence must reach the pre-commit check (upfront + tx-start + post-apply + before_commit)"
+    );
     assert!(
         matches!(
             fence_err,
@@ -2389,8 +2403,80 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
                 notarium_core::DomainError::ValidationFailed { ref diagnostic }
             ) if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
         ),
-        "rename_vault_folder_for_note must fail closed on invalidated watch_fence: {fence_err:?}"
+        "rename_vault_folder_for_note must fail closed on pre-commit watch_fence invalidation: {fence_err:?}"
     );
+    let b_after_fence = fixture
+        .store
+        .vault_folder_at(&ctx, &binding, None, "team")
+        .await
+        .unwrap()
+        .expect("project B must remain untouched after pre-commit fence rollback");
+    assert_eq!(b_after_fence.name, "team");
+    assert_eq!(b_after_fence.revision, b_snap.revision);
+    assert_eq!(
+        fixture
+            .store
+            .read_space(&fixture.scope.space_id)
+            .await
+            .unwrap()
+            .last_seq,
+        seq_before,
+        "pre-commit watch_fence rollback must not advance Space sequence"
+    );
+
+    // Also verify `put_vault_observation_fenced` enforces its pre-commit watch_fence
+    // and leaves `vault_observations` untouched on CursorStale rollback.
+    let existing_obs = fixture
+        .store
+        .vault_observations(&ctx, &binding, None, None, 64)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|obs| obs.note == note)
+        .expect("existing observation for note");
+    let mut updated_obs = existing_obs.clone();
+    updated_obs.path = notarium_canonical::vault::VaultPath {
+        relative: "Team/docs/guide.md".into(),
+        key: "team/docs/guide.md".into(),
+    };
+    let obs_fence_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let obs_fence_ref = std::sync::Arc::clone(&obs_fence_calls);
+    let obs_fence_err = fixture
+        .store
+        .put_vault_observation_fenced(
+            ctx.clone(),
+            &binding,
+            Some(existing_obs.clone()),
+            updated_obs,
+            Some(std::sync::Arc::new(move || {
+                obs_fence_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2
+            })),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        obs_fence_calls.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "put_vault_observation_fenced must reach pre-commit watch_fence (upfront + tx-start + before_commit)"
+    );
+    assert!(
+        matches!(
+            obs_fence_err,
+            notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::ValidationFailed { ref diagnostic }
+            ) if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "put_vault_observation_fenced must fail closed on pre-commit watch_fence invalidation: {obs_fence_err:?}"
+    );
+    let obs_after_fence = fixture
+        .store
+        .vault_observations(&ctx, &binding, None, None, 64)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|obs| obs.note == note)
+        .expect("observation must remain after pre-commit fence rollback");
+    assert_eq!(obs_after_fence, existing_obs);
 
     // Offline disk rename `team/docs/guide.md` -> `Team/manual/guide.md`:
     // stale-move spelling must detect that `old.ancestors[0]` (`project_a`) !=
@@ -2404,7 +2490,7 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
 
     let worker = fixture.start().await;
     let mut status = worker.status();
-    let settled = tokio::time::timeout(
+    let _settled = tokio::time::timeout(
         Duration::from_secs(10),
         ready(&mut status, |state| {
             state.conflicts.iter().any(|issue| {
@@ -2415,13 +2501,6 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
     )
     .await
     .unwrap_or_else(|_| panic!("expected CanonicalDiverged conflict: {:?}", status.borrow()));
-    assert!(
-        settled.conflicts.iter().any(|issue| {
-            issue.path == "Team/manual/guide.md"
-                && issue.reason == notarium_vault::ConflictReason::CanonicalDiverged
-        }),
-        "stale move across replaced project must record CanonicalDiverged: {settled:?}"
-    );
     let b_after = fixture
         .store
         .vault_folder_at(&ctx, &binding, None, "team")

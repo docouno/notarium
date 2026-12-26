@@ -197,10 +197,18 @@ pub fn check_vault_ancestors(relative: &str, ancestors: &[FolderId]) -> Result<(
     if depth > notarium_core::model::MAX_FOLDER_DEPTH || ancestors.len() != depth {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
+    let mut seen = std::collections::HashSet::with_capacity(ancestors.len());
+    if !ancestors.iter().all(|id| seen.insert(id)) {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
     Ok(())
 }
 
 pub fn parse_vault_ancestors_json(relative: &str, raw: &str) -> Result<Vec<FolderId>, PortError> {
+    let depth = relative.matches('/').count();
+    if depth > notarium_core::model::MAX_FOLDER_DEPTH || raw.len() > 16 + depth * 64 {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
     let ancestors: Vec<FolderId> = serde_json::from_str(raw)
         .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
     check_vault_ancestors(relative, &ancestors)?;
@@ -607,27 +615,57 @@ impl CanonicalStore {
         expected: Option<VaultObservation>,
         observation: VaultObservation,
     ) -> Result<(), PortError> {
+        Box::pin(self.put_vault_observation_fenced(ctx, binding, expected, observation, None)).await
+    }
+
+    pub async fn put_vault_observation_fenced(
+        &self,
+        ctx: SpaceContext,
+        binding: &VaultBinding,
+        expected: Option<VaultObservation>,
+        observation: VaultObservation,
+        watch_fence: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<(), PortError> {
         check_path(&observation.path)?;
         check_vault_ancestors(&observation.path.relative, &observation.ancestors)?;
         check_file(&observation.file)?;
+        if let Some(fence) = &watch_fence
+            && !fence()
+        {
+            return Err(observation_changed());
+        }
         let binding = binding.clone();
-        self.write_vault_state(ctx, "put_vault_observation", None, move |tx, ctx, space| {
-            Box::pin(async move {
-                require_binding_tx(tx, &ctx, &space, &binding).await?;
-                super::content::require_vault_publication_tx(tx, &space, &ctx, &observation)
-                    .await?;
-                let current = observation_for_note_tx(tx, &binding, &observation.note).await?;
-                if current.as_ref() == Some(&observation) {
-                    return Ok(());
-                }
-                if current.as_ref() != expected.as_ref() {
-                    return Err(observation_changed());
-                }
-                let digest = path_digest(&observation.path.key);
-                let pending: Option<i64> = query!(
-                    tx,
-                    query_scalar,
-                    "SELECT CAST(1 AS BIGINT) FROM vault_handoffs
+        let before_commit: Option<StandaloneCommitCheck> = watch_fence.clone().map(|fence| {
+            Box::new(move || fence().then_some(()).ok_or_else(observation_changed))
+                as StandaloneCommitCheck
+        });
+        let tx_fence = watch_fence;
+        Box::pin(self.write_vault_state(
+            ctx,
+            "put_vault_observation",
+            before_commit,
+            move |tx, ctx, space| {
+                Box::pin(async move {
+                    if let Some(fence) = &tx_fence
+                        && !fence()
+                    {
+                        return Err(observation_changed());
+                    }
+                    require_binding_tx(tx, &ctx, &space, &binding).await?;
+                    super::content::require_vault_publication_tx(tx, &space, &ctx, &observation)
+                        .await?;
+                    let current = observation_for_note_tx(tx, &binding, &observation.note).await?;
+                    if current.as_ref() == Some(&observation) {
+                        return Ok(());
+                    }
+                    if current.as_ref() != expected.as_ref() {
+                        return Err(observation_changed());
+                    }
+                    let digest = path_digest(&observation.path.key);
+                    let pending: Option<i64> = query!(
+                        tx,
+                        query_scalar,
+                        "SELECT CAST(1 AS BIGINT) FROM vault_handoffs
                      WHERE space_id = $1 AND binding_generation = $2
                        AND path_key = $3 AND path_key_blake3 = $4
                      UNION ALL
@@ -640,20 +678,21 @@ impl CanonicalStore {
                      SELECT CAST(1 AS BIGINT) FROM vault_observations
                      WHERE space_id = $1 AND binding_generation <> $2 AND disk_identity = $6
                      LIMIT 1",
-                    fetch_optional,
-                    binding.scope.space_id.as_str(),
-                    binding.generation.as_bytes().as_slice(),
-                    &observation.path.key,
-                    digest.as_bytes().as_slice(),
-                    observation.note.as_str(),
-                    observation.file.identity.as_bytes().as_slice()
-                )?;
-                if pending.is_some() {
-                    return Err(observation_changed());
-                }
-                upsert_indexed_observation_tx(tx, &binding, &observation, digest).await
-            })
-        })
+                        fetch_optional,
+                        binding.scope.space_id.as_str(),
+                        binding.generation.as_bytes().as_slice(),
+                        &observation.path.key,
+                        digest.as_bytes().as_slice(),
+                        observation.note.as_str(),
+                        observation.file.identity.as_bytes().as_slice()
+                    )?;
+                    if pending.is_some() {
+                        return Err(observation_changed());
+                    }
+                    upsert_indexed_observation_tx(tx, &binding, &observation, digest).await
+                })
+            },
+        ))
         .await
     }
 

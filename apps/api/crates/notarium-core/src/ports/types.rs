@@ -224,6 +224,7 @@ pub struct GetNote {
     pub causal: CausalBasis,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum NoteDestination {
     Existing(Option<FolderId>),
     EnsureSuffix {

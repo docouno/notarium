@@ -783,7 +783,11 @@ version, Control verifies the ability scope under the canonical lease that
 pins the revision. The receipt survives edits and deletion. A live note
 that changed scope or left its ability directory cannot satisfy that receipt.
 Without an expected version the command binds only the ability identity,
-so a project change alone does not invalidate its receipt.
+so a project change alone does not invalidate its receipt. Wire and journal
+DTOs (`SetAbilityMute`, `StartEpisode`, `MembershipResult`, and nested refs)
+require explicit optional fields (`null` allowed, omission rejected) and reject
+unknown fields; pure replay timeouts before any write report
+`CommitEffect::NotCommitted`.
 `ControlPort` / `ControlPlane` also exposes `get_episode_by_name`,
 `ability_mutes` mutations/reads, and `mcp_dedup` idempotency lookup, recording,
 and `abort_tentative_mcp_dedup` cleanup with explicit `replayed` status and

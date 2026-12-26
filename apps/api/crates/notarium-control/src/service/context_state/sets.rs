@@ -664,9 +664,7 @@ impl ControlService {
             // Pure replay wrote nothing in this transaction; release the write
             // lock without committing an empty transaction and keep subsequent
             // visibility filtering under `CommitEffect::NotCommitted`.
-            budget
-                .run(tx.rollback(), CommitEffect::NotCommitted)
-                .await?;
+            budget.rollback_tx(tx).await;
             budget
                 .run(
                     async {
@@ -769,9 +767,7 @@ impl ControlService {
             Ok((revision, false))
         }, CommitEffect::NotCommitted).await?;
         if replayed {
-            budget
-                .run(tx.rollback(), CommitEffect::NotCommitted)
-                .await?;
+            budget.rollback_tx(tx).await;
         } else {
             budget.commit_tx(tx).await?;
         }

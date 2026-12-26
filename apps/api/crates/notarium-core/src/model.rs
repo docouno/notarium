@@ -20,6 +20,7 @@ pub fn validate_memory_category(category: &str) -> DomainResult<()> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryScope {
     pub space_id: SpaceId,
     pub incarnation: HistoryIncarnation,
@@ -39,11 +40,13 @@ impl HistoryScope {
     }
 }
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteRef {
     pub space_id: SpaceId,
     pub note_id: NoteId,
 }
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FolderRef {
     pub space_id: SpaceId,
     pub folder_id: FolderId,

@@ -108,27 +108,19 @@ pub(super) async fn locate_note_preflight_deferred(
     let mut foreign = std::collections::BTreeMap::new();
     let mut known_notes = Vec::new();
     let mut witness_targets = Vec::new();
-    let push_collision_entry =
-        |scope: SpaceContext,
-         note: CatalogNote,
-         foreign: &mut std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
-         known_notes: &mut Vec<(
-            notarium_core::model::HistoryScope,
-            notarium_core::auth::ResourceFacts,
-        )>,
-         witness_targets: &mut Vec<(SpaceContext, NoteId)>|
-         -> Result<(), PortError> {
-            known_notes.push((scope.scope().clone(), note.facts.clone()));
+    let mut push_collision_entry =
+        |scope: SpaceContext, note: CatalogNote| -> Result<(), PortError> {
+            let note_class = note.facts.class;
+            known_notes.push((scope.scope().clone(), note.facts));
             if is_foreign_wide(&scope) {
-                let kind = if note.facts.class == DocClass::Skill {
+                let kind = if note_class == DocClass::Skill {
                     super::ForeignSpaceWitnessKind::Skill
                 } else {
                     super::ForeignSpaceWitnessKind::Metadata
                 };
-                super::merge_foreign_space(foreign, scope.scope().space_id.clone(), kind);
+                super::merge_foreign_space(&mut foreign, scope.scope().space_id.clone(), kind);
             } else {
-                let compact = super::compact_space_context(&scope)?;
-                witness_targets.push((compact, note.reference.note_id));
+                witness_targets.push(super::compact_space_context(&scope)?);
             }
             Ok(())
         };
@@ -171,31 +163,13 @@ pub(super) async fn locate_note_preflight_deferred(
                 if !call.is_in_app() {
                     break;
                 }
-                push_collision_entry(
-                    first_scope,
-                    first_note,
-                    &mut foreign,
-                    &mut known_notes,
-                    &mut witness_targets,
-                )?;
-                push_collision_entry(
-                    scope,
-                    note,
-                    &mut foreign,
-                    &mut known_notes,
-                    &mut witness_targets,
-                )?;
+                push_collision_entry(first_scope, first_note)?;
+                push_collision_entry(scope, note)?;
             } else {
                 first = Some((scope, note));
             }
         } else {
-            push_collision_entry(
-                scope,
-                note,
-                &mut foreign,
-                &mut known_notes,
-                &mut witness_targets,
-            )?;
+            push_collision_entry(scope, note)?;
         }
     }
     if !collided {
@@ -214,8 +188,8 @@ pub(super) async fn locate_note_preflight_deferred(
     }
     let cp = call.egress_checkpoint();
     let mut witness_err = None;
-    for (scope, note_id) in &witness_targets {
-        if let Err(err) = record_note_origin_by_id(call, scope, note_id).await {
+    for scope in &witness_targets {
+        if let Err(err) = record_note_origin_by_id(call, scope, id).await {
             let collapsed = call.collapse_hidden(err);
             if !notarium_core::auth::PendingTaint::commits_on_error(&collapsed) {
                 call.rollback_egress(cp);

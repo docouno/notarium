@@ -6054,7 +6054,7 @@ mod tests {
             crate::journal::DesiredFile {
                 note: successor.note.clone(),
                 revision: successor.revision,
-                ancestors: vec![],
+                ancestors: old.ancestors.clone(),
                 carrier_digest: notarium_syntax::content_digest(cipher),
                 disk_digest: crate::paths::digest(bytes.as_bytes()),
                 conversion_path: Some(PathBuf::from("short.md")),
@@ -6788,6 +6788,7 @@ mod tests {
             .place_note(
                 PathBuf::from("beta.md"),
                 &head,
+                Vec::new(),
                 bytes,
                 Some(old),
                 None,
@@ -6888,6 +6889,7 @@ mod tests {
             .place_note(
                 PathBuf::from("beta.md"),
                 &r3,
+                Vec::new(),
                 r3_bytes,
                 Some(old),
                 None,
