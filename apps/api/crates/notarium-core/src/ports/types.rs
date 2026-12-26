@@ -228,6 +228,7 @@ pub struct GetNote {
 pub enum NoteDestination {
     Existing(Option<FolderId>),
     EnsureSuffix {
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         base: Option<FolderId>,
         suffix: String,
     },
@@ -410,13 +411,19 @@ pub struct BatchResult<T> {
     pub committed_high_watermark: SpaceSeq,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "scope", content = "target", rename_all = "snake_case")]
+#[serde(
+    tag = "scope",
+    content = "target",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum MemoryTarget {
     User { owner: PrincipalId },
     Project { folder: FolderRef },
 }
 /// A fixed memory slot is identified by its target and category, never its path.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemorySlotBinding {
     pub target: MemoryTarget,
     pub category: String,
@@ -725,6 +732,7 @@ pub struct NoteBucketKey {
 /// Archiving preserves project placement. Space service buckets remain valid
 /// when the Space root becomes a project.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteBucketEgressWitness {
     pub space_id: SpaceId,
     pub class: DocClass,
@@ -752,6 +760,7 @@ impl NoteBucketEgressWitness {
 
 /// Live note witness recorded in a chat branch's monotonic egress scope.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteEgressWitness {
     pub reference: NoteRef,
     pub class: DocClass,
@@ -785,6 +794,7 @@ pub struct FolderBucketKey {
 /// accumulates many exact folder witnesses inside the same `(space_id, project)`
 /// tuple.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FolderBucketEgressWitness {
     pub space_id: SpaceId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -807,6 +817,7 @@ impl FolderBucketEgressWitness {
 
 /// Live folder witness recorded in a chat branch's monotonic egress scope.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FolderEgressWitness {
     pub reference: FolderRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -836,6 +847,7 @@ impl FolderEgressWitness {
 /// `acquire_egress` revalidates every referenced Space, project, note, folder,
 /// and collapsed bucket live before dispatch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct BranchEgressScope {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub notes: BTreeSet<NoteEgressWitness>,

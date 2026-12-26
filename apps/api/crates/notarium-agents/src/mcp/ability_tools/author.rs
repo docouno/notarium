@@ -706,10 +706,12 @@ async fn load_saved_edit_source(
     space_ctx: &SpaceContext,
     note: &NoteRef,
     saved: &EditContentPlan,
-    revision: RevisionId,
+    replayed_revision: Option<RevisionId>,
     validated_name: Option<String>,
     validated_desc: Option<Option<String>>,
 ) -> Result<(String, String, Option<String>, Vec<String>), PortError> {
+    let replayed_receipt = replayed_revision.is_some();
+    let revision = replayed_revision.unwrap_or_else(|| saved.version.revision.clone());
     let snapshot = call
         .registry
         .engine
@@ -750,13 +752,21 @@ async fn load_saved_edit_source(
         Some(val) => val,
         None => parsed.description,
     };
-    let final_skills = match &saved.resolved_skills {
-        Some(skills) => skills.iter().map(AbilityIdentity::mute_key).collect(),
-        None => parsed
+    let final_skills = if replayed_receipt {
+        parsed
             .skills
             .iter()
             .map(super::format_skill_link_json)
-            .collect(),
+            .collect()
+    } else {
+        match &saved.resolved_skills {
+            Some(skills) => skills.iter().map(AbilityIdentity::mute_key).collect(),
+            None => parsed
+                .skills
+                .iter()
+                .map(super::format_skill_link_json)
+                .collect(),
+        }
     };
     Ok((source, final_name, final_description, final_skills))
 }
@@ -1231,8 +1241,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
                 &saved,
                 committed
                     .as_ref()
-                    .map(|result| result.value.revision.clone())
-                    .unwrap_or_else(|| saved.version.revision.clone()),
+                    .map(|result| result.value.revision.clone()),
                 validated_name.clone(),
                 validated_desc.clone(),
             )

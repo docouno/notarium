@@ -743,32 +743,71 @@ async fn instance_space_and_ability_mutes(pg: bool) {
         .is_err(),
         "nested NoteRef inside AbilityIdentity::Note must reject unknown fields"
     );
-    let folder_ref_json = serde_json::to_string(&FolderRef {
-        space_id: synthetic_space.clone(),
-        folder_id: FolderId::from_bytes([8; 16]),
-    })
-    .unwrap();
-    let folder_with_extra = folder_ref_json.replacen('}', r#","extra":1}"#, 1);
+    let base_mute_with_expected = SetAbilityMute {
+        ability: AbilityIdentity::System {
+            name: "helper".into(),
+        },
+        muted: true,
+        expected: Some(AbilityVersion {
+            scope: AbilityScope::Project(FolderRef {
+                space_id: synthetic_space.clone(),
+                folder_id: FolderId::from_bytes([8; 16]),
+            }),
+            revision: notarium_core::ids::RevisionId::from_bytes([10; 16]),
+        }),
+    };
+    let mute_val = serde_json::to_value(&base_mute_with_expected).unwrap();
+    serde_json::from_value::<SetAbilityMute>(mute_val.clone())
+        .expect("valid base SetAbilityMute with AbilityVersion must round-trip");
+    let mut mute_extra_folder = mute_val;
+    mute_extra_folder["expected"]["scope"]["Project"]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".into(), serde_json::json!(1));
     assert!(
-        serde_json::from_str::<SetAbilityMute>(&format!(
-            r#"{{"ability":{{"kind":"system","name":"helper"}},"muted":true,"expected":{{"scope":{{"Project":{folder_with_extra}}},"revision":null}}}}"#
-        ))
-        .is_err(),
+        serde_json::from_value::<SetAbilityMute>(mute_extra_folder).is_err(),
         "nested FolderRef inside AbilityScope::Project must reject unknown fields"
     );
+
+    let base_start_ep = StartEpisode {
+        selector: EpisodeSelector::Id(EpisodeId::from_bytes([11; 16])),
+        active_role: None,
+        project_hint: None,
+        expected_project_hint: notarium_core::ports::ExpectedEpisodeProject::Any,
+    };
+    let start_ep_val = serde_json::to_value(&base_start_ep).unwrap();
+    serde_json::from_value::<StartEpisode>(start_ep_val.clone())
+        .expect("valid base StartEpisode must round-trip");
+    let mut start_missing_role = start_ep_val.clone();
+    start_missing_role
+        .as_object_mut()
+        .unwrap()
+        .remove("active_role");
     assert!(
-        serde_json::from_str::<StartEpisode>(
-            r#"{"selector":{"Id":"ses_MissingOpt01"},"project_hint":null}"#
-        )
-        .is_err(),
+        serde_json::from_value::<StartEpisode>(start_missing_role).is_err(),
         "StartEpisode must reject JSON omitting active_role"
     );
+    let mut start_missing_hint = start_ep_val;
+    start_missing_hint
+        .as_object_mut()
+        .unwrap()
+        .remove("project_hint");
     assert!(
-        serde_json::from_str::<StartEpisode>(
-            r#"{"selector":{"Id":"ses_MissingOpt01"},"active_role":null}"#
-        )
-        .is_err(),
+        serde_json::from_value::<StartEpisode>(start_missing_hint).is_err(),
         "StartEpisode must reject JSON omitting project_hint"
+    );
+    let base_egress = notarium_core::ports::BranchEgressScope::default();
+    let egress_val = serde_json::to_value(&base_egress).unwrap();
+    serde_json::from_value::<notarium_core::ports::BranchEgressScope>(egress_val.clone())
+        .expect("valid BranchEgressScope must round-trip");
+    let mut egress_typo = egress_val;
+    egress_typo
+        .as_object_mut()
+        .unwrap()
+        .insert("skill_space".into(), serde_json::json!([synthetic_space]));
+    assert!(
+        serde_json::from_value::<notarium_core::ports::BranchEgressScope>(egress_typo).is_err(),
+        "BranchEgressScope must reject unknown fields such as typo key skill_space"
     );
     let member_id = PrincipalId::from_bytes([9; 16]);
     assert!(

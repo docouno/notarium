@@ -291,6 +291,7 @@ pub(super) async fn retrieve(
                             .witness_foreign_space_error_if_live(
                                 &scope.scope().space_id,
                                 super::super::ForeignSpaceWitnessKind::Skill,
+                                Some(scope.scope()),
                             )
                             .await?
                         {

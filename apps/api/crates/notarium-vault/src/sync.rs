@@ -3468,7 +3468,7 @@ mod tests {
             ..old.clone()
         };
         worker
-            .confirm_observation(Some(old), active.clone())
+            .confirm_observation(Some(old), active.clone(), None)
             .await
             .unwrap();
         let intent = Intent {
@@ -5789,7 +5789,7 @@ mod tests {
             ..previous.clone()
         };
         worker
-            .confirm_observation(Some(previous), observation.clone())
+            .confirm_observation(Some(previous), observation.clone(), None)
             .await
             .unwrap();
 
@@ -5973,7 +5973,7 @@ mod tests {
             ..previous.clone()
         };
         worker
-            .confirm_observation(Some(previous), old.clone())
+            .confirm_observation(Some(previous), old.clone(), None)
             .await
             .unwrap();
         let original = worker.read_disk(&target).unwrap().unwrap().stamp;
@@ -6779,7 +6779,7 @@ mod tests {
         );
         // Confirm SQL at beta.md before the user deletes beta.md while alpha.md still sits on disk.
         worker
-            .confirm_observation(Some(old.clone()), confirmed)
+            .confirm_observation(Some(old.clone()), confirmed, None)
             .await
             .unwrap();
         fs::remove_file(env.root.join("beta.md")).unwrap();
@@ -6872,7 +6872,7 @@ mod tests {
             Some((PathBuf::from("alpha.md"), old_stamp.clone())),
         );
         worker
-            .confirm_observation(Some(old.clone()), confirmed)
+            .confirm_observation(Some(old.clone()), confirmed, None)
             .await
             .unwrap();
         // Produce a newer canonical revision R3 while the R2 intent is still in the journal.

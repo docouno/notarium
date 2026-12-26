@@ -795,7 +795,7 @@ impl ControlService {
         }
 
         let mut tx = self.store.write(budget.clone()).await?;
-        let auth = budget
+        let (auth, wrote) = budget
             .run(
                 self.resolve_evidence_write(
                     tx.inner_mut(),
@@ -808,7 +808,11 @@ impl ControlService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        budget.commit_tx(tx).await?;
+        if wrote {
+            budget.commit_tx(tx).await?;
+        } else {
+            budget.rollback_tx(tx).await;
+        }
         Ok(auth)
     }
     async fn resolve_evidence_read(
@@ -911,7 +915,7 @@ impl ControlService {
         digest: [u8; 32],
         human_management: bool,
         ability_write: bool,
-    ) -> Result<EngineAuthContext, PortError> {
+    ) -> Result<(EngineAuthContext, bool), PortError> {
         match kind {
             TokenKind::Session => {
                 let observed = rows!(tx, SessionsRow, fetch_optional,
@@ -936,15 +940,18 @@ impl ControlService {
                     )
                     .await?;
                 let now = self.clock.now_ms()?;
-                if current.last_used_at <= now.saturating_sub(TOUCH_WINDOW_MS) {
+                let wrote = if current.last_used_at <= now.saturating_sub(TOUCH_WINDOW_MS) {
                     let expiry = now
                         .checked_add(30 * 24 * 60 * 60 * 1000)
                         .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
                     execute!(tx,
                         "UPDATE sessions SET last_used_at=$1,expires_at=$2 WHERE session_id=$3 AND revoked_at IS NULL AND expires_at>$1",
                         "UPDATE v1_control.sessions SET last_used_at=$1,expires_at=$2 WHERE session_id=$3 AND revoked_at IS NULL AND expires_at>$1"; now, expiry, &current.session_id)?;
-                }
-                Ok(auth)
+                    true
+                } else {
+                    false
+                };
+                Ok((auth, wrote))
             }
             TokenKind::Pat => {
                 let id = id.ok_or_else(denied)?;
@@ -965,13 +972,16 @@ impl ControlService {
                     )
                     .await?;
                 let now = self.clock.now_ms()?;
-                if current
+                let wrote = if current
                     .last_used_at
                     .is_none_or(|time| time <= now.saturating_sub(TOUCH_WINDOW_MS))
                 {
                     execute!(tx,"UPDATE pats SET last_used_at=$1 WHERE token_id=$2","UPDATE v1_control.pats SET last_used_at=$1 WHERE token_id=$2"; now, id)?;
-                }
-                Ok(auth)
+                    true
+                } else {
+                    false
+                };
+                Ok((auth, wrote))
             }
             TokenKind::Access => {
                 let id = id.ok_or_else(denied)?;
@@ -1002,13 +1012,16 @@ impl ControlService {
                     )
                     .await?;
                 let now = self.clock.now_ms()?;
-                if current
+                let wrote = if current
                     .last_used_at
                     .is_none_or(|time| time <= now.saturating_sub(TOUCH_WINDOW_MS))
                 {
                     execute!(tx,"UPDATE oauth_access_tokens SET last_used_at=$1 WHERE token_id=$2","UPDATE v1_control.oauth_access_tokens SET last_used_at=$1 WHERE token_id=$2"; now, id)?;
-                }
-                Ok(auth)
+                    true
+                } else {
+                    false
+                };
+                Ok((auth, wrote))
             }
             _ => Err(denied()),
         }

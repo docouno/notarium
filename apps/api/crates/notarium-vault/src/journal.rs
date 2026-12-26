@@ -62,12 +62,14 @@ pub(crate) enum PublishPurpose {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DesiredFile {
     pub note: NoteId,
     pub revision: RevisionId,
     pub ancestors: Vec<FolderId>,
     pub carrier_digest: ContentDigest,
     pub disk_digest: ContentDigest,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub conversion_path: Option<PathBuf>,
 }
 
@@ -82,15 +84,18 @@ impl DesiredFile {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ConversionName {
     pub published: PathBuf,
     pub canonical: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) enum CaptureOwner {
     Note(NoteId),
     Conversion {
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         old: Option<NoteId>,
         successor: NoteId,
     },
@@ -134,6 +139,7 @@ impl CaptureOwner {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ArchivedCapture {
     pub operation: ContentDigest,
     pub target: PathBuf,
@@ -147,16 +153,21 @@ pub(crate) struct ArchivedCapture {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PublishAction {
     pub desired: DesiredFile,
     pub purpose: PublishPurpose,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub expected: Option<FileStamp>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub staged: Option<FileStamp>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub retire: Option<(PathBuf, FileStamp)>,
     pub abandoned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) enum Action {
     Publish(Box<PublishAction>),
     Withdraw {
@@ -166,6 +177,7 @@ pub(crate) enum Action {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Intent {
     pub scope: HistoryScope,
     pub generation: ContentDigest,
@@ -1203,6 +1215,27 @@ impl Journal {
                 "stale vault publication",
             ));
         }
+        if let Action::Publish(action) = &intent.action {
+            let depth = intent.target.parent().map_or(0, |p| p.components().count());
+            if action.desired.ancestors.len() != depth {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vault intent ancestor depth mismatch",
+                ));
+            }
+            let mut seen = std::collections::HashSet::with_capacity(action.desired.ancestors.len());
+            if !action
+                .desired
+                .ancestors
+                .iter()
+                .all(|folder| seen.insert(folder))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vault intent duplicate ancestor folder",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1919,6 +1952,54 @@ mod tests {
         assert!(
             !base_desired.same_revision_bytes(&moved_ancestors),
             "same_revision_bytes must reject intents whose ancestor chains diverge"
+        );
+
+        // Strict intent deserialization and ancestor validation on reopen.
+        let strict_intent = journal
+            .plan_intent(
+                PathBuf::from("notes/strict.md"),
+                Action::Publish(Box::new(PublishAction {
+                    purpose: PublishPurpose::Note,
+                    desired: base_desired.clone(),
+                    expected: None,
+                    staged: None,
+                    retire: None,
+                    abandoned: false,
+                })),
+            )
+            .unwrap();
+        let intent_path = format!("{}.intent", strict_intent.id.to_hex());
+        let valid_json: serde_json::Value =
+            serde_json::from_str(&journal.dir.read_to_string(&intent_path).unwrap()).unwrap();
+        serde_json::from_value::<Intent>(valid_json.clone())
+            .expect("valid persisted intent must round-trip");
+
+        // Unknown field on Intent must be rejected.
+        let mut with_extra = valid_json.clone();
+        with_extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<Intent>(with_extra).is_err());
+
+        // Missing nullable `conversion_path` in `DesiredFile` must be rejected.
+        let mut missing_conv = valid_json.clone();
+        missing_conv["action"]["Publish"]["desired"]
+            .as_object_mut()
+            .unwrap()
+            .remove("conversion_path");
+        assert!(serde_json::from_value::<Intent>(missing_conv).is_err());
+
+        // Duplicate FolderId cycle in `ancestors` must fail `Journal::open`.
+        let dup_folder = FolderId::from_bytes([27; 16]);
+        let mut cyclic = valid_json;
+        cyclic["action"]["Publish"]["desired"]["ancestors"] =
+            serde_json::json!([dup_folder, dup_folder]);
+        let cyclic_bytes = serde_json::to_vec(&cyclic).unwrap();
+        journal.dir.write(&intent_path, &cyclic_bytes).unwrap();
+        assert!(
+            Journal::open(&private, &binding).is_err(),
+            "Journal::open must reject persisted intents with duplicate ancestor FolderIds"
         );
     }
 }

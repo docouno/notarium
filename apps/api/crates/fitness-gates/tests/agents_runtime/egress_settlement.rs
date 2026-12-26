@@ -437,20 +437,6 @@ macro_rules! delegate_control_port_common {
         ) -> PortFuture<'_, ControlCommit<EpisodeStartResult>> {
             self.inner.start_or_resume_episode(ctx, request)
         }
-        fn get_episode(
-            &self,
-            ctx: AccountContext,
-            episode: EpisodeId,
-        ) -> PortFuture<'_, AgentEpisode> {
-            self.inner.get_episode(ctx, episode)
-        }
-        fn episode_project_hint(
-            &self,
-            ctx: AccountContext,
-            episode: EpisodeId,
-        ) -> PortFuture<'_, Option<FolderRef>> {
-            self.inner.episode_project_hint(ctx, episode)
-        }
         fn get_episode_by_name(
             &self,
             ctx: AccountContext,
@@ -629,6 +615,16 @@ struct ProjectOnlySelectControl {
 
 impl ControlPort for ProjectOnlySelectControl {
     delegate_control_port_common!();
+    fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode> {
+        self.inner.get_episode(ctx, episode)
+    }
+    fn episode_project_hint(
+        &self,
+        ctx: AccountContext,
+        episode: EpisodeId,
+    ) -> PortFuture<'_, Option<FolderRef>> {
+        self.inner.episode_project_hint(ctx, episode)
+    }
     fn fence_canonical_effect(
         &self,
         auth: EngineAuthContext,
@@ -13373,6 +13369,8 @@ struct DelegatingControl {
     strip_skill_on: Option<Arc<std::sync::atomic::AtomicBool>>,
     override_select_scope: Option<notarium_core::model::HistoryScope>,
     select_calls: Arc<AtomicUsize>,
+    get_episode_calls: Arc<AtomicUsize>,
+    episode_project_hint_calls: Arc<AtomicUsize>,
     recorded_dedup: Arc<std::sync::Mutex<Vec<McpDedupKey>>>,
     aborted_dedup: Arc<std::sync::Mutex<Vec<CommandKey>>>,
 }
@@ -13388,6 +13386,8 @@ impl DelegatingControl {
             strip_skill_on: None,
             override_select_scope: None,
             select_calls: Arc::new(AtomicUsize::new(0)),
+            get_episode_calls: Arc::new(AtomicUsize::new(0)),
+            episode_project_hint_calls: Arc::new(AtomicUsize::new(0)),
             recorded_dedup: Arc::new(std::sync::Mutex::new(Vec::new())),
             aborted_dedup: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
@@ -13396,6 +13396,19 @@ impl DelegatingControl {
 
 impl ControlPort for DelegatingControl {
     delegate_control_port_common!();
+    fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode> {
+        self.get_episode_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_episode(ctx, episode)
+    }
+    fn episode_project_hint(
+        &self,
+        ctx: AccountContext,
+        episode: EpisodeId,
+    ) -> PortFuture<'_, Option<FolderRef>> {
+        self.episode_project_hint_calls
+            .fetch_add(1, Ordering::SeqCst);
+        self.inner.episode_project_hint(ctx, episode)
+    }
     fn fence_canonical_effect(
         &self,
         auth: EngineAuthContext,
@@ -16520,9 +16533,10 @@ async fn multi_scope_drift_and_proposal_regressions(
         "bare NoteId miss after scanning Instance Space must witness skill_spaces(Instance): {bare_miss_egress:?}"
     );
 
-    // `use_skill` with an episode carrying a foreign `project_hint` in `shared` under a
-    // provider lacking `Skill` consent on `shared` must reject fail-closed via
-    // `ControlPort::episode_project_hint` without ever calling `get_episode` or tainting.
+    // `use_skill` with a bound episode carrying a foreign `project_hint` in `shared`
+    // under a provider with `UserDoc` consent on `shared` (but no `Skill` consent)
+    // must reject fail-closed via `ControlPort::episode_project_hint` without ever
+    // calling `get_episode`, emitting egress, or committing external-read taint.
     let foreign_ep_res = call(
         fixture,
         &AccountContext::new(case.scope.auth().clone(), budget()),
@@ -16536,17 +16550,26 @@ async fn multi_scope_drift_and_proposal_regressions(
         .as_str()
         .unwrap()
         .to_owned();
-    let fh_auth = case.run(PROPOSAL);
+    let fh_ep_parsed = notarium_core::ids::EpisodeId::parse(&foreign_ep_id).unwrap();
+    let fh_auth = case.run(PROPOSAL).with_chat_episode(fh_ep_parsed);
     assert!(!fh_auth.taint().has_external_read());
-    let (fh_err, fh_egress) = *case
-        .local
-        .registry
+    let mut fh_del =
+        DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+    fh_del.strip_skill_on = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    let fh_hint_calls = fh_del.episode_project_hint_calls.clone();
+    let fh_get_ep_calls = fh_del.get_episode_calls.clone();
+    let fh_reg = make_settlement_reg(
+        fixture,
+        Arc::new(fh_del),
+        default_settlement_catalog(fixture),
+    );
+    let (fh_err, fh_egress) = *fh_reg
         .call_personal_tool_with_egress_for_test(
             McpInvocationContext {
                 account: AccountContext::new(fh_auth.clone(), budget()),
                 target: EgressTarget::InAppProvider {
-                    provider: case.local.resource.id.clone(),
-                    model: case.local.model.clone(),
+                    provider: foreign_prov.resource.id.clone(),
+                    model: foreign_prov.model.clone(),
                     primary_project: None,
                 },
                 request_key: scoped_key(13, 131),
@@ -16559,6 +16582,15 @@ async fn multi_scope_drift_and_proposal_regressions(
         .err()
         .expect("use_skill with unconsented foreign episode project_hint must fail closed");
     assert_eq!(fh_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        fh_hint_calls.load(Ordering::SeqCst) >= 1,
+        "InAppProvider use_skill must resolve bound episode via episode_project_hint"
+    );
+    assert_eq!(
+        fh_get_ep_calls.load(Ordering::SeqCst),
+        0,
+        "InAppProvider use_skill must never call get_episode"
+    );
     assert!(
         fh_egress.is_empty(),
         "unconsented foreign episode project_hint must emit zero egress: {fh_egress:?}"
@@ -16837,7 +16869,7 @@ async fn multi_scope_drift_and_proposal_regressions(
         let (km_note_rel, km_note_rx) = tokio::sync::oneshot::channel();
         let km_reg = make_settlement_reg(
             fixture,
-            km_ctrl,
+            km_ctrl.clone(),
             super::boundary_invariants::settlement_catalog(
                 fixture,
                 SettlementFault::PauseOnNthNoteRead {
@@ -16912,11 +16944,13 @@ async fn multi_scope_drift_and_proposal_regressions(
             .await
             .unwrap();
         km_active.store(true, Ordering::SeqCst);
+        km_ctrl.select_calls.store(0, Ordering::SeqCst);
         km_rel.send(()).unwrap();
         let (km_err, km_egress) = *km_pending
             .await
             .err()
             .expect("delete_note proposal on write-locked primary note must fail");
+        let post_pause_selects = km_ctrl.select_calls.load(Ordering::SeqCst);
         fixture
             .canonical
             .set_folder_write_lock(case.scope.clone(), work.folder_id.clone(), false)
@@ -16924,6 +16958,10 @@ async fn multi_scope_drift_and_proposal_regressions(
             .unwrap();
         if drift {
             assert_eq!(km_err, PortError::Domain(DomainError::ResourceNotFound));
+            assert_eq!(
+                post_pause_selects, 1,
+                "witness_folder_project_change inside record_known_or_id_note_witness must reject BEFORE reconfine_note_readonly_witness runs (otherwise select_calls >= 2)"
+            );
             assert!(
                 km_egress.notes.is_empty(),
                 "narrowed primary A->B->A drift must collapse via witness_folder_project_change and drop note witness: {km_egress:?}"
@@ -16933,6 +16971,10 @@ async fn multi_scope_drift_and_proposal_regressions(
                 km_err,
                 PortError::Domain(DomainError::SpaceReadOnly),
                 "control primary A->A under narrowed work consent must still reach SpaceReadOnly (proving confine_scope did not mask the drift check)"
+            );
+            assert!(
+                post_pause_selects >= 2,
+                "control primary A->A must proceed into reconfine_note_readonly_witness (select_calls={post_pause_selects})"
             );
             assert!(
                 km_egress
@@ -17238,8 +17280,11 @@ async fn multi_scope_drift_and_proposal_regressions(
     reads
         .override_metadata_batch_hits
         .store(0, Ordering::SeqCst);
-    *reads.override_metadata_batch_scope.lock().unwrap() =
-        Some((space_id.clone(), case.scope.scope().clone()));
+    *reads.override_metadata_batch_scope.lock().unwrap() = Some((
+        space_id.clone(),
+        ready_personal.clone(),
+        case.scope.scope().clone(),
+    ));
     ri_rel.send(()).unwrap();
     let ri_out = ri_pending.await;
     *reads.override_metadata_batch_scope.lock().unwrap() = None;

@@ -984,6 +984,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     .witness_foreign_space_error_if_live(
                         &scope.scope().space_id,
                         super::super::ForeignSpaceWitnessKind::Metadata,
+                        Some(scope.scope()),
                     )
                     .await?;
             }
@@ -1002,6 +1003,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                 .witness_foreign_space_error_if_live(
                     &scope.scope().space_id,
                     super::super::ForeignSpaceWitnessKind::Metadata,
+                    None,
                 )
                 .await?
             {

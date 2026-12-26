@@ -788,8 +788,9 @@ DTOs (`SetAbilityMute`, `StartEpisode`, `MembershipResult`, and nested refs)
 require explicit optional fields (`null` allowed, omission rejected) and reject
 unknown fields; pure replay timeouts before any write report
 `CommitEffect::NotCommitted`.
-`ControlPort` / `ControlPlane` also exposes `get_episode_by_name`,
-`ability_mutes` mutations/reads, and `mcp_dedup` idempotency lookup, recording,
+`ControlPort` / `ControlPlane` also exposes `episode_project_hint`,
+`get_episode_by_name`, `ability_mutes` mutations/reads, and `mcp_dedup`
+idempotency lookup, recording,
 and `abort_tentative_mcp_dedup` cleanup with explicit `replayed` status and
 `state` (`tentative` / `shared` / `committed`) plus `owner_call` tracking so
 unshared tentative plans can be aborted on deterministic pre-commit rejections

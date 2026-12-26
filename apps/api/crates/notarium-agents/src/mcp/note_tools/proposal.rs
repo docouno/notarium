@@ -42,7 +42,7 @@ pub(in crate::mcp) enum PreparedNoteAction {
     Edit {
         route: NoteRoute,
         plan: notarium_core::patch::CarrierPatchPlan,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         edited_view: Option<notarium_core::ids::ViewKey>,
     },
     Delete {
@@ -78,6 +78,7 @@ impl PreparedNoteAction {
 pub(in crate::mcp) struct Destination {
     pub(super) anchor: FolderRef,
     revision: RevisionId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     project: Option<FolderId>,
     tail: String,
     path: String,
@@ -2105,9 +2106,15 @@ pub(in crate::mcp) async fn plan_proposal(
                 .await?;
             }
             let destination = Destination::new(anchor, tail);
-            corpus::record_folder_origin(provider, &provider_scope, &destination.anchor)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?;
+            if let Some(origin) =
+                corpus::record_folder_origin_info(provider, &provider_scope, &destination.anchor)
+                    .await
+                    .map_err(|err| provider.collapse_hidden(err))?
+                && origin.project != destination.project
+            {
+                corpus::witness_folder_project_change(provider, &provider_scope)
+                    .map_err(|err| provider.collapse_hidden(err))?;
+            }
             PreparedNoteAction::Move {
                 route,
                 destination,
@@ -2256,7 +2263,7 @@ pub(in crate::mcp) async fn apply_proposal(
                     })?;
                     let cp = owner.egress_checkpoint();
                     return receipt_result(
-                        owner, post_scope, &route, committed, "edited", false, &cp,
+                        owner, post_scope, &route, committed, "edited", false, false, &cp,
                     )
                     .await;
                 }
@@ -2322,7 +2329,10 @@ pub(in crate::mcp) async fn apply_proposal(
                 .await?;
             owner.mark_write_outcome(result.replayed);
             let cp = owner.egress_checkpoint();
-            receipt_result(owner, post_scope, &route, result, "edited", false, &cp).await
+            receipt_result(
+                owner, post_scope, &route, result, "edited", false, false, &cp,
+            )
+            .await
         }
         PreparedNoteAction::Delete { route } => {
             let (scope, identity) = step(&route.scope, "trash_note", 0)?;
@@ -2357,7 +2367,10 @@ pub(in crate::mcp) async fn apply_proposal(
                 .await?;
             owner.mark_write_outcome(result.replayed);
             let cp = owner.egress_checkpoint();
-            receipt_result(owner, post_scope, &route, result, "trashed", false, &cp).await
+            receipt_result(
+                owner, post_scope, &route, result, "trashed", false, false, &cp,
+            )
+            .await
         }
         PreparedNoteAction::Move {
             route,
@@ -2400,7 +2413,10 @@ pub(in crate::mcp) async fn apply_proposal(
                 replayed: result.replayed,
             };
             let cp = owner.egress_checkpoint();
-            receipt_result(owner, post_scope, &route, result, "moved", false, &cp).await
+            receipt_result(
+                owner, post_scope, &route, result, "moved", false, false, &cp,
+            )
+            .await
         }
         PreparedNoteAction::Rename { route, slug, title } => {
             let (scope, identity) = step(&route.scope, "rename_note", 0)?;
@@ -2437,7 +2453,10 @@ pub(in crate::mcp) async fn apply_proposal(
                 .await?;
             owner.mark_write_outcome(result.replayed);
             let cp = owner.egress_checkpoint();
-            receipt_result(owner, post_scope, &route, result, "renamed", false, &cp).await
+            receipt_result(
+                owner, post_scope, &route, result, "renamed", false, false, &cp,
+            )
+            .await
         }
     }
 }

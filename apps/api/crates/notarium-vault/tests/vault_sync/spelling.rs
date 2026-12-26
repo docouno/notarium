@@ -2443,7 +2443,7 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
     let obs_fence_ref = std::sync::Arc::clone(&obs_fence_calls);
     let obs_fence_err = fixture
         .store
-        .put_vault_observation_fenced(
+        .put_vault_observation(
             ctx.clone(),
             &binding,
             Some(existing_obs.clone()),

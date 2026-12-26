@@ -642,6 +642,7 @@ async fn witness_scanned_instance_space(
                 && inst_ctx.auth().can_access_space_wide(inst_id) =>
         {
             if let Some(w) = err_witnesses {
+                w.record_observed_scope(call, &inst_ctx, Some(DocClass::Skill), None);
                 w.record_skill_space(call, inst_id);
             }
             call.witness_foreign_space_error(inst_id, super::ForeignSpaceWitnessKind::Skill)?;
@@ -703,11 +704,20 @@ async fn admit_and_witness_foreign_ability_target(
     project: Option<&FolderRef>,
     err_witnesses: &mut AbilityErrorWitnesses,
 ) -> Result<SpaceContext, PortError> {
+    let foreign_in_app = !matches!(call.target, EgressTarget::ExternalMcp)
+        && is_foreign_non_instance(call, space_id);
+    if foreign_in_app {
+        let Some(grant) = call.auth.spaces().get(space_id) else {
+            return Err(DomainError::ResourceNotFound.into());
+        };
+        if grant.project_root.is_some() || !grant.read_classes.contains(&DocClass::Skill) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+    }
     let Some(scope) = cached_space_ctx(call, space_id, space_cache).await? else {
         return Err(DomainError::ResourceNotFound.into());
     };
-    if matches!(call.target, EgressTarget::ExternalMcp) || !is_foreign_non_instance(call, space_id)
-    {
+    if !foreign_in_app {
         return Ok(scope);
     }
     let Some(grant) = scope.auth().spaces().get(space_id) else {
@@ -747,30 +757,81 @@ async fn load_episode_for_ability(
     space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
     episode: &EpisodeId,
     explicit_space_id: Option<&SpaceId>,
+    preloaded_hint: Option<Option<FolderRef>>,
+    include_all_projects: bool,
     err_witnesses: &mut AbilityErrorWitnesses,
 ) -> Result<Option<notarium_core::ports::AgentEpisode>, PortError> {
     if !matches!(call.target, EgressTarget::ExternalMcp) {
-        let stored_hint = call
-            .registry
-            .control
-            .episode_project_hint(call.account(), episode.clone())
-            .await?;
-        if let Some(hint) = stored_hint {
-            if let Some(target_space) = explicit_space_id {
-                if &hint.space_id != target_space {
-                    return Ok(None);
-                }
-            } else if is_foreign_non_instance(call, &hint.space_id) {
-                let _ = admit_and_witness_foreign_ability_target(
-                    call,
-                    space_cache,
-                    &hint.space_id,
-                    None,
-                    err_witnesses,
-                )
-                .await?;
+        let stored_hint = match preloaded_hint {
+            Some(hint) => hint,
+            None => {
+                call.registry
+                    .control
+                    .episode_project_hint(call.account(), episode.clone())
+                    .await?
             }
+        };
+        let Some(hint) = stored_hint else {
+            return Ok(Some(notarium_core::ports::AgentEpisode {
+                id: episode.clone(),
+                owner: call.auth.principal().clone(),
+                name: None,
+                active_role: None,
+                project_hint: None,
+                unavailable_project_space: None,
+                updated_at_ms: 0,
+                diagnostics: Vec::new(),
+            }));
+        };
+        if let Some(target_space) = explicit_space_id {
+            if &hint.space_id != target_space {
+                return Ok(None);
+            }
+        } else if is_foreign_non_instance(call, &hint.space_id) {
+            let _ = admit_and_witness_foreign_ability_target(
+                call,
+                space_cache,
+                &hint.space_id,
+                None,
+                err_witnesses,
+            )
+            .await?;
         }
+        if include_all_projects {
+            return Ok(None);
+        }
+        let mut diagnostics = Vec::new();
+        let mut unavailable_project_space = None;
+        let project_hint = if !call.auth.spaces().contains_key(&hint.space_id)
+            || call.auth.is_instance_space(&hint.space_id)
+        {
+            diagnostics.push(EpisodeDiagnostic::ProjectUnavailable);
+            None
+        } else if let Some(space_ctx) = cached_space_ctx(call, &hint.space_id, space_cache).await? {
+            match call.registry.catalog.project(space_ctx, hint.clone()).await {
+                Ok(_) => Some(hint),
+                Err(error) if corpus::hidden(&error) => {
+                    diagnostics.push(EpisodeDiagnostic::ProjectUnavailable);
+                    unavailable_project_space = Some(hint.space_id);
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            diagnostics.push(EpisodeDiagnostic::ProjectUnavailable);
+            unavailable_project_space = Some(hint.space_id);
+            None
+        };
+        return Ok(Some(notarium_core::ports::AgentEpisode {
+            id: episode.clone(),
+            owner: call.auth.principal().clone(),
+            name: None,
+            active_role: None,
+            project_hint,
+            unavailable_project_space,
+            updated_at_ms: 0,
+            diagnostics,
+        }));
     }
     call.registry
         .control
@@ -798,6 +859,7 @@ async fn resolve_ability_target_scope(
     project_ref: Option<&FolderRef>,
     episode: Option<&EpisodeId>,
     preloaded_episode: Option<&notarium_core::ports::AgentEpisode>,
+    preloaded_hint: Option<Option<FolderRef>>,
     preloaded_default: Option<Option<(SpaceId, Option<FolderId>)>>,
     include_all_projects: bool,
     err_witnesses: &mut AbilityErrorWitnesses,
@@ -847,8 +909,16 @@ async fn resolve_ability_target_scope(
         let fetched_episode = if preloaded_episode.is_none()
             && let Some(id) = episode
         {
-            load_episode_for_ability(call, &mut space_cache, id, Some(&space_id), err_witnesses)
-                .await?
+            load_episode_for_ability(
+                call,
+                &mut space_cache,
+                id,
+                Some(&space_id),
+                preloaded_hint,
+                include_all_projects,
+                err_witnesses,
+            )
+            .await?
         } else {
             None
         };
@@ -936,7 +1006,16 @@ async fn resolve_ability_target_scope(
         && preloaded_episode.is_none()
         && let Some(id) = episode
     {
-        load_episode_for_ability(call, &mut space_cache, id, None, err_witnesses).await?
+        load_episode_for_ability(
+            call,
+            &mut space_cache,
+            id,
+            None,
+            preloaded_hint,
+            false,
+            err_witnesses,
+        )
+        .await?
     } else {
         None
     };
@@ -1359,6 +1438,7 @@ async fn list_with_project(
     let explicit_project_constraint = project_ref.is_some() || args.project.is_some();
     // Stage 1 (zero DB/catalog I/O, zero taint): verify caller authority,
     // credentials, grants, egress target, and pure filter arguments up front.
+    let mut preloaded_hint: Option<Option<FolderRef>> = None;
     let mut preloaded_default: Option<Option<(SpaceId, Option<FolderId>)>> = None;
     if let Some(saved) = &continuation {
         if saved.static_fingerprint != static_fingerprint {
@@ -1367,9 +1447,9 @@ async fn list_with_project(
         // Stage 2 (zero taint, before `resolve_project` or foreign admission):
         // check ALL cross-Space target mismatches first (`ResourceNotFound`),
         // matching `resolve_ability_target_scope` and `build_ability_scan_plan`
-        // precedence across every branch, and pass any loaded episode snapshot
-        // into `resolve_ability_target_scope` so Stage 2 and Stage 3 observe
-        // the exact same episode state.
+        // precedence across every branch, and pass any loaded `episode_project_hint`
+        // snapshot into `resolve_ability_target_scope` so Stage 2 and Stage 3
+        // observe the exact same episode hint without re-querying Control.
         let cross_space_mismatch = |space_id: &SpaceId| {
             saved
                 .target_space
@@ -1397,10 +1477,13 @@ async fn list_with_project(
         let stored_episode_hint = if !explicit_project_constraint
             && let Some(ep_id) = args.session.as_ref()
         {
-            call.registry
+            let hint = call
+                .registry
                 .control
                 .episode_project_hint(call.account(), ep_id.clone())
-                .await?
+                .await?;
+            preloaded_hint = Some(hint.clone());
+            hint
         } else {
             None
         };
@@ -1499,6 +1582,7 @@ async fn list_with_project(
         project_ref,
         args.session.as_ref(),
         None,
+        preloaded_hint,
         preloaded_default,
         ignore_session_project_hint,
         &mut err_witnesses,
@@ -1997,7 +2081,7 @@ pub(super) async fn parse_explicit_identity_scoped(
                 .flatten()
         });
         if let Some(space_id) = target_space {
-            let scanned_instance = std::sync::Mutex::new(None::<SpaceId>);
+            let scanned_instance = std::sync::Mutex::new(None::<SpaceContext>);
             let summary = Box::pin(scoped_note_identity(
                 call.registry,
                 |candidate_space| {
@@ -2016,7 +2100,7 @@ pub(super) async fn parse_explicit_identity_scoped(
                                         *scanned_instance
                                             .lock()
                                             .unwrap_or_else(|err| err.into_inner()) =
-                                            Some(candidate_space.clone());
+                                            Some(ctx.clone());
                                         call.witness_foreign_space_error(
                                             &candidate_space,
                                             super::ForeignSpaceWitnessKind::Skill,
@@ -2038,12 +2122,13 @@ pub(super) async fn parse_explicit_identity_scoped(
                 |id| allow_any_project || project.is_some_and(|p| &p.folder_id == id),
             ))
             .await;
-            if let Some(inst_id) = scanned_instance
+            if let Some(inst_ctx) = scanned_instance
                 .into_inner()
                 .unwrap_or_else(|err| err.into_inner())
                 && let Some(witnesses) = err_witnesses
             {
-                witnesses.record_skill_space(call, &inst_id);
+                witnesses.record_observed_scope(call, &inst_ctx, Some(DocClass::Skill), None);
+                witnesses.record_skill_space(call, &inst_ctx.scope().space_id);
             }
             let summary = summary?.ok_or(DomainError::ResourceNotFound)?;
             return Ok(Some(ExplicitAbility::Loaded(Box::new(summary))));
@@ -2138,6 +2223,7 @@ async fn resolve_ability(
         project_ref,
         episode,
         preloaded_episode,
+        None,
         None,
         false,
         err_witnesses,
@@ -3170,12 +3256,15 @@ async fn use_ability(
     let mut preloaded_episode: Option<notarium_core::ports::AgentEpisode> = None;
     let prepared: Result<PreparedAbilityUse, PortError> = async {
         if let Some(ep_id) = args.session.as_ref()
-            && (kind == AbilityKind::Role || (args.project.is_none() && args.space.is_none()))
+            && kind == AbilityKind::Role
+            && call.auth.is_external_principal()
         {
-            let mut ep_cache = std::collections::HashMap::new();
-            preloaded_episode =
-                load_episode_for_ability(call, &mut ep_cache, ep_id, None, &mut err_witnesses)
-                    .await?;
+            preloaded_episode = Some(
+                call.registry
+                    .control
+                    .get_episode(call.account(), ep_id.clone())
+                    .await?,
+            );
         }
         let resolved = resolve_ability(
             call,
@@ -3403,6 +3492,7 @@ fn role_scope_matches_project(scope: &AbilityScope, project: Option<&FolderRef>)
 struct RoleBindPlan {
     already_active: bool,
     role: AbilityRef,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     project_hint: Option<FolderRef>,
     clear_project_hint: bool,
     expected_project_hint: ExpectedEpisodeProject,

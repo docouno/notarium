@@ -27,6 +27,11 @@ pub(super) struct MemoryArgs {
     version_token: Option<RevisionId>,
 }
 
+enum ObservedMemoryScope {
+    SpaceOnly(HistoryScope),
+    Target(HistoryScope, Option<FolderId>),
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct MemoryRoute {
@@ -73,7 +78,7 @@ impl MemoryArgs {
         call: &ToolCallContext<'_>,
         target: &MemoryTarget,
         expected: Option<&HistoryScope>,
-        observed_scope: Option<&mut Option<(HistoryScope, Option<FolderId>)>>,
+        observed_scope: Option<&mut Option<ObservedMemoryScope>>,
         static_space_readonly: &mut bool,
     ) -> Result<MemoryTargetSnapshot, PortError> {
         let read = self.has_version_token().then_some(DocClass::AgentMemory);
@@ -112,7 +117,7 @@ impl MemoryArgs {
             MemoryTarget::User { .. } => None,
         };
         if let (Some(slot), Some(scope)) = (observed_scope, &boundary_scope) {
-            *slot = Some((
+            *slot = Some(ObservedMemoryScope::Target(
                 scope.scope().clone(),
                 match target {
                     MemoryTarget::Project { folder } => Some(folder.folder_id.clone()),
@@ -469,7 +474,7 @@ pub(super) async fn handle(
     // concurrent winner or retry must recheck the saved target by identity.
     let mut resolved = None;
     let conditional = args.has_version_token();
-    let mut observed_scope: Option<(HistoryScope, Option<FolderId>)> = None;
+    let mut observed_scope: Option<ObservedMemoryScope> = None;
     let mut static_space_readonly = false;
     let observed_slot = &mut observed_scope;
     let static_ro_slot = &mut static_space_readonly;
@@ -478,15 +483,20 @@ pub(super) async fn handle(
             let (target, history) = match (name, args.project.as_deref()) {
                 (ToolName::RememberAboutUser, _) => (args.user_target(call)?, None),
                 (ToolName::RememberAboutProject, Some(handle)) => {
-                    let (scope, project) = session::resolve_project_for_direct_write(
+                    let (space_slug, project_slug) = session::project_handle(handle)?;
+                    let scope = session::resolve_space_for_direct_write(
                         call,
-                        handle,
+                        space_slug,
                         session::DirectWriteKind::Memory {
                             conditional: args.has_version_token(),
                         },
                     )
                     .await?;
-                    *observed_slot = Some((
+                    *observed_slot = Some(ObservedMemoryScope::SpaceOnly(scope.scope().clone()));
+                    let project = session::resolve_project_in(call, &scope, project_slug).await?;
+                    let mut scope = call.confine_scope(scope).await?;
+                    scope.budget = call.budget();
+                    *observed_slot = Some(ObservedMemoryScope::Target(
                         scope.scope().clone(),
                         Some(project.folder.folder_id.clone()),
                     ));
@@ -508,7 +518,7 @@ pub(super) async fn handle(
                     static_ro_slot,
                 )
                 .await?;
-            *observed_slot = Some((
+            *observed_slot = Some(ObservedMemoryScope::Target(
                 snapshot.scope.clone(),
                 match &target {
                     MemoryTarget::Project { folder } => Some(folder.folder_id.clone()),
@@ -525,18 +535,21 @@ pub(super) async fn handle(
     {
         Ok(ok) => ok,
         Err(err) => {
-            let required = observed_scope.as_ref().map(|(history, project)| {
-                let req_proj = super::RequiredProjectScope::from_option(project.as_ref());
-                if static_space_readonly
-                    && matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
-                {
-                    (history, None, None)
-                } else {
-                    (
-                        history,
-                        conditional.then_some(DocClass::AgentMemory),
-                        Some(req_proj),
-                    )
+            let required = observed_scope.as_ref().map(|obs| match obs {
+                ObservedMemoryScope::SpaceOnly(history) => (history, None, None),
+                ObservedMemoryScope::Target(history, project) => {
+                    let req_proj = super::RequiredProjectScope::from_option(project.as_ref());
+                    if static_space_readonly
+                        && matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
+                    {
+                        (history, None, None)
+                    } else {
+                        (
+                            history,
+                            conditional.then_some(DocClass::AgentMemory),
+                            Some(req_proj),
+                        )
+                    }
                 }
             });
             return Err(call

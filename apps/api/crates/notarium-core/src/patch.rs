@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CarrierSplice {
     pub origin: CarrierEditOrigin,
     pub bytes: CarrierByteSpan,
@@ -24,6 +25,7 @@ pub struct BodySplice {
     pub replacement_utf16_len: usize,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CarrierPatchPlan {
     pub base_content_hash: ContentDigest,
     pub body_range: ByteSpan,

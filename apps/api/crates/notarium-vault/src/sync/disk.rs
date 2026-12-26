@@ -2110,7 +2110,7 @@ impl Worker<'_> {
             attached.revision = current.note.revision;
         }
         let watch_fence = self.watcher.path_fence(loss, watched.to_vec());
-        match Box::pin(self.confirm_observation_fenced(
+        match Box::pin(self.confirm_observation(
             Some(old.clone()),
             attached.clone(),
             Some(std::sync::Arc::new(watch_fence)),
@@ -2274,7 +2274,7 @@ impl Worker<'_> {
             file: file_stamp(stamp),
             carrier_digest,
         };
-        match self.confirm_observation(Some(old), actual).await {
+        match self.confirm_observation(Some(old), actual, None).await {
             Ok(()) => {
                 if clear_quarantine {
                     self.clear_quarantine(relative)?;

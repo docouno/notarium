@@ -485,6 +485,12 @@ impl ControlService {
         ctx: AccountContext,
         id: EpisodeId,
     ) -> Result<Option<FolderRef>, PortError> {
+        if matches!(
+            ctx.auth().kind(),
+            notarium_core::auth::PrincipalKind::Keeper(_)
+        ) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         let budget = OperationBudget::new(ctx.budget.clone());
         let (mut rtx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())

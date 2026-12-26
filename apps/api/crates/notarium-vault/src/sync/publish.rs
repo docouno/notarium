@@ -45,17 +45,9 @@ impl Worker<'_> {
         &mut self,
         expected: Option<VaultObservation>,
         actual: VaultObservation,
-    ) -> Result<(), VaultError> {
-        Box::pin(self.confirm_observation_fenced(expected, actual, None)).await
-    }
-
-    pub(super) async fn confirm_observation_fenced(
-        &mut self,
-        expected: Option<VaultObservation>,
-        actual: VaultObservation,
         watch_fence: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<(), VaultError> {
-        Box::pin(self.store.put_vault_observation_fenced(
+        Box::pin(self.store.put_vault_observation(
             self.config.context.clone(),
             &self.binding,
             expected.clone(),
@@ -528,7 +520,7 @@ impl Worker<'_> {
                                 return Ok(());
                             }
                         }
-                        return match self.confirm_observation(previous, actual).await {
+                        return match self.confirm_observation(previous, actual, None).await {
                             Err(VaultError::Canonical(PortError::Domain(_))) => {
                                 self.conflict(&target, ConflictReason::CanonicalDiverged, None)
                             }
@@ -892,7 +884,7 @@ impl Worker<'_> {
             file: file_stamp(&stamp),
             carrier_digest: desired.carrier_digest,
         };
-        match self.confirm_observation(previous, actual).await {
+        match self.confirm_observation(previous, actual, None).await {
             Ok(()) => {
                 self.finish_publication(intent, captured)?;
                 return Ok(true);

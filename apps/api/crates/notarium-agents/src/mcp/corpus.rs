@@ -75,6 +75,7 @@ pub(super) struct DeferredNoteCollision {
             notarium_core::auth::ResourceFacts,
         )],
     >,
+    pub(super) observed_histories: std::sync::Arc<[notarium_core::model::HistoryScope]>,
     pub(super) error: PortError,
 }
 
@@ -183,6 +184,7 @@ pub(super) async fn locate_note_preflight_deferred(
         return Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
             foreign: std::collections::BTreeMap::new(),
             known_notes: std::sync::Arc::from([]),
+            observed_histories: std::sync::Arc::from([]),
             error,
         }));
     }
@@ -199,9 +201,17 @@ pub(super) async fn locate_note_preflight_deferred(
             break;
         }
     }
+    let observed_histories: std::sync::Arc<[notarium_core::model::HistoryScope]> = known_notes
+        .iter()
+        .map(|(history, _)| history.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .into();
     Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
         foreign,
         known_notes: known_notes.into(),
+        observed_histories,
         error: witness_err.unwrap_or(error),
     }))
 }
@@ -1650,9 +1660,9 @@ pub(super) async fn record_nearest_live_folder_origin(
     scope: &SpaceContext,
     base: Option<FolderId>,
     suffix: &str,
-) -> Result<(), PortError> {
+) -> Result<Option<FolderOrigin>, PortError> {
     if !call.is_in_app() {
-        return Ok(());
+        return Ok(None);
     }
     let scope = &call
         .confine_scope(scope.clone())
@@ -1661,13 +1671,16 @@ pub(super) async fn record_nearest_live_folder_origin(
     let (anchor, _) = resolve_nearest_live_folder(call, scope, base, suffix)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    record_folder_origin(call, scope, &anchor.reference).await
+    record_folder_origin_info(call, scope, &anchor.reference).await
 }
 
 pub(super) fn witness_folder_project_change(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
 ) -> Result<(), PortError> {
+    if !call.is_in_app() {
+        return Ok(());
+    }
     let space_id = &scope.scope().space_id;
     if !scope.auth().can_access_space_wide(space_id) {
         return Err(DomainError::ResourceNotFound.into());

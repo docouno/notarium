@@ -1377,7 +1377,7 @@ async fn check_vault_observation_on_live_room(
         },
     };
     store
-        .put_vault_observation(ctx.clone(), &binding, None, observation.clone())
+        .put_vault_observation(ctx.clone(), &binding, None, observation.clone(), None)
         .await
         .unwrap();
     let active = store
@@ -1432,6 +1432,7 @@ async fn check_vault_observation_on_live_room(
                         &binding,
                         Some(observation.clone()),
                         changed.clone(),
+                        None,
                     )
                     .await
                     .unwrap();

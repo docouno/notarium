@@ -1959,17 +1959,35 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
     // Lagging-cut `project_root`-pinned `view_page` must not leak an enclosing parent
     // project's `FolderId` via `ViewResult.source_project` when the child folder was
     // marked as a project after `projected_seq`.
-    let child_proj_id = FolderId::from_bytes([100; 16]);
+    let abilities_dir_id = FolderId::from_bytes([100; 16]);
+    let child_proj_id = FolderId::from_bytes([103; 16]);
+    let active_epoch = fixture
+        .canonical
+        .read_space(&space.scope().space_id)
+        .await
+        .unwrap()
+        .active_epoch;
     fixture
         .canonical
         .create_folder(notarium_canonical::CreateFolderSpec {
             scope: space.scope().clone(),
-            active_epoch: fixture
-                .canonical
-                .read_space(&space.scope().space_id)
-                .await
-                .unwrap()
-                .active_epoch,
+            active_epoch,
+            folder_id: abilities_dir_id.clone(),
+            parent: None,
+            slug: ".abilities".into(),
+            display_name: ".abilities".into(),
+            is_project: false,
+            project_slug: None,
+            actor: fixture.human.auth().principal().clone(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    fixture
+        .canonical
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: space.scope().clone(),
+            active_epoch,
             folder_id: child_proj_id.clone(),
             parent: Some(docs_id.clone()),
             slug: "lagged-child".into(),
@@ -1997,12 +2015,12 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
                 preconditions: Preconditions::default(),
                 input: CreateNote {
                     note: child_view_note.clone(),
-                    parent: Some(child_proj_id.clone()),
+                    parent: Some(abilities_dir_id),
                     slug: "lagged-child-view".into(),
-                    class: notarium_core::classes::DocClass::UserDoc,
+                    class: notarium_core::classes::DocClass::Skill,
                     folder_page: false,
                     carrier: format!(
-                        "# Lagged Child\n\n```nota\nid: {child_view_key}\ntype: table\nsource: {{scope: space}}\n```\n"
+                        "---\nkind: skill\nname: lagged-child-view\n---\n\n```nota\nid: {child_view_key}\ntype: table\nsource: {{scope: space}}\n```\n"
                     ),
                 },
             },
@@ -2044,34 +2062,41 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         )
         .await
         .unwrap();
-    let pinned_child_space = space
-        .clone()
-        .restrict_to_project(&FolderRef {
-            space_id: space.scope().space_id.clone(),
-            folder_id: child_proj_id.clone(),
-        })
+    let keeper_view_ref = notarium_core::model::NoteRef {
+        space_id: space.scope().space_id.clone(),
+        note_id: child_view_note.clone(),
+    };
+    let keeper_auth = fixture
+        .human
+        .auth()
+        .for_keeper(
+            notarium_core::ids::AgentRunId::from_bytes([104; 16]),
+            space.scope().space_id.clone(),
+            Some(child_proj_id.clone()),
+            std::collections::BTreeSet::from([keeper_view_ref]),
+        )
         .unwrap();
+    let pinned_child_space =
+        SpaceContext::new(keeper_auth, space.scope().clone(), budget()).unwrap();
+    let view_query = || notarium_core::query::ReadRequest::Open {
+        query: notarium_core::ports::ViewQuery {
+            view: notarium_core::ports::ViewRef {
+                note: child_view_note.clone(),
+                key: child_view_key.clone(),
+            },
+            filter: notarium_core::query::FieldFilterAstV1 {
+                version: 1,
+                predicate: notarium_core::query::Predicate::All(Vec::new()),
+            },
+            sort: None,
+            group_by: None,
+            limit: notarium_core::ports::PageLimit::new(20).unwrap(),
+        },
+        causal: CausalBasis::Await(Default::default()),
+    };
     let pinned_lag_err = projector
         .engine()
-        .query_view(
-            pinned_child_space,
-            notarium_core::query::ReadRequest::Open {
-                query: notarium_core::ports::ViewQuery {
-                    view: notarium_core::ports::ViewRef {
-                        note: child_view_note,
-                        key: child_view_key,
-                    },
-                    filter: notarium_core::query::FieldFilterAstV1 {
-                        version: 1,
-                        predicate: notarium_core::query::Predicate::All(Vec::new()),
-                    },
-                    sort: None,
-                    group_by: None,
-                    limit: notarium_core::ports::PageLimit::new(20).unwrap(),
-                },
-                causal: CausalBasis::Await(Default::default()),
-            },
-        )
+        .query_view(pinned_child_space.clone(), view_query())
         .await
         .expect_err("project_root-pinned lagging cut view_page must fail closed instead of leaking parent project_folder_id");
     assert_eq!(
@@ -2079,6 +2104,14 @@ async fn exercise_incremental_folder_cover_and_predicates(pg: bool) {
         PortError::Domain(DomainError::ResourceNotFound)
     );
     drop(pause_child_proj);
+    wait_projected(&fixture, &space).await;
+    let caught_up_view = projector
+        .engine()
+        .query_view(pinned_child_space, view_query())
+        .await
+        .expect("once projection catches up, pinned Keeper must read its own view_page");
+    assert_eq!(caught_up_view.source_folder.folder_id, child_proj_id);
+    assert_eq!(caught_up_view.source_project, Some(child_proj_id));
 
     search.shutdown().await;
     projector.shutdown().await.unwrap();

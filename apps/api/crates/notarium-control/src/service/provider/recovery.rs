@@ -80,9 +80,7 @@ impl ProviderService {
                     )
                     .await?;
                 if row.delivery_state == "settled" || row.created_at > cursor.before {
-                    budget
-                        .run(tx.rollback(), CommitEffect::NotCommitted)
-                        .await?;
+                    budget.rollback_tx(tx).await;
                     return Ok(false);
                 }
                 if self
@@ -90,9 +88,7 @@ impl ProviderService {
                     .revoker
                     .is_active(&RevocationSelector::ProviderCall(id))
                 {
-                    budget
-                        .run(tx.rollback(), CommitEffect::NotCommitted)
-                        .await?;
+                    budget.rollback_tx(tx).await;
                     return Ok(false);
                 }
                 budget

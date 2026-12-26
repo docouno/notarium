@@ -614,16 +614,6 @@ impl CanonicalStore {
         binding: &VaultBinding,
         expected: Option<VaultObservation>,
         observation: VaultObservation,
-    ) -> Result<(), PortError> {
-        Box::pin(self.put_vault_observation_fenced(ctx, binding, expected, observation, None)).await
-    }
-
-    pub async fn put_vault_observation_fenced(
-        &self,
-        ctx: SpaceContext,
-        binding: &VaultBinding,
-        expected: Option<VaultObservation>,
-        observation: VaultObservation,
         watch_fence: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<(), PortError> {
         check_path(&observation.path)?;

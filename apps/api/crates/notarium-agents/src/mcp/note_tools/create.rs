@@ -824,22 +824,17 @@ async fn witness_journaled_prefix(
     corpus::witness_create_prefix_probe(call, project, path).await
 }
 
-type JournaledLinksPrepared = (
-    Vec<PreparedLink>,
-    bool,
-    LinkTargetScopes,
-    LinkTargetNotes,
-    Option<(
-        notarium_core::model::HistoryScope,
-        notarium_core::ids::SpaceSeq,
-    )>,
-);
+type JournaledLinksPrepared = (Vec<PreparedLink>, bool, LinkTargetScopes, LinkTargetNotes);
 
 async fn prepare_links_journaled(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
     draft: &PreparedDraft,
     failed_scope: &mut FailedCreateScope,
+    trashed_target_snap: &mut Option<(
+        notarium_core::model::HistoryScope,
+        notarium_core::ids::SpaceSeq,
+    )>,
     reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<JournaledLinksPrepared, PortError> {
     let source_project = Some(&placement.project.reference.folder_id);
@@ -855,7 +850,7 @@ async fn prepare_links_journaled(
                 target,
             })
             .collect();
-        return Ok((links, false, BTreeSet::new(), BTreeMap::new(), None));
+        return Ok((links, false, BTreeSet::new(), BTreeMap::new()));
     }
     let mut closure_probed = false;
     let mut closure_scopes = LinkTargetScopes::new();
@@ -928,10 +923,6 @@ async fn prepare_links_journaled(
     let mut links = Vec::with_capacity(draft.draft.links.len());
     let mut link_target_scopes = BTreeSet::new();
     let mut link_target_notes = LinkTargetNotes::new();
-    let mut trashed_target_snap: Option<(
-        notarium_core::model::HistoryScope,
-        notarium_core::ids::SpaceSeq,
-    )> = None;
     for link in &draft.draft.links {
         let scope = call.refresh_space(&placement.read_scope)?;
         let resolved: Result<LinkTarget, PortError> = async {
@@ -967,6 +958,9 @@ async fn prepare_links_journaled(
                                     .entry(note.clone())
                                     .or_default()
                                     .insert(live_project.clone());
+                                if live_project != planned_project {
+                                    corpus::witness_folder_project_change(call, &scope)?;
+                                }
                                 if let Some(live_class) = live_class {
                                     link_target_scopes.insert((live_project, live_class));
                                 }
@@ -1035,7 +1029,7 @@ async fn prepare_links_journaled(
                                             &scope.scope().space_id,
                                         )
                                         .await?;
-                                        trashed_target_snap =
+                                        *trashed_target_snap =
                                             Some((live_space.history, live_space.last_seq));
                                     }
                                     let (container_project, next_scope) =
@@ -1098,7 +1092,6 @@ async fn prepare_links_journaled(
         space_metadata_probed,
         link_target_scopes,
         link_target_notes,
-        trashed_target_snap,
     ))
 }
 
@@ -1118,10 +1111,6 @@ async fn execute(
     links: Vec<PreparedLink>,
     links_probed: bool,
     link_target_notes: LinkTargetNotes,
-    trashed_target_snap: Option<(
-        notarium_core::model::HistoryScope,
-        notarium_core::ids::SpaceSeq,
-    )>,
     pre_write: &notarium_core::ports::BranchEgressScope,
     failed_scope: &mut FailedCreateScope,
     writer_error: Option<&mut Option<DomainError>>,
@@ -1552,7 +1541,7 @@ async fn execute(
                                 return Err(DomainError::ResourceNotFound.into());
                             }
                         }
-                        let (targets_drifted, _, _, refreshed_wide) =
+                        let (targets_drifted, _, refreshed_wide) =
                             Box::pin(verify_committed_create_targets(
                                 call,
                                 &wide_scope,
@@ -1666,7 +1655,6 @@ async fn execute(
         links,
         link_target_scopes: std::mem::take(&mut failed_scope.link_target_scopes),
         link_target_notes,
-        trashed_target_snap,
         committed,
         parent,
         post_scope: unpinned_post_scope,
@@ -1679,9 +1667,9 @@ async fn verify_committed_create_targets(
     live_read: &SpaceContext,
     pre_commit: &notarium_core::ports::BranchEgressScope,
     target_notes: &LinkTargetNotes,
-) -> Result<(bool, bool, bool, SpaceContext), PortError> {
+) -> Result<(bool, bool, SpaceContext), PortError> {
     if !call.is_in_app() || target_notes.is_empty() {
-        return Ok((false, false, false, live_read.clone()));
+        return Ok((false, false, live_read.clone()));
     }
     // Use an unpinned Space-read scope when Space-wide consent is active so a
     // target that drifted to another project since planning is found and
@@ -1705,7 +1693,7 @@ async fn verify_committed_create_targets(
         .cloned()
         .collect();
     if target_ids.is_empty() {
-        return Ok((false, false, false, query_scope));
+        return Ok((false, false, query_scope));
     }
     let strip_set: BTreeSet<NoteId> = target_ids.iter().cloned().collect();
     let mut metas = match call
@@ -1728,7 +1716,7 @@ async fn verify_committed_create_targets(
     }
     let mut hidden_targets = Vec::new();
     let mut drifted = false;
-    let mut any_live_witnessed = false;
+    let mut any_targets_checked = false;
     for target_id in target_ids {
         let current = metas
             .remove(&target_id)
@@ -1739,7 +1727,7 @@ async fn verify_committed_create_targets(
         let planned_projects = target_notes.get(&target_id);
         match corpus::note_metadata(call, &query_scope, &current).await {
             Ok(()) => {
-                any_live_witnessed = true;
+                any_targets_checked = true;
                 let live_project = current.current_project().map(|p| p.folder_id);
                 if planned_projects
                     .is_some_and(|planned| planned.iter().any(|p| p != &live_project))
@@ -1753,8 +1741,8 @@ async fn verify_committed_create_targets(
             Err(err) => return Err(err),
         }
     }
-    let any_hidden_targets = !hidden_targets.is_empty();
-    if any_hidden_targets {
+    if !hidden_targets.is_empty() {
+        any_targets_checked = true;
         let metas: Vec<_> = hidden_targets.iter().map(|(_, m)| m.clone()).collect();
         super::preload_hidden_note_containers(call, &query_scope, &metas).await?;
         query_scope = call
@@ -1764,6 +1752,7 @@ async fn verify_committed_create_targets(
             return Err(DomainError::ResourceNotFound.into());
         }
         for (target_id, current) in hidden_targets {
+            let meta_project = current.current_project().map(|p| p.folder_id);
             let (live_project, next_scope) = super::witness_hidden_note_container(
                 call,
                 &query_scope,
@@ -1772,10 +1761,11 @@ async fn verify_committed_create_targets(
             )
             .await?;
             query_scope = next_scope;
-            if target_notes
-                .get(&target_id)
-                .is_some_and(|planned| planned.iter().any(|p| p != &live_project))
-            {
+            if target_notes.get(&target_id).is_some_and(|planned| {
+                planned
+                    .iter()
+                    .any(|p| p != &live_project || p != &meta_project)
+            }) {
                 drifted = true;
             }
         }
@@ -1788,13 +1778,17 @@ async fn verify_committed_create_targets(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    Ok((drifted, any_live_witnessed, any_hidden_targets, query_scope))
+    Ok((drifted, any_targets_checked, query_scope))
 }
 
 async fn result(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
     draft: &CreatedDraft,
+    trashed_target_snap: Option<(
+        notarium_core::model::HistoryScope,
+        notarium_core::ids::SpaceSeq,
+    )>,
     pre_commit: notarium_core::ports::BranchEgressScope,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.note-receipt.v1";
@@ -1821,7 +1815,7 @@ async fn result(
     )
     .await
     .map_err(receipt_error)?;
-    let (targets_drifted, any_live_targets, any_hidden_targets, freshest_wide) =
+    let (targets_drifted, any_targets_checked, freshest_wide) =
         verify_committed_create_targets(call, &live_read, &pre_commit, &draft.link_target_notes)
             .await
             .map_err(receipt_error)?;
@@ -1875,9 +1869,9 @@ async fn result(
         if !crate::mcp::egress_allowed_under_scope(&wide_scope, &delta) {
             return Err(receipt_error(DomainError::ResourceNotFound.into()));
         }
-        let need_fresh_cut = if any_live_targets || any_hidden_targets {
+        let need_fresh_cut = if any_targets_checked {
             true
-        } else if let Some(pre_snap) = &draft.trashed_target_snap {
+        } else if let Some(pre_snap) = &trashed_target_snap {
             let post_space =
                 super::super::session::readable_space(call, &placement.project.scope.space_id)
                     .await
@@ -1928,6 +1922,7 @@ pub(super) async fn create_one(
     let pre_commit = call.egress_checkpoint();
     let mut placement_scope: Option<(notarium_core::model::HistoryScope, FolderId)> = None;
     let mut failed_scope = FailedCreateScope::default();
+    let mut trashed_target_snap = None;
     let prepared_commit: Result<_, PortError> = async {
         let placement = placement(
             call,
@@ -1947,15 +1942,15 @@ pub(super) async fn create_one(
         failed_scope.space_metadata_probed = placement.project.space_metadata_probed;
         let prepared =
             PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
-        let (links, probed, link_target_scopes, link_target_notes, trashed_target_snap) =
-            prepare_links_journaled(
-                call,
-                &placement,
-                &prepared,
-                &mut failed_scope,
-                corpus::ReadOnlyReconfinement::Immediate,
-            )
-            .await?;
+        let (links, probed, link_target_scopes, link_target_notes) = prepare_links_journaled(
+            call,
+            &placement,
+            &prepared,
+            &mut failed_scope,
+            &mut trashed_target_snap,
+            corpus::ReadOnlyReconfinement::Immediate,
+        )
+        .await?;
         failed_scope.space_metadata_probed |= probed;
         failed_scope.link_target_scopes.extend(link_target_scopes);
         let draft = execute(
@@ -1965,7 +1960,6 @@ pub(super) async fn create_one(
             links,
             probed,
             link_target_notes,
-            trashed_target_snap,
             &pre_commit,
             &mut failed_scope,
             None,
@@ -2000,7 +1994,7 @@ pub(super) async fn create_one(
             return Err(error);
         }
     };
-    result(call, &placement, &draft, pre_commit).await
+    result(call, &placement, &draft, trashed_target_snap, pre_commit).await
 }
 
 struct CreatedDraft {
@@ -2008,10 +2002,6 @@ struct CreatedDraft {
     links: Vec<PreparedLink>,
     link_target_scopes: LinkTargetScopes,
     link_target_notes: LinkTargetNotes,
-    trashed_target_snap: Option<(
-        notarium_core::model::HistoryScope,
-        notarium_core::ids::SpaceSeq,
-    )>,
     committed: Committed<NoteRevision>,
     parent: FolderId,
     post_scope: SpaceContext,
@@ -2026,6 +2016,10 @@ async fn create_draft(
     raw: Value,
     pre_write: &notarium_core::ports::BranchEgressScope,
     failed_scope: &mut FailedCreateScope,
+    trashed_target_snap: &mut Option<(
+        notarium_core::model::HistoryScope,
+        notarium_core::ids::SpaceSeq,
+    )>,
     writer_error: &mut Option<DomainError>,
     needs_reconfine: &mut bool,
 ) -> Result<CreatedDraft, PortError> {
@@ -2057,15 +2051,15 @@ async fn create_draft(
         }
     }
     failed_scope.space_metadata_probed = placement.project.space_metadata_probed;
-    let (links, probed, link_target_scopes, link_target_notes, trashed_target_snap) =
-        prepare_links_journaled(
-            call,
-            placement,
-            &prepared,
-            failed_scope,
-            corpus::ReadOnlyReconfinement::DeferredToBatchCut,
-        )
-        .await?;
+    let (links, probed, link_target_scopes, link_target_notes) = prepare_links_journaled(
+        call,
+        placement,
+        &prepared,
+        failed_scope,
+        trashed_target_snap,
+        corpus::ReadOnlyReconfinement::DeferredToBatchCut,
+    )
+    .await?;
     failed_scope.space_metadata_probed |= probed;
     failed_scope.link_target_scopes.extend(link_target_scopes);
     let link_targets_key =
@@ -2078,7 +2072,6 @@ async fn create_draft(
         links,
         probed,
         link_target_notes,
-        trashed_target_snap,
         pre_write,
         failed_scope,
         Some(writer_error),
@@ -2308,12 +2301,17 @@ pub(in crate::mcp) fn batch_operational_error(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_created_batch(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
     items: Vec<(usize, CreatedDraft, Option<&'static str>)>,
     any_space_probe: bool,
     all_target_scopes: &LinkTargetScopes,
+    batch_trashed_target_snap: Option<&(
+        notarium_core::model::HistoryScope,
+        notarium_core::ids::SpaceSeq,
+    )>,
     results: &mut [Option<Value>],
     pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<bool, PortError> {
@@ -2396,10 +2394,6 @@ async fn render_created_batch(
                 .await
                 .map_err(receipt_error)?;
         let pre_render_snap = (pre_render_space.history, pre_render_space.last_seq);
-        let trashed_target_snaps: Vec<_> = items
-            .iter()
-            .filter_map(|(_, draft, _)| draft.trashed_target_snap.clone())
-            .collect();
         let (_, live_read) = confine_create_post_write(
             call,
             placement,
@@ -2409,7 +2403,7 @@ async fn render_created_batch(
         )
         .await
         .map_err(receipt_error)?;
-        let (targets_drifted, any_live_targets, any_hidden_targets, freshest_wide) =
+        let (targets_drifted, any_targets_checked, freshest_wide) =
             verify_committed_create_targets(call, &live_read, pre_commit, &all_target_notes)
                 .await
                 .map_err(receipt_error)?;
@@ -2456,7 +2450,6 @@ async fn render_created_batch(
         let mut hidden_metas = Vec::new();
         let mut fallback_requests = Vec::new();
         let mut project_drifted = false;
-        let mut any_live_created = false;
         for ((index, draft, link_error), maybe_meta) in items.into_iter().zip(exact_metas) {
             let note = draft.prepared.note;
             if let Some(current) = maybe_meta {
@@ -2471,7 +2464,6 @@ async fn render_created_batch(
                 }
                 match corpus::note_metadata(call, &confined, &current).await {
                     Ok(()) => {
-                        any_live_created = true;
                         let live_project = current.current_project().map(|p| p.folder_id);
                         if live_project.as_ref() != Some(expected_project) {
                             project_drifted = true;
@@ -2592,19 +2584,17 @@ async fn render_created_batch(
         ) {
             return Err(receipt_error(DomainError::ResourceNotFound.into()));
         }
-        if any_live_targets || any_hidden_targets {
+        if any_targets_checked {
             return Ok(true);
         }
-        if (had_hidden_metas && any_live_created) || !trashed_target_snaps.is_empty() {
+        if had_hidden_metas || batch_trashed_target_snap.is_some() {
             let post_render_space =
                 super::super::session::readable_space(call, &placement.project.scope.space_id)
                     .await
                     .map_err(receipt_error)?;
             let post_render_snap = (post_render_space.history, post_render_space.last_seq);
             let seq_moved = post_render_snap != pre_render_snap
-                || trashed_target_snaps
-                    .iter()
-                    .any(|snap| *snap != post_render_snap);
+                || batch_trashed_target_snap.is_some_and(|snap| *snap != post_render_snap);
             return Ok(seq_moved);
         }
         Ok(false)
@@ -2644,6 +2634,7 @@ pub(super) async fn create_many(
     let mut failed_items = Vec::new();
     let mut writer_error: Option<DomainError> = None;
     let mut needs_reconfine = false;
+    let mut batch_trashed_target_snap = None;
     // Commit independently before treating any generated ID as a valid target.
     for (index, raw) in input.notes.into_iter().enumerate() {
         let item_checkpoint = call.egress_checkpoint();
@@ -2655,6 +2646,7 @@ pub(super) async fn create_many(
             raw,
             &item_checkpoint,
             &mut failed_scope,
+            &mut batch_trashed_target_snap,
             &mut writer_error,
             &mut needs_reconfine,
         ))
@@ -2735,6 +2727,7 @@ pub(super) async fn create_many(
             ready_to_render,
             succeeded_space_probed,
             &succeeded_target_scopes,
+            batch_trashed_target_snap.as_ref(),
             &mut results,
             &pre_commit,
         ))

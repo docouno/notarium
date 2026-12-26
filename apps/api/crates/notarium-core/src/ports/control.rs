@@ -308,6 +308,7 @@ impl AbilityRef {
 pub enum AbilitySkillLink {
     System(String),
     Note {
+        #[serde(deserialize_with = "deserialize_required_option")]
         space_id: Option<SpaceId>,
         note_id: NoteId,
     },
@@ -356,6 +357,7 @@ pub enum EpisodeDiagnostic {
 pub enum EpisodeSelector {
     New {
         requested: EpisodeId,
+        #[serde(deserialize_with = "deserialize_required_option")]
         name: Option<String>,
     },
     Id(EpisodeId),
@@ -434,8 +436,11 @@ pub enum EpisodeStartResult {
 #[serde(deny_unknown_fields)]
 pub struct EpisodeUpdate {
     pub episode: EpisodeId,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub name: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub active_role: Option<AbilityRef>,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub project_hint: Option<FolderRef>,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -443,6 +448,7 @@ pub struct EpisodeUpdate {
 pub struct BindEpisodeRole {
     pub episode: EpisodeId,
     pub active_role: AbilityRef,
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub project_hint: Option<FolderRef>,
     pub clear_project_hint: bool,
     /// Optimistic precondition on the stored `project_hint` when inheriting the

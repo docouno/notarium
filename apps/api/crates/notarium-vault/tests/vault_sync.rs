@@ -839,7 +839,7 @@ async fn restart_replaces_a_proven_unapplied_stage_with_the_current_revision() {
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": id, "revision": revision,
-                "carrier_digest": hash(staged_body), "disk_digest": hash(&projected) },
+                "carrier_digest": hash(staged_body), "disk_digest": hash(&projected), "conversion_path": null },
             "purpose": "Note", "expected": expected, "staged": staged, "retire": null,
             "abandoned": false,
         }}
@@ -1195,7 +1195,7 @@ fn stage_note(
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": note, "revision": head.note.revision,
-                "carrier_digest": head.carrier_digest, "disk_digest": staged.digest },
+                "carrier_digest": head.carrier_digest, "disk_digest": staged.digest, "conversion_path": null },
             "purpose": "Note", "expected": expected, "staged": staged,
             "retire": retire, "abandoned": false,
         }}

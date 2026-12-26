@@ -108,8 +108,7 @@ pub(in super::super) async fn readable_space(
     call: &ToolCallContext<'_>,
     id: &SpaceId,
 ) -> Result<CatalogSpace, PortError> {
-    let account = call.account();
-    if !account.auth().spaces().contains_key(id) {
+    if !call.auth.spaces().contains_key(id) {
         return Err(DomainError::ResourceNotFound.into());
     }
     let space = call
@@ -224,12 +223,11 @@ pub(in super::super) enum DirectWriteKind {
     Class(DocClass),
 }
 
-pub(in super::super) async fn resolve_project_for_direct_write(
+pub(in super::super) async fn resolve_space_for_direct_write(
     call: &ToolCallContext<'_>,
-    handle: &str,
+    space: &str,
     kind: DirectWriteKind,
-) -> Result<(SpaceContext, ProjectInfo), PortError> {
-    let (space, slug) = project_handle(handle)?;
+) -> Result<SpaceContext, PortError> {
     let authorize = |scope: &SpaceContext| -> Result<(), PortError> {
         let space_id = &scope.scope().space_id;
         if scope.auth().is_instance_space(space_id) {
@@ -252,17 +250,26 @@ pub(in super::super) async fn resolve_project_for_direct_write(
         }
         Ok(())
     };
-    let scope = if let Some(pin) = call.auth.pinned_write_space() {
+    if let Some(pin) = call.auth.pinned_write_space() {
         let entry = readable_space(call, pin).await?;
         let scope = call.confined_space(entry.history.clone()).await?;
         authorize(&scope)?;
         resolve_space_slug(space, [(entry.slug, entry.history)])?;
-        scope
+        Ok(scope)
     } else {
         let scope = space_by_slug(call, space).await?;
         authorize(&scope)?;
-        scope
-    };
+        Ok(scope)
+    }
+}
+
+pub(in super::super) async fn resolve_project_for_direct_write(
+    call: &ToolCallContext<'_>,
+    handle: &str,
+    kind: DirectWriteKind,
+) -> Result<(SpaceContext, ProjectInfo), PortError> {
+    let (space, slug) = project_handle(handle)?;
+    let scope = resolve_space_for_direct_write(call, space, kind).await?;
     let project = resolve_project_in(call, &scope, slug).await?;
     let mut scope = call.confine_scope(scope).await?;
     // The writer must keep the history that resolved this address.

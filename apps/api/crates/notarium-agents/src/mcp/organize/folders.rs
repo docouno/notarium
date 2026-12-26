@@ -55,7 +55,9 @@ struct FolderRoute {
     mutation_class: DocClass,
     is_project: bool,
     contains_project: bool,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     addressed_project: Option<FolderId>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     planned_project: Option<FolderId>,
     space_metadata_probed: bool,
     operation: FolderOperation,
@@ -96,8 +98,13 @@ impl ObservedFolderScope {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 enum FolderOperation {
-    Unchanged { move_parent: Option<FolderId> },
-    Move { parent: FolderId },
+    Unchanged {
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
+        move_parent: Option<FolderId>,
+    },
+    Move {
+        parent: FolderId,
+    },
     Rename,
     RenameProject,
 }

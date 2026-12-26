@@ -271,14 +271,14 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
         file,
     };
     store
-        .put_vault_observation(ctx.clone(), &binding, None, old.clone())
+        .put_vault_observation(ctx.clone(), &binding, None, old.clone(), None)
         .await
         .unwrap();
     let mut wrong_digest = old.clone();
     wrong_digest.carrier_digest = read.carrier_digest;
     assert_validation_err(
         &store
-            .put_vault_observation(ctx.clone(), &binding, Some(old.clone()), wrong_digest)
+            .put_vault_observation(ctx.clone(), &binding, Some(old.clone()), wrong_digest, None)
             .await,
         ValidationReason::InvalidDigest,
     );
@@ -286,7 +286,13 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
     wrong_revision.revision = unrelated.revision;
     assert!(matches!(
         store
-            .put_vault_observation(ctx.clone(), &binding, Some(old.clone()), wrong_revision)
+            .put_vault_observation(
+                ctx.clone(),
+                &binding,
+                Some(old.clone()),
+                wrong_revision,
+                None
+            )
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
@@ -296,12 +302,12 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
     next.file = stamp("version two", 43);
     assert_validation_err(
         &store
-            .put_vault_observation(ctx.clone(), &binding, None, next.clone())
+            .put_vault_observation(ctx.clone(), &binding, None, next.clone(), None)
             .await,
         ValidationReason::CursorStale,
     );
     store
-        .put_vault_observation(ctx.clone(), &binding, Some(old.clone()), next.clone())
+        .put_vault_observation(ctx.clone(), &binding, Some(old.clone()), next.clone(), None)
         .await
         .unwrap();
 
@@ -330,7 +336,7 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
         .unwrap();
     assert!(matches!(
         store
-            .put_vault_observation(ctx, &binding, Some(next), old)
+            .put_vault_observation(ctx, &binding, Some(next), old, None)
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
     ));
@@ -843,7 +849,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 file: input.file,
             };
             store
-                .put_vault_observation(ctx.clone(), &binding, None, stamp.clone())
+                .put_vault_observation(ctx.clone(), &binding, None, stamp.clone(), None)
                 .await
                 .unwrap();
             observations.push(stamp);
@@ -1050,7 +1056,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
         fresh.path = first.path.clone();
         fresh.file.identity = ContentDigest::from_bytes([4; 32]);
         store
-            .put_vault_observation(ctx.clone(), &next, None, fresh.clone())
+            .put_vault_observation(ctx.clone(), &next, None, fresh.clone(), None)
             .await
             .unwrap();
         for (file, claim, blocked) in [
@@ -2524,7 +2530,13 @@ async fn vault_observation_no_change_and_put_observation_enforce_handoff_quarant
     poisoned_put.file.identity = obs_a.file.identity;
     assert_validation_err(
         &store
-            .put_vault_observation(ctx.clone(), &binding, Some(obs_b.clone()), poisoned_put)
+            .put_vault_observation(
+                ctx.clone(),
+                &binding,
+                Some(obs_b.clone()),
+                poisoned_put,
+                None,
+            )
             .await,
         ValidationReason::CursorStale,
     );
@@ -4105,7 +4117,7 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
     poisoned_prior_handoff.file.identity = obs_prior_purged.file.identity;
     assert_validation_err(
         &store
-            .put_vault_observation(ctx.clone(), &g2, None, poisoned_prior_handoff)
+            .put_vault_observation(ctx.clone(), &g2, None, poisoned_prior_handoff, None)
             .await,
         ValidationReason::CursorStale,
     );
@@ -4115,14 +4127,14 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
     poisoned_prior_obs.file.identity = obs_prior_live.file.identity;
     assert_validation_err(
         &store
-            .put_vault_observation(ctx.clone(), &g2, None, poisoned_prior_obs)
+            .put_vault_observation(ctx.clone(), &g2, None, poisoned_prior_obs, None)
             .await,
         ValidationReason::CursorStale,
     );
 
     // 3. put_vault_observation succeeds with an unquarantined identity.
     store
-        .put_vault_observation(ctx.clone(), &g2, None, base_target_obs.clone())
+        .put_vault_observation(ctx.clone(), &g2, None, base_target_obs.clone(), None)
         .await
         .unwrap();
     assert_eq!(

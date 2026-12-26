@@ -362,7 +362,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                         foreign: std::collections::BTreeMap::new(),
                         required_scopes,
                         known_notes: None,
-                        observed_histories: Vec::new(),
+                        observed_histories: std::sync::Arc::from([]),
                     });
                 }
                 let code = provider.batch_domain_error_code(&error);
@@ -591,6 +591,7 @@ async fn apply_one(
         &created_route,
         committed,
         "created",
+        false,
         false,
         &cp,
     )

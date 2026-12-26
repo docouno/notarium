@@ -219,7 +219,7 @@ async fn replay_with_displaced_plaintext(scenario: Replay) {
             "scope": binding.scope, "generation": binding.generation, "id": operation,
             "target": name, "disposing": false, "action": { "Publish": {
                 "desired": { "ancestors": [], "note": old, "revision": original.revision,
-                    "carrier_digest": original.carrier_digest, "disk_digest": plaintext.stamp.digest },
+                    "carrier_digest": original.carrier_digest, "disk_digest": plaintext.stamp.digest, "conversion_path": null },
                 "purpose": "Note", "expected": null, "staged": plaintext.stamp,
                 "retire": null, "abandoned": false,
             }}
@@ -1599,7 +1599,7 @@ async fn replay_diverged_replacement_with_copy(staged: bool, interrupted_copy: O
             "scope": binding.scope, "generation": binding.generation, "id": operation,
             "target": name, "disposing": false, "action": { "Publish": {
                 "desired": { "ancestors": [], "note": head.note, "revision": head.revision,
-                    "carrier_digest": current.carrier_digest, "disk_digest": stage.digest },
+                    "carrier_digest": current.carrier_digest, "disk_digest": stage.digest, "conversion_path": null },
                 "purpose": "ConflictCopy", "expected": null,
                 "staged": missing.then_some(&stage), "retire": null, "abandoned": false,
             }}
@@ -1722,7 +1722,7 @@ async fn interrupted_replacement(
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": note, "revision": committed.value.revision,
-                "carrier_digest": carrier_digest, "disk_digest": content_digest(&projected) },
+                "carrier_digest": carrier_digest, "disk_digest": content_digest(&projected), "conversion_path": null },
             "purpose": "Note", "expected": expected, "staged": stage,
             "retire": null, "abandoned": false,
         }}
@@ -1830,7 +1830,7 @@ async fn replay_confirmed_publication(kind: Install) {
         if parent_pending {
             let action = serde_json::json!({"Publish": {
                 "desired": { "ancestors": [], "note": note, "revision": observed.revision,
-                    "carrier_digest": observed.carrier_digest, "disk_digest": installed.stamp.digest },
+                    "carrier_digest": observed.carrier_digest, "disk_digest": installed.stamp.digest, "conversion_path": null },
                 "purpose": "Note", "expected": expected, "staged": installed.stamp,
                 "retire": original.as_ref().map(|stamp| (source, stamp)), "abandoned": false,
             }});
@@ -1937,7 +1937,7 @@ async fn unstamped_no_replace_stage_is_cleaned_after_offline_purge() {
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": old, "revision": head.note.revision,
-                "carrier_digest": head.carrier_digest, "disk_digest": staged.digest },
+                "carrier_digest": head.carrier_digest, "disk_digest": staged.digest, "conversion_path": null },
             "purpose": "Note", "expected": null, "staged": null,
             "retire": null, "abandoned": false,
         }}
@@ -2049,7 +2049,7 @@ async fn unstamped_replacement_stage_completes_offline_conversion_on_first_resta
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": old, "revision": rev2.value.revision,
-                "carrier_digest": rev2_digest, "disk_digest": staged.digest },
+                "carrier_digest": rev2_digest, "disk_digest": staged.digest, "conversion_path": null },
             "purpose": "Note", "expected": original.stamp, "staged": null,
             "retire": null, "abandoned": false,
         }}
@@ -2463,7 +2463,7 @@ async fn partial_mid_stage_file_holds_purge_until_removed_and_clears_conflict() 
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": old, "revision": head.note.revision,
                 "carrier_digest": head.carrier_digest,
-                "disk_digest": ContentDigest::from_bytes([240; 32]) },
+                "disk_digest": ContentDigest::from_bytes([240; 32]), "conversion_path": null },
             "purpose": "Note", "expected": null, "staged": null,
             "retire": null, "abandoned": false,
         }}
@@ -2604,7 +2604,7 @@ async fn partial_stage_with_absent_target_reports_conflict_and_clears_live() {
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": note, "revision": base.note.revision,
                 "carrier_digest": base.carrier_digest,
-                "disk_digest": ContentDigest::from_bytes([245; 32]) },
+                "disk_digest": ContentDigest::from_bytes([245; 32]), "conversion_path": null },
             "purpose": "Note", "expected": original.stamp, "staged": null,
             "retire": null, "abandoned": false,
         }}
@@ -2772,7 +2772,7 @@ async fn coexisting_note_and_stale_conversion_drains_all_priors_without_orphan()
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": old, "revision": base.note.revision,
-                "carrier_digest": base.carrier_digest, "disk_digest": s1.stamp.digest },
+                "carrier_digest": base.carrier_digest, "disk_digest": s1.stamp.digest, "conversion_path": null },
             "purpose": "Note", "expected": s0.stamp, "staged": s1.stamp,
             "retire": null, "abandoned": false,
         }}
@@ -2794,7 +2794,7 @@ async fn coexisting_note_and_stale_conversion_drains_all_priors_without_orphan()
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": successor, "revision": minted.value.new_note.revision,
                 "carrier_digest": ContentDigest::from_bytes(*blake3::hash(cipher1.as_bytes()).as_bytes()),
-                "disk_digest": ContentDigest::from_bytes(*blake3::hash(conv1_bytes.as_bytes()).as_bytes()) },
+                "disk_digest": ContentDigest::from_bytes(*blake3::hash(conv1_bytes.as_bytes()).as_bytes()), "conversion_path": null },
             "purpose": "Conversion", "expected": s1.stamp, "staged": null,
             "retire": null, "abandoned": false,
         }}
@@ -2940,7 +2940,7 @@ async fn check_chained_conversion(temporarily_missing: bool) {
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": note_b, "revision": mint_b.value.new_note.revision,
                 "carrier_digest": ContentDigest::from_bytes(*blake3::hash(cipher_b.as_bytes()).as_bytes()),
-                "disk_digest": s_b.stamp.digest },
+                "disk_digest": s_b.stamp.digest, "conversion_path": null },
             "purpose": "Conversion", "expected": s0.stamp, "staged": s_b.stamp,
             "retire": null, "abandoned": false,
         }}
@@ -3108,7 +3108,7 @@ async fn coexisting_applied_note_and_transferred_conversion_on_offline_purge_has
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": old, "revision": base.note.revision,
-                "carrier_digest": base.carrier_digest, "disk_digest": s1.stamp.digest },
+                "carrier_digest": base.carrier_digest, "disk_digest": s1.stamp.digest, "conversion_path": null },
             "purpose": "Note", "expected": s0.stamp, "staged": s1.stamp,
             "retire": null, "abandoned": false,
         }}
@@ -3130,7 +3130,7 @@ async fn coexisting_applied_note_and_transferred_conversion_on_offline_purge_has
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": successor, "revision": minted.value.new_note.revision,
                 "carrier_digest": ContentDigest::from_bytes(*blake3::hash(cipher.as_bytes()).as_bytes()),
-                "disk_digest": ContentDigest::from_bytes(*blake3::hash(conv_bytes.as_bytes()).as_bytes()) },
+                "disk_digest": ContentDigest::from_bytes(*blake3::hash(conv_bytes.as_bytes()).as_bytes()), "conversion_path": null },
             "purpose": "Conversion", "expected": s1.stamp, "staged": null,
             "retire": null, "abandoned": false,
         }}
@@ -3223,7 +3223,7 @@ async fn release_changed_source_with_partial_stage_does_not_deadlock_renamed_tar
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": note, "revision": base.note.revision,
                 "carrier_digest": base.carrier_digest,
-                "disk_digest": ContentDigest::from_bytes([254; 32]) },
+                "disk_digest": ContentDigest::from_bytes([254; 32]), "conversion_path": null },
             "purpose": "Note", "expected": s0.stamp, "staged": null,
             "retire": null, "abandoned": false,
         }}
@@ -3528,8 +3528,8 @@ async fn chained_conversion_unapplied_note_intent_keeps_cleanup_pending_for_rpc_
         "target": target,
         "disposing": false,
         "action": { "Publish": {
-            "desired": { "ancestors": [FolderId::from_bytes([185; 16])], "note": note_a, "revision": base_a.note.revision,
-                "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest },
+            "desired": { "ancestors": [], "note": note_a, "revision": base_a.note.revision,
+                "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest, "conversion_path": null },
             "purpose": "Note", "expected": s0.stamp, "staged": staged,
             "retire": null, "abandoned": false,
         }}
@@ -3689,7 +3689,7 @@ async fn conversion_moved_copy_withdrawal_still_holds_purge_handoff_when_success
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": note_a, "revision": base_a.note.revision,
-                "carrier_digest": base_a.carrier_digest, "disk_digest": after_stamp.digest },
+                "carrier_digest": base_a.carrier_digest, "disk_digest": after_stamp.digest, "conversion_path": null },
             "purpose": "Note", "expected": null, "staged": after_stamp,
             "retire": [before, s0.stamp], "abandoned": false,
         }}
@@ -3861,8 +3861,8 @@ async fn chained_conversion_unapplied_moved_note_intent_keeps_cleanup_pending_fo
         "target": moved,
         "disposing": false,
         "action": { "Publish": {
-            "desired": { "ancestors": [FolderId::from_bytes([185; 16])], "note": note_a, "revision": base_a.note.revision,
-                "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest },
+            "desired": { "ancestors": [], "note": note_a, "revision": base_a.note.revision,
+                "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest, "conversion_path": null },
             "purpose": "Note", "expected": null, "staged": staged,
             "retire": [origin, s0.stamp], "abandoned": false,
         }}
@@ -4004,7 +4004,7 @@ async fn live_conversion_unblocks_when_applied_move_intent_was_unresolved() {
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": note_a, "revision": rev1.note.revision,
                 "carrier_digest": ContentDigest::from_bytes([0xee; 32]),
-                "disk_digest": after_stamp.digest },
+                "disk_digest": after_stamp.digest, "conversion_path": null },
             "purpose": "Note", "expected": null, "staged": after_stamp,
             "retire": [before, s0.stamp], "abandoned": false,
         }}
@@ -4139,7 +4139,7 @@ async fn materialize_does_not_cancel_foreign_conversion_withdrawal_at_path() {
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": note_a, "revision": base_a.note.revision,
-                "carrier_digest": base_a.carrier_digest, "disk_digest": after_stamp.digest },
+                "carrier_digest": base_a.carrier_digest, "disk_digest": after_stamp.digest, "conversion_path": null },
             "purpose": "Note", "expected": null, "staged": after_stamp,
             "retire": [before, s0.stamp], "abandoned": false,
         }}
@@ -4624,7 +4624,7 @@ async fn live_conversion_and_rpc_unblock_moved_intent_under_incomplete_inventory
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": note_a, "revision": rev1.note.revision,
                 "carrier_digest": ContentDigest::from_bytes([0xee; 32]),
-                "disk_digest": after_stamp.digest },
+                "disk_digest": after_stamp.digest, "conversion_path": null },
             "purpose": "Note", "expected": null, "staged": after_stamp,
             "retire": [before, s0.stamp], "abandoned": false,
         }}
@@ -4806,7 +4806,7 @@ async fn plan_withdrawal_as_keeps_distinct_stamps_separate_on_same_path() {
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": note_a, "revision": base_a.note.revision,
-                "carrier_digest": base_a.carrier_digest, "disk_digest": after_stamp.digest },
+                "carrier_digest": base_a.carrier_digest, "disk_digest": after_stamp.digest, "conversion_path": null },
             "purpose": "Note", "expected": null, "staged": after_stamp,
             "retire": [origin, s0.stamp], "abandoned": false,
         }}
@@ -5037,7 +5037,7 @@ async fn clearing_unsafe_path_on_moved_note_intent_unblocks_live_conversion() {
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [FolderId::from_bytes([185; 16])], "note": note_a, "revision": base_a.note.revision,
-                "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest },
+                "carrier_digest": base_a.carrier_digest, "disk_digest": staged.digest, "conversion_path": null },
             "purpose": "Note", "expected": null, "staged": staged,
             "retire": [before, s0.stamp], "abandoned": false,
         }}
@@ -5236,7 +5236,7 @@ async fn polling_fallback_recovers_abandoned_partial_stage_after_slot_removal() 
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [], "note": NoteId::from_bytes([173; 16]), "revision": base_a.note.revision,
-                "carrier_digest": base_a.carrier_digest, "disk_digest": ContentDigest::from_bytes([0xaa; 32]) },
+                "carrier_digest": base_a.carrier_digest, "disk_digest": ContentDigest::from_bytes([0xaa; 32]), "conversion_path": null },
             "purpose": "Conversion", "expected": s0.stamp, "staged": null,
             "retire": null, "abandoned": false,
         }}
@@ -5441,7 +5441,7 @@ async fn withdraw_handoff_preserves_unsafe_path_and_recovers_orphan_conversion_o
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": [FolderId::from_bytes([178; 16])], "note": NoteId::from_bytes([178; 16]), "revision": base_a.note.revision,
-                "carrier_digest": base_a.carrier_digest, "disk_digest": stage_stamp.digest },
+                "carrier_digest": base_a.carrier_digest, "disk_digest": stage_stamp.digest, "conversion_path": null },
             "purpose": "Conversion", "expected": s0.stamp, "staged": stage_stamp,
             "retire": null, "abandoned": false,
         }}
@@ -5558,7 +5558,7 @@ async fn polling_fallback_recovers_confirmed_staged_note_intent_after_unsafe_pat
         "disposing": false,
         "action": { "Publish": {
             "desired": { "ancestors": base_n.ancestors, "note": note_n, "revision": base_n.note.revision,
-                "carrier_digest": base_n.carrier_digest, "disk_digest": s_new.stamp.digest },
+                "carrier_digest": base_n.carrier_digest, "disk_digest": s_new.stamp.digest, "conversion_path": null },
             "purpose": "Note", "expected": null, "staged": s_new.stamp,
             "retire": [old_rel, s_old.stamp], "abandoned": false,
         }}
@@ -5787,8 +5787,7 @@ async fn returning_historical_conversion_revision_delivers_newer_head_on_first_s
                 "note": note_b,
                 "revision": mint_b1.value.new_note.revision,
                 "carrier_digest": digest(&cipher_b1),
-                "disk_digest": s_b1.stamp.digest,
-            },
+                "disk_digest": s_b1.stamp.digest, "conversion_path": null },
             "purpose": "Conversion",
             "expected": s0.stamp,
             "staged": s_b1.stamp,
@@ -5904,8 +5903,7 @@ async fn returned_displaced_copy_restores_address_on_readable_target() {
                 "note": note,
                 "revision": current.note.revision,
                 "carrier_digest": current.carrier_digest,
-                "disk_digest": staged.digest,
-            },
+                "disk_digest": staged.digest, "conversion_path": null },
             "purpose": "Note",
             "expected": old_stamp,
             "staged": staged,
@@ -6171,8 +6169,7 @@ async fn no_replace_staged_intent_updates_and_revokes_slot_address_across_recove
                 "note": note,
                 "revision": current.note.revision,
                 "carrier_digest": current.carrier_digest,
-                "disk_digest": staged.digest,
-            },
+                "disk_digest": staged.digest, "conversion_path": null },
             "purpose": "Note",
             "expected": null,
             "staged": staged,
@@ -6334,8 +6331,7 @@ async fn finishing_sibling_intent_revokes_its_retired_slot_from_target_conflict(
                 "note": note,
                 "revision": current.note.revision,
                 "carrier_digest": current.carrier_digest,
-                "disk_digest": staged_b2.digest,
-            },
+                "disk_digest": staged_b2.digest, "conversion_path": null },
             "purpose": "Note",
             "expected": null,
             "staged": null,
@@ -6354,8 +6350,7 @@ async fn finishing_sibling_intent_revokes_its_retired_slot_from_target_conflict(
                 "note": note,
                 "revision": current.note.revision,
                 "carrier_digest": current.carrier_digest,
-                "disk_digest": staged_b2.digest,
-            },
+                "disk_digest": staged_b2.digest, "conversion_path": null },
             "purpose": "Note",
             "expected": old_stamp,
             "staged": staged_b2,
@@ -6502,8 +6497,7 @@ async fn unapplied_no_replace_stage_preserves_sibling_intent_blocking_conflict()
                 "note": note_2,
                 "revision": cur_2.note.revision,
                 "carrier_digest": cur_2.carrier_digest,
-                "disk_digest": staged_2.digest,
-            },
+                "disk_digest": staged_2.digest, "conversion_path": null },
             "purpose": "ConflictCopy",
             "expected": null,
             "staged": staged_2,
@@ -6522,8 +6516,7 @@ async fn unapplied_no_replace_stage_preserves_sibling_intent_blocking_conflict()
                 "note": note_1,
                 "revision": cur_1.note.revision,
                 "carrier_digest": cur_1.carrier_digest,
-                "disk_digest": staged_1.digest,
-            },
+                "disk_digest": staged_1.digest, "conversion_path": null },
             "purpose": "Note",
             "expected": null,
             "staged": staged_1,
@@ -6637,8 +6630,7 @@ async fn claimed_purged_identity_preserves_slot_and_reason_with_active_intent() 
                 "note": note,
                 "revision": current.note.revision,
                 "carrier_digest": current.carrier_digest,
-                "disk_digest": staged.digest,
-            },
+                "disk_digest": staged.digest, "conversion_path": null },
             "purpose": "Note",
             "expected": null,
             "staged": staged,
@@ -6782,8 +6774,7 @@ async fn abandoned_intent_on_quarantined_path_preserves_quarantine_and_blocks_wa
                 "note": note_a,
                 "revision": old_head.note.revision,
                 "carrier_digest": old_head.carrier_digest,
-                "disk_digest": ContentDigest::from_bytes([0x7b; 32]),
-            },
+                "disk_digest": ContentDigest::from_bytes([0x7b; 32]), "conversion_path": null },
             "purpose": "Note",
             "expected": null,
             "staged": null,

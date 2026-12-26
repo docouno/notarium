@@ -124,6 +124,7 @@ pub(in crate::mcp) async fn plan_links(
         SpaceId,
         super::super::super::ForeignSpaceWitnessKind,
     >,
+    trigger_histories: &std::collections::BTreeSet<HistoryScope>,
 ) -> Result<
     (
         Vec<ProposalLink>,
@@ -177,7 +178,7 @@ pub(in crate::mcp) async fn plan_links(
                 )],
             >,
         > = None;
-        let mut item_observed_histories: Vec<HistoryScope> = Vec::new();
+        let mut item_observed_histories: std::sync::Arc<[HistoryScope]> = std::sync::Arc::from([]);
         let attempted = async {
             let source = NoteId::parse(&link.source)?;
             super::validate_single_link(&source, &link.edge)?;
@@ -185,7 +186,7 @@ pub(in crate::mcp) async fn plan_links(
                 let target_scope = note_scope
                     .as_ref()
                     .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
-                item_observed_histories.push(target_scope.clone());
+                item_observed_histories = std::sync::Arc::from([target_scope.clone()]);
                 let provider_scope = provider.confined_space(target_scope.clone()).await?;
                 let provider_note =
                     corpus::note_in_space_preflight(provider, &provider_scope, &source)
@@ -211,7 +212,7 @@ pub(in crate::mcp) async fn plan_links(
                 };
                 match cached.map(std::sync::Arc::as_ref) {
                     Some(corpus::PreflightNoteLocation::Single(found)) => {
-                        item_observed_histories.push(found.0.scope().clone());
+                        item_observed_histories = std::sync::Arc::from([found.0.scope().clone()]);
                         (found.0.clone(), found.1.clone())
                     }
                     Some(corpus::PreflightNoteLocation::Collision(collision)) => {
@@ -222,11 +223,8 @@ pub(in crate::mcp) async fn plan_links(
                                 *kind,
                             );
                         }
-                        for (history, _) in collision.known_notes.iter() {
-                            if !item_observed_histories.contains(history) {
-                                item_observed_histories.push(history.clone());
-                            }
-                        }
+                        item_observed_histories =
+                            std::sync::Arc::clone(&collision.observed_histories);
                         item_known_notes = Some(std::sync::Arc::clone(&collision.known_notes));
                         return Err(collision.error.clone());
                     }
@@ -409,7 +407,8 @@ pub(in crate::mcp) async fn plan_links(
                     item_required_scopes.len()
                         + known_count
                         + planned.len()
-                        + item_observed_histories.len(),
+                        + item_observed_histories.len()
+                        + trigger_histories.len(),
                 );
                 let mut seen_ready = std::collections::BTreeSet::<&HistoryScope>::new();
                 for item in &planned {
@@ -419,7 +418,12 @@ pub(in crate::mcp) async fn plan_links(
                         extra_known.push(crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope));
                     }
                 }
-                for history in &item_observed_histories {
+                for history in trigger_histories {
+                    if seen_ready.insert(history) {
+                        extra_known.push(crate::mcp::RejectedKnownScope::SpaceOnly(history));
+                    }
+                }
+                for history in item_observed_histories.iter() {
                     if seen_ready.insert(history) {
                         extra_known.push(crate::mcp::RejectedKnownScope::SpaceOnly(history));
                     }
@@ -457,11 +461,15 @@ pub(in crate::mcp) async fn plan_links(
         .iter()
         .all(|item| matches!(item, ProposalLink::Rejected { .. }))
     {
+        let trigger_known: Vec<crate::mcp::RejectedKnownScope<'_>> = trigger_histories
+            .iter()
+            .map(crate::mcp::RejectedKnownScope::SpaceOnly)
+            .collect();
         let settled = provider
             .settle_proposal_fatal_error(
                 batch_checkpoint,
                 None,
-                &[],
+                &trigger_known,
                 &rejected_deltas,
                 observed_non_primary_spaces,
                 DomainError::ResourceNotFound.into(),
@@ -470,7 +478,7 @@ pub(in crate::mcp) async fn plan_links(
         return Err(settled);
     }
     let mut ready_scopes = std::collections::BTreeSet::<&HistoryScope>::new();
-    let ready_known_scopes: Vec<crate::mcp::RejectedKnownScope<'_>> = planned
+    let mut ready_known_scopes: Vec<crate::mcp::RejectedKnownScope<'_>> = planned
         .iter()
         .filter_map(|item| match item {
             ProposalLink::Ready(plan) if ready_scopes.insert(&plan.scope) => {
@@ -479,6 +487,11 @@ pub(in crate::mcp) async fn plan_links(
             _ => None,
         })
         .collect();
+    for history in trigger_histories {
+        if ready_scopes.insert(history) {
+            ready_known_scopes.push(crate::mcp::RejectedKnownScope::SpaceOnly(history));
+        }
+    }
     let (collapse_indices, live_foreign) = provider
         .settle_batch_proposal_egress(
             batch_checkpoint,
@@ -537,6 +550,7 @@ pub(in crate::mcp) async fn describe_links(
             &plan.source,
             &plan.target,
             false,
+            None,
             None,
             None,
             None,

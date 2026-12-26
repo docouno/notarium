@@ -439,6 +439,7 @@ fn nota_fences(
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct JournaledViewSchema {
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     revision: Option<RevisionId>,
 }
 
@@ -717,9 +718,15 @@ pub(super) async fn edit_note(
     let pre_commit = call.egress_checkpoint();
     let input: EditInput = decode(arguments)?;
     input.validate()?;
-    let (route, digest, trashed_replay, fresh_edit, space_metadata_probed) =
-        route_for_edit(call, &input).await?;
-    let required_project = if space_metadata_probed {
+    let super::RoutedEdit {
+        route,
+        digest,
+        trashed_replay,
+        fresh_data: fresh_edit,
+        space_metadata_probed,
+        project_drift_witnessed,
+    } = route_for_edit(call, &input).await?;
+    let required_project = if space_metadata_probed || project_drift_witnessed {
         crate::mcp::RequiredProjectScope::SpaceWide
     } else {
         crate::mcp::RequiredProjectScope::from_option(route.project.as_ref())
@@ -787,6 +794,7 @@ pub(super) async fn edit_note(
                     &route,
                     pre_commit,
                     space_metadata_probed,
+                    project_drift_witnessed,
                     had_body_read,
                     error,
                 )
@@ -803,6 +811,7 @@ pub(super) async fn edit_note(
                 committed,
                 "edited",
                 space_metadata_probed,
+                project_drift_witnessed,
                 &pre_commit,
             )
             .await
@@ -915,6 +924,15 @@ pub(super) async fn edit_note(
         };
         (scope, plan, expected_schema_revision)
     };
+    if notarium_syntax::patch::plan_digest(&plan) != digest {
+        return Err(call
+            .settle_pre_commit_error_delta(
+                pre_commit,
+                Some((&route.scope, Some(route.class), Some(required_project))),
+                invalid(ValidationReason::InvalidState),
+            )
+            .await);
+    }
     let mut pre = preconditions(&route);
     pre.schema_revision = expected_schema_revision;
     let writer = call
@@ -951,6 +969,7 @@ pub(super) async fn edit_note(
                 &route,
                 pre_commit,
                 space_metadata_probed,
+                project_drift_witnessed,
                 had_body_read,
                 error,
             )
@@ -966,6 +985,7 @@ pub(super) async fn edit_note(
         committed,
         "edited",
         space_metadata_probed,
+        project_drift_witnessed,
         &pre_commit,
     )
     .await
@@ -976,12 +996,14 @@ pub(super) async fn edit_note(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn settle_edit_commit_error(
     call: &ToolCallContext<'_>,
     post_scope: &SpaceContext,
     route: &NoteRoute,
     pre_commit: notarium_core::ports::BranchEgressScope,
     space_metadata_probed: bool,
+    project_drift_witnessed: bool,
     had_body_read: bool,
     error: PortError,
 ) -> PortError {
@@ -1001,6 +1023,7 @@ async fn settle_edit_commit_error(
         &error,
         super::CommitErrorTarget::Note {
             space_metadata_probed,
+            project_drift_witnessed,
         },
     )
     .await
@@ -1020,6 +1043,7 @@ async fn settle_edit_commit_error(
                 route,
                 &pre_commit,
                 space_metadata_probed,
+                project_drift_witnessed,
             ))
             .await
         {
@@ -1042,10 +1066,11 @@ async fn preserve_edit_body_witness_on_error(
     route: &NoteRoute,
     pre_commit: &notarium_core::ports::BranchEgressScope,
     space_metadata_probed: bool,
+    project_drift_witnessed: bool,
 ) -> Result<(), PortError> {
     let scope_allowed = |confined: &SpaceContext| {
         super::route_allowed_in_scope(confined, route)
-            && (!space_metadata_probed
+            && (!(space_metadata_probed || project_drift_witnessed)
                 || confined
                     .auth()
                     .can_access_space_wide(&confined.scope().space_id))
@@ -1117,7 +1142,7 @@ async fn preserve_edit_body_witness_on_error(
         }
         Err(err) => return Err(call.collapse_hidden(err)),
     };
-    if live_project != route.project {
+    if project_drift_witnessed || live_project != route.project {
         corpus::witness_folder_project_change(call, &confined)
             .map_err(|err| call.collapse_hidden(err))?;
     }

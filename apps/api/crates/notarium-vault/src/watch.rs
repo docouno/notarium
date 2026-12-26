@@ -179,9 +179,22 @@ impl Inbox {
         if state.loss != loss || state.window.dirty.rescan {
             return false;
         }
+        if state.window.dirty.paths.is_empty() {
+            return true;
+        }
+        if state.window.dirty.paths.contains(Path::new(GIT_LOCK)) {
+            return false;
+        }
+        let dirty_keys: HashSet<PathBuf> = state
+            .window
+            .dirty
+            .paths
+            .iter()
+            .map(|path| watcher_key(path))
+            .collect();
         !paths.iter().any(|path| {
             path.ancestors()
-                .any(|name| !name.as_os_str().is_empty() && state.window.dirty.paths.contains(name))
+                .any(|name| !name.as_os_str().is_empty() && dirty_keys.contains(&watcher_key(name)))
         })
     }
 
@@ -1023,6 +1036,40 @@ mod tests {
         let drained = watch.take();
         assert!(drained.paths.contains(Path::new("doc.md")));
         assert!(!watch.has_pending_events());
+    }
+
+    #[test]
+    fn paths_quiet_since_matches_normalized_casing_and_git_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let watch = VaultWatch::open(root.path()).unwrap();
+        let _ = watch.take();
+        let loss = watch.loss();
+        let fenced = vec![
+            PathBuf::from("team/docs/guide.md"),
+            PathBuf::from("Team/docs/guide.md"),
+        ];
+        assert!(watch.paths_quiet_since(loss, &fenced));
+
+        // A third casing (`TEAM`) on a case-sensitive filesystem still shares
+        // the normalized watcher key and must invalidate the fence.
+        watch.inbox.push(Ok(
+            Event::new(EventKind::Any).add_path(root.path().join("TEAM"))
+        ));
+        assert!(
+            !watch.paths_quiet_since(loss, &fenced),
+            "third casing TEAM event must invalidate paths_quiet_since for team/Team paths"
+        );
+        let _ = watch.take();
+        assert!(watch.paths_quiet_since(loss, &fenced));
+
+        // `.git/index.lock` signals an active git operation and must invalidate the fence.
+        watch.inbox.push(Ok(
+            Event::new(EventKind::Any).add_path(root.path().join(GIT_LOCK))
+        ));
+        assert!(
+            !watch.paths_quiet_since(loss, &fenced),
+            ".git/index.lock event must invalidate paths_quiet_since"
+        );
     }
 
     #[cfg(target_os = "linux")]

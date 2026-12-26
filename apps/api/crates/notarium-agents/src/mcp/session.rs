@@ -6,8 +6,8 @@ use address::visible_projects;
 pub(super) use address::{
     DirectWriteKind, admit_in_app_address, project_for_folder, project_handle, readable_space,
     readable_spaces, resolve_project, resolve_project_for_direct_write, resolve_project_in,
-    resolve_space, resolve_space_for_project, resolve_space_raw, space, space_by_slug,
-    space_history_by_slug,
+    resolve_space, resolve_space_for_direct_write, resolve_space_for_project, resolve_space_raw,
+    space, space_by_slug, space_history_by_slug,
 };
 
 use notarium_core::{
@@ -67,7 +67,9 @@ struct SessionLocator {
 struct StartPlan {
     expected: ControlRevision,
     requested: EpisodeId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     project: Option<FolderRef>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     role: Option<AbilityRef>,
     expected_project_hint: ExpectedEpisodeProject,
 }
