@@ -24,10 +24,10 @@ impl ControlService {
         command.require(ctx.auth().principal(), &request.input.account)?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved,enqueued)=budget.run(async {
+        let (revision,saved,enqueued,replayed)=budget.run(async {
             let (actor,mut target)=self.manager(tx.inner_mut(),ctx.auth(),&request.input.account).await?;
             if actor.is_admin!=1 || actor.user_id==target.user_id {return Err(access_denied());}
-            if let Some((revision,saved))=command.replay::<AccountInfo>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
+            if let Some((revision,saved))=command.replay::<AccountInfo>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new(),true));}
             expect_revision(&target,command.identity.expected)?;
             let now=self.clock.now_ms()?;
             let mut events=super::outbox::pending(tx.inner_mut(),RevocationSelector::Principal(request.input.account.clone())).await?;
@@ -66,7 +66,7 @@ impl ControlService {
             let revision=value.revision;
             let saved=SavedResult{value,events};
             command.save(tx.inner_mut(),revision,&saved,now).await?;
-            Ok((revision,saved,enqueued))
+            Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
         self.commit_revocations(tx, &budget, &enqueued).await?;
         self.flush_pending_events(&budget, &saved.events, &enqueued)
@@ -74,6 +74,7 @@ impl ControlService {
         Ok(ControlCommit {
             value: saved.value,
             revision,
+            replayed,
         })
     }
 }

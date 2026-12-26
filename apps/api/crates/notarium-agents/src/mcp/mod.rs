@@ -976,17 +976,9 @@ impl ToolRegistry {
             let _ = call.take_egress();
         }
         result.map_err(|error| {
-            let commit_error = if call.is_in_app()
-                && !call.has_real_commit()
-                && !egress_overflowed
-                && matches!(error, PortError::Domain(DomainError::AuthenticationFailed))
-            {
-                false
-            } else {
-                notarium_core::auth::PendingTaint::commits_on_error(&error)
-                    || call.preserves_error_egress()
-                    || egress_overflowed
-            };
+            let commit_error = notarium_core::auth::PendingTaint::commits_on_error(&error)
+                || call.preserves_error_egress()
+                || egress_overflowed;
             let egress = if commit_error {
                 let taken = call.take_egress();
                 merge_settled_taint(&taken);
@@ -2147,38 +2139,25 @@ impl<'a> ToolCallContext<'a> {
         } else {
             vec![delta]
         };
-        let cut = Box::pin(self.verify_egress_batch_fresh(&deltas, &[], required_scope)).await?;
+        let known = required_scope.map(|(history, class, project)| RejectedKnownScope::Boundary {
+            history,
+            class,
+            project,
+        });
+        let cut = Box::pin(self.verify_egress_batch_fresh(&deltas, &[], known.as_slice())).await?;
         Ok(cut.delta_allowed_with(self, delta, required_scope, allow_required_scope))
     }
 
     /// Batched `O(S)` live consent and witness-freshness verifier for proposal
-    /// planners: fetches note metadata and folder disclosures once per unique
-    /// Space across all candidate deltas, then re-confines every Space after
-    /// async reads so every delta and foreign Space is evaluated against one
-    /// consistent post-read cut.
-    async fn verify_egress_batch_fresh(
+    /// planners and batch error settlement: fetches note metadata and folder
+    /// disclosures once per unique Space across all candidate deltas and known
+    /// scopes, then re-confines every Space after async reads so every delta,
+    /// known scope, and foreign Space is evaluated against one consistent
+    /// post-read cut.
+    pub(super) async fn verify_egress_batch_fresh(
         &self,
         deltas: &[&BranchEgressScope],
         foreign_spaces: &[SpaceId],
-        required_scope: Option<(
-            &HistoryScope,
-            Option<notarium_core::classes::DocClass>,
-            Option<RequiredProjectScope<'_>>,
-        )>,
-    ) -> Result<EgressBatchCut, PortError> {
-        self.verify_egress_batch_fresh_with_known(deltas, foreign_spaces, required_scope, &[])
-            .await
-    }
-
-    async fn verify_egress_batch_fresh_with_known(
-        &self,
-        deltas: &[&BranchEgressScope],
-        foreign_spaces: &[SpaceId],
-        required_scope: Option<(
-            &HistoryScope,
-            Option<notarium_core::classes::DocClass>,
-            Option<RequiredProjectScope<'_>>,
-        )>,
         known_scopes: &[RejectedKnownScope<'_>],
     ) -> Result<EgressBatchCut, PortError> {
         let mut cut = EgressBatchCut::default();
@@ -2214,10 +2193,6 @@ impl<'a> ToolCallContext<'a> {
         }
         for space_id in foreign_spaces {
             spaces.insert(space_id.clone());
-        }
-        if let Some((history, _, _)) = required_scope {
-            spaces.insert(history.space_id.clone());
-            known_histories.insert(history.space_id.clone(), history);
         }
         for known in known_scopes {
             let history = known.history();
@@ -2693,26 +2668,29 @@ impl<'a> ToolCallContext<'a> {
             if deltas.is_empty() && foreign_checks.is_empty() && !check_known_scope {
                 return Ok(finalize_error(error));
             }
-            let verified_known = if check_known_scope { known_scopes } else { &[] };
-            let hint_required = (!check_known_scope)
-                .then(|| {
-                    known_scopes
-                        .iter()
-                        .map(|scope| scope.history())
-                        .find(|history| {
-                            deltas
-                                .iter()
-                                .any(|delta| delta.spaces().contains(&history.space_id))
-                                || all_foreign.contains_key(&history.space_id)
-                        })
-                        .map(|history| (history, None, None))
-                })
-                .flatten();
-            let cut = match Box::pin(self.verify_egress_batch_fresh_with_known(
+            let hint_scopes: Vec<RejectedKnownScope<'_>> = if check_known_scope {
+                Vec::new()
+            } else {
+                known_scopes
+                    .iter()
+                    .map(|scope| scope.history())
+                    .filter(|history| {
+                        deltas
+                            .iter()
+                            .any(|delta| delta.spaces().contains(&history.space_id))
+                            || all_foreign.contains_key(&history.space_id)
+                    })
+                    .map(RejectedKnownScope::SpaceOnly)
+                    .collect()
+            };
+            let cut = match Box::pin(self.verify_egress_batch_fresh(
                 &deltas,
                 &foreign_checks,
-                hint_required,
-                verified_known,
+                if check_known_scope {
+                    known_scopes
+                } else {
+                    &hint_scopes
+                },
             ))
             .await
             {
@@ -2847,9 +2825,15 @@ impl<'a> ToolCallContext<'a> {
             }
             drop(push_foreign);
             let mut known_scopes: Vec<RejectedKnownScope<'_>> = Vec::new();
+            if let Some((history, class, project)) = required_scope {
+                known_scopes.push(RejectedKnownScope::Boundary {
+                    history,
+                    class,
+                    project,
+                });
+            }
             for rejected in &rejected_deltas {
                 for (history, class, project) in &rejected.required_scopes {
-                    foreign_checks.push(history.space_id.clone());
                     known_scopes.push(RejectedKnownScope::Boundary {
                         history,
                         class: Some(*class),
@@ -2860,17 +2844,12 @@ impl<'a> ToolCallContext<'a> {
                     known_scopes.push(RejectedKnownScope::NoteFacts { history, facts });
                 }
             }
-            if deltas.is_empty()
-                && foreign_checks.is_empty()
-                && required_scope.is_none()
-                && known_scopes.is_empty()
-            {
+            if deltas.is_empty() && foreign_checks.is_empty() && known_scopes.is_empty() {
                 return Ok((Vec::new(), std::collections::BTreeMap::new()));
             }
-            let cut = match Box::pin(self.verify_egress_batch_fresh_with_known(
+            let cut = match Box::pin(self.verify_egress_batch_fresh(
                 &deltas,
                 &foreign_checks,
-                required_scope,
                 &known_scopes,
             ))
             .await
@@ -3003,7 +2982,7 @@ impl<'a> ToolCallContext<'a> {
 
     /// Unified fatal/post-loop error settlement for batch proposal planners:
     /// verifies live consent/freshness on `batch_checkpoint..now`,
-    /// `required_scope`, `extra_required_scopes`, and all observed foreign
+    /// `required_scope`, `extra_known_scopes`, and all observed foreign
     /// Spaces in a single `verify_egress_batch_fresh` cut, preserving
     /// still-live foreign-Space fallback witnesses while honoring
     /// non-committing errors (including `AuthenticationFailed`) and
@@ -3016,11 +2995,7 @@ impl<'a> ToolCallContext<'a> {
             Option<notarium_core::classes::DocClass>,
             Option<RequiredProjectScope<'_>>,
         )>,
-        extra_required_scopes: &[(
-            HistoryScope,
-            notarium_core::classes::DocClass,
-            Option<FolderId>,
-        )],
+        extra_known_scopes: &[RejectedKnownScope<'_>],
         rejected_deltas: &[RejectedProposalDelta],
         mut preserved_foreign: std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>,
         error: PortError,
@@ -3064,14 +3039,9 @@ impl<'a> ToolCallContext<'a> {
             } else {
                 vec![&batch_delta]
             };
-            let mut foreign_checks: Vec<SpaceId> = all_foreign.keys().cloned().collect();
+            let foreign_checks: Vec<SpaceId> = all_foreign.keys().cloned().collect();
             let check_required =
-                !hidden_error && (required_scope.is_some() || !extra_required_scopes.is_empty());
-            if check_required {
-                for (history, _, _) in extra_required_scopes {
-                    foreign_checks.push(history.space_id.clone());
-                }
-            }
+                !hidden_error && (required_scope.is_some() || !extra_known_scopes.is_empty());
             if deltas.is_empty() && foreign_checks.is_empty() && !check_required {
                 return if hidden_error {
                     self.collapse_hidden(error)
@@ -3079,23 +3049,21 @@ impl<'a> ToolCallContext<'a> {
                     error
                 };
             }
-            let extra_known: Vec<RejectedKnownScope<'_>> = if check_required {
-                extra_required_scopes
-                    .iter()
-                    .map(|(history, class, project)| RejectedKnownScope::Boundary {
-                        history,
-                        class: Some(*class),
-                        project: Some(RequiredProjectScope::from_option(project.as_ref())),
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let cut = match Box::pin(self.verify_egress_batch_fresh_with_known(
+            let mut all_known: Vec<RejectedKnownScope<'_>> = Vec::new();
+            if let Some((history, class, project)) = required_scope {
+                all_known.push(RejectedKnownScope::Boundary {
+                    history,
+                    class,
+                    project,
+                });
+            }
+            if check_required {
+                all_known.extend_from_slice(extra_known_scopes);
+            }
+            let cut = match Box::pin(self.verify_egress_batch_fresh(
                 &deltas,
                 &foreign_checks,
-                required_scope,
-                &extra_known,
+                &all_known,
             ))
             .await
             {
@@ -3110,8 +3078,10 @@ impl<'a> ToolCallContext<'a> {
             } else {
                 cut.delta_allowed(self, &batch_delta, required_scope)
             };
-            let extra_scopes_ok =
-                !check_required || extra_known.iter().all(|s| cut.known_scope_allowed(s));
+            let extra_scopes_ok = !check_required
+                || extra_known_scopes
+                    .iter()
+                    .all(|s| cut.known_scope_allowed(s));
             let required_foreign_ok = preserved_foreign.iter().all(|(id, kind)| {
                 if delta_covers_foreign(&batch_delta, &batch_delta_spaces, id, *kind) {
                     return true;
@@ -3119,17 +3089,22 @@ impl<'a> ToolCallContext<'a> {
                 cut.foreign_allowed(self, id, *kind)
             });
             let rejected_skill_ok = rejected_deltas.iter().all(|rejected| {
-                rejected.foreign.iter().all(|(id, kind)| {
-                    if is_keeper || self.auth.pinned_write_space() == Some(id) {
-                        return true;
-                    }
-                    if *kind != ForeignSpaceWitnessKind::Skill
-                        || batch_delta.skill_spaces.contains(id)
-                    {
-                        return true;
-                    }
-                    cut.foreign_allowed(self, id, *kind)
-                })
+                rejected
+                    .foreign
+                    .iter()
+                    .map(|(id, kind)| (id.clone(), *kind))
+                    .chain(self.foreign_error_spaces(&rejected.delta))
+                    .all(|(id, kind)| {
+                        if is_keeper || self.auth.pinned_write_space() == Some(&id) {
+                            return true;
+                        }
+                        if kind != ForeignSpaceWitnessKind::Skill
+                            || batch_delta.skill_spaces.contains(&id)
+                        {
+                            return true;
+                        }
+                        cut.foreign_allowed(self, &id, kind)
+                    })
             });
             if !delta_ok
                 || (!hidden_error
@@ -3205,8 +3180,9 @@ impl<'a> ToolCallContext<'a> {
     /// Strip Space-wide foreign `Skill` note/bucket witnesses from `delta`
     /// using the already-verified confined `cut`, returning those foreign
     /// Spaces so callers promote them to `skill_spaces`, while keeping exact
-    /// witnesses for primary, Keeper, and project-pinned (static or dynamic
-    /// `project_only`) foreign Spaces.
+    /// witnesses for primary, Keeper, and statically `project_root`-pinned
+    /// foreign Spaces (dynamic `project_only` consent on a secondary Space
+    /// fails closed).
     fn normalize_foreign_skill_delta(
         &self,
         cut: &EgressBatchCut,

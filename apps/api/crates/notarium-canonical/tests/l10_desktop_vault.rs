@@ -532,6 +532,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
             ctx.clone(),
             &binding,
             original_stamp.clone(),
+            Vec::new(),
             moved_path.clone(),
             mutation(
                 &ctx,
@@ -1454,7 +1455,15 @@ async fn assert_vault_write_loses_to_coalesced_purge(edit: bool) {
                     },
                 );
                 store
-                    .move_vault_note(ctx, &binding, expected, path("moved.md"), request, || true)
+                    .move_vault_note(
+                        ctx,
+                        &binding,
+                        expected,
+                        Vec::new(),
+                        path("moved.md"),
+                        request,
+                        || true,
+                    )
                     .await
                     .map(drop)
             }
@@ -1855,6 +1864,7 @@ async fn case_only_folder_rename_keeps_folder_and_note_identity_and_records_exac
             ctx.clone(),
             &binding,
             previous.clone(),
+            vec![id.clone()],
             path("Alpha/nested.md"),
             mutation(
                 &ctx,
@@ -2760,6 +2770,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
                     guarded,
                     &binding,
                     obs,
+                    Vec::new(),
                     path("rebind-move-dst.md"),
                     cmd,
                     || true,
@@ -2776,6 +2787,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             ctx.clone(),
             &g2,
             move_obs.clone(),
+            Vec::new(),
             path("rebind-move-dst.md"),
             move_cmd.clone(),
             || true,
@@ -2787,6 +2799,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             ctx.clone(),
             &g2,
             move_obs,
+            Vec::new(),
             path("rebind-move-dst.md"),
             move_cmd,
             || true,
@@ -4312,6 +4325,7 @@ async fn move_vault_note_aborts_when_watch_fence_trips() {
             ctx.clone(),
             &binding,
             expected.clone(),
+            Vec::new(),
             path("target.md"),
             mutation(
                 &ctx,
@@ -4456,6 +4470,7 @@ async fn move_vault_note_with_collab_interceptor_checks_vault_guard_and_watch_fe
             ctx.clone(),
             &binding,
             expected_a.clone(),
+            Vec::new(),
             path("quarantined.md"),
             mutation(
                 &ctx,
@@ -4482,6 +4497,7 @@ async fn move_vault_note_with_collab_interceptor_checks_vault_guard_and_watch_fe
             ctx.clone(),
             &binding,
             expected_a,
+            Vec::new(),
             path("clean.md"),
             mutation(
                 &ctx,

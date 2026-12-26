@@ -7863,6 +7863,23 @@ pub(super) enum SettlementFault {
     LocateNoteTransient(NoteId),
     LocateNoteAuthFailed(NoteId),
     FolderDisclosureBudget(notarium_core::model::FolderRef),
+    ProjectBySlugAuthFailed(SpaceId),
+    ProjectAuthFailed(notarium_core::model::FolderRef),
+    ProjectBySlugCursorStale {
+        space: SpaceId,
+        flip: Arc<std::sync::atomic::AtomicBool>,
+        fired: Arc<std::sync::atomic::AtomicBool>,
+    },
+    CountLocateNotes(Arc<std::sync::atomic::AtomicUsize>),
+    CountFolderDisclosure(
+        notarium_core::model::FolderRef,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ),
+    NoteBudgetAfterN {
+        note: NoteId,
+        skip: Arc<std::sync::atomic::AtomicUsize>,
+        fired: Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 
 struct HookedCatalog {
@@ -7910,6 +7927,11 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
             && matches!(&source, CatalogDisclosure::Folder(target) if target == folder)
         {
             return Box::pin(async { Err(DomainError::ResourceNotFound.into()) });
+        }
+        if let Some(SettlementFault::CountFolderDisclosure(folder, calls)) = &self.settlement
+            && matches!(&source, CatalogDisclosure::Folder(target) if target == folder)
+        {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         if let Some(SettlementFault::FolderDisclosureBudget(folder)) = &self.settlement
             && matches!(&source, CatalogDisclosure::Folder(target) if target == folder)
@@ -7988,6 +8010,11 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         ctx: SpaceContext,
         folder: notarium_core::model::FolderRef,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+        if let Some(SettlementFault::ProjectAuthFailed(ref target)) = self.settlement
+            && target == &folder
+        {
+            return Box::pin(async { Err(DomainError::AuthenticationFailed.into()) });
+        }
         self.inner.project(ctx, folder)
     }
     fn root_project(
@@ -8001,6 +8028,21 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         ctx: SpaceContext,
         slug: String,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::ProjectInfo> {
+        if let Some(SettlementFault::ProjectBySlugAuthFailed(ref target)) = self.settlement
+            && target == &ctx.scope().space_id
+        {
+            return Box::pin(async { Err(DomainError::AuthenticationFailed.into()) });
+        }
+        if let Some(SettlementFault::ProjectBySlugCursorStale { space, flip, fired }) =
+            &self.settlement
+            && space == &ctx.scope().space_id
+        {
+            flip.store(true, std::sync::atomic::Ordering::SeqCst);
+            fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Box::pin(async {
+                Err(DomainError::validation(ValidationReason::CursorStale).into())
+            });
+        }
         self.inner.project_by_slug(ctx, slug)
     }
     fn list_space_abilities(
@@ -8070,6 +8112,25 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
                 Err(DomainError::validation(ValidationReason::NotReady).into())
             });
         }
+        if let Some(SettlementFault::NoteBudgetAfterN {
+            note: target,
+            skip,
+            fired,
+        }) = &self.settlement
+            && target == &note.note_id
+        {
+            let prev = skip.try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| Some(n.saturating_sub(1)),
+            );
+            if prev == Ok(0) {
+                fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
+                });
+            }
+        }
         self.inner.note(ctx, note)
     }
     fn visible_notes_batch(
@@ -8084,6 +8145,9 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         ctx: AccountContext,
         note: NoteId,
     ) -> notarium_core::ports::PortFuture<'_, Vec<notarium_core::ports::CatalogNote>> {
+        if let Some(SettlementFault::CountLocateNotes(calls)) = &self.settlement {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(SettlementFault::LocateNoteAuthFailed(ref target)) = self.settlement
             && target == &note
         {

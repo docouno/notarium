@@ -121,6 +121,7 @@ pub struct AccountMutation<T> {
 pub struct ControlCommit<T> {
     pub value: T,
     pub revision: ControlRevision,
+    pub replayed: bool,
 }
 #[derive(Clone, Debug)]
 pub struct CreateSpace {

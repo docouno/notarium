@@ -165,6 +165,7 @@ impl ControlService {
         Ok(ControlCommit {
             revision: updated.revision,
             value: updated,
+            replayed: false,
         })
     }
 }

@@ -421,9 +421,9 @@ impl ControlService {
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved)=budget.run(async {
+        let (revision,saved,replayed)=budget.run(async {
             let (actor,_)=self.manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;
-            if let Some(replay)=command.replay::<CreatedSpace>(tx.inner_mut()).await? {return Ok(replay);}
+            if let Some((revision,saved))=command.replay::<CreatedSpace>(tx.inner_mut()).await? {return Ok((revision,saved,true));}
             expect_revision(&actor,command.identity.expected)?;
             let now=self.clock.now_ms()?;
             // Legacy IDs retain their spelling on replay. A new Space uses
@@ -435,7 +435,7 @@ impl ControlService {
             let revision=ControlRevision::new(revision as u64)?;
             let saved=SavedResult{value:CreatedSpace{space,operation:operation.clone()},events:vec![]};
             command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&operation),now).await?;
-            Ok((revision,saved))
+            Ok((revision,saved,false))
         },CommitEffect::NotCommitted).await?;
         budget.commit_tx(tx).await?;
         let current = self
@@ -456,6 +456,7 @@ impl ControlService {
                 history: current.history,
                 last_seq: current.last_seq,
             },
+            replayed,
         })
     }
     pub async fn resume_membership_change(
@@ -498,6 +499,7 @@ impl ControlService {
             Ok(ControlCommit {
                 revision,
                 value: saved.value,
+                replayed: true,
             })
         }
         .await;
@@ -546,13 +548,13 @@ impl ControlService {
             return Err(invalid(ValidationReason::InvalidState));
         }
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved,enqueued)=budget.run(async {
+        let (revision,saved,enqueued,replayed)=budget.run(async {
             let accounts=rows!(tx.inner_mut(),UsersRow,fetch_all,
                 "SELECT * FROM users WHERE user_id IN ($1,$2) ORDER BY user_id",
                 "SELECT * FROM v1_control.users WHERE user_id IN ($1,$2) ORDER BY user_id FOR UPDATE";ctx.auth().principal().as_str(),request.member.as_str())?;
             let actor=accounts.iter().find(|user|user.user_id==ctx.auth().principal().as_str()).ok_or_else(denied)?;
             self.live_human(tx.inner_mut(),ctx.auth(),actor).await?;
-            if let Some((revision,saved))=command.replay::<MembershipResult>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
+            if let Some((revision,saved))=command.replay::<MembershipResult>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new(),true));}
             let target=accounts.iter().find(|user|user.user_id==request.member.as_str()).ok_or(DomainError::ResourceNotFound)?;
             if request.role.is_some() && target.disabled_at.is_some() {return Err(access_denied());}
             let current=admission(tx.inner_mut(),space,true).await?;
@@ -584,7 +586,7 @@ impl ControlService {
             let enqueued = vec![event.clone()];
             let saved=SavedResult{value:MembershipResult{space:space.clone(),member:request.member,role:request.role},events:vec![event]};
             command.save(tx.inner_mut(),revision,&saved,now).await?;
-            Ok((revision,saved,enqueued))
+            Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
         self.commit_revocations(tx, &budget, &enqueued).await?;
         self.flush_pending_events(&budget, &saved.events, &enqueued)
@@ -592,6 +594,7 @@ impl ControlService {
         Ok(ControlCommit {
             revision,
             value: saved.value,
+            replayed,
         })
     }
 }

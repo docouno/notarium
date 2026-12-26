@@ -433,6 +433,7 @@ struct AbilityErrorWitnesses {
     skill_spaces: BTreeSet<SpaceId>,
     system_ability: bool,
     observed_scopes: Vec<(HistoryScope, Option<DocClass>, Option<FolderId>)>,
+    observed_notes: Vec<(HistoryScope, notarium_core::auth::ResourceFacts)>,
 }
 
 impl AbilityErrorWitnesses {
@@ -449,6 +450,26 @@ impl AbilityErrorWitnesses {
         let entry = (scope.scope().clone(), class, project.cloned());
         if !self.observed_scopes.contains(&entry) {
             self.observed_scopes.push(entry);
+        }
+    }
+
+    fn record_observed_note(
+        &mut self,
+        call: &ToolCallContext<'_>,
+        scope: &SpaceContext,
+        meta: &notarium_core::classes::ClassifiedMetadata,
+    ) {
+        if !call.is_in_app() {
+            return;
+        }
+        let facts = meta.current_facts().clone();
+        let exists = self.observed_notes.iter().any(|(h, f)| {
+            h.space_id == scope.scope().space_id
+                && f.note == facts.note
+                && f.project == facts.project
+        });
+        if !exists {
+            self.observed_notes.push((scope.scope().clone(), facts));
         }
     }
 
@@ -488,17 +509,9 @@ impl AbilityErrorWitnesses {
         }
     }
 
-    fn record_ability_identity(&mut self, call: &ToolCallContext<'_>, identity: &AbilityIdentity) {
-        if !call.is_in_app() {
-            return;
-        }
-        match identity {
-            AbilityIdentity::System { .. } => {
-                self.system_ability = true;
-            }
-            AbilityIdentity::Note { note } => {
-                self.record_skill_space(call, &note.space_id);
-            }
+    fn record_system_ability(&mut self, call: &ToolCallContext<'_>) {
+        if call.is_in_app() {
+            self.system_ability = true;
         }
     }
 
@@ -550,6 +563,9 @@ impl AbilityErrorWitnesses {
                         project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
                     },
                 )
+                .chain(self.observed_notes.iter().map(|(history, facts)| {
+                    super::RejectedKnownScope::NoteFacts { history, facts }
+                }))
                 .collect()
         };
         let settled = call
@@ -891,6 +907,12 @@ async fn resolve_ability_target_scope(
     let mut project = match (project_ref, admitted_project) {
         (Some(proj), _) => Some(proj.clone()),
         (_, Some((scope, slug))) => {
+            let initial_project = scope
+                .auth()
+                .spaces()
+                .get(&scope.scope().space_id)
+                .and_then(|grant| grant.project_root.as_ref());
+            err_witnesses.record_observed_scope(call, &scope, None, initial_project);
             let resolved_proj = session::resolve_project_in(call, &scope, slug).await?;
             err_witnesses.record_observed_scope(
                 call,
@@ -2234,7 +2256,7 @@ async fn read_ability_body(
             };
             call.record_system_ability(name)?;
             if let Some(witnesses) = err_witnesses {
-                witnesses.record_ability_identity(call, &summary.reference.identity);
+                witnesses.record_system_ability(call);
             }
             Ok((text, false))
         }
@@ -2402,7 +2424,11 @@ async fn witness_ambiguous_abilities(
                 scope.auth(),
                 &sel.policy,
             ) {
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Some(w) = err_witnesses.as_deref_mut() {
+                        w.record_observed_note(call, &scope, meta);
+                    }
+                }
                 Err(err) => {
                     let err: PortError = err.into();
                     if corpus::hidden(&err) {
@@ -3002,7 +3028,11 @@ async fn replay_bound_role_payload(
             if !saved.already_active
                 && !matches!(err, PortError::Domain(DomainError::ResourceNotFound))
             {
-                super::note_tools::post_commit_error("notarium.mcp.use-role.v1", err)
+                super::note_tools::finish_commit_receipt_error(
+                    "notarium.mcp.use-role.v1",
+                    !call.has_real_commit(),
+                    err,
+                )
             } else {
                 err
             }
@@ -3243,7 +3273,11 @@ async fn use_ability(
                         if !plan.already_active
                             && !matches!(err, PortError::Domain(DomainError::ResourceNotFound))
                         {
-                            super::note_tools::post_commit_error("notarium.mcp.use-role.v1", err)
+                            super::note_tools::finish_commit_receipt_error(
+                                "notarium.mcp.use-role.v1",
+                                !call.has_real_commit(),
+                                err,
+                            )
                         } else {
                             err
                         }
@@ -3323,7 +3357,8 @@ async fn replay_bind_episode_role(
         }
         return Ok(());
     }
-    call.registry
+    let commit = call
+        .registry
         .control
         .update_episode(
             call.account(),
@@ -3339,7 +3374,7 @@ async fn replay_bind_episode_role(
             },
         )
         .await?;
-    call.mark_committed();
+    call.mark_write_outcome(commit.replayed);
     Ok(())
 }
 
@@ -3575,7 +3610,7 @@ async fn replay_pinned_role_payload(
 ) -> Result<Option<Value>, PortError> {
     let err_checkpoint = call.egress_checkpoint();
     let mut err_witnesses = AbilityErrorWitnesses::default();
-    if !allow_degrade_none {
+    if !allow_degrade_none && call.is_in_app() {
         if let Some(p) = saved.project_hint.as_ref()
             && is_foreign_non_instance(call, &p.space_id)
             && let Ok(ctx) = session::space(call, &p.space_id).await
@@ -3585,7 +3620,7 @@ async fn replay_pinned_role_payload(
         }
         match &saved.role.identity {
             AbilityIdentity::System { .. } => {
-                err_witnesses.record_ability_identity(call, &saved.role.identity);
+                err_witnesses.record_system_ability(call);
             }
             AbilityIdentity::Note { note } => {
                 if let Ok(ctx) = session::space(call, &note.space_id).await
@@ -3672,7 +3707,7 @@ async fn replay_pinned_role_payload(
                     Err(PortError::Domain(DomainError::ValidationFailed { diagnostic }))
                         if diagnostic.reason == ValidationReason::BudgetExceeded
                             && call.tool == ToolName::UseRole
-                            && call.has_real_commit()
+                            && call.has_committed()
                             && !call.is_in_app()
                             && !call.egress_overflowed() =>
                     {
@@ -4156,59 +4191,65 @@ mod tests {
                 .unwrap()
         };
 
-        let make_note_skill = |space_id: SpaceId, kind: SpaceKind, note_byte: u8| {
-            let note_id = NoteId::from_bytes([note_byte; 16]);
-            let rev = RevisionId::from_bytes([note_byte; 16]);
-            let note_ref = NoteRef {
-                space_id: space_id.clone(),
-                note_id: note_id.clone(),
+        let make_note_skill =
+            |space_id: SpaceId, kind: SpaceKind, note_byte: u8, project: Option<FolderId>| {
+                let note_id = NoteId::from_bytes([note_byte; 16]);
+                let rev = RevisionId::from_bytes([note_byte; 16]);
+                let note_ref = NoteRef {
+                    space_id: space_id.clone(),
+                    note_id: note_id.clone(),
+                };
+                let facts = notarium_core::auth::ResourceFacts {
+                    space: Space {
+                        id: space_id.clone(),
+                        lifecycle: SpaceLifecycle::Active,
+                        kind,
+                    },
+                    class: DocClass::Skill,
+                    project: project.clone(),
+                    ancestor_folders: Vec::new(),
+                    space_ability: false,
+                    folder_write_locked: false,
+                    note: Some(note_id),
+                };
+                let meta = ClassifiedMetadata::from_canonical(
+                    note_ref.clone(),
+                    rev.clone(),
+                    facts,
+                    Lifecycle::Active,
+                    ContentDigest::from_bytes([note_byte; 32]),
+                )
+                .unwrap();
+                let scope = if kind == SpaceKind::Instance {
+                    AbilityScope::Instance
+                } else if let Some(folder_id) = project {
+                    AbilityScope::Project(FolderRef {
+                        space_id,
+                        folder_id,
+                    })
+                } else {
+                    AbilityScope::Space(space_id)
+                };
+                AbilitySummary {
+                    reference: AbilityRef {
+                        identity: AbilityIdentity::Note { note: note_ref },
+                        scope,
+                        revision: rev,
+                    },
+                    kind: AbilityKind::Skill,
+                    name: format!("skill-{note_byte}"),
+                    description: Some("desc".into()),
+                    lifecycle: Lifecycle::Active,
+                    healthy: true,
+                    skill_links: Vec::new(),
+                    metadata: Some(meta),
+                }
             };
-            let facts = notarium_core::auth::ResourceFacts {
-                space: Space {
-                    id: space_id.clone(),
-                    lifecycle: SpaceLifecycle::Active,
-                    kind,
-                },
-                class: DocClass::Skill,
-                project: None,
-                ancestor_folders: Vec::new(),
-                space_ability: false,
-                folder_write_locked: false,
-                note: Some(note_id),
-            };
-            let meta = ClassifiedMetadata::from_canonical(
-                note_ref.clone(),
-                rev.clone(),
-                facts,
-                Lifecycle::Active,
-                ContentDigest::from_bytes([note_byte; 32]),
-            )
-            .unwrap();
-            let scope = if kind == SpaceKind::Instance {
-                AbilityScope::Instance
-            } else {
-                AbilityScope::Space(space_id)
-            };
-            AbilitySummary {
-                reference: AbilityRef {
-                    identity: AbilityIdentity::Note { note: note_ref },
-                    scope,
-                    revision: rev,
-                },
-                kind: AbilityKind::Skill,
-                name: format!("skill-{note_byte}"),
-                description: Some("desc".into()),
-                lifecycle: Lifecycle::Active,
-                healthy: true,
-                skill_links: Vec::new(),
-                metadata: Some(meta),
-            }
-        };
 
         // 1. Foreign non-Instance dropped skill on an untainted empty scope:
         //    must add `skill_spaces(foreign)`, drop per-note metadata witness, and set taint.
         let auth = make_run();
-        let foreign_skill = make_note_skill(foreign.clone(), SpaceKind::Shared, 0xA1);
+        let foreign_skill = make_note_skill(foreign.clone(), SpaceKind::Shared, 0xA1, None);
         let mut starting = BranchEgressScope::default();
         starting.record_note_metadata(foreign_skill.metadata.as_ref().unwrap());
         let egress = Mutex::new(starting);
@@ -4239,7 +4280,7 @@ mod tests {
         // 2. Instance dropped skill: drops per-note metadata witness and emits
         //    `skill_spaces(instance)` with ZERO external taint.
         let auth = make_run();
-        let inst_skill = make_note_skill(instance.clone(), SpaceKind::Instance, 0xA2);
+        let inst_skill = make_note_skill(instance.clone(), SpaceKind::Instance, 0xA2, None);
         let mut starting = BranchEgressScope::default();
         starting.record_note_metadata(inst_skill.metadata.as_ref().unwrap());
         let egress = Mutex::new(starting);
@@ -4267,7 +4308,7 @@ mod tests {
 
         // 3. Primary-Space dropped skill: retains exact `NoteEgressWitness`, zero taint.
         let auth = make_run();
-        let prim_skill = make_note_skill(primary.clone(), SpaceKind::Personal, 0xA3);
+        let prim_skill = make_note_skill(primary.clone(), SpaceKind::Personal, 0xA3, None);
         let mut starting = BranchEgressScope::default();
         starting.record_note_metadata(prim_skill.metadata.as_ref().unwrap());
         let expected_notes = starting.notes.clone();
@@ -4342,15 +4383,22 @@ mod tests {
         assert!(!auth.taint().has_external_read());
 
         // 5. Statically project-pinned foreign dropped skill: retains exact
-        //    `NoteEgressWitness` without emitting Space-wide `skill_spaces(foreign)`
-        //    while still marking external-read taint.
+        //    project-scoped `NoteEgressWitness` without emitting Space-wide
+        //    `skill_spaces(foreign)`, passes `egress_allowed_under_scope` under
+        //    `pinned_auth`, and still marks external-read taint.
         let pinned_folder = FolderRef {
             space_id: foreign.clone(),
             folder_id: FolderId::from_bytes([0xBB; 16]),
         };
+        let pinned_skill = make_note_skill(
+            foreign.clone(),
+            SpaceKind::Shared,
+            0xA5,
+            Some(pinned_folder.folder_id.clone()),
+        );
         let pinned_auth = make_run().restrict_to_project(&pinned_folder).unwrap();
         let mut starting = BranchEgressScope::default();
-        starting.record_note_metadata(foreign_skill.metadata.as_ref().unwrap());
+        starting.record_note_metadata(pinned_skill.metadata.as_ref().unwrap());
         let expected_notes = starting.notes.clone();
         let egress = Mutex::new(starting);
         let overflowed = AtomicBool::new(false);
@@ -4364,17 +4412,38 @@ mod tests {
             &overflowed,
             BranchEgressScope::default(),
             &mut err_w,
-            &foreign_skill,
+            &pinned_skill,
             true,
             &mut foreign_observed,
         )
         .unwrap();
         let after = egress.into_inner().unwrap();
         assert_eq!(after.notes, expected_notes);
+        assert_eq!(
+            after.notes.iter().next().unwrap().project,
+            Some(pinned_folder.folder_id.clone())
+        );
         assert!(after.skill_spaces.is_empty());
         assert!(err_w.skill_spaces.is_empty());
         assert!(foreign_observed);
         assert!(pinned_auth.taint().has_external_read());
+        let pinned_space_ctx = SpaceContext::new(
+            pinned_auth.clone(),
+            HistoryScope {
+                space_id: foreign.clone(),
+                incarnation: notarium_core::ids::HistoryIncarnation::from_bytes([0xCC; 16]),
+            },
+            CallBudget {
+                request: RequestId::from_bytes([0xDD; 16]),
+                cancellation: notarium_core::ports::Cancellation::default(),
+                remaining: std::time::Duration::from_secs(30),
+            },
+        )
+        .unwrap();
+        assert!(
+            crate::mcp::egress_allowed_under_scope(&pinned_space_ctx, &after),
+            "project-pinned dropped skill witness must pass egress_allowed_under_scope: {after:?}"
+        );
 
         // 6. Dynamically project-pinned (`space_wide_skill == false` on a
         //    Space-wide grant) foreign dropped skill: retains exact `NoteEgressWitness`

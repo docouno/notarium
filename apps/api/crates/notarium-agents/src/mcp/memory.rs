@@ -72,17 +72,20 @@ impl MemoryArgs {
         call: &ToolCallContext<'_>,
         target: &MemoryTarget,
         expected: Option<&HistoryScope>,
-        observed_scope: Option<&mut Option<(HistoryScope, bool, Option<FolderId>)>>,
+        observed_scope: Option<&mut Option<(HistoryScope, Option<FolderId>)>>,
+        static_space_readonly: &mut bool,
     ) -> Result<MemoryTargetSnapshot, PortError> {
         let read = self.has_version_token().then_some(DocClass::AgentMemory);
         let boundary_scope = match target {
             MemoryTarget::Project { folder } => {
                 let scope = expected.ok_or_else(|| invalid(ValidationReason::InvalidState))?;
                 let confined = call.confined_space(scope.clone()).await?;
+                *static_space_readonly = true;
                 confined.auth().authorize_memory_write_static(
                     &confined.scope().space_id,
                     self.has_version_token(),
                 )?;
+                *static_space_readonly = false;
                 if call.is_in_app() {
                     // The catalog checks that this exact folder is a live
                     // project as part of the authorized slot lookup.
@@ -98,15 +101,19 @@ impl MemoryArgs {
                 Some(confined)
             }
             MemoryTarget::User { .. } if call.is_in_app() => Some(
-                admit_user_boundary(call, self.has_version_token(), UserMemoryAccess::Direct)
-                    .await?,
+                admit_user_boundary_with_flag(
+                    call,
+                    self.has_version_token(),
+                    UserMemoryAccess::Direct,
+                    Some(static_space_readonly),
+                )
+                .await?,
             ),
             MemoryTarget::User { .. } => None,
         };
         if let (Some(slot), Some(scope)) = (observed_scope, &boundary_scope) {
             *slot = Some((
                 scope.scope().clone(),
-                matches!(target, MemoryTarget::User { .. }),
                 match target {
                     MemoryTarget::Project { folder } => Some(folder.folder_id.clone()),
                     MemoryTarget::User { .. } => None,
@@ -374,6 +381,15 @@ pub(super) async fn admit_user_boundary(
     has_version_token: bool,
     access: UserMemoryAccess,
 ) -> Result<SpaceContext, PortError> {
+    admit_user_boundary_with_flag(call, has_version_token, access, None).await
+}
+
+async fn admit_user_boundary_with_flag(
+    call: &ToolCallContext<'_>,
+    has_version_token: bool,
+    access: UserMemoryAccess,
+    mut static_space_readonly: Option<&mut bool>,
+) -> Result<SpaceContext, PortError> {
     let pin = call
         .auth
         .pinned_write_space()
@@ -393,9 +409,15 @@ pub(super) async fn admit_user_boundary(
     }
     // Proposals check write authority on the detached human account.
     if matches!(access, UserMemoryAccess::Direct) {
+        if let Some(flag) = static_space_readonly.as_deref_mut() {
+            *flag = true;
+        }
         scope
             .auth()
             .authorize_memory_write_static(&scope.scope().space_id, has_version_token)?;
+        if let Some(flag) = static_space_readonly {
+            *flag = false;
+        }
     }
     corpus::admit_space_root_boundary(
         call,
@@ -446,8 +468,10 @@ pub(super) async fn handle(
     // concurrent winner or retry must recheck the saved target by identity.
     let mut resolved = None;
     let conditional = args.has_version_token();
-    let mut observed_scope: Option<(HistoryScope, bool, Option<FolderId>)> = None;
+    let mut observed_scope: Option<(HistoryScope, Option<FolderId>)> = None;
+    let mut static_space_readonly = false;
     let observed_slot = &mut observed_scope;
+    let static_ro_slot = &mut static_space_readonly;
     let (route, replayed): (MemoryRoute, bool) = match call
         .journal_plan("memory_route", || async {
             let (target, history) = match (name, args.project.as_deref()) {
@@ -463,7 +487,6 @@ pub(super) async fn handle(
                     .await?;
                     *observed_slot = Some((
                         scope.scope().clone(),
-                        false,
                         Some(project.folder.folder_id.clone()),
                     ));
                     (
@@ -476,11 +499,16 @@ pub(super) async fn handle(
                 _ => return Err(invalid(ValidationReason::InvalidQuery)),
             };
             let snapshot = args
-                .inspect_direct(call, &target, history.as_ref(), Some(observed_slot))
+                .inspect_direct(
+                    call,
+                    &target,
+                    history.as_ref(),
+                    Some(observed_slot),
+                    static_ro_slot,
+                )
                 .await?;
             *observed_slot = Some((
                 snapshot.scope.clone(),
-                matches!(target, MemoryTarget::User { .. }),
                 match &target {
                     MemoryTarget::Project { folder } => Some(folder.folder_id.clone()),
                     MemoryTarget::User { .. } => None,
@@ -496,14 +524,10 @@ pub(super) async fn handle(
     {
         Ok(ok) => ok,
         Err(err) => {
-            let required = observed_scope.as_ref().map(|(history, is_user, project)| {
-                let req_proj = if *is_user {
-                    super::RequiredProjectScope::SpaceWide
-                } else {
-                    super::RequiredProjectScope::from_option(project.as_ref())
-                };
-                if matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
-                    && call.egress_delta_since(&pre_commit).is_empty()
+            let required = observed_scope.as_ref().map(|(history, project)| {
+                let req_proj = super::RequiredProjectScope::from_option(project.as_ref());
+                if static_space_readonly
+                    && matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
                 {
                     (history, None, None)
                 } else {
@@ -529,14 +553,21 @@ pub(super) async fn handle(
         Some(required_project),
     );
     let resolved = if replayed {
+        let mut replay_static_ro = false;
         match args
-            .inspect_direct(call, &route.target, Some(&route.scope), None)
+            .inspect_direct(
+                call,
+                &route.target,
+                Some(&route.scope),
+                None,
+                &mut replay_static_ro,
+            )
             .await
         {
             Ok(snapshot) => snapshot.resolved,
             Err(err) => {
-                let scope_check = if matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
-                    && call.egress_delta_since(&pre_commit).is_empty()
+                let scope_check = if replay_static_ro
+                    && matches!(err, PortError::Domain(DomainError::SpaceReadOnly))
                 {
                     (&route.scope, None, None)
                 } else {

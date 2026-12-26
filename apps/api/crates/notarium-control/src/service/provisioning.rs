@@ -697,10 +697,10 @@ impl ControlService {
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved)=budget.run(async {
+        let (revision,saved,replayed)=budget.run(async {
             let (actor,_)=self.manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;
             if actor.is_admin!=1 {return Err(access_denied());}
-            if let Some(replay)=command.replay::<AccountInfo>(tx.inner_mut()).await? {return Ok(replay);}
+            if let Some((revision,saved))=command.replay::<AccountInfo>(tx.inner_mut()).await? {return Ok((revision,saved,true));}
             expect_revision(&actor,command.identity.expected)?;
             let now=self.clock.now_ms()?;
             let row=UsersRow{user_id:PrincipalId::from_bytes(token::random()?).to_string(),username,email,display_name,password_hash:None,is_admin:0,disabled_at:None,personal_space_id:Some(SpaceId::from_bytes(token::random()?).to_string()),revision:0,metadata_revision:0,auth_version:0,created_at:now};
@@ -713,7 +713,7 @@ impl ControlService {
             let revision=ControlRevision::new(revision as u64)?;
             let saved=SavedResult{value:account_info(&row)?,events:vec![]};
             command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&operation),now).await?;
-            Ok((revision,saved))
+            Ok((revision,saved,false))
         },CommitEffect::NotCommitted).await?;
         budget.commit_tx(tx).await?;
         let space = saved
@@ -729,6 +729,7 @@ impl ControlService {
         Ok(ControlCommit {
             revision,
             value: saved.value,
+            replayed,
         })
     }
 }

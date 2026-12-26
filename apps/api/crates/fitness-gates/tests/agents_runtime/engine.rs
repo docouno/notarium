@@ -116,8 +116,12 @@ pub struct ProjectionFixtures {
     pub fail_next_folder_domain: Mutex<Option<DomainError>>,
     pub fail_next_memory_domain: Mutex<Option<DomainError>>,
     pub fail_next_delete_domain: Mutex<Option<DomainError>>,
+    pub fail_next_resolve_folder_domain: Mutex<Option<DomainError>>,
+    pub last_create_at_domain_error: Mutex<Option<DomainError>>,
+    pub on_domain_fault: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub fail_link_many_item_domain: Mutex<Option<(usize, DomainError)>>,
     pub fail_note_metadata_for: Mutex<Option<(NoteId, DomainError)>>,
+    pub fail_get_note_for: Mutex<Option<(NoteId, DomainError)>>,
     lose_chat_append_acks: Mutex<usize>,
     before_chat_consume: Mutex<Option<MutationPause>>,
     before_chat_hydration: Mutex<Option<MutationPause>>,
@@ -482,6 +486,9 @@ canonical_port!(NoteWritePort;
             let cancellation = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_folder_write, cancellation.clone()).await;
             if let Some(err) = self.1.fail_next_folder_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
                 return Err(err.into());
             }
             let result = NoteWritePort::rename_folder(&self.0, ctx, request).await;
@@ -497,6 +504,9 @@ canonical_port!(NoteWritePort;
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         Box::pin(async move {
             if let Some(err) = self.1.fail_next_link_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
                 return Err(err.into());
             }
             let cancellation = ctx.budget.cancellation.clone();
@@ -515,6 +525,9 @@ canonical_port!(NoteWritePort;
         Box::pin(async move {
             MutationPause::enter(&self.1.before_note_delete, ctx.budget.cancellation.clone()).await;
             if let Some(err) = self.1.fail_next_delete_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
                 return Err(err.into());
             }
             NoteWritePort::delete_note(&self.0, ctx, request).await
@@ -639,6 +652,9 @@ canonical_port!(NoteWritePort;
                 .create_note_at_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Some(error) = self.1.fail_next_create_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
                 return Err(error.into());
             }
             if let Some((note, error)) = self.1.fail_create_at.lock().unwrap().take() {
@@ -673,6 +689,10 @@ canonical_port!(NoteWritePort;
             let cancellation = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_note_write, cancellation.clone()).await;
             let result = NoteWritePort::create_note_at(&self.0, ctx, request).await;
+            *self.1.last_create_at_domain_error.lock().unwrap() = match &result {
+                Err(PortError::Domain(err)) => Some(err.clone()),
+                _ => None,
+            };
             MutationPause::enter(&self.1.after_note_write, cancellation).await;
             let committed = result?;
             if lose_ack(&self.1.lose_note_create_acks) {
@@ -728,6 +748,9 @@ canonical_port!(NoteWritePort;
         Box::pin(async move {
             MutationPause::enter(&self.1.before_note_move, ctx.budget.cancellation.clone()).await;
             if let Some(error) = self.1.fail_next_move_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
                 return Err(error.into());
             }
             if std::mem::take(&mut *self.1.fail_next_move_note_not_committed.lock().unwrap()) {
@@ -774,6 +797,9 @@ canonical_port!(NoteWritePort;
                 return Err(DomainError::SpaceReadOnly.into());
             }
             if let Some(error) = self.1.fail_next_edit_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
                 drop(ctx);
                 return Err(error.into());
             }
@@ -800,6 +826,9 @@ canonical_port!(NoteWritePort;
             let cancel = ctx.budget.cancellation.clone();
             MutationPause::enter(&self.1.before_memory_append, cancel.clone()).await;
             if let Some(err) = self.1.fail_next_memory_domain.lock().unwrap().take() {
+                if let Some(hook) = self.1.on_domain_fault.lock().unwrap().take() {
+                    hook();
+                }
                 return Err(err.into());
             }
             let result = NoteWritePort::append_memory(&self.0, ctx, request).await;
@@ -1072,6 +1101,15 @@ impl NoteReadPort for TestEngine {
                 ctx.budget.cancellation.clone(),
             )
             .await;
+            if let Some(error) = self
+                .1
+                .fail_next_resolve_folder_domain
+                .lock()
+                .unwrap()
+                .take()
+            {
+                return Err(error.into());
+            }
             self.0.resolve_folder_path(ctx, base, path).await
         })
     }
@@ -1182,6 +1220,16 @@ impl NoteReadPort for TestEngine {
         Box::pin(async move {
             fixtures.get_note_calls.fetch_add(1, Ordering::Relaxed);
             MutationPause::enter(&fixtures.before_note_read, ctx.budget.cancellation.clone()).await;
+            {
+                let mut guard = fixtures.fail_get_note_for.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|(note, _)| *note == request.note)
+                {
+                    let (_, error) = guard.take().unwrap();
+                    return Err(error.into());
+                }
+            }
             if let Some(real) = fixtures.real.get() {
                 return real.notes.get_note(ctx, request).await;
             }

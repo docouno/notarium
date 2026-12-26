@@ -410,7 +410,6 @@ pub(super) fn validate_single_link(source: &NoteId, edge: &LinkArgs) -> Result<(
 /// even when the live batch execution normally uses the canonical implicit base.
 type ObservedLinkScope = (HistoryScope, DocClass, Option<FolderId>);
 
-#[allow(clippy::too_many_arguments)]
 async fn plan_link(
     call: &ToolCallContext<'_>,
     source: NoteId,
@@ -418,7 +417,6 @@ async fn plan_link(
     observe_revision: bool,
     observed_scope: &mut Option<ObservedLinkScope>,
     observed_targets: &mut BTreeSet<(Option<FolderId>, DocClass)>,
-    deferred_collision: Option<&mut Option<corpus::DeferredNoteCollision>>,
     reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<LinkPlan, PortError> {
     validate_single_link(&source, edge)?;
@@ -427,15 +425,6 @@ async fn plan_link(
         scope.auth().authorize_space_write_static(pin)?;
         let note = corpus::note_in_space_preflight(call, &scope, &source).await?;
         (scope, note)
-    } else if let Some(collision_slot) = deferred_collision {
-        match corpus::locate_note_preflight_deferred(call, &source).await? {
-            corpus::PreflightNoteLocation::Single(found) => *found,
-            corpus::PreflightNoteLocation::Collision(collision) => {
-                let error = collision.error.clone();
-                *collision_slot = Some(collision);
-                return Err(error);
-            }
-        }
     } else {
         corpus::locate_note_preflight(call, &source).await?
     };
@@ -447,7 +436,7 @@ async fn plan_link(
         edge,
         observe_revision,
         Some(observed_scope),
-        Some(observed_targets),
+        observed_targets,
         reconfinement,
     )
     .await
@@ -462,7 +451,7 @@ async fn plan_link_located(
     edge: &LinkArgs,
     observe_revision: bool,
     observed_scope: Option<&mut Option<ObservedLinkScope>>,
-    observed_targets: Option<&mut BTreeSet<(Option<FolderId>, DocClass)>>,
+    observed_targets: &mut BTreeSet<(Option<FolderId>, DocClass)>,
     reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<LinkPlan, PortError> {
     let source = note.reference.note_id.clone();
@@ -497,7 +486,7 @@ async fn plan_link_located(
         note.facts.project.as_ref(),
         edge.to.as_deref(),
         edge.to_title.as_deref(),
-        observed_targets,
+        Some(observed_targets),
     )
     .await?;
     let (link_target, title) = target.link_parts();
@@ -772,6 +761,7 @@ async fn authorize_source(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn authorize_target(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -780,6 +770,8 @@ async fn authorize_target(
     allow_trashed_replay: bool,
     hydrated_alias: Option<NoteMetadataSnapshot>,
     plan_checkpoint: Option<&BranchEgressScope>,
+    observed_targets: &mut BTreeSet<(Option<FolderId>, DocClass)>,
+    reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<Option<(Option<FolderId>, DocClass)>, PortError> {
     if let Target::Stable {
         note,
@@ -788,10 +780,13 @@ async fn authorize_target(
         alias,
     } = target
     {
+        observed_targets.insert((project.clone(), *class));
         let mut target_trashed = false;
         let live_scope = match corpus::note_in_space(call, scope, note).await {
             Ok(target_note) => {
                 corpus::admit_provider_note_read(call, scope, &target_note).await?;
+                observed_targets
+                    .insert((target_note.facts.project.clone(), target_note.facts.class));
                 if !allow_trashed_replay
                     && (target_note.facts.project != *project || target_note.facts.class != *class)
                 {
@@ -851,13 +846,15 @@ async fn authorize_target(
                 live.metadata.listing(scope.auth())?;
                 corpus::admit_note_metadata_write(call, scope, &live.metadata).await?;
                 if call.is_in_app() {
-                    let _ = witness_hidden_note_container(call, scope, &live.metadata).await?;
+                    let _ =
+                        witness_hidden_note_container(call, scope, &live.metadata, reconfinement)
+                            .await?;
                 }
                 target_trashed = true;
-                (
-                    live.metadata.current_project().map(|p| p.folder_id),
-                    live.metadata.current_class(),
-                )
+                let live_project = live.metadata.current_project().map(|p| p.folder_id);
+                let live_class = live.metadata.current_class();
+                observed_targets.insert((live_project.clone(), live_class));
+                (live_project, live_class)
             }
             Err(error) => return Err(error),
         };
@@ -896,6 +893,7 @@ async fn authorize_target(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn hydrate_journaled(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -903,6 +901,7 @@ async fn hydrate_journaled(
     edge: &LinkArgs,
     replayed: bool,
     plan_checkpoint: &BranchEgressScope,
+    observed_targets: &mut BTreeSet<(Option<FolderId>, DocClass)>,
     reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<(LinkPlan, Option<ContentDigest>), PortError> {
     let mut proof = None;
@@ -910,6 +909,9 @@ async fn hydrate_journaled(
     let relation = edge.relation.trim();
     if relation.is_empty() {
         return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    if let JournaledTarget::Stable { project, class, .. } = &journaled.target {
+        observed_targets.insert((project.clone(), *class));
     }
     let target_note_id = match &journaled.target {
         JournaledTarget::Stable { note, .. } => Some(note),
@@ -1008,6 +1010,8 @@ async fn hydrate_journaled(
         replayed,
         hydrated_alias,
         Some(plan_checkpoint),
+        observed_targets,
+        reconfinement,
     )
     .await?
     {
@@ -1120,8 +1124,13 @@ async fn settle_committed_stable_targets(
             confined = call.reconfine_post_write_keeping_caches(confined).await?;
         }
         for (target_id, current) in hidden_targets {
-            let (live_project, next_confined) =
-                witness_hidden_note_container(call, &confined, &current).await?;
+            let (live_project, next_confined) = witness_hidden_note_container(
+                call,
+                &confined,
+                &current,
+                corpus::ReadOnlyReconfinement::Immediate,
+            )
+            .await?;
             confined = next_confined;
             if planned_target_projects
                 .get(&target_id)
@@ -1519,10 +1528,14 @@ async fn render_batch(
                 .await
                 .map_err(receipt_error)?;
             for (source_project, current) in hidden_sources {
-                let (live_project, next_confined) =
-                    witness_hidden_note_container(call, &confined, &current)
-                        .await
-                        .map_err(receipt_error)?;
+                let (live_project, next_confined) = witness_hidden_note_container(
+                    call,
+                    &confined,
+                    &current,
+                    corpus::ReadOnlyReconfinement::Immediate,
+                )
+                .await
+                .map_err(receipt_error)?;
                 confined = next_confined;
                 if source_project.is_some() && live_project != source_project {
                     source_drifted = true;
@@ -1572,7 +1585,6 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 true,
                 &mut observed_scope,
                 &mut observed_targets,
-                None,
                 corpus::ReadOnlyReconfinement::Immediate,
             )
             .await?;
@@ -1627,6 +1639,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
             &input.edge,
             replayed,
             &pre_commit,
+            &mut observed_targets,
             corpus::ReadOnlyReconfinement::Immediate,
         )
         .await?;
@@ -1636,9 +1649,9 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
     let (scope, plan, proof) = match prepared {
         Ok(tuple) => tuple,
         Err(error) => {
-            let required_scope = if static_space_readonly
-                && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
-            {
+            let is_static_ro = static_space_readonly
+                && matches!(error, PortError::Domain(DomainError::SpaceReadOnly));
+            let required_scope = if is_static_ro {
                 (&journaled.scope, None, None)
             } else {
                 (
@@ -1650,7 +1663,29 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 )
             };
             return Err(call
-                .settle_pre_commit_error_delta(pre_commit, Some(required_scope), error)
+                .settle_pre_commit_error_delta_checked(
+                    pre_commit,
+                    Some(required_scope),
+                    error,
+                    |live| {
+                        if is_static_ro {
+                            return true;
+                        }
+                        let space_id = &live.scope().space_id;
+                        let Some(grant) = live.auth().spaces().get(space_id) else {
+                            return false;
+                        };
+                        observed_targets.iter().all(|(project, class)| {
+                            grant.read_classes.contains(class)
+                                && match project {
+                                    Some(project) => {
+                                        live.auth().can_access_project(space_id, project)
+                                    }
+                                    None => live.auth().can_access_space_wide(space_id),
+                                }
+                        })
+                    },
+                )
                 .await);
         }
     };
@@ -1840,9 +1875,14 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                                             || live.current_lifecycle() == Lifecycle::Trashed) =>
                                 {
                                     let (live_project, next_reconfined) =
-                                        witness_hidden_note_container(call, &reconfined, &live)
-                                            .await
-                                            .map_err(|err| call.collapse_hidden(err))?;
+                                        witness_hidden_note_container(
+                                            call,
+                                            &reconfined,
+                                            &live,
+                                            corpus::ReadOnlyReconfinement::Immediate,
+                                        )
+                                        .await
+                                        .map_err(|err| call.collapse_hidden(err))?;
                                     reconfined = next_reconfined;
                                     if !plan_allowed_post_write(&reconfined, &plan) {
                                         return Err(DomainError::ResourceNotFound.into());
@@ -1889,6 +1929,48 @@ struct Prepared {
     egress: BranchEgressScope,
 }
 
+async fn abort_links_many_batch(
+    call: &ToolCallContext<'_>,
+    label: &'static str,
+    plan_checkpoint: &BranchEgressScope,
+    current: &[Prepared],
+    remaining: &BTreeMap<SpaceId, Vec<Prepared>>,
+    error: PortError,
+) -> PortError {
+    if crate::mcp::should_abort_tentative_plans(&error) {
+        call.abort_tentative_plans().await;
+    }
+    let finish = |err| {
+        if call.has_committed() {
+            finish_commit_receipt_error(label, !call.has_real_commit(), call.collapse_hidden(err))
+        } else {
+            super::super::note_tools::batch_operational_error(label, err, false)
+        }
+    };
+    if !call.has_real_commit() {
+        call.rollback_egress(plan_checkpoint.clone());
+    } else if !call.egress_overflowed() && PendingTaint::commits_on_error(&error) {
+        for ready in current.iter().chain(remaining.values().flatten()) {
+            if let Err(overflow) = call.merge_egress(ready.egress.clone()) {
+                return finish(overflow);
+            }
+        }
+    }
+    finish(error)
+}
+
+async fn abort_links_many_item(
+    call: &ToolCallContext<'_>,
+    label: &'static str,
+    plan_checkpoint: &BranchEgressScope,
+    item_cp: BranchEgressScope,
+    remaining: &BTreeMap<SpaceId, Vec<Prepared>>,
+    error: PortError,
+) -> PortError {
+    call.restore_egress(item_cp);
+    abort_links_many_batch(call, label, plan_checkpoint, &[], remaining, error).await
+}
+
 async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.link-many-batch.v1";
     if let Some(pin) = call.auth.pinned_write_space() {
@@ -1908,7 +1990,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         delta: BranchEgressScope,
         required_scope: Option<(HistoryScope, Option<DocClass>, Option<Option<FolderId>>)>,
         target_scopes: BTreeSet<(Option<FolderId>, DocClass)>,
-        known_notes: Vec<(HistoryScope, notarium_core::auth::ResourceFacts)>,
     }
     let plan_checkpoint = call.egress_checkpoint();
     let mut planning_failed: Vec<PlanningFailedItem> = Vec::new();
@@ -1920,7 +2001,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         let item_checkpoint = call.egress_checkpoint();
         let mut observed_scope: Option<ObservedLinkScope> = None;
         let mut observed_targets = BTreeSet::new();
-        let mut deferred_collision: Option<corpus::DeferredNoteCollision> = None;
         let mut post_journal_scope: Option<ObservedLinkScope> = None;
         let mut static_space_readonly = false;
         let planned = async {
@@ -1934,7 +2014,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         observe_rev,
                         &mut observed_scope,
                         &mut observed_targets,
-                        Some(&mut deferred_collision),
                         corpus::ReadOnlyReconfinement::DeferredToBatchCut,
                     )
                     .await?;
@@ -1963,6 +2042,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 &input.edge,
                 replayed,
                 &item_checkpoint,
+                &mut observed_targets,
                 corpus::ReadOnlyReconfinement::DeferredToBatchCut,
             )
             .await?;
@@ -1998,15 +2078,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     } else {
                         None
                     };
-                    let known_notes = if hidden {
-                        Vec::new()
-                    } else {
-                        deferred_collision
-                            .take()
-                            .map(|c| c.known_notes)
-                            .unwrap_or_default()
-                    };
-                    let target_scopes = if hidden {
+                    let target_scopes = if hidden
+                        || (static_space_readonly && matches!(error, DomainError::SpaceReadOnly))
+                    {
                         BTreeSet::new()
                     } else {
                         observed_targets
@@ -2014,15 +2088,13 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     if !hidden
                         && (!delta.is_empty()
                             || required_scope.is_some()
-                            || !target_scopes.is_empty()
-                            || !known_notes.is_empty())
+                            || !target_scopes.is_empty())
                     {
                         planning_failed.push(PlanningFailedItem {
                             index,
                             delta,
                             required_scope,
                             target_scopes,
-                            known_notes,
                         });
                     }
                 }
@@ -2051,18 +2123,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     let mut all_committed_plans: Vec<LinkPlan> = Vec::new();
     let mut all_accepted_failed: Vec<(usize, LinkPlan, BranchEgressScope)> = Vec::new();
     while let Some((_, batch)) = batches.pop_first() {
-        let abort = |error: PortError, current: &[Prepared]| {
-            if !call.has_real_commit() {
-                call.rollback_egress(plan_checkpoint.clone());
-            } else if !call.egress_overflowed() && PendingTaint::commits_on_error(&error) {
-                for ready in current.iter().chain(batches.values().flatten()) {
-                    if let Err(overflow) = call.merge_egress(ready.egress.clone()) {
-                        return batch_error(call, overflow);
-                    }
-                }
-            }
-            batch_error(call, error)
-        };
         let (scope, mut post_scope) = match call.confined_space(batch[0].plan.scope.clone()).await {
             Ok(scope) => {
                 let post_scope = scope.clone();
@@ -2089,7 +2149,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }
                 continue;
             }
-            Err(error) => return Err(abort(error, &batch)),
+            Err(error) => {
+                return Err(abort_links_many_batch(
+                    call,
+                    LABEL,
+                    &plan_checkpoint,
+                    &batch,
+                    &batches,
+                    error,
+                )
+                .await);
+            }
         };
         let mut outcomes: Vec<Option<Result<Committed<NoteRevision>, DomainError>>> =
             vec![None; batch.len()];
@@ -2099,7 +2169,15 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         for (pos, prepared) in batch.iter().enumerate() {
             if let Err(error) = scope.scope().check(&prepared.plan.scope) {
                 if !item_error(&error) {
-                    return Err(abort(error.into(), &batch));
+                    return Err(abort_links_many_batch(
+                        call,
+                        LABEL,
+                        &plan_checkpoint,
+                        &batch,
+                        &batches,
+                        error.into(),
+                    )
+                    .await);
                 }
                 outcomes[pos] = Some(Err(error));
                 continue;
@@ -2118,7 +2196,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         outcomes[pos] = Some(Err(error));
                         continue;
                     }
-                    Err(error) => return Err(abort(error, &batch)),
+                    Err(error) => {
+                        return Err(abort_links_many_batch(
+                            call,
+                            LABEL,
+                            &plan_checkpoint,
+                            &batch,
+                            &batches,
+                            error,
+                        )
+                        .await);
+                    }
                 };
                 post_scope = call
                     .post_write_scope(&writer)
@@ -2149,7 +2237,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     }
                     Ok(None) => Err(DomainError::ResourceNotFound),
                     Err(PortError::Domain(error)) if item_error(&error) => Err(error),
-                    Err(error) => return Err(abort(error, &batch)),
+                    Err(error) => {
+                        return Err(abort_links_many_batch(
+                            call,
+                            LABEL,
+                            &plan_checkpoint,
+                            &batch,
+                            &batches,
+                            error,
+                        )
+                        .await);
+                    }
                 };
                 outcomes[pos] = Some(replayed);
             } else {
@@ -2172,7 +2270,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         }
                         None
                     }
-                    Err(error) => return Err(abort(error, &batch)),
+                    Err(error) => {
+                        return Err(abort_links_many_batch(
+                            call,
+                            LABEL,
+                            &plan_checkpoint,
+                            &batch,
+                            &batches,
+                            error,
+                        )
+                        .await);
+                    }
                 }
             };
             if let Some(writer) = writer {
@@ -2238,7 +2346,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                 outcomes[pos] = Some(Err(error.clone()));
                             }
                         }
-                        Err(error) => return Err(abort(error, &batch)),
+                        Err(error) => {
+                            return Err(abort_links_many_batch(
+                                call,
+                                LABEL,
+                                &plan_checkpoint,
+                                &batch,
+                                &batches,
+                                error,
+                            )
+                            .await);
+                        }
                     }
                 }
             }
@@ -2294,7 +2412,15 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 call.merge_egress(abort_egress)
                     .map_err(|err| batch_error(call, err))?;
             }
-            return Err(abort(error, &[]));
+            return Err(abort_links_many_batch(
+                call,
+                LABEL,
+                &plan_checkpoint,
+                &[],
+                &batches,
+                error,
+            )
+            .await);
         }
         let had_committed_in_space = !committed_items.is_empty();
         any_succeeded |= had_committed_in_space;
@@ -2320,7 +2446,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             let failed_confined = match call.confine_post_write_scope(post_scope.clone()).await {
                 Ok(confined) => Some(confined),
                 Err(error) if corpus::hidden(&error) => None,
-                Err(error) => return Err(abort(error, &[])),
+                Err(error) => {
+                    return Err(abort_links_many_batch(
+                        call,
+                        LABEL,
+                        &plan_checkpoint,
+                        &[],
+                        &batches,
+                        error,
+                    )
+                    .await);
+                }
             };
             let mut active_failed = Vec::with_capacity(failed_witnesses.len());
             if let Some(confined) = failed_confined {
@@ -2402,7 +2538,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     {
                         Ok(metas) => metas,
                         Err(err) if corpus::hidden(&err) => BTreeMap::new(),
-                        Err(err) => return Err(abort(err, &[])),
+                        Err(err) => {
+                            return Err(abort_links_many_batch(
+                                call,
+                                LABEL,
+                                &plan_checkpoint,
+                                &[],
+                                &batches,
+                                err,
+                            )
+                            .await);
+                        }
                     }
                 };
                 let live_failed_folders = if failed_folder_ids.is_empty() {
@@ -2414,7 +2560,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     {
                         Ok(folders) => folders,
                         Err(err) if corpus::hidden(&err) => BTreeMap::new(),
-                        Err(err) => return Err(abort(err, &[])),
+                        Err(err) => {
+                            return Err(abort_links_many_batch(
+                                call,
+                                LABEL,
+                                &plan_checkpoint,
+                                &[],
+                                &batches,
+                                err,
+                            )
+                            .await);
+                        }
                     }
                 };
                 let mut post_confined = if all_failed_ids.is_empty() && failed_folder_ids.is_empty()
@@ -2424,7 +2580,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     match call.confine_post_write_scope(confined.clone()).await {
                         Ok(reconfined) => Some(reconfined),
                         Err(err) if corpus::hidden(&err) => None,
-                        Err(err) => return Err(abort(err, &[])),
+                        Err(err) => {
+                            return Err(abort_links_many_batch(
+                                call,
+                                LABEL,
+                                &plan_checkpoint,
+                                &[],
+                                &batches,
+                                err,
+                            )
+                            .await);
+                        }
                     }
                 };
                 if let Some(ref pc) = post_confined {
@@ -2475,13 +2641,33 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         match preload_hidden_note_containers(call, pc, &preload_metas).await {
                             Ok(()) => {}
                             Err(err) if corpus::hidden(&err) => {}
-                            Err(err) => return Err(abort(err, &[])),
+                            Err(err) => {
+                                return Err(abort_links_many_batch(
+                                    call,
+                                    LABEL,
+                                    &plan_checkpoint,
+                                    &[],
+                                    &batches,
+                                    err,
+                                )
+                                .await);
+                            }
                         }
                         post_confined =
                             match call.reconfine_post_write_keeping_caches(pc.clone()).await {
                                 Ok(reconfined) => Some(reconfined),
                                 Err(err) if corpus::hidden(&err) => None,
-                                Err(err) => return Err(abort(err, &[])),
+                                Err(err) => {
+                                    return Err(abort_links_many_batch(
+                                        call,
+                                        LABEL,
+                                        &plan_checkpoint,
+                                        &[],
+                                        &batches,
+                                        err,
+                                    )
+                                    .await);
+                                }
                             };
                     }
                 }
@@ -2507,10 +2693,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 let mut any_mid_loop_async = false;
                 for (index, mut prepared, error) in active_failed {
                     let item_cp = call.egress_checkpoint();
-                    let abort_item = |err: PortError| {
-                        call.restore_egress(item_cp.clone());
-                        abort(err, &[])
-                    };
                     let hidden_err = corpus::provider_hidden(&PortError::Domain(error.clone()));
                     let folders_fresh = prepared.egress.folders.iter().all(|w| {
                         w.reference.space_id == post_confined.scope().space_id
@@ -2542,7 +2724,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                     {
                                         Ok(()) => true,
                                         Err(err) if corpus::hidden(&err) => false,
-                                        Err(err) => return Err(abort_item(err)),
+                                        Err(err) => {
+                                            return Err(abort_links_many_item(
+                                                call,
+                                                LABEL,
+                                                &plan_checkpoint,
+                                                item_cp,
+                                                &batches,
+                                                err,
+                                            )
+                                            .await);
+                                        }
                                     }
                                 }
                                 None => false,
@@ -2563,7 +2755,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                     {
                                         Ok(()) => true,
                                         Err(err) if corpus::hidden(&err) => false,
-                                        Err(err) => return Err(abort_item(err)),
+                                        Err(err) => {
+                                            return Err(abort_links_many_item(
+                                                call,
+                                                LABEL,
+                                                &plan_checkpoint,
+                                                item_cp,
+                                                &batches,
+                                                err,
+                                            )
+                                            .await);
+                                        }
                                     }
                                 }
                                 Some(current) => {
@@ -2587,6 +2789,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                     call,
                                                     &post_confined,
                                                     current,
+                                                    corpus::ReadOnlyReconfinement::DeferredToBatchCut,
                                                 )
                                                 .await
                                                 {
@@ -2602,14 +2805,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                         any_mid_loop_async = true;
                                                         false
                                                     }
-                                                    Err(e) => return Err(abort_item(e)),
+                                                    Err(e) => return Err(abort_links_many_item(call, LABEL, &plan_checkpoint, item_cp, &batches, e).await),
                                                 },
                                                 Err(e) if corpus::hidden(&e) => false,
-                                                Err(e) => return Err(abort_item(e)),
+                                                Err(e) => return Err(abort_links_many_item(call, LABEL, &plan_checkpoint, item_cp, &batches, e).await),
                                             }
                                         }
                                         Err(err) if corpus::hidden(&err) => false,
-                                        Err(err) => return Err(abort_item(err)),
+                                        Err(err) => return Err(abort_links_many_item(call, LABEL, &plan_checkpoint, item_cp, &batches, err).await),
                                     }
                                 }
                                 None => false,
@@ -2627,7 +2830,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         match corpus::witness_space_metadata(call, &post_confined) {
                             Ok(()) => {}
                             Err(err) if corpus::hidden(&err) => admitted = false,
-                            Err(err) => return Err(abort_item(err)),
+                            Err(err) => {
+                                return Err(abort_links_many_item(
+                                    call,
+                                    LABEL,
+                                    &plan_checkpoint,
+                                    item_cp,
+                                    &batches,
+                                    err,
+                                )
+                                .await);
+                            }
                         }
                     }
                     let admitted = if !admitted {
@@ -2683,7 +2896,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                         {
                                             Ok(()) => true,
                                             Err(err) if corpus::hidden(&err) => false,
-                                            Err(err) => return Err(abort_item(err)),
+                                            Err(err) => {
+                                                return Err(abort_links_many_item(
+                                                    call,
+                                                    LABEL,
+                                                    &plan_checkpoint,
+                                                    item_cp,
+                                                    &batches,
+                                                    err,
+                                                )
+                                                .await);
+                                            }
                                         }
                                     } else {
                                         false
@@ -2698,14 +2921,34 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                 ) {
                                                     Ok(()) => true,
                                                     Err(err) if corpus::hidden(&err) => false,
-                                                    Err(err) => return Err(abort_item(err)),
+                                                    Err(err) => {
+                                                        return Err(abort_links_many_item(
+                                                            call,
+                                                            LABEL,
+                                                            &plan_checkpoint,
+                                                            item_cp,
+                                                            &batches,
+                                                            err,
+                                                        )
+                                                        .await);
+                                                    }
                                                 }
                                             } else {
                                                 true
                                             }
                                         }
                                         Err(err) if corpus::hidden(&err) => false,
-                                        Err(err) => return Err(abort_item(err)),
+                                        Err(err) => {
+                                            return Err(abort_links_many_item(
+                                                call,
+                                                LABEL,
+                                                &plan_checkpoint,
+                                                item_cp,
+                                                &batches,
+                                                err,
+                                            )
+                                            .await);
+                                        }
                                     }
                                 }
                             } else if hidden_err {
@@ -2719,6 +2962,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                             call,
                                             &post_confined,
                                             meta,
+                                            corpus::ReadOnlyReconfinement::DeferredToBatchCut,
                                         )
                                         .await
                                         {
@@ -2737,7 +2981,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                     ) {
                                                         Ok(()) => true,
                                                         Err(err) if corpus::hidden(&err) => false,
-                                                        Err(err) => return Err(abort_item(err)),
+                                                        Err(err) => {
+                                                            return Err(abort_links_many_item(
+                                                                call,
+                                                                LABEL,
+                                                                &plan_checkpoint,
+                                                                item_cp,
+                                                                &batches,
+                                                                err,
+                                                            )
+                                                            .await);
+                                                        }
                                                     }
                                                 } else {
                                                     true
@@ -2747,11 +3001,31 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                 any_mid_loop_async = true;
                                                 false
                                             }
-                                            Err(err) => return Err(abort_item(err)),
+                                            Err(err) => {
+                                                return Err(abort_links_many_item(
+                                                    call,
+                                                    LABEL,
+                                                    &plan_checkpoint,
+                                                    item_cp,
+                                                    &batches,
+                                                    err,
+                                                )
+                                                .await);
+                                            }
                                         }
                                     }
                                     Err(err) if corpus::hidden(&err) => false,
-                                    Err(err) => return Err(abort_item(err)),
+                                    Err(err) => {
+                                        return Err(abort_links_many_item(
+                                            call,
+                                            LABEL,
+                                            &plan_checkpoint,
+                                            item_cp,
+                                            &batches,
+                                            err,
+                                        )
+                                        .await);
+                                    }
                                 }
                             }
                         } else {
@@ -2786,7 +3060,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     {
                         Ok(final_scope) => Some(final_scope),
                         Err(err) if corpus::hidden(&err) => None,
-                        Err(err) => return Err(abort(err, &[])),
+                        Err(err) => {
+                            return Err(abort_links_many_batch(
+                                call,
+                                LABEL,
+                                &plan_checkpoint,
+                                &[],
+                                &batches,
+                                err,
+                            )
+                            .await);
+                        }
                     }
                 } else {
                     Some(post_confined)
@@ -2902,24 +3186,16 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     });
                 }
             }
-            for (history, facts) in &item.known_notes {
-                known_scopes.push(crate::mcp::RejectedKnownScope::NoteFacts { history, facts });
-            }
         }
         let extra_spaces: Vec<SpaceId> = extra_spaces.into_iter().collect();
-        let cut = Box::pin(call.verify_egress_batch_fresh_with_known(
-            &deltas,
-            &extra_spaces,
-            None,
-            &known_scopes,
-        ))
-        .await
-        .map_err(|err| {
-            if !call.has_real_commit() {
-                call.rollback_egress(plan_checkpoint.clone());
-            }
-            batch_error(call, err)
-        })?;
+        let cut = Box::pin(call.verify_egress_batch_fresh(&deltas, &extra_spaces, &known_scopes))
+            .await
+            .map_err(|err| {
+                if !call.has_real_commit() {
+                    call.rollback_egress(plan_checkpoint.clone());
+                }
+                batch_error(call, err)
+            })?;
         let committed_plans_ok = all_committed_plans.iter().all(|plan| {
             cut.space_live(&plan.scope.space_id)
                 .is_some_and(|live| plan_allowed_post_write(live, plan))
@@ -2958,7 +3234,6 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             delta,
             required_scope,
             target_scopes,
-            known_notes,
         } in planning_failed
         {
             let req_tuple = required_scope.as_ref().map(|(history, class, project)| {
@@ -2982,13 +3257,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 }),
                 None => true,
             };
-            let known_notes_ok = known_notes.iter().all(|(history, facts)| {
-                cut.known_scope_allowed(&crate::mcp::RejectedKnownScope::NoteFacts {
-                    history,
-                    facts,
-                })
-            });
-            if cut.delta_allowed(call, &delta, req_tuple) && targets_ok && known_notes_ok {
+            if cut.delta_allowed(call, &delta, req_tuple) && targets_ok {
                 if !delta.is_empty() {
                     call.merge_egress(delta)
                         .map_err(|err| batch_error(call, err))?;

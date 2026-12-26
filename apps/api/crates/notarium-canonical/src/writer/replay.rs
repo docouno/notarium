@@ -39,7 +39,7 @@ pub(crate) enum ReplayResource {
     SpaceWideWrite,
     EnsureFolder(FolderId),
     WriteFolder(Option<FolderId>),
-    WriteFolderSubtree(FolderId),
+    WriteFolderSubtree(FolderId, std::sync::Arc<std::sync::atomic::AtomicBool>),
     ReadLinkFolder(FolderId, NoteId),
 }
 
@@ -809,7 +809,10 @@ impl CommandIdentitySpec {
         let has_ensured = targets
             .iter()
             .any(|t| matches!(t, ReplayResource::EnsureFolder(_)));
-        if !has_placement && !has_ensured {
+        let has_folder_subtree = targets
+            .iter()
+            .any(|t| matches!(t, ReplayResource::WriteFolderSubtree(..)));
+        if !has_placement && !has_ensured && !has_folder_subtree {
             return Ok(());
         }
         let srec = load_space_record(tx, &scope.space_id).await?;
@@ -821,6 +824,16 @@ impl CommandIdentitySpec {
                 return Err(DomainError::ResourceNotFound.into());
             }
             authorize_folder_tx(tx, &srec, auth, &stored.value.folder_id, false, false).await?;
+        }
+        if has_folder_subtree {
+            let stored: crate::domain::common::StoredCommittedFolderRevV1 =
+                crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
+            if stored.value.folder.space_id != srec.space.id {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+            if stored.value.contains_project && !auth.can_access_space_wide(&srec.space.id) {
+                return Err(DomainError::ResourceNotFound.into());
+            }
         }
         if !has_placement {
             return Ok(());
@@ -865,7 +878,7 @@ async fn authorize_folder_tx(
     folder: &FolderId,
     subtree: bool,
     require_active: bool,
-) -> Result<(), PortError> {
+) -> Result<bool, PortError> {
     let class = auth.folder_mutation_class(&srec.space.id)?;
     let ancestry = load_folder_ancestry_tx(tx, &srec.space.id, folder, require_active).await?;
     if ancestry.folder_lifecycle == notarium_core::model::Lifecycle::Purged {
@@ -878,9 +891,12 @@ async fn authorize_folder_tx(
     let facts = ancestry.for_folder(&srec.space, class);
     auth.authorize_direct_write(&facts, &facts)?;
     if subtree {
-        crate::domain::folders::authorize_folder_subtree_tx(tx, srec, folder, auth, true).await?;
+        let facts =
+            crate::domain::folders::authorize_folder_subtree_tx(tx, srec, folder, auth, true)
+                .await?;
+        return Ok(facts.contains_project);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Placement commands store the exact parent in the sanitized receipt. This
@@ -987,7 +1003,7 @@ fn authorize_static_resources(
             }
             ReplayResource::EnsureFolder(_)
             | ReplayResource::WriteFolder(_)
-            | ReplayResource::WriteFolderSubtree(_) => {
+            | ReplayResource::WriteFolderSubtree(..) => {
                 auth.folder_mutation_class(&space.id)?;
             }
             ReplayResource::Create(_, _, class)
@@ -1032,8 +1048,10 @@ async fn authorize_resource(
             authorize_folder_tx(tx, srec, auth, folder, false, false).await?;
             return Ok(notarium_core::auth::PendingTaint::CLEAN);
         }
-        ReplayResource::WriteFolderSubtree(folder) => {
-            authorize_folder_tx(tx, srec, auth, folder, true, false).await?;
+        ReplayResource::WriteFolderSubtree(folder, live_contains_project) => {
+            if authorize_folder_tx(tx, srec, auth, folder, true, false).await? {
+                live_contains_project.store(true, std::sync::atomic::Ordering::Release);
+            }
             return Ok(notarium_core::auth::PendingTaint::CLEAN);
         }
         ReplayResource::ReadLinkFolder(folder, source) => {

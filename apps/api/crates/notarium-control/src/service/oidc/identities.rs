@@ -172,7 +172,7 @@ impl OidcService {
         command.require(ctx.auth().principal(), &request.input.account)?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.write(budget.clone()).await?;
-        let (revision, saved) = budget
+        let (revision, saved, replayed) = budget
             .run(
                 async {
                     let (actor, user) = self
@@ -182,8 +182,10 @@ impl OidcService {
                     if actor.is_admin != 1 {
                         return Err(DomainError::AccessDenied.into());
                     }
-                    if let Some(replay) = command.replay::<OidcIdentity>(tx.inner_mut()).await? {
-                        return Ok(replay);
+                    if let Some((revision, saved)) =
+                        command.replay::<OidcIdentity>(tx.inner_mut()).await?
+                    {
+                        return Ok((revision, saved, true));
                     }
                     authority::expect_revision(&user, command.identity.expected)?;
                     let now = self.control.clock.now_ms()?;
@@ -201,7 +203,7 @@ impl OidcService {
                         events: vec![],
                     };
                     command.save(tx.inner_mut(), revision, &saved, now).await?;
-                    Ok((revision, saved))
+                    Ok((revision, saved, false))
                 },
                 CommitEffect::NotCommitted,
             )
@@ -210,6 +212,7 @@ impl OidcService {
         Ok(ControlCommit {
             revision,
             value: saved.value,
+            replayed,
         })
     }
     pub(super) async fn unlink_identity(
@@ -224,9 +227,9 @@ impl OidcService {
         command.require(ctx.auth().principal(), &request.input.account)?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.write(budget.clone()).await?;
-        let (revision,_)=budget.run(async {
+        let (revision,_,replayed)=budget.run(async {
             let (_,user)=self.control.manager(tx.inner_mut(),ctx.auth(),&request.input.account).await?;
-            if let Some(replay)=command.replay::<()>(tx.inner_mut()).await? {return Ok(replay);}
+            if let Some((revision,saved))=command.replay::<()>(tx.inner_mut()).await? {return Ok((revision,saved,true));}
             authority::expect_revision(&user,command.identity.expected)?;
             let now=self.control.clock.now_ms()?;
             let current=identity(tx.inner_mut(),&request.input.issuer,&request.input.subject).await?.ok_or(DomainError::ResourceNotFound)?;
@@ -242,12 +245,13 @@ impl OidcService {
             execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&user.user_id)?;
             let revision=ControlRevision::new(revision as u64)?;
             let saved=SavedResult {value:(),events:vec![]};command.save(tx.inner_mut(),revision,&saved,now).await?;
-            Ok((revision,saved))
+            Ok((revision,saved,false))
         },CommitEffect::NotCommitted).await?;
         budget.commit_tx(tx).await?;
         Ok(ControlCommit {
             revision,
             value: (),
+            replayed,
         })
     }
 }

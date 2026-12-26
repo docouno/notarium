@@ -36,7 +36,7 @@ pub(super) struct ProjectRoute {
     pub(super) reference: FolderRef,
     pub(super) scope: HistoryScope,
     pub(super) project_prefix_digest: (u16, notarium_core::ids::ContentDigest),
-    pub(super) leaf_prefix_digest: Option<notarium_core::ids::ContentDigest>,
+    pub(super) leaf_prefix_digest: notarium_core::ids::ContentDigest,
     pub(super) space_metadata_probed: bool,
 }
 
@@ -136,9 +136,8 @@ struct RenameInput {
 
 struct ObservedRouteScope {
     history: HistoryScope,
-    class: Option<DocClass>,
+    class: DocClass,
     project: Option<FolderId>,
-    space_wide: bool,
 }
 
 /// Resolve a fresh mutation target using live facts.
@@ -158,9 +157,8 @@ async fn observe_note_with_class(
     };
     *observed_scope = Some(ObservedRouteScope {
         history: scope.scope().clone(),
-        class: Some(catalog.facts.class),
+        class: catalog.facts.class,
         project: catalog.facts.project.clone(),
-        space_wide: catalog.facts.project.is_none(),
     });
     corpus::admit_note_write(call, &scope, &catalog).await?;
     authorize_note_write_with_witness(
@@ -208,9 +206,8 @@ async fn observe_note_with_class(
     };
     *observed_scope = Some(ObservedRouteScope {
         history: route.scope.clone(),
-        class: Some(route.class),
+        class: route.class,
         project: route.project.clone(),
-        space_wide: route.project.is_none(),
     });
     if call.is_in_app() && !route_allowed_in_scope(&scope, &route) {
         return Err(DomainError::ResourceNotFound.into());
@@ -275,6 +272,7 @@ pub(in crate::mcp) async fn authorize_note_write_with_witness(
         provider,
         provider_scope,
         note,
+        facts.project.as_ref(),
         known_metadata,
         write_scope
             .auth()
@@ -374,6 +372,7 @@ pub(in crate::mcp) async fn witness_note_write_rejection(
     provider: &ToolCallContext<'_>,
     provider_scope: &SpaceContext,
     note: &NoteId,
+    expected_project: Option<&FolderId>,
     known_metadata: Option<&notarium_core::classes::ClassifiedMetadata>,
     space_writable: bool,
     error: &PortError,
@@ -386,14 +385,27 @@ pub(in crate::mcp) async fn witness_note_write_rejection(
     match error {
         PortError::Domain(DomainError::AbilityWriteForbidden) => {
             if is_primary || !provider_scope.auth().can_access_space_wide(space_id) {
-                record_known_or_id_note_witness(provider, provider_scope, note, known_metadata)
-                    .await?;
+                record_known_or_id_note_witness(
+                    provider,
+                    provider_scope,
+                    note,
+                    expected_project,
+                    known_metadata,
+                )
+                .await?;
             } else {
                 provider.record_skill_space_witness(space_id)?;
             }
         }
         PortError::Domain(DomainError::SpaceReadOnly) if space_writable => {
-            record_known_or_id_note_witness(provider, provider_scope, note, known_metadata).await?;
+            record_known_or_id_note_witness(
+                provider,
+                provider_scope,
+                note,
+                expected_project,
+                known_metadata,
+            )
+            .await?;
         }
         _ => {}
     }
@@ -404,6 +416,7 @@ async fn record_known_or_id_note_witness(
     provider: &ToolCallContext<'_>,
     provider_scope: &SpaceContext,
     note: &NoteId,
+    expected_project: Option<&FolderId>,
     known_metadata: Option<&notarium_core::classes::ClassifiedMetadata>,
 ) -> Result<(), PortError> {
     if let Some(meta) = known_metadata {
@@ -411,10 +424,14 @@ async fn record_known_or_id_note_witness(
             .await
             .map_err(|err| provider.collapse_hidden(err))
     } else {
-        corpus::record_note_origin_by_id(provider, provider_scope, note)
+        let live_project = corpus::record_note_origin_by_id(provider, provider_scope, note)
             .await
-            .map(|_| ())
-            .map_err(|err| provider.collapse_hidden(err))
+            .map_err(|err| provider.collapse_hidden(err))?;
+        if live_project.as_ref() != expected_project {
+            corpus::witness_folder_project_change(provider, provider_scope)
+                .map_err(|err| provider.collapse_hidden(err))?;
+        }
+        Ok(())
     }
 }
 
@@ -632,7 +649,13 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                         .map_err(|err| call.collapse_hidden(err))?;
                     return Ok(());
                 }
-                witness_readonly_note(call, &post_scope, &observed).await?;
+                witness_readonly_note(
+                    call,
+                    &post_scope,
+                    &observed,
+                    corpus::ReadOnlyReconfinement::Immediate,
+                )
+                .await?;
                 witness_project_drift(
                     &post_scope,
                     observed.metadata.current_project().map(|p| p.folder_id),
@@ -783,6 +806,7 @@ async fn witness_readonly_note(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     observed: &NoteMetadataSnapshot,
+    reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<(), PortError> {
     match corpus::note_metadata(call, scope, &observed.metadata).await {
         Err(error)
@@ -793,7 +817,8 @@ async fn witness_readonly_note(
             corpus::admit_note_metadata_write(call, scope, &observed.metadata)
                 .await
                 .map_err(|err| call.collapse_hidden(err))?;
-            let _ = witness_hidden_note_container(call, scope, &observed.metadata).await?;
+            let _ = witness_hidden_note_container(call, scope, &observed.metadata, reconfinement)
+                .await?;
             Ok(())
         }
         Err(error) => Err(call.collapse_hidden(error)),
@@ -812,14 +837,23 @@ pub(in crate::mcp) async fn authorize_metadata_note_write_with_witness(
     if let Err(error) = authorize_metadata_note_write(scope, metadata) {
         let ro_cp = call.egress_checkpoint();
         let space_writable = metadata.authorize_current_space_write(scope.auth()).is_ok();
+        let expected_project = metadata.current_project().map(|p| p.folder_id);
         let witness_res = if call.is_in_app()
             && space_writable
             && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
         {
-            witness_readonly_note(call, scope, observed).await
+            witness_readonly_note(call, scope, observed, reconfinement).await
         } else {
-            witness_note_write_rejection(call, scope, note, Some(metadata), space_writable, &error)
-                .await
+            witness_note_write_rejection(
+                call,
+                scope,
+                note,
+                expected_project.as_ref(),
+                Some(metadata),
+                space_writable,
+                &error,
+            )
+            .await
         };
         if let Err(err) = witness_res {
             call.rollback_egress(ro_cp);
@@ -1117,7 +1151,7 @@ async fn route_inner(
                                 scope.auth(),
                             ));
                     if space_metadata_probed && let Some(obs) = observed_slot.as_mut() {
-                        obs.space_wide = true;
+                        obs.project = None;
                     }
                     let stripped_segments = segment_count(destination)?
                         .checked_sub(segment_count(&suffix)?)
@@ -1215,12 +1249,13 @@ async fn route_inner(
                 return Err(call.collapse_hidden(err));
             }
             let required = observed_scope.as_ref().map(|obs| {
-                let req_proj = if obs.space_wide {
-                    super::RequiredProjectScope::SpaceWide
-                } else {
-                    super::RequiredProjectScope::from_option(obs.project.as_ref())
-                };
-                (&obs.history, obs.class, Some(req_proj))
+                (
+                    &obs.history,
+                    Some(obs.class),
+                    Some(super::RequiredProjectScope::from_option(
+                        obs.project.as_ref(),
+                    )),
+                )
             });
             return Err(call
                 .settle_pre_commit_error_delta(route_checkpoint, required, err)
@@ -1586,37 +1621,17 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
     let committed = match call.registry.engine.delete_note(writer, command).await {
         Ok(committed) => committed,
         Err(error) => {
-            if call.is_in_app() && corpus::provider_hidden(&error) {
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(call.collapse_hidden(error));
-            }
-            if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(error);
-            }
-            if let Err(err) = witness_commit_note_error(
+            return Err(settle_commit_note_error(
                 call,
                 &post_scope,
-                &route.note,
-                route.class,
-                route.project.as_ref(),
-                &error,
+                &route,
                 CommitErrorTarget::Note {
                     space_metadata_probed,
                 },
+                pre_commit,
+                error,
             )
-            .await
-            {
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(call.collapse_hidden(err));
-            }
-            return Err(error);
+            .await);
         }
     };
     call.mark_write_outcome(committed.replayed);
@@ -1952,35 +1967,15 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         {
             Ok(replayed) => replayed,
             Err(error) => {
-                if call.is_in_app() && corpus::provider_hidden(&error) {
-                    if !call.has_real_commit() {
-                        call.rollback_egress(pre_commit);
-                    }
-                    return Err(call.collapse_hidden(error));
-                }
-                if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                    if !call.has_real_commit() {
-                        call.rollback_egress(pre_commit);
-                    }
-                    return Err(error);
-                }
-                if let Err(err) = witness_commit_note_error(
+                return Err(settle_commit_note_error(
                     call,
                     &post_scope,
-                    &route.note,
-                    route.class,
-                    route.project.as_ref(),
-                    &error,
+                    &route,
                     CommitErrorTarget::Move(&dest),
+                    pre_commit,
+                    error,
                 )
-                .await
-                {
-                    if !call.has_real_commit() {
-                        call.rollback_egress(pre_commit);
-                    }
-                    return Err(call.collapse_hidden(err));
-                }
-                return Err(error);
+                .await);
             }
         };
         if let Some(committed) = replayed {
@@ -2032,35 +2027,15 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
     {
         Ok(committed) => committed,
         Err(error) => {
-            if call.is_in_app() && corpus::provider_hidden(&error) {
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(call.collapse_hidden(error));
-            }
-            if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(error);
-            }
-            if let Err(err) = witness_commit_note_error(
+            return Err(settle_commit_note_error(
                 call,
                 &post_scope,
-                &route.note,
-                route.class,
-                route.project.as_ref(),
-                &error,
+                &route,
                 CommitErrorTarget::Move(&dest),
+                pre_commit,
+                error,
             )
-            .await
-            {
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(call.collapse_hidden(err));
-            }
-            return Err(error);
+            .await);
         }
     };
     let committed = Committed {
@@ -2400,37 +2375,17 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
     {
         Ok(committed) => committed,
         Err(error) => {
-            if call.is_in_app() && corpus::provider_hidden(&error) {
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(call.collapse_hidden(error));
-            }
-            if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(error);
-            }
-            if let Err(err) = witness_commit_note_error(
+            return Err(settle_commit_note_error(
                 call,
                 &post_scope,
-                &route.note,
-                route.class,
-                route.project.as_ref(),
-                &error,
+                &route,
                 CommitErrorTarget::Note {
                     space_metadata_probed,
                 },
+                pre_commit,
+                error,
             )
-            .await
-            {
-                if !call.has_real_commit() {
-                    call.rollback_egress(pre_commit);
-                }
-                return Err(call.collapse_hidden(err));
-            }
-            return Err(error);
+            .await);
         }
     };
     call.mark_write_outcome(committed.replayed);
@@ -2451,6 +2406,45 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
     })
 }
 
+async fn settle_commit_note_error(
+    call: &ToolCallContext<'_>,
+    post_scope: &SpaceContext,
+    route: &NoteRoute,
+    target: CommitErrorTarget<'_>,
+    pre_commit: notarium_core::ports::BranchEgressScope,
+    error: PortError,
+) -> PortError {
+    if call.is_in_app() && corpus::provider_hidden(&error) {
+        if !call.has_real_commit() {
+            call.rollback_egress(pre_commit);
+        }
+        return call.collapse_hidden(error);
+    }
+    if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+        if !call.has_real_commit() {
+            call.rollback_egress(pre_commit);
+        }
+        return error;
+    }
+    if let Err(err) = witness_commit_note_error(
+        call,
+        post_scope,
+        &route.note,
+        route.class,
+        route.project.as_ref(),
+        &error,
+        target,
+    )
+    .await
+    {
+        if !call.has_real_commit() {
+            call.rollback_egress(pre_commit);
+        }
+        return call.collapse_hidden(err);
+    }
+    error
+}
+
 pub(super) async fn witness_hidden_note_receipt(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -2469,7 +2463,13 @@ pub(super) async fn witness_hidden_note_receipt(
     )
     .await?;
     let scope = call.reconfine_post_write_keeping_caches(scope).await?;
-    witness_hidden_note_container(call, &scope, &observed.metadata).await
+    witness_hidden_note_container(
+        call,
+        &scope,
+        &observed.metadata,
+        corpus::ReadOnlyReconfinement::Immediate,
+    )
+    .await
 }
 
 pub(super) async fn witness_cached_folder(
@@ -2587,6 +2587,7 @@ pub(super) async fn witness_hidden_note_container(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     metadata: &notarium_core::classes::ClassifiedMetadata,
+    reconfinement: corpus::ReadOnlyReconfinement,
 ) -> Result<(Option<FolderId>, SpaceContext), PortError> {
     metadata.can_view(scope.auth())?;
     let cp = call.egress_checkpoint();
@@ -2710,7 +2711,10 @@ pub(super) async fn witness_hidden_note_container(
                 Err(error) => return Err(error),
             }
         }
-        let post_scope = if did_async_rpc && call.is_in_app() {
+        let post_scope = if did_async_rpc
+            && call.is_in_app()
+            && reconfinement == corpus::ReadOnlyReconfinement::Immediate
+        {
             let refreshed = call
                 .reconfine_post_write_keeping_caches(scope.clone())
                 .await?;
@@ -2936,4 +2940,42 @@ async fn read_note_receipt(
         }
     }
     Ok((value, confined))
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::ProjectRoute;
+    use notarium_core::{
+        ids::{ContentDigest, FolderId, HistoryIncarnation, SpaceId},
+        model::{FolderRef, HistoryScope},
+    };
+
+    #[test]
+    fn project_route_rejects_journal_record_missing_leaf_prefix_digest() {
+        let route = ProjectRoute {
+            reference: FolderRef {
+                space_id: SpaceId::from_bytes([1; 16]),
+                folder_id: FolderId::from_bytes([2; 16]),
+            },
+            scope: HistoryScope {
+                space_id: SpaceId::from_bytes([1; 16]),
+                incarnation: HistoryIncarnation::from_bytes([3; 16]),
+            },
+            project_prefix_digest: (2, ContentDigest::from_bytes([4; 32])),
+            leaf_prefix_digest: ContentDigest::from_bytes([5; 32]),
+            space_metadata_probed: false,
+        };
+        let mut encoded = serde_json::to_value(&route).unwrap();
+        encoded
+            .as_object_mut()
+            .unwrap()
+            .remove("leaf_prefix_digest")
+            .unwrap();
+        let err = serde_json::from_value::<ProjectRoute>(encoded)
+            .expect_err("ProjectRoute must require leaf_prefix_digest without a default");
+        assert!(
+            err.to_string().contains("leaf_prefix_digest"),
+            "unexpected serde error: {err}"
+        );
+    }
 }

@@ -1101,10 +1101,14 @@ async fn preserve_edit_body_witness_on_error(
             if !scope_allowed(&confined) {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let (live_project, next_scope) =
-                super::witness_hidden_note_container(call, &confined, &observed.metadata)
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
+            let (live_project, next_scope) = super::witness_hidden_note_container(
+                call,
+                &confined,
+                &observed.metadata,
+                corpus::ReadOnlyReconfinement::Immediate,
+            )
+            .await
+            .map_err(|err| call.collapse_hidden(err))?;
             confined = next_scope;
             if !scope_allowed(&confined) {
                 return Err(DomainError::ResourceNotFound.into());

@@ -107,6 +107,7 @@ async fn vault_move_rechecks_the_active_lease_in_the_writer() {
             ctx.clone(),
             &binding,
             original.clone(),
+            Vec::new(),
             VaultPath {
                 relative: "target.md".into(),
                 key: "target.md".into(),

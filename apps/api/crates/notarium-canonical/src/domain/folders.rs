@@ -61,6 +61,13 @@ pub(super) enum FolderChange {
     Archive(SetProjectArchived),
 }
 
+pub(crate) struct VaultFolderRenameGuard {
+    pub(crate) binding: crate::vault::VaultBinding,
+    pub(crate) note: NoteId,
+    pub(crate) expected_note_revision: RevisionId,
+    pub(crate) expected_ancestors: Vec<FolderId>,
+}
+
 pub(super) fn write<T>(
     store: &CanonicalStore,
     ctx: SpaceContext,
@@ -75,13 +82,37 @@ pub(super) fn write<T>(
             preconditions: request.preconditions,
             input: change(request.input),
         },
+        None,
     ))
+}
+
+pub(crate) async fn rename_for_vault_note(
+    store: &CanonicalStore,
+    ctx: SpaceContext,
+    request: Mutation<RenameFolder>,
+    guard: VaultFolderRenameGuard,
+) -> Result<Committed<FolderRevision>, PortError> {
+    if guard.expected_ancestors.last() != Some(&request.input.folder) {
+        return Err(crate::vault::observation_changed());
+    }
+    submit(
+        store,
+        ctx,
+        Mutation {
+            identity: request.identity,
+            preconditions: request.preconditions,
+            input: FolderChange::Rename(request.input),
+        },
+        Some(guard),
+    )
+    .await
 }
 
 async fn submit(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<FolderChange>,
+    vault_guard: Option<VaultFolderRenameGuard>,
 ) -> Result<Committed<FolderRevision>, PortError> {
     validate_mutation_identity(&ctx, &request.identity)?;
     crate::domain::common::require_revision_only(&request.preconditions)?;
@@ -94,6 +125,7 @@ async fn submit(
     {
         return Err(DomainError::validation(ValidationReason::InvalidState).into());
     }
+    let replay_contains_project = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (kind, op, folder, fingerprint, policy) = match &request.input {
         FolderChange::Move(m) => (
             "move_folder",
@@ -101,7 +133,10 @@ async fn submit(
             &m.folder,
             encode_msgpack(&(&m.folder, &m.new_parent))?,
             ReplayPolicy::Documents(vec![
-                ReplayResource::WriteFolderSubtree(m.folder.clone()),
+                ReplayResource::WriteFolderSubtree(
+                    m.folder.clone(),
+                    std::sync::Arc::clone(&replay_contains_project),
+                ),
                 ReplayResource::WriteFolder(m.new_parent.clone()),
             ]),
         ),
@@ -110,7 +145,10 @@ async fn submit(
             "rename",
             &r.folder,
             encode_msgpack(&(&r.folder, &r.name))?,
-            ReplayPolicy::Documents(vec![ReplayResource::WriteFolderSubtree(r.folder.clone())]),
+            ReplayPolicy::Documents(vec![ReplayResource::WriteFolderSubtree(
+                r.folder.clone(),
+                std::sync::Arc::clone(&replay_contains_project),
+            )]),
         ),
         FolderChange::RenameProject(r) => (
             "rename_project",
@@ -119,7 +157,10 @@ async fn submit(
             encode_msgpack(&(&r.folder, &r.project_slug, &r.display_name))?,
             ReplayPolicy::Documents(vec![
                 ReplayResource::SpaceWideWrite,
-                ReplayResource::WriteFolderSubtree(r.folder.clone()),
+                ReplayResource::WriteFolderSubtree(
+                    r.folder.clone(),
+                    std::sync::Arc::clone(&replay_contains_project),
+                ),
             ]),
         ),
         FolderChange::Mark(m) => (
@@ -145,10 +186,27 @@ async fn submit(
         })
         .await?;
     space.scope.check(ctx.scope())?;
-    let identity = derive_command_identity_spec(&ctx, &request.identity, kind, &fingerprint)
+    let mut identity = derive_command_identity_spec(&ctx, &request.identity, kind, &fingerprint)
         .with_preconditions(&request.preconditions)
         .with_policy(&auth, policy);
+    if let Some(guard) = &vault_guard {
+        let witness = CanonicalStore::encode_command_outcome(&(
+            guard.binding.generation,
+            guard.binding.root_identity,
+            &guard.note,
+            &guard.expected_note_revision,
+            &guard.expected_ancestors,
+        ))?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"vault-folder-rename-v1");
+        hash.update(identity.command_hash.as_bytes());
+        hash.update(&witness);
+        identity.command_hash =
+            notarium_core::ids::ContentDigest::from_bytes(*hash.finalize().as_bytes());
+        identity.require_vault_binding(&guard.binding)?;
+    }
     let folder = folder.clone();
+    let check_ctx = ctx.clone();
     let intent = PreparedWriteIntent {
         scope: space.scope,
         active_epoch: space.active_epoch,
@@ -159,6 +217,25 @@ async fn submit(
         execute: Box::new(move |tx, item| {
             Box::pin(async move {
                 let live = load_space_record(tx, &item.scope.space_id).await?;
+                if let Some(guard) = &vault_guard {
+                    crate::vault::require_active_binding_tx(
+                        tx,
+                        &live.scope,
+                        check_ctx.auth(),
+                        guard.binding.generation,
+                        guard.binding.root_identity,
+                    )
+                    .await?;
+                    crate::vault::require_vault_note_ancestors_tx(
+                        tx,
+                        &live,
+                        &check_ctx,
+                        &guard.note,
+                        &guard.expected_note_revision,
+                        &guard.expected_ancestors,
+                    )
+                    .await?;
+                }
                 let (before, after, _, contains_project) =
                     apply_change(tx, &live, &auth, &folder, expected, request.input).await?;
                 let seq = item.alloc_next_seq()?;
@@ -177,9 +254,12 @@ async fn submit(
             })
         }),
     };
-    let (stored, replayed) = deadline
+    let (mut stored, replayed) = deadline
         .submit_with_replay::<StoredCommittedFolderRevV1>(store, &ctx.budget, intent)
         .await?;
+    if replayed && replay_contains_project.load(std::sync::atomic::Ordering::Acquire) {
+        stored.value.contains_project = true;
+    }
     Ok(stored.into_committed(replayed))
 }
 
@@ -448,7 +528,8 @@ async fn apply_change(
         && after.display_name == prev_display_name
         && after.project_slug == prev_project_slug
         && (!after.is_root || after_root_name == prev_root_name);
-    Ok((prev, after, unchanged, subtree.contains_project))
+    let contains_project = after.is_project || subtree.contains_project;
+    Ok((prev, after, unchanged, contains_project))
 }
 
 pub(crate) async fn preflight_folder_change_tx(

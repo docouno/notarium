@@ -49,7 +49,7 @@ impl ControlService {
             row.insert(tx.inner_mut()).await?;
             let revision=next(current.revision)?;
             execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&current.user_id)?;
-            Ok(ControlCommit{value:IssuedOneTime{token:token.secret,purpose:request.purpose,expires_at_ms:expires_at},revision:notarium_core::ids::ControlRevision::new(revision as u64)?})
+            Ok(ControlCommit{value:IssuedOneTime{token:token.secret,purpose:request.purpose,expires_at_ms:expires_at},revision:notarium_core::ids::ControlRevision::new(revision as u64)?,replayed:false})
         },CommitEffect::NotCommitted).await?;
         budget.commit_tx(tx).await?;
         Ok(result)

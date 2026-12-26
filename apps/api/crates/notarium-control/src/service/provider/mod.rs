@@ -242,7 +242,7 @@ impl ProviderService {
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.write(budget.clone()).await?;
-        let (revision, saved, enqueued) = budget
+        let (revision, saved, enqueued, replayed) = budget
             .run(
                 async {
                     let (_, owner) = self
@@ -256,7 +256,7 @@ impl ProviderService {
                         .await?;
                     if let Some((revision, saved)) = command.replay::<T>(tx.inner_mut()).await? {
                         authorize_replay(tx.inner_mut(), &owner, &saved.value).await?;
-                        return Ok((revision, saved, Vec::new()));
+                        return Ok((revision, saved, Vec::new(), true));
                     }
                     authorize_fresh(tx.inner_mut(), &owner).await?;
                     expect_revision(&owner, command.identity.expected)?;
@@ -281,7 +281,7 @@ impl ProviderService {
                     let enqueued = events.clone();
                     let saved = SavedResult { value, events };
                     command.save(tx.inner_mut(), revision, &saved, now).await?;
-                    Ok((revision, saved, enqueued))
+                    Ok((revision, saved, enqueued, false))
                 },
                 CommitEffect::NotCommitted,
             )
@@ -295,6 +295,7 @@ impl ProviderService {
         Ok(ControlCommit {
             revision,
             value: saved.value,
+            replayed,
         })
     }
     async fn mutate_authorized_inner<T, A, F>(
@@ -319,7 +320,7 @@ impl ProviderService {
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.write(budget.clone()).await?;
-        let (revision, saved, enqueued) = budget.run(async {
+        let (revision, saved, enqueued, replayed) = budget.run(async {
             let scope = if scoped {
                 ManagerScope::TargetScoped
             } else {
@@ -331,7 +332,7 @@ impl ProviderService {
                 .await?;
             authorize(tx.inner_mut(), &owner).await?;
             if let Some((revision, saved)) = command.replay::<T>(tx.inner_mut()).await? {
-                return Ok((revision, saved, Vec::new()));
+                return Ok((revision, saved, Vec::new(), true));
             }
             expect_revision(&owner, command.identity.expected)?;
             let now = self.control.clock.now_ms()?;
@@ -346,7 +347,7 @@ impl ProviderService {
             let enqueued = events.clone();
             let saved = SavedResult { value, events };
             command.save(tx.inner_mut(), revision, &saved, now).await?;
-            Ok((revision, saved, enqueued))
+            Ok((revision, saved, enqueued, false))
         }, CommitEffect::NotCommitted).await?;
         self.control
             .commit_revocations(tx, &budget, &enqueued)
@@ -357,6 +358,7 @@ impl ProviderService {
         Ok(ControlCommit {
             revision,
             value: saved.value,
+            replayed,
         })
     }
 }

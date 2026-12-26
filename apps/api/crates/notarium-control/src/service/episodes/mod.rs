@@ -945,7 +945,17 @@ impl ControlService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        budget.commit_tx(tx).await?;
+        let replayed = replayed_loaded.is_some();
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
+        let read_effect = if replayed {
+            CommitEffect::NotCommitted
+        } else {
+            CommitEffect::Unknown
+        };
         let value = async {
             let loaded = match replayed_loaded {
                 Some(loaded) => loaded,
@@ -956,28 +966,38 @@ impl ControlService {
                     let loaded = budget
                         .run(
                             self.load_started_db(rtx.inner_mut(), &current, started_value),
-                            CommitEffect::Unknown,
+                            read_effect,
                         )
                         .await;
-                    budget.run(rtx.finish(), CommitEffect::Unknown).await?;
+                    budget.run(rtx.finish(), read_effect).await?;
                     loaded?
                 }
             };
             let value = match loaded {
                 LoadedStartedDb::New(ep) => EpisodeStartResult::New(
-                    self.finish_episode_projection(&budget, CommitEffect::Unknown, &current, ep)
+                    self.finish_episode_projection(&budget, read_effect, &current, ep)
                         .await?,
                 ),
                 LoadedStartedDb::Resumed(ep) => EpisodeStartResult::Resumed(
-                    self.finish_episode_projection(&budget, CommitEffect::Unknown, &current, ep)
+                    self.finish_episode_projection(&budget, read_effect, &current, ep)
                         .await?,
                 ),
             };
             Ok(value)
         }
         .await
-        .map_err(post_commit_episode_read_error)?;
-        Ok(ControlCommit { value, revision })
+        .map_err(|err| {
+            if replayed {
+                err
+            } else {
+                post_commit_episode_read_error(err)
+            }
+        })?;
+        Ok(ControlCommit {
+            value,
+            revision,
+            replayed,
+        })
     }
 
     pub async fn update_episode(
@@ -1118,7 +1138,7 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision, current, saved_id) = budget
+        let (revision, current, saved_id, replayed) = budget
             .run(
                 async {
                     let auth = self
@@ -1164,7 +1184,7 @@ impl ControlService {
                         ) {
                             return Err(DomainError::ResourceNotFound.into());
                         }
-                        return Ok((revision, current, saved.value));
+                        return Ok((revision, current, saved.value, true));
                     }
                     if matches!(full_name, Some(Some(_))) && !named_episode_admitted(current.auth())
                     {
@@ -1283,27 +1303,46 @@ impl ControlService {
                         events: vec![],
                     };
                     command.save(tx.inner_mut(), revision, &saved, now).await?;
-                    Ok((revision, current, saved.value))
+                    Ok((revision, current, saved.value, false))
                 },
                 CommitEffect::NotCommitted,
             )
             .await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
+        let read_effect = if replayed {
+            CommitEffect::NotCommitted
+        } else {
+            CommitEffect::Unknown
+        };
         let value = async {
             let mut rtx = self.store.read(budget.clone()).await?;
             let loaded = budget
                 .run(
                     self.load_episode_db(rtx.inner_mut(), &current, &saved_id),
-                    CommitEffect::Unknown,
+                    read_effect,
                 )
                 .await;
-            budget.run(rtx.finish(), CommitEffect::Unknown).await?;
-            self.finish_episode_projection(&budget, CommitEffect::Unknown, &current, loaded?)
+            budget.run(rtx.finish(), read_effect).await?;
+            self.finish_episode_projection(&budget, read_effect, &current, loaded?)
                 .await
         }
         .await
-        .map_err(post_commit_episode_read_error)?;
-        Ok(ControlCommit { revision, value })
+        .map_err(|err| {
+            if replayed {
+                err
+            } else {
+                post_commit_episode_read_error(err)
+            }
+        })?;
+        Ok(ControlCommit {
+            revision,
+            value,
+            replayed,
+        })
     }
 }
 

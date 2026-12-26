@@ -63,10 +63,10 @@ impl OAuthService {
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.control.store.write(budget.clone()).await?;
-        let (revision,saved,enqueued)=budget.run(async {
+        let (revision,saved,enqueued,replayed)=budget.run(async {
             let (_,user)=self.control.manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;
             if ctx.auth().is_space_narrowed() {return Err(access_denied());}
-            if let Some((revision,saved))=command.replay::<()>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
+            if let Some((revision,saved))=command.replay::<()>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new(),true));}
             expect_revision(&user,command.identity.expected)?;
             let grant = rows!(
                 tx.inner_mut(),
@@ -96,7 +96,7 @@ impl OAuthService {
             let revision=ControlRevision::new(revision as u64)?;
             let saved=SavedResult {value:(),events};
             command.save(tx.inner_mut(),revision,&saved,now).await?;
-            Ok((revision,saved,enqueued))
+            Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
         self.control
             .commit_revocations(tx, &budget, &enqueued)
@@ -107,6 +107,7 @@ impl OAuthService {
         Ok(ControlCommit {
             revision,
             value: (),
+            replayed,
         })
     }
 }

@@ -68,6 +68,30 @@ struct ObservedFolderScope {
     requires_space_wide: bool,
 }
 
+#[derive(Clone, Copy)]
+struct FolderErrorScope<'a> {
+    mutation_class: DocClass,
+    addressed_project: Option<&'a FolderId>,
+    planned_project: Option<&'a FolderId>,
+    requires_space_wide: bool,
+    record_space_metadata: bool,
+}
+
+impl ObservedFolderScope {
+    fn preflight_error_scope<'a>(
+        &'a self,
+        planned_project: Option<&'a FolderId>,
+    ) -> FolderErrorScope<'a> {
+        FolderErrorScope {
+            mutation_class: self.mutation_class,
+            addressed_project: self.addressed_project.as_ref(),
+            planned_project,
+            requires_space_wide: self.requires_space_wide,
+            record_space_metadata: false,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 enum FolderOperation {
     Unchanged { move_parent: Option<FolderId> },
@@ -114,32 +138,29 @@ fn parse_args(name: ToolName, args: Value) -> Result<ParsedFolderArgs, PortError
 async fn confine_folder_scope(
     call: &ToolCallContext<'_>,
     post_scope: SpaceContext,
-    mutation_class: DocClass,
-    addressed_project: Option<&FolderId>,
-    requires_space_wide: bool,
-    record_space_metadata: bool,
+    error_scope: FolderErrorScope<'_>,
 ) -> Result<SpaceContext, PortError> {
     let confined = call.confine_post_write_scope(post_scope).await?;
+    let space_id = &confined.scope().space_id;
     if call.is_in_app() {
-        let space_id = &confined.scope().space_id;
         if !confined
             .auth()
             .spaces()
             .get(space_id)
-            .is_some_and(|grant| grant.read_classes.contains(&mutation_class))
+            .is_some_and(|grant| grant.read_classes.contains(&error_scope.mutation_class))
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        if let Some(addressed) = addressed_project
+        if let Some(addressed) = error_scope.addressed_project
             && !confined.auth().can_access_project(space_id, addressed)
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        if requires_space_wide {
-            authorize_space_wide_project_folder_op(call, &confined).await?;
-            if record_space_metadata {
-                call.record_space_metadata_witness(space_id)?;
-            }
+    }
+    if error_scope.requires_space_wide {
+        authorize_space_wide_project_folder_op(call, &confined).await?;
+        if call.is_in_app() && error_scope.record_space_metadata {
+            call.record_space_metadata_witness(space_id)?;
         }
     }
     Ok(confined)
@@ -154,22 +175,24 @@ impl FolderRoute {
                 && (self.is_project || self.contains_project))
     }
 
+    fn error_scope(&self, name: ToolName) -> FolderErrorScope<'_> {
+        let requires_space_wide = self.requires_space_wide_post_write(name);
+        FolderErrorScope {
+            mutation_class: self.mutation_class,
+            addressed_project: self.addressed_project.as_ref(),
+            planned_project: self.planned_project.as_ref(),
+            requires_space_wide,
+            record_space_metadata: requires_space_wide,
+        }
+    }
+
     async fn confine_post_write(
         &self,
         call: &ToolCallContext<'_>,
         post_scope: SpaceContext,
         name: ToolName,
     ) -> Result<SpaceContext, PortError> {
-        let requires_space_wide = self.requires_space_wide_post_write(name);
-        confine_folder_scope(
-            call,
-            post_scope,
-            self.mutation_class,
-            self.addressed_project.as_ref(),
-            requires_space_wide,
-            requires_space_wide,
-        )
-        .await
+        confine_folder_scope(call, post_scope, self.error_scope(name)).await
     }
 
     async fn witness_project_drift(
@@ -258,6 +281,7 @@ fn proof_ancestors_unchanged(
 
 struct FolderAddress {
     scope: SpaceContext,
+    mutation_class: DocClass,
     project: Option<FolderSnapshot>,
     space_metadata_probed: bool,
 }
@@ -267,6 +291,7 @@ impl FolderAddress {
         call: &ToolCallContext<'_>,
         project: Option<&str>,
         episode: Option<&EpisodeId>,
+        observed_scope: &mut Option<ObservedFolderScope>,
     ) -> Result<Self, PortError> {
         if let Some(pin) = call.auth.pinned_write_space() {
             let pin_scope = session::space(call, pin).await?;
@@ -287,7 +312,7 @@ impl FolderAddress {
             return Err(DomainError::SpaceReadOnly.into());
         }
         let scope = session::space(call, &space).await?;
-        scope.auth().folder_mutation_class(&space)?;
+        let mutation_class = scope.auth().folder_mutation_class(&space)?;
         let grant = scope
             .auth()
             .spaces()
@@ -301,12 +326,19 @@ impl FolderAddress {
         let base = selected
             .map(|p| p.folder_id)
             .or_else(|| grant.project_root.clone());
+        *observed_scope = Some(ObservedFolderScope {
+            history: scope.scope().clone(),
+            mutation_class,
+            addressed_project: base.clone(),
+            requires_space_wide: base.is_none(),
+        });
         let project = match base {
             Some(id) => Some(snapshot_by_id(call, &scope, &id).await?),
             None => None,
         };
         Ok(Self {
             scope,
+            mutation_class,
             project,
             space_metadata_probed: false,
         })
@@ -500,32 +532,18 @@ async fn witness_folder_pair(
     Ok(())
 }
 
-enum FolderErrorContext<'a> {
-    Preflight {
-        mutation_class: DocClass,
-        addressed_project: Option<&'a FolderId>,
-        planned_project: Option<&'a FolderId>,
-        requires_space_wide: bool,
-        pre_commit: &'a notarium_core::ports::BranchEgressScope,
-    },
-    PostWrite(&'a FolderRoute, &'a notarium_core::ports::BranchEgressScope),
-}
-
 async fn map_folder_error(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     folder: &FolderRef,
     dest_folder: Option<&FolderRef>,
-    context: FolderErrorContext<'_>,
+    error_scope: FolderErrorScope<'_>,
+    pre_commit: &notarium_core::ports::BranchEgressScope,
     error: PortError,
 ) -> PortError {
     if !call.is_in_app() {
         return error;
     }
-    let pre_commit = match context {
-        FolderErrorContext::Preflight { pre_commit, .. } => pre_commit,
-        FolderErrorContext::PostWrite(_, checkpoint) => checkpoint,
-    };
     if corpus::provider_hidden(&error) {
         let collapsed = call.collapse_hidden(error);
         call.rollback_uncommitted_hidden(pre_commit.clone(), &collapsed);
@@ -538,33 +556,8 @@ async fn map_folder_error(
         return error;
     }
     let confined = || async {
-        let pair = match &context {
-            FolderErrorContext::Preflight {
-                mutation_class,
-                addressed_project,
-                planned_project,
-                requires_space_wide,
-                ..
-            } => (
-                confine_folder_scope(
-                    call,
-                    scope.clone(),
-                    *mutation_class,
-                    *addressed_project,
-                    *requires_space_wide,
-                    false,
-                )
-                .await?,
-                *planned_project,
-            ),
-            FolderErrorContext::PostWrite(route, _) => (
-                route
-                    .confine_post_write(call, scope.clone(), call.tool)
-                    .await?,
-                route.planned_project.as_ref(),
-            ),
-        };
-        Ok::<_, PortError>(pair)
+        let confined_scope = confine_folder_scope(call, scope.clone(), error_scope).await?;
+        Ok::<_, PortError>((confined_scope, error_scope.planned_project))
     };
     let executed_space_wide = scope.auth().can_access_space_wide(&scope.scope().space_id);
     // Keep the witness future out of each folder planning and write branch.
@@ -650,14 +643,12 @@ async fn map_folder_error(
             }
             _ => {}
         }
-        if notarium_core::auth::PendingTaint::commits_on_error(&error) {
-            let (post_scope, _) = confined().await?;
-            if !crate::mcp::egress_allowed_under_scope(
-                &post_scope,
-                &call.egress_delta_since(pre_commit),
-            ) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
+        let (post_scope, _) = confined().await?;
+        if !crate::mcp::egress_allowed_under_scope(
+            &post_scope,
+            &call.egress_delta_since(pre_commit),
+        ) {
+            return Err(DomainError::ResourceNotFound.into());
         }
         Ok(())
     })
@@ -747,15 +738,11 @@ async fn authorize_move_parent_direct_write(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn authorize_source_write(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     source: &FolderSnapshot,
-    mutation_class: DocClass,
-    addressed_project: Option<&FolderId>,
-    planned_project: Option<&FolderId>,
-    requires_space_wide: bool,
+    error_scope: FolderErrorScope<'_>,
     pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<(), PortError> {
     if let Err(error) = authorize_folder_direct_write(call, scope, source).await {
@@ -764,13 +751,8 @@ async fn authorize_source_write(
             scope,
             &source.reference,
             None,
-            FolderErrorContext::Preflight {
-                mutation_class,
-                addressed_project,
-                planned_project,
-                requires_space_wide,
-                pre_commit,
-            },
+            error_scope,
+            pre_commit,
             error,
         )
         .await);
@@ -786,27 +768,22 @@ async fn plan(
 ) -> Result<FolderRoute, PortError> {
     match parsed {
         ParsedFolderArgs::Move(args) => {
-            let mut address =
-                FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
-            let mutation_class = address
-                .scope
-                .auth()
-                .folder_mutation_class(&address.scope.scope().space_id)?;
+            let mut address = FolderAddress::open(
+                call,
+                args.project.as_deref(),
+                args.session.as_ref(),
+                observed_scope,
+            )
+            .await?;
+            let mutation_class = address.mutation_class;
             let addressed_project = address
                 .project
                 .as_ref()
                 .map(|p| p.reference.folder_id.clone());
-            *observed_scope = Some(ObservedFolderScope {
-                history: address.scope.scope().clone(),
-                mutation_class,
-                addressed_project: addressed_project.clone(),
-                requires_space_wide: addressed_project.is_none(),
-            });
             let source = address.resolve(call, &args.folder).await?;
-            if let Some(obs) = observed_scope.as_mut() {
-                obs.requires_space_wide |=
-                    address.space_metadata_probed || source.project_meta.is_some();
-            }
+            let obs = observed_scope.as_mut().expect("observed_scope initialized");
+            obs.requires_space_wide |=
+                address.space_metadata_probed || source.project_meta.is_some();
             admit_folder_snapshot(call, &address.scope, &source).await?;
             if source.project_meta.is_some() {
                 authorize_space_wide_project_folder_op(call, &address.scope)
@@ -814,17 +791,12 @@ async fn plan(
                     .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
             }
             let planned_project = addressed_project.as_ref().or(source.project.as_ref());
-            let source_wide = addressed_project.is_none()
-                || address.space_metadata_probed
-                || source.project_meta.is_some();
+            let source_error_scope = obs.preflight_error_scope(planned_project);
             authorize_source_write(
                 call,
                 &address.scope,
                 &source,
-                mutation_class,
-                addressed_project.as_ref(),
-                planned_project,
-                source_wide,
+                source_error_scope,
                 pre_commit,
             )
             .await?;
@@ -834,36 +806,24 @@ async fn plan(
                     &address.scope,
                     &source.reference,
                     None,
-                    FolderErrorContext::Preflight {
-                        mutation_class,
-                        addressed_project: addressed_project.as_ref(),
-                        planned_project,
-                        requires_space_wide: source_wide,
-                        pre_commit,
-                    },
+                    source_error_scope,
+                    pre_commit,
                     invalid(ValidationReason::InvalidState),
                 )
                 .await);
             }
             let dest = address.resolve(call, &args.to_folder).await?;
-            if let Some(obs) = observed_scope.as_mut() {
-                obs.requires_space_wide |= address.space_metadata_probed;
-            }
+            obs.requires_space_wide |= address.space_metadata_probed;
             admit_folder_snapshot(call, &address.scope, &dest).await?;
-            let requires_space_wide = source_wide || address.space_metadata_probed;
+            let dest_error_scope = obs.preflight_error_scope(planned_project);
             if let Err(error) = authorize_folder_direct_write(call, &address.scope, &dest).await {
                 return Err(map_folder_error(
                     call,
                     &address.scope,
                     &source.reference,
                     Some(&dest.reference),
-                    FolderErrorContext::Preflight {
-                        mutation_class,
-                        addressed_project: addressed_project.as_ref(),
-                        planned_project,
-                        requires_space_wide,
-                        pre_commit,
-                    },
+                    dest_error_scope,
+                    pre_commit,
                     error,
                 )
                 .await);
@@ -889,13 +849,8 @@ async fn plan(
                         &address.scope,
                         &source.reference,
                         Some(&dest.reference),
-                        FolderErrorContext::Preflight {
-                            mutation_class,
-                            addressed_project: addressed_project.as_ref(),
-                            planned_project,
-                            requires_space_wide,
-                            pre_commit,
-                        },
+                        dest_error_scope,
+                        pre_commit,
                         error,
                     )
                     .await);
@@ -925,27 +880,22 @@ async fn plan(
             }
         }
         ParsedFolderArgs::Rename(args) => {
-            let mut address =
-                FolderAddress::open(call, args.project.as_deref(), args.session.as_ref()).await?;
-            let mutation_class = address
-                .scope
-                .auth()
-                .folder_mutation_class(&address.scope.scope().space_id)?;
+            let mut address = FolderAddress::open(
+                call,
+                args.project.as_deref(),
+                args.session.as_ref(),
+                observed_scope,
+            )
+            .await?;
+            let mutation_class = address.mutation_class;
             let addressed_project = address
                 .project
                 .as_ref()
                 .map(|p| p.reference.folder_id.clone());
-            *observed_scope = Some(ObservedFolderScope {
-                history: address.scope.scope().clone(),
-                mutation_class,
-                addressed_project: addressed_project.clone(),
-                requires_space_wide: addressed_project.is_none(),
-            });
             let source = address.resolve(call, &args.folder).await?;
-            if let Some(obs) = observed_scope.as_mut() {
-                obs.requires_space_wide |=
-                    address.space_metadata_probed || source.project_meta.is_some();
-            }
+            let obs = observed_scope.as_mut().expect("observed_scope initialized");
+            obs.requires_space_wide |=
+                address.space_metadata_probed || source.project_meta.is_some();
             admit_folder_snapshot(call, &address.scope, &source).await?;
             if source.project_meta.is_some() {
                 authorize_space_wide_project_folder_op(call, &address.scope)
@@ -953,33 +903,16 @@ async fn plan(
                     .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
             }
             let planned_project = addressed_project.as_ref().or(source.project.as_ref());
-            let requires_space_wide = addressed_project.is_none()
-                || address.space_metadata_probed
-                || source.project_meta.is_some();
-            authorize_source_write(
-                call,
-                &address.scope,
-                &source,
-                mutation_class,
-                addressed_project.as_ref(),
-                planned_project,
-                requires_space_wide,
-                pre_commit,
-            )
-            .await?;
+            let error_scope = obs.preflight_error_scope(planned_project);
+            authorize_source_write(call, &address.scope, &source, error_scope, pre_commit).await?;
             if source.is_root {
                 return Err(map_folder_error(
                     call,
                     &address.scope,
                     &source.reference,
                     None,
-                    FolderErrorContext::Preflight {
-                        mutation_class,
-                        addressed_project: addressed_project.as_ref(),
-                        planned_project,
-                        requires_space_wide,
-                        pre_commit,
-                    },
+                    error_scope,
+                    pre_commit,
                     invalid(ValidationReason::InvalidState),
                 )
                 .await);
@@ -1004,13 +937,8 @@ async fn plan(
                         &address.scope,
                         &source.reference,
                         None,
-                        FolderErrorContext::Preflight {
-                            mutation_class,
-                            addressed_project: addressed_project.as_ref(),
-                            planned_project,
-                            requires_space_wide,
-                            pre_commit,
-                        },
+                        error_scope,
+                        pre_commit,
                         error,
                     )
                     .await);
@@ -1056,19 +984,18 @@ async fn plan(
                 .inspect_err(|err| call.rollback_uncommitted_hidden(pre_commit.clone(), err))?;
             let source = snapshot_by_id(call, &scope, &project.folder.folder_id).await?;
             let planned_project = Some(&project.folder.folder_id);
+            let error_scope = observed_scope
+                .as_ref()
+                .expect("observed_scope initialized")
+                .preflight_error_scope(planned_project);
             if source.revision != project.revision {
                 return Err(map_folder_error(
                     call,
                     &scope,
                     &source.reference,
                     None,
-                    FolderErrorContext::Preflight {
-                        mutation_class,
-                        addressed_project: planned_project,
-                        planned_project,
-                        requires_space_wide: true,
-                        pre_commit,
-                    },
+                    error_scope,
+                    pre_commit,
                     DomainError::RevisionConflict {
                         current: source.revision,
                         lineage: None,
@@ -1078,17 +1005,7 @@ async fn plan(
                 .await);
             }
             admit_folder_snapshot(call, &scope, &source).await?;
-            authorize_source_write(
-                call,
-                &scope,
-                &source,
-                mutation_class,
-                planned_project,
-                planned_project,
-                true,
-                pre_commit,
-            )
-            .await?;
+            authorize_source_write(call, &scope, &source, error_scope, pre_commit).await?;
             let outcome = match call
                 .registry
                 .catalog
@@ -1110,13 +1027,8 @@ async fn plan(
                         &scope,
                         &source.reference,
                         None,
-                        FolderErrorContext::Preflight {
-                            mutation_class,
-                            addressed_project: planned_project,
-                            planned_project,
-                            requires_space_wide: true,
-                            pre_commit,
-                        },
+                        error_scope,
+                        pre_commit,
                         error,
                     )
                     .await);
@@ -1516,7 +1428,8 @@ pub(super) async fn handle(
                         &post_scope,
                         &folder_ref,
                         Some(&dest_ref),
-                        FolderErrorContext::PostWrite(&route, &pre_commit),
+                        route.error_scope(name),
+                        &pre_commit,
                         error,
                     )
                     .await);
@@ -1550,7 +1463,8 @@ pub(super) async fn handle(
                         &post_scope,
                         &folder_ref,
                         None,
-                        FolderErrorContext::PostWrite(&route, &pre_commit),
+                        route.error_scope(name),
+                        &pre_commit,
                         error,
                     )
                     .await);
@@ -1585,7 +1499,8 @@ pub(super) async fn handle(
                         &post_scope,
                         &folder_ref,
                         None,
-                        FolderErrorContext::PostWrite(&route, &pre_commit),
+                        route.error_scope(name),
+                        &pre_commit,
                         error,
                     )
                     .await);
@@ -1661,16 +1576,6 @@ pub(super) async fn handle(
         .await
         .map_err(|err| map_err(call, err));
     }
-    let unchanged_required_project = if route.requires_space_wide_post_write(name) {
-        super::super::RequiredProjectScope::SpaceWide
-    } else {
-        super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
-    };
-    let unchanged_required_scope = (
-        &route.scope,
-        Some(route.mutation_class),
-        Some(unchanged_required_project),
-    );
     let unchanged_settled = match call
         .lookup_journal::<bool>("folder-unchanged-settled")
         .await
@@ -1680,7 +1585,7 @@ pub(super) async fn handle(
             return Err(call
                 .settle_pre_commit_error_delta(
                     pre_commit.clone(),
-                    Some(unchanged_required_scope),
+                    Some(unchanged_required_scope(&route, name)),
                     err,
                 )
                 .await);
@@ -1770,7 +1675,7 @@ pub(super) async fn handle(
                         return Err(call
                             .settle_pre_commit_error_delta(
                                 pre_commit.clone(),
-                                Some(unchanged_required_scope),
+                                Some(unchanged_required_scope(&route, name)),
                                 err,
                             )
                             .await);
@@ -1795,7 +1700,8 @@ pub(super) async fn handle(
                 &post_scope,
                 &folder_ref,
                 dest_ref.as_ref(),
-                FolderErrorContext::PostWrite(&route, &pre_commit),
+                route.error_scope(name),
+                &pre_commit,
                 error,
             )
             .await);
@@ -1812,7 +1718,7 @@ pub(super) async fn handle(
             return Err(call
                 .settle_pre_commit_error_delta(
                     pre_commit.clone(),
-                    Some(unchanged_required_scope),
+                    Some(unchanged_required_scope(&route, name)),
                     err,
                 )
                 .await);
@@ -1928,6 +1834,22 @@ async fn folder_receipt(
     Ok(result)
 }
 
+fn unchanged_required_scope<'a>(
+    route: &'a FolderRoute,
+    name: ToolName,
+) -> (
+    &'a HistoryScope,
+    Option<DocClass>,
+    Option<super::super::RequiredProjectScope<'a>>,
+) {
+    let project = if route.requires_space_wide_post_write(name) {
+        super::super::RequiredProjectScope::SpaceWide
+    } else {
+        super::super::RequiredProjectScope::from_option(route.addressed_project.as_ref())
+    };
+    (&route.scope, Some(route.mutation_class), Some(project))
+}
+
 async fn replay_folder_unchanged(
     call: &mut ToolCallContext<'_>,
     scope: &SpaceContext,
@@ -1954,7 +1876,8 @@ async fn replay_folder_unchanged(
             &post_scope,
             &folder_ref,
             parent_ref.as_ref(),
-            FolderErrorContext::PostWrite(route, pre_commit),
+            route.error_scope(call.tool),
+            pre_commit,
             error,
         )
     };

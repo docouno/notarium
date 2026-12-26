@@ -691,7 +691,11 @@ impl ControlService {
                 .await
                 .map_err(post_commit_context_set_read_error)?
         };
-        Ok(ControlCommit { revision, value })
+        Ok(ControlCommit {
+            revision,
+            value,
+            replayed,
+        })
     }
     pub async fn delete_context_set(
         &self,
@@ -733,9 +737,9 @@ impl ControlService {
             BTreeMap::new()
         };
         let mut tx = self.store.write(budget.clone()).await?;
-        let revision = budget.run(async {
+        let (revision, replayed) = budget.run(async {
             let owner = self.context_manager(tx.inner_mut(), &ctx).await?;
-            if let Some((revision, _)) = command.replay::<()>(tx.inner_mut()).await? { return Ok(revision); }
+            if let Some((revision, _)) = command.replay::<()>(tx.inner_mut()).await? { return Ok((revision, true)); }
             let home = observed_home
                 .as_ref()
                 .map(|(_, home)| home.clone())
@@ -757,12 +761,13 @@ impl ControlService {
             execute!(tx.inner_mut(),"DELETE FROM context_sets WHERE set_id=$1","DELETE FROM v1_control.context_sets WHERE set_id=$1";request.input.id.as_str())?;
             let revision = self.bump_context_spaces(tx.inner_mut(), &owner, &spaces).await?;
             command.save(tx.inner_mut(), revision, &SavedResult { value: (), events: vec![] }, self.clock.now_ms()?).await?;
-            Ok(revision)
+            Ok((revision, false))
         }, CommitEffect::NotCommitted).await?;
         budget.commit_tx(tx).await?;
         Ok(ControlCommit {
             revision,
             value: (),
+            replayed,
         })
     }
 }

@@ -729,6 +729,7 @@ impl ProviderService {
         Ok(ControlCommit {
             revision: commit.revision,
             value: (),
+            replayed: commit.replayed,
         })
     }
 }

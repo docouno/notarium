@@ -368,9 +368,11 @@ pub(super) fn project_prefix_digest(
     Ok((count, normalized_prefix_digest(&segments)))
 }
 
-pub(super) fn project_leaf_prefix_digest(path: &str) -> Option<notarium_core::ids::ContentDigest> {
-    let leaf = path.split('/').rfind(|seg| !seg.is_empty())?;
-    Some(normalized_prefix_digest(&[leaf]))
+pub(super) fn project_leaf_prefix_digest(path: &str) -> notarium_core::ids::ContentDigest {
+    match path.split('/').rfind(|seg| !seg.is_empty()) {
+        Some(leaf) => normalized_prefix_digest(&[leaf]),
+        None => normalized_prefix_digest(&[]),
+    }
 }
 
 pub(super) fn witness_space_metadata(
@@ -384,8 +386,18 @@ pub(super) fn witness_space_metadata(
     call.record_space_metadata_witness(id)
 }
 
-fn probes_prefix(count: usize, path: &str) -> bool {
-    count > 1 && path.split('/').count() >= count
+fn probes_prefix(home_path: &str, path: &str) -> bool {
+    let mut segments = home_path.split('/').filter(|seg| !seg.is_empty());
+    if segments.next().is_none() {
+        return false;
+    }
+    let Some(leaf) = segments.next_back() else {
+        return false;
+    };
+    if path.is_empty() {
+        return false;
+    }
+    path.contains('/') || normalized_prefix_digest(&[path]) == normalized_prefix_digest(&[leaf])
 }
 
 fn probes_create_prefix(project: &super::note_tools::ProjectRoute, path: &str) -> bool {
@@ -396,7 +408,7 @@ fn probes_create_prefix(project: &super::note_tools::ProjectRoute, path: &str) -
     if path.contains('/') {
         return true;
     }
-    project.leaf_prefix_digest == Some(normalized_prefix_digest(&[path]))
+    project.leaf_prefix_digest == normalized_prefix_digest(&[path])
 }
 
 // A multi-component visible prefix includes ancestors above the project.
@@ -404,10 +416,10 @@ fn probes_create_prefix(project: &super::note_tools::ProjectRoute, path: &str) -
 fn witness_prefix_probe(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
-    count: usize,
+    home_path: &str,
     path: &str,
 ) -> Result<bool, PortError> {
-    let probe = probes_prefix(count, path);
+    let probe = probes_prefix(home_path, path);
     if probe {
         witness_space_metadata(call, scope)?;
     }
@@ -524,8 +536,8 @@ pub(super) async fn resolve_existing_project_folder(
         }
         other => other,
     };
-    let count = home.path.split('/').count();
-    let mut probed = witness_prefix_probe(call, scope, count, path)?;
+    let count = home.path.split('/').filter(|seg| !seg.is_empty()).count();
+    let mut probed = witness_prefix_probe(call, scope, &home.path, path)?;
     let mut alias = relative.map(|folder| (folder, path.to_owned()));
     if !home.is_root
         && (count == 1 || probed)

@@ -111,8 +111,9 @@ first validate membership, active lifecycle, history incarnation and pure
 filter syntax. They then stage `check_space_boundary` and finalize the result
 with `PendingTaint::finish_boundary`. Success and post-boundary domain errors
 commit the monotonic `BranchTaint` bits. Cancellation, deadline, availability
-and internal errors discard the staged taint, as do `RateLimited` and resync
-errors (`HistoryIncarnationMismatch`, `NotReady`, `GenerationMismatch`).
+and internal errors discard the staged taint, as do `AuthenticationFailed`,
+`RateLimited`, and resync errors (`HistoryIncarnationMismatch`, `NotReady`,
+`GenerationMismatch`).
 `PendingTaint::commits_on_error` defines the rule. Content-bearing `check_read`
 and `check_folder_read` return a linear `#[must_use]` `PendingTaint` that
 callers stage in `TaintScope` and commit on delivery or discard on rejection.

@@ -51,6 +51,7 @@ mod folders;
 mod storage;
 
 pub(crate) use content::VaultWrite;
+pub(crate) use content::require_vault_note_ancestors_tx;
 #[cfg(feature = "test-support")]
 pub use content::{
     PG_VAULT_FOLDER_CHILDREN_SQL, PG_VAULT_FOLDER_NOTES_SQL, SQLITE_VAULT_FOLDER_CHILDREN_SQL,
@@ -113,6 +114,7 @@ pub struct VaultNote {
     pub note: NoteRevision,
     pub class: DocClass,
     pub parent: FolderId,
+    pub ancestors: Vec<FolderId>,
     pub folders: Vec<String>,
     pub slug: String,
     pub carrier: String,
@@ -123,6 +125,8 @@ pub struct VaultNote {
 pub struct VaultNoteHead {
     pub class: DocClass,
     pub revision: RevisionId,
+    pub folder_path: String,
+    pub ancestors: Vec<FolderId>,
     pub slug: String,
     pub folder_page: bool,
     pub writable: bool,

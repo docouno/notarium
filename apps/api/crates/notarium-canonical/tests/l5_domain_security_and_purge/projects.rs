@@ -541,10 +541,13 @@ async fn root_commands(store: &CanonicalStore, ctx: &SpaceContext, root: &Folder
                 .await,
             Err(DomainError::ResourceNotFound.into())
         );
-        store
-            .authorize_folder_subtree_write(ctx.clone(), root.clone(), check)
-            .await
-            .unwrap();
+        assert!(
+            store
+                .authorize_folder_subtree_write(ctx.clone(), root.clone(), check)
+                .await
+                .unwrap(),
+            "root project subtree must report contains_project == true"
+        );
     }
     assert_eq!(
         store
@@ -812,11 +815,25 @@ async fn hidden_sibling_collisions(store: &CanonicalStore, ctx: &SpaceContext) {
                         .await
                 };
                 if !occupied && blocker.is_none() {
-                    assert!(matches!(
-                        preview.unwrap(),
-                        FolderPreflightOutcome::WouldApply { .. }
-                    ));
-                    result.unwrap();
+                    let preview_outcome = preview.unwrap();
+                    assert!(
+                        matches!(
+                            preview_outcome,
+                            FolderPreflightOutcome::WouldApply {
+                                contains_project: _
+                            }
+                        ),
+                        "expected WouldApply preflight outcome: {preview_outcome:?}"
+                    );
+                    let preview_contains = match preview_outcome {
+                        FolderPreflightOutcome::WouldApply { contains_project } => contains_project,
+                        FolderPreflightOutcome::Unchanged { contains_project } => contains_project,
+                    };
+                    let committed = result.unwrap();
+                    assert_eq!(
+                        committed.value.contains_project, preview_contains,
+                        "committed FolderRevision.contains_project must match preflight"
+                    );
                     continue;
                 }
                 let err = result.unwrap_err();
@@ -3139,7 +3156,7 @@ async fn cut_and_fingerprint_regressions(
     assert_eq!(
         store
             .authorize_folder_subtree_write(
-                revoked_ctx,
+                revoked_ctx.clone(),
                 alias_folders[0].0.folder_id.clone(),
                 notarium_core::ports::FolderWriteCheck::Replay,
             )
@@ -3148,6 +3165,247 @@ async fn cut_and_fingerprint_regressions(
         PortError::Domain(DomainError::AccessDenied),
         "authorize_folder_subtree_write must fail closed when canonical_effect is revoked"
     );
+    assert_eq!(
+        store
+            .preflight_folder_change(
+                revoked_ctx,
+                alias_folders[0].0.folder_id.clone(),
+                alias_folders[0].1.clone(),
+                notarium_core::ports::FolderChangePreflight::Rename {
+                    name: "revoked-preflight".into(),
+                },
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AccessDenied),
+        "preflight_folder_change must fail closed when canonical_effect is revoked"
+    );
+
+    // 1. `mark_project` on a plain folder without child projects must return
+    //    `contains_project == true` on both fresh commit and idempotent replay.
+    let scope = ctx.scope();
+    let owner = ctx.auth().principal();
+    let ensure_dir = |base: Option<FolderId>, path: &str| {
+        let req = next_mutation(
+            scope,
+            owner,
+            notarium_core::ports::EnsureFolderPath {
+                base,
+                path: path.into(),
+            },
+        );
+        async move {
+            store
+                .ensure_folder_path(ctx.clone(), req)
+                .await
+                .unwrap()
+                .folder
+        }
+    };
+    let plain_mark_dir = ensure_dir(None, "plain-mark-contains-project").await;
+    let plain_mark_snap = store
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(plain_mark_dir.folder_id.clone()),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mark_cmd = mark(
+        ctx,
+        &plain_mark_dir.folder_id,
+        plain_mark_snap.revision,
+        "plain-mark-cp",
+    );
+    let marked_fresh = store
+        .mark_project(ctx.clone(), mark_cmd.clone())
+        .await
+        .unwrap();
+    assert!(!marked_fresh.replayed);
+    assert!(
+        marked_fresh.value.contains_project,
+        "mark_project must report contains_project == true on fresh commit"
+    );
+    let marked_replay = store.mark_project(ctx.clone(), mark_cmd).await.unwrap();
+    assert!(marked_replay.replayed);
+    assert!(
+        marked_replay.value.contains_project,
+        "mark_project replay must preserve contains_project == true"
+    );
+
+    // 2. Applied replay must propagate live `contains_project == true` when a
+    //    descendant is marked as a nested project AFTER the original rename_folder
+    //    committed with `contains_project == false`.
+    let replay_parent_proj = ensure_dir(None, "replay-live-cp-proj").await;
+    let replay_parent_snap = store
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(replay_parent_proj.folder_id.clone()),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .mark_project(
+            ctx.clone(),
+            mark(
+                ctx,
+                &replay_parent_proj.folder_id,
+                replay_parent_snap.revision,
+                "replay-live-cp-proj",
+            ),
+        )
+        .await
+        .unwrap();
+    let replay_box = ensure_dir(Some(replay_parent_proj.folder_id.clone()), "box-live-cp").await;
+    let replay_child = ensure_dir(Some(replay_box.folder_id.clone()), "child-live-cp").await;
+    let box_snap = store
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(replay_box.folder_id.clone()),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let rename_live_cmd = next_mutation_rev(
+        scope,
+        owner,
+        box_snap.revision,
+        RenameFolder {
+            folder: replay_box.folder_id.clone(),
+            name: "box-live-cp-renamed".into(),
+        },
+    );
+    let renamed_fresh = store
+        .rename_folder(ctx.clone(), rename_live_cmd.clone())
+        .await
+        .unwrap();
+    assert!(!renamed_fresh.replayed);
+    assert!(
+        !renamed_fresh.value.contains_project,
+        "fresh rename before child mark must record contains_project == false"
+    );
+    let child_snap = store
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(replay_child.folder_id.clone()),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .mark_project(
+            ctx.clone(),
+            mark(
+                ctx,
+                &replay_child.folder_id,
+                child_snap.revision,
+                "child-live-cp",
+            ),
+        )
+        .await
+        .unwrap();
+    let renamed_replay_wide = store
+        .rename_folder(ctx.clone(), rename_live_cmd.clone())
+        .await
+        .unwrap();
+    assert!(renamed_replay_wide.replayed);
+    assert!(
+        renamed_replay_wide.value.contains_project,
+        "applied replay must merge live subtree contains_project == true"
+    );
+    let parent_only_ctx = ctx
+        .clone()
+        .restrict_to_project(&replay_parent_proj)
+        .unwrap();
+    assert_eq!(
+        store
+            .rename_folder(parent_only_ctx.clone(), rename_live_cmd)
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "project-confined applied replay must fail closed when subtree now contains a nested project"
+    );
+
+    // 3. Historical `contains_project == true` stored in a completed folder receipt
+    //    must NOT be disclosed on replay after the nested project moves out and
+    //    caller access narrows to the parent project (`authorize_replayed_outcome`).
+    let hist_box = ensure_dir(Some(replay_parent_proj.folder_id.clone()), "box-hist-cp").await;
+    let hist_child = ensure_dir(Some(hist_box.folder_id.clone()), "child-hist-cp").await;
+    let hist_child_snap = store
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(hist_child.folder_id.clone()),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let hist_child_marked = store
+        .mark_project(
+            ctx.clone(),
+            mark(
+                ctx,
+                &hist_child.folder_id,
+                hist_child_snap.revision,
+                "child-hist-cp",
+            ),
+        )
+        .await
+        .unwrap();
+    let hist_box_snap = store
+        .resolve_folder_path(ctx.clone(), Some(hist_box.folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let rename_hist_cmd = next_mutation_rev(
+        scope,
+        owner,
+        hist_box_snap.revision,
+        RenameFolder {
+            folder: hist_box.folder_id.clone(),
+            name: "box-hist-cp-renamed".into(),
+        },
+    );
+    let hist_fresh = store
+        .rename_folder(ctx.clone(), rename_hist_cmd.clone())
+        .await
+        .unwrap();
+    assert!(hist_fresh.value.contains_project);
+    // Move the nested project out of `hist_box` to root so live subtree has no nested projects.
+    store
+        .move_folder(
+            ctx.clone(),
+            next_mutation_rev(
+                scope,
+                owner,
+                hist_child_marked.value.revision,
+                MoveFolder {
+                    folder: hist_child.folder_id.clone(),
+                    new_parent: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .rename_folder(parent_only_ctx, rename_hist_cmd.clone())
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::ResourceNotFound),
+        "project-confined replay must not disclose historical contains_project == true after child moves out"
+    );
+    let hist_wide_replay = store
+        .rename_folder(ctx.clone(), rename_hist_cmd)
+        .await
+        .unwrap();
+    assert!(hist_wide_replay.replayed);
+    assert!(hist_wide_replay.value.contains_project);
 
     // CatalogPort::projects cursor must bind `after` into `scope` and reject
     // tampered or stale cursors with CursorStale.

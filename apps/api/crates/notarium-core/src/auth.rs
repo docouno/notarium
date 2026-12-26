@@ -338,7 +338,8 @@ impl PendingTaint {
 
     /// Commits Space-boundary taint on `Ok` or any post-boundary `DomainError`
     /// that depends on mutable Space state, discarding only on transient
-    /// operational/concurrency/resync errors that do not disclose live state.
+    /// operational/concurrency/resync errors and `AuthenticationFailed` that do
+    /// not disclose live state.
     pub fn finish_boundary<T>(
         self,
         auth: &EngineAuthContext,

@@ -210,10 +210,10 @@ impl ControlService {
             return Err(access_denied());
         }
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved,enqueued)=budget.run(async {
+        let (revision,saved,enqueued,replayed)=budget.run(async {
             let actor=user(tx.inner_mut(),ctx.auth().principal().as_str()).await?;
             self.live_human(tx.inner_mut(),ctx.auth(),&actor).await?;
-            if let Some((revision,saved))=command.replay::<ResultOperation>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
+            if let Some((revision,saved))=command.replay::<ResultOperation>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new(),true));}
             let current=admission(tx.inner_mut(),&ctx.scope().space_id,true).await?;
             expect_space(&current,request.expected)?;
             require_owner_for_lifecycle(tx.inner_mut(),ctx.auth(),&ctx.scope().space_id,&current.state).await?;
@@ -232,7 +232,7 @@ impl ControlService {
             let enqueued = vec![event.clone()];
             let saved=SavedResult{value:ResultOperation{operation:id.clone()},events:vec![event]};
             command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&id),now).await?;
-            Ok((revision,saved,enqueued))
+            Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
         let delivered_locally = !enqueued.is_empty();
         self.commit_revocations(tx, &budget, &enqueued).await?;
@@ -256,6 +256,7 @@ impl ControlService {
                 history: current.history,
                 last_seq: current.last_seq,
             },
+            replayed,
         })
     }
     pub(super) async fn resume_pending_lifecycles(

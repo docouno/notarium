@@ -556,12 +556,15 @@ impl ControlCatalogPort for CanonicalStore {
         change: FolderChangePreflight,
     ) -> PortFuture<'_, FolderPreflightOutcome> {
         Box::pin(async move {
+            if let Some(effect) = ctx.canonical_effect() {
+                effect.check()?;
+            }
             let budget = ctx.budget.clone();
             self.with_read_tx_budget(Some(&budget), move |tx| {
                 Box::pin(async move {
                     let space = load_space_record(tx, &ctx.scope().space_id).await?;
                     ctx.check_current(&space.scope)?;
-                    crate::domain::folders::preflight_folder_change_tx(
+                    let outcome = crate::domain::folders::preflight_folder_change_tx(
                         tx,
                         &space,
                         ctx.auth(),
@@ -569,7 +572,11 @@ impl ControlCatalogPort for CanonicalStore {
                         expected_revision,
                         change,
                     )
-                    .await
+                    .await?;
+                    if let Some(effect) = ctx.canonical_effect() {
+                        effect.check()?;
+                    }
+                    Ok(outcome)
                 })
             })
             .await

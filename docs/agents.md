@@ -251,8 +251,8 @@ lookups stay local to the primary Space, `Instance`, and `System`, and explicit
 foreign `space`, `project`, or `note:<space>:<id>` targets require Space-wide
 `Skill` consent and stage branch taint plus `skill_spaces` witness before
 probing the foreign catalog (settling them on `Ok` or `commits_on_error` /
-foreign cursor incarnation drift and rolling back cleanly on transient
-failures). Directory browsing uses canonical folder paths and cover notes.
+foreign cursor incarnation drift and rolling back cleanly on transient and
+authentication failures). Directory browsing uses canonical folder paths and cover notes.
 Unscoped `search` and `recall` (without `project` or an episode `project_hint`)
 stay scoped to the caller's single default Space (pinned Space for runs/Keepers,
 Personal Space or sole project-pinned Space for external callers), matching
@@ -271,19 +271,21 @@ hidden disclosure/consent failures (`ClassEgressForbidden`,
 `ProviderConsentRequired`, `AccessDenied`, `SpaceReadOnly`,
 `Provider::Unavailable`) to `ResourceNotFound` to eliminate existence oracles.
 A domain error for which `PendingTaint::commits_on_error` holds retains every
-admitted disclosure. `DomainError::AuthenticationFailed` is excluded from
+admitted disclosure. This includes primary Space metadata and project listings,
+resolved link targets, historical paths, and Space-wide probes of nested project
+prefixes or aliases, even on a miss or a rejected batch item.
+`DomainError::AuthenticationFailed` is excluded from
 `PendingTaint::commits_on_error`: uncommitted authentication failures discard
 pending error egress and taint without collapsing to `ResourceNotFound`, and
 both `AgentRunSupervisor` and `KeeperTurn` abort immediately instead of
-returning a tool error reply to the model. This includes primary Space metadata and project listings,
-resolved link targets, historical paths, and Space-wide probes of nested project
-prefixes or aliases, even on a miss or a rejected batch item. Folder origins
+returning a tool error reply to the model. Folder origins
 track the owning project. A visible path above that project also requires
 `space_metadata`. A Space-wide folder conflict or a Space-wide folder move or
 rename spanning a nested project conservatively requires `space_projects`.
 Rejected foreign Skills use `skill_spaces` in place of exact Skill witnesses
-and redundant Space metadata when the caller holds Space-wide consent, and keep
-exact project-pinned witnesses under project-confined consent. Ready items retain their exact targets.
+and redundant Space metadata when the caller holds Space-wide consent; primary-Space,
+Keeper, and statically `project_root`-pinned callers keep exact project-pinned
+witnesses, while dynamic `project_only` consent on a secondary Space fails closed. Ready items retain their exact targets.
 Foreign reads commit external-read taint except for the Instance Space.
 Transient and authentication errors discard pending egress and taint at tool exit unless the
 tool explicitly preserves completed reads (non-auth transient failures only). Witness overflow fails closed.
@@ -391,7 +393,7 @@ commits taint and exact error witnesses (Space-level witnesses alongside any
 exact note/folder lock or revision witnesses on foreign-Space rejections,
 keeping foreign `Skill` Space-level, and exact note/folder witnesses on
 primary-Space lock or class rejections) on `Ok` or `commits_on_error` domain
-rejections while rolling back cleanly on transient failures, and validates previews and proposal envelope
+rejections while rolling back cleanly on transient and authentication failures, and validates previews and proposal envelope
 size inside the rollback boundary. Canonical storage checks the exact
 proposal and its model turn before applying each step. The observed revision
 or absence guards the effect and a repeated confirmation returns its receipt.

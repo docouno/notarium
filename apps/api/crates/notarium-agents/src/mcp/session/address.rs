@@ -294,6 +294,12 @@ pub(in super::super) async fn resolve_project_in(
     }
     let catalog = &call.registry.catalog;
     let ctx = call.confine_scope(call.refresh_space(scope)?).await?;
+    let was_wide = ctx.auth().can_access_space_wide(&scope.scope().space_id);
+    let initial_pin = ctx
+        .auth()
+        .spaces()
+        .get(&scope.scope().space_id)
+        .and_then(|grant| grant.project_root.clone());
     let lookup = match slug {
         Some(slug) => catalog.project_by_slug(ctx, slug.to_owned()),
         None => catalog.root_project(ctx),
@@ -301,16 +307,39 @@ pub(in super::super) async fn resolve_project_in(
     let project = match lookup.await {
         Ok(project) => project,
         Err(err) => {
-            if foreign_in_app
-                && notarium_core::auth::PendingTaint::commits_on_error(&err)
-                && !call
-                    .witness_foreign_space_error_if_live(
-                        &scope.scope().space_id,
-                        super::super::ForeignSpaceWitnessKind::Projects,
-                    )
-                    .await?
-            {
-                return Err(DomainError::ResourceNotFound.into());
+            if notarium_core::auth::PendingTaint::commits_on_error(&err) {
+                if foreign_in_app {
+                    if !call
+                        .witness_foreign_space_error_if_live(
+                            &scope.scope().space_id,
+                            super::super::ForeignSpaceWitnessKind::Projects,
+                        )
+                        .await?
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                } else if call.is_in_app() {
+                    let space_id = &scope.scope().space_id;
+                    call.invalidate_provider_selection(space_id);
+                    let live = match call.confine_scope(call.refresh_space(scope)?).await {
+                        Ok(live) => live,
+                        Err(recheck_err) if super::super::corpus::hidden(&recheck_err) => {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        Err(recheck_err) => return Err(recheck_err),
+                    };
+                    let live_wide = live.auth().can_access_space_wide(space_id);
+                    if was_wide {
+                        if !live_wide {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        call.record_space_projects_witness(space_id)?;
+                    } else if let Some(pin) = initial_pin.as_ref()
+                        && !live.auth().can_access_project(space_id, pin)
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                }
             }
             return Err(err);
         }

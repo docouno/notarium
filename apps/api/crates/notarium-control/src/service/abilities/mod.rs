@@ -425,6 +425,7 @@ impl ControlService {
                 return Ok(ControlCommit {
                     revision,
                     value: saved.value,
+                    replayed: true,
                 });
             }
             match &input.ability {
@@ -568,6 +569,7 @@ impl ControlService {
         Ok(ControlCommit {
             revision,
             value: saved.value,
+            replayed,
         })
     }
 }

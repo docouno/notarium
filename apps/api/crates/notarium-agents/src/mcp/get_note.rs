@@ -55,6 +55,11 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
     let (ctx, located) = corpus::locate_note_preflight(call, &note).await?;
     let err_checkpoint = call.egress_checkpoint();
     let mut body_recorded = false;
+    let mut observed_query_scopes: Vec<(
+        notarium_core::model::HistoryScope,
+        BTreeSet<notarium_core::classes::DocClass>,
+        Option<notarium_core::ids::FolderId>,
+    )> = Vec::new();
     let outcome: Result<NoteOutput, PortError> = async {
         let snapshot = call
             .registry
@@ -153,6 +158,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
                 index,
                 head,
                 (&mut view_rows, view_bytes),
+                &mut observed_query_scopes,
             )
             .await?;
             view_rows_truncated |= result["rowsTruncated"] == true;
@@ -181,7 +187,7 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
                     })
                     .collect(),
             );
-            payload["links"] = graph(call, &ctx, &note, head).await?;
+            payload["links"] = graph(call, &ctx, &note, head, &mut observed_query_scopes).await?;
             if !views_out.is_empty() {
                 payload["views"] = Value::Array(views_out);
                 if view_rows_truncated {
@@ -226,14 +232,34 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
         {
             final_error = call.collapse_hidden(witness_err);
         }
+        if is_foreign_wide
+            && observed_query_scopes
+                .iter()
+                .any(|(_, _, project)| project.is_none())
+        {
+            super::merge_foreign_space(
+                &mut extra_foreign,
+                ctx.scope().space_id.clone(),
+                super::ForeignSpaceWitnessKind::Metadata,
+            );
+        }
+        let mut known_scopes = Vec::with_capacity(1 + observed_query_scopes.len());
+        known_scopes.push(super::RejectedKnownScope::NoteFacts {
+            history: ctx.scope(),
+            facts: &located.facts,
+        });
+        for (history, classes, project) in &observed_query_scopes {
+            known_scopes.push(super::RejectedKnownScope::Classes {
+                history,
+                classes,
+                project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
+            });
+        }
         let settled = call
             .settle_rejected_error_egress(
                 err_checkpoint.clone(),
                 err_checkpoint,
-                &[super::RejectedKnownScope::NoteFacts {
-                    history: ctx.scope(),
-                    facts: &located.facts,
-                }],
+                &known_scopes,
                 extra_foreign,
                 final_error,
             )
@@ -273,6 +299,36 @@ fn charge_group_text(remaining: &mut usize, group: &GroupKey) -> Result<(), Port
     Ok(())
 }
 
+fn record_observed_query_scope(
+    call: &ToolCallContext<'_>,
+    query_scope: &SpaceContext,
+    observed: &mut Vec<(
+        notarium_core::model::HistoryScope,
+        BTreeSet<notarium_core::classes::DocClass>,
+        Option<notarium_core::ids::FolderId>,
+    )>,
+) {
+    if !call.is_in_app() {
+        return;
+    }
+    let Some(grant) = query_scope
+        .auth()
+        .spaces()
+        .get(&query_scope.scope().space_id)
+    else {
+        return;
+    };
+    let entry = (
+        query_scope.scope().clone(),
+        grant.read_classes.clone(),
+        grant.project_root.clone(),
+    );
+    if !observed.contains(&entry) {
+        observed.push(entry);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn describe_view(
     call: &mut ToolCallContext<'_>,
     ctx: &SpaceContext,
@@ -281,6 +337,11 @@ async fn describe_view(
     index: usize,
     head: Option<SpaceSeq>,
     (remaining, mut bytes): (&mut usize, usize),
+    observed_query_scopes: &mut Vec<(
+        notarium_core::model::HistoryScope,
+        BTreeSet<notarium_core::classes::DocClass>,
+        Option<notarium_core::ids::FolderId>,
+    )>,
 ) -> Result<Value, PortError> {
     let mut item = json!({"block": index + 1});
     let Some(key) = &view.id else {
@@ -332,6 +393,7 @@ async fn describe_view(
         return Ok(item);
     };
     let query_scope = narrowed.scope;
+    record_observed_query_scope(call, &query_scope, observed_query_scopes);
     for page_idx in 0..MAX_VIEW_SCAN_PAGES {
         let result = call
             .registry
@@ -430,12 +492,18 @@ async fn graph(
     ctx: &SpaceContext,
     note: &NoteId,
     head: SpaceSeq,
+    observed_query_scopes: &mut Vec<(
+        notarium_core::model::HistoryScope,
+        BTreeSet<notarium_core::classes::DocClass>,
+        Option<notarium_core::ids::FolderId>,
+    )>,
 ) -> Result<Value, PortError> {
     let external = matches!(call.target, EgressTarget::ExternalMcp);
     let Some(narrowed) = call.try_narrowed_space(ctx.scope().clone()).await? else {
         return Ok(json!({"status": "ready", "edges": []}));
     };
     let query_scope = narrowed.scope;
+    record_observed_query_scope(call, &query_scope, observed_query_scopes);
     let result = call
         .registry
         .engine

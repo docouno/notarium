@@ -105,16 +105,11 @@ enum AdmittedProposalTarget {
     Note(HistoryScope),
 }
 
-enum OwnedProposalProjectScope {
-    Project(FolderId),
-    SpaceWide,
-}
-
 enum ObservedProposalScope {
     Boundary {
         history: HistoryScope,
         class: Option<DocClass>,
-        project: Option<OwnedProposalProjectScope>,
+        project: Option<FolderId>,
     },
     NoteFacts {
         history: HistoryScope,
@@ -136,12 +131,7 @@ fn build_proposal_known_scopes<'a>(
             scopes.push(super::RejectedKnownScope::Boundary {
                 history,
                 class: *class,
-                project: project.as_ref().map(|p| match p {
-                    OwnedProposalProjectScope::Project(id) => {
-                        super::RequiredProjectScope::Project(id)
-                    }
-                    OwnedProposalProjectScope::SpaceWide => super::RequiredProjectScope::SpaceWide,
-                }),
+                project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
             });
             history.space_id == source.space_id
         }
@@ -297,9 +287,7 @@ async fn admit_proposal_targets(
             *observed_scope = Some(ObservedProposalScope::Boundary {
                 history: scope.scope().clone(),
                 class: required_read,
-                project: Some(OwnedProposalProjectScope::Project(
-                    project.folder.folder_id.clone(),
-                )),
+                project: Some(project.folder.folder_id.clone()),
             });
             corpus::admit_folder_boundary(
                 call,
@@ -344,7 +332,7 @@ async fn admit_proposal_targets(
             *observed_scope = Some(ObservedProposalScope::Boundary {
                 history: user_scope.scope().clone(),
                 class: parsed.has_version_token().then_some(DocClass::AgentMemory),
-                project: Some(OwnedProposalProjectScope::SpaceWide),
+                project: None,
             });
             let target = parsed.user_target(call)?;
             let snapshot = match call
@@ -1225,6 +1213,7 @@ pub(super) async fn needs_proposal(
                 .ok_or_else(|| invalid(ValidationReason::InvalidQuery))?;
             let mut seen_from = std::collections::BTreeSet::new();
             let mut deferred_collision: Option<corpus::DeferredNoteCollision> = None;
+            let mut any_collision_touches_foreign_non_instance = false;
             for item in items {
                 if !organize::is_valid_link_item(item) {
                     continue;
@@ -1285,14 +1274,23 @@ pub(super) async fn needs_proposal(
                     }
                     Ok(corpus::PreflightNoteLocation::Single(_)) => (),
                     Ok(corpus::PreflightNoteLocation::Collision(collision)) => {
+                        let touches_foreign_non_instance = collision
+                            .foreign
+                            .keys()
+                            .any(|space_id| !call.auth.is_instance_space(space_id))
+                            || collision.known_notes.iter().any(|(history, _)| {
+                                external(&history.space_id)
+                                    && !call.auth.is_instance_space(&history.space_id)
+                            });
+                        any_collision_touches_foreign_non_instance |= touches_foreign_non_instance;
+                        for (space_id, kind) in &collision.foreign {
+                            super::merge_foreign_space(
+                                &mut trigger_foreign_spaces,
+                                space_id.clone(),
+                                *kind,
+                            );
+                        }
                         if deferred_collision.is_none() {
-                            for (space_id, kind) in &collision.foreign {
-                                super::merge_foreign_space(
-                                    &mut trigger_foreign_spaces,
-                                    space_id.clone(),
-                                    *kind,
-                                );
-                            }
                             deferred_collision = Some(collision);
                         } else {
                             call.rollback_egress(item_cp);
@@ -1306,15 +1304,7 @@ pub(super) async fn needs_proposal(
                 }
             }
             if let Some(collision) = deferred_collision {
-                let touches_foreign_non_instance = collision
-                    .foreign
-                    .keys()
-                    .any(|space_id| !call.auth.is_instance_space(space_id))
-                    || collision.known_notes.iter().any(|(history, _)| {
-                        external(&history.space_id)
-                            && !call.auth.is_instance_space(&history.space_id)
-                    });
-                if call.auth.taint().is_tainted() || touches_foreign_non_instance {
+                if call.auth.taint().is_tainted() || any_collision_touches_foreign_non_instance {
                     let spaces = harvest_and_rollback(&trigger_foreign_spaces, None);
                     return Ok(ProposalDecision::Proposal {
                         prebound_exceeded,

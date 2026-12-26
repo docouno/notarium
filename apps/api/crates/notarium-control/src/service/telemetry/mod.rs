@@ -153,9 +153,9 @@ impl ControlService {
         command.require(ctx.auth().principal(), ctx.auth().principal())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved)=budget.run(async{
+        let (revision,saved,replayed)=budget.run(async{
             let (owner,_)=self.manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;if owner.is_admin!=1{return Err(access_denied());}
-            if let Some(replay)=command.replay::<TelemetrySettings>(tx.inner_mut()).await?{return Ok(replay);}
+            if let Some((revision,saved))=command.replay::<TelemetrySettings>(tx.inner_mut()).await?{return Ok((revision,saved,true));}
             expect_revision(&owner,command.identity.expected)?;
             // Materialize the default before locking so two administrators
             // updating an empty table have the same CAS serialization point.
@@ -166,12 +166,13 @@ impl ControlService {
             execute!(tx.inner_mut(),"UPDATE agent_telemetry_config SET detailed_enabled=$1,compact_retention_days=$2,detailed_retention_days=$3,version=$4,updated_at=$5 WHERE singleton=1","UPDATE v1_control.agent_telemetry_config SET detailed_enabled=$1,compact_retention_days=$2,detailed_retention_days=$3,version=$4,updated_at=$5 WHERE singleton=1";i64::from(input.detailed_enabled),i64::from(input.compact_retention_days),i64::from(input.detailed_retention_days),version,now)?;
             let revision=next(owner.revision)?;execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&owner.user_id)?;
             let revision=ControlRevision::new(revision as u64)?;
-            let saved=SavedResult{value:TelemetrySettings{revision:ControlRevision::new(version as u64)?,..input},events:vec![]};command.save(tx.inner_mut(),revision,&saved,now).await?;Ok((revision,saved))
+            let saved=SavedResult{value:TelemetrySettings{revision:ControlRevision::new(version as u64)?,..input},events:vec![]};command.save(tx.inner_mut(),revision,&saved,now).await?;Ok((revision,saved,false))
         },CommitEffect::NotCommitted).await?;
         budget.commit_tx(tx).await?;
         Ok(ControlCommit {
             revision,
             value: saved.value,
+            replayed,
         })
     }
 }

@@ -176,6 +176,33 @@ impl CanonicalStore {
         .await
     }
 
+    /// Renames a vault ancestor folder only while the active binding and the
+    /// note's live ancestor chain still match the observed prefix inside the
+    /// write transaction.
+    pub async fn rename_vault_folder_for_note(
+        &self,
+        ctx: SpaceContext,
+        binding: &VaultBinding,
+        note: notarium_core::ids::NoteId,
+        expected_note_revision: notarium_core::ids::RevisionId,
+        expected_ancestors: Vec<FolderId>,
+        request: notarium_core::ports::Mutation<notarium_core::ports::RenameFolder>,
+    ) -> Result<notarium_core::ports::Committed<notarium_core::ports::FolderRevision>, PortError>
+    {
+        crate::domain::folders::rename_for_vault_note(
+            self,
+            ctx,
+            request,
+            crate::domain::folders::VaultFolderRenameGuard {
+                binding: binding.clone(),
+                note,
+                expected_note_revision,
+                expected_ancestors,
+            },
+        )
+        .await
+    }
+
     /// Resolves or creates an ordinary path component with live user authority
     /// for a vault-managed note class (`UserDoc` or `EncryptedNote`).
     pub async fn resolve_vault_folder(

@@ -215,6 +215,7 @@ impl ControlService {
                             metadata: metadata(row, self.config.max_auth_spaces)?,
                             token: token.secret,
                         },
+                        replayed: false,
                     })
                 },
                 CommitEffect::NotCommitted,
@@ -309,10 +310,10 @@ impl ControlService {
         command.require(ctx.auth().principal(), &request.input.account)?;
         let budget = OperationBudget::new(ctx.budget.clone());
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision,saved,enqueued)=budget.run(async {
+        let (revision,saved,enqueued,replayed)=budget.run(async {
             let (_,current)=self.manager(tx.inner_mut(),ctx.auth(),&request.input.account).await?;
             if ctx.auth().is_space_narrowed() {return Err(access_denied());}
-            if let Some((revision,saved))=command.replay::<()>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new()));}
+            if let Some((revision,saved))=command.replay::<()>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new(),true));}
             expect_revision(&current,command.identity.expected)?;
             let pat = match pat(tx.inner_mut(), request.input.token.as_str()).await {
                 Ok(pat) => pat,
@@ -337,7 +338,7 @@ impl ControlService {
             let revision=ControlRevision::new(revision as u64)?;
             let saved=SavedResult{value:(),events};
             command.save(tx.inner_mut(),revision,&saved,now).await?;
-            Ok((revision,saved,enqueued))
+            Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
         self.commit_revocations(tx, &budget, &enqueued).await?;
         self.flush_pending_events(&budget, &saved.events, &enqueued)
@@ -345,6 +346,7 @@ impl ControlService {
         Ok(ControlCommit {
             value: (),
             revision,
+            replayed,
         })
     }
 }

@@ -287,7 +287,7 @@ impl ControlService {
                 command.replay::<Option<SavedScheduleReceipt>>(tx.inner_mut()).await?
             {
                 let replayed = replay_schedule(saved.value, change)?;
-                return Ok((revision, replayed, saved.events, Vec::new()));
+                return Ok((revision, replayed, saved.events, Vec::new(), true));
             }
             expect_revision(&owner,command.identity.expected)?;
             let now = self.clock.now_ms()?;
@@ -552,9 +552,9 @@ impl ControlService {
             };
             command.save(tx.inner_mut(),revision,&saved,now).await?;
             let enqueued = events.clone();
-            Ok((revision,committed_schedule,events,enqueued))
+            Ok((revision,committed_schedule,events,enqueued,false))
         },CommitEffect::NotCommitted).await;
-            let (revision, committed_value, events, enqueued) = match body_res {
+            let (revision, committed_value, events, enqueued, replayed) = match body_res {
                 Ok(values) => values,
                 Err(err) => {
                     write_budget.rollback_tx(tx).await;
@@ -568,6 +568,7 @@ impl ControlService {
             Ok(ControlCommit {
                 revision,
                 value: committed_value,
+                replayed,
             })
         })
     }
@@ -590,6 +591,7 @@ impl ControlService {
             value: commit
                 .value
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?,
+            replayed: commit.replayed,
         })
     }
     pub async fn update_schedule(
@@ -611,6 +613,7 @@ impl ControlService {
             value: commit
                 .value
                 .ok_or_else(|| invalid(ValidationReason::InvalidState))?,
+            replayed: commit.replayed,
         })
     }
     pub async fn delete_schedule(
@@ -625,6 +628,7 @@ impl ControlService {
         Ok(ControlCommit {
             revision: commit.revision,
             value: (),
+            replayed: commit.replayed,
         })
     }
 }

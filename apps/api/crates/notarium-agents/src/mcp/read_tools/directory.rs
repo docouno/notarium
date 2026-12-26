@@ -917,6 +917,7 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                                         call,
                                         &live_scope,
                                         &current,
+                                        corpus::ReadOnlyReconfinement::Immediate,
                                     )
                                     .await
                                     .map_err(|err| call.collapse_hidden(err))?;

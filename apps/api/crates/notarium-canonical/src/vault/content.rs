@@ -98,6 +98,7 @@ struct VaultNoteMetadata {
     note: NoteRevision,
     class: DocClass,
     parent: FolderId,
+    ancestors: Vec<FolderId>,
     folder_path: String,
     slug: String,
     folder_page: bool,
@@ -117,7 +118,7 @@ async fn load_active_note_tx(
     ctx: &SpaceContext,
     note: &NoteId,
     kind: VaultRead,
-) -> Result<Option<(NoteHeadRow, String, bool, bool, PendingTaint)>, PortError> {
+) -> Result<Option<(NoteHeadRow, String, Vec<FolderId>, bool, bool, PendingTaint)>, PortError> {
     let Some(head) = load_note_head_row_opt_tx(tx, &space.scope.space_id, note).await? else {
         return Ok(None);
     };
@@ -170,13 +171,34 @@ async fn load_active_note_tx(
                         .authorize_direct_write(&folder_facts, &folder_facts)
                         .is_ok()
                 }));
+    let ancestors = ancestry.ancestors.iter().rev().skip(1).cloned().collect();
     Ok(Some((
         head,
         ancestry.folder_path,
+        ancestors,
         folder_page,
         writable,
         taint,
     )))
+}
+
+pub(crate) async fn require_vault_note_ancestors_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceRecord,
+    ctx: &SpaceContext,
+    note: &NoteId,
+    expected_revision: &notarium_core::ids::RevisionId,
+    expected_prefix: &[FolderId],
+) -> Result<(), PortError> {
+    let Some((head, _, live_ancestors, _, _, _)) =
+        load_active_note_tx(tx, space, ctx, note, VaultRead::Document).await?
+    else {
+        return Err(observation_changed());
+    };
+    if &head.head_rev_id != expected_revision || !live_ancestors.starts_with(expected_prefix) {
+        return Err(observation_changed());
+    }
+    Ok(())
 }
 
 async fn load_note_metadata_tx(
@@ -187,7 +209,7 @@ async fn load_note_metadata_tx(
 ) -> Result<Option<VaultNoteMetadata>, PortError> {
     let space = load_space_record(tx, &ctx.scope().space_id).await?;
     check_actor(ctx.auth(), ctx.scope(), &space)?;
-    let Some((head, folder_path, folder_page, writable, taint)) =
+    let Some((head, folder_path, ancestors, folder_page, writable, taint)) =
         load_active_note_tx(tx, &space, ctx, note, kind).await?
     else {
         return Ok(None);
@@ -202,6 +224,7 @@ async fn load_note_metadata_tx(
             revision: head.head_rev_id,
         },
         parent: head.parent_folder_id,
+        ancestors,
         class: head.doc_class,
         folder_path,
         slug: head.slug,
@@ -217,7 +240,7 @@ pub(super) async fn require_vault_publication_tx(
     ctx: &SpaceContext,
     observation: &VaultObservation,
 ) -> Result<(), PortError> {
-    let Some((head, _, _, _, _)) =
+    let Some((head, _, _, _, _, _)) =
         load_active_note_tx(tx, space, ctx, &observation.note, VaultRead::Document).await?
     else {
         return Err(DomainError::ResourceNotFound.into());
@@ -322,6 +345,8 @@ impl CanonicalStore {
                 Ok(meta.map(|m| VaultNoteHead {
                     class: m.class,
                     revision: m.note.revision,
+                    folder_path: m.folder_path,
+                    ancestors: m.ancestors,
                     slug: m.slug,
                     folder_page: m.folder_page,
                     writable: m.writable,
@@ -438,6 +463,7 @@ impl CanonicalStore {
                 note: metadata.note,
                 class: metadata.class,
                 parent: metadata.parent,
+                ancestors: metadata.ancestors,
                 folders: metadata
                     .folder_path
                     .split('/')
@@ -632,11 +658,13 @@ impl CanonicalStore {
     /// Applies a move inferred from a vault path transition only while the
     /// watcher still confirms the observed paths. The synchronous fence runs
     /// in the writer and must perform only a bounded in-process check.
+    #[allow(clippy::too_many_arguments)]
     pub async fn move_vault_note(
         &self,
         ctx: SpaceContext,
         binding: &VaultBinding,
         expected: VaultObservation,
+        expected_ancestors: Vec<FolderId>,
         new_path: VaultPath,
         mut request: Mutation<MoveNote>,
         still_safe: impl Fn() -> bool + Send + Sync + 'static,
@@ -660,6 +688,7 @@ impl CanonicalStore {
                 watch_fence: Some(fence),
                 change: VaultChange::Move {
                     expected,
+                    expected_ancestors,
                     destination,
                     path: new_path,
                 },
@@ -797,6 +826,7 @@ enum VaultChange {
     },
     Move {
         expected: VaultObservation,
+        expected_ancestors: Vec<FolderId>,
         destination: Destination,
         path: VaultPath,
     },
@@ -1042,15 +1072,18 @@ impl VaultWrite {
                 {
                     return Err(observation_changed());
                 }
-                if load_active_note_tx(tx, &space, ctx, &expected.note, VaultRead::Document)
-                    .await?
-                    .is_none()
-                {
+                let Some((head, live_folder_path, live_ancestors, _, _, _)) =
+                    load_active_note_tx(tx, &space, ctx, &expected.note, VaultRead::Document)
+                        .await?
+                else {
                     return Err(DomainError::ResourceNotFound.into());
-                }
+                };
                 match &self.change {
                     VaultChange::Move {
-                        destination, path, ..
+                        expected,
+                        expected_ancestors,
+                        destination,
+                        path,
                     } => {
                         destination.require_path(tx, &space, path).await?;
                         guarded_candidate_tx(
@@ -1063,6 +1096,18 @@ impl VaultWrite {
                             false,
                         )
                         .await?;
+                        if head.head_rev_id == expected.revision {
+                            let expected_parent = expected
+                                .path
+                                .relative
+                                .rsplit_once('/')
+                                .map_or("", |(dir, _)| dir);
+                            if &live_ancestors != expected_ancestors
+                                || lookup_key(&live_folder_path) != lookup_key(expected_parent)
+                            {
+                                return Err(observation_changed());
+                            }
+                        }
                     }
                     VaultChange::Edit {
                         expected,
@@ -1120,6 +1165,7 @@ impl VaultWrite {
             }
             VaultChange::Move {
                 mut expected,
+                expected_ancestors: _,
                 path,
                 destination,
             } => {

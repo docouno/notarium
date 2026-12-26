@@ -370,11 +370,23 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 }
             }
             Err(error) => {
+                let extra_known: Vec<crate::mcp::RejectedKnownScope<'_>> = item_required_scopes
+                    .iter()
+                    .map(
+                        |(history, class, project)| crate::mcp::RejectedKnownScope::Boundary {
+                            history,
+                            class: Some(*class),
+                            project: Some(crate::mcp::RequiredProjectScope::from_option(
+                                project.as_ref(),
+                            )),
+                        },
+                    )
+                    .collect();
                 let settled = provider
                     .settle_proposal_fatal_error(
                         batch_checkpoint,
                         Some(required_scope),
-                        &item_required_scopes,
+                        &extra_known,
                         &invalid_deltas,
                         std::collections::BTreeMap::new(),
                         error,
@@ -539,8 +551,11 @@ async fn apply_one(
             CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
         )
         .await
-        .map_err(|error| {
-            super::super::finish_commit_receipt_error(LABEL, !owner.has_real_commit(), error)
+        .map_err(|error| match error {
+            error @ PortError::Domain(DomainError::AuthenticationFailed) => error,
+            error => {
+                super::super::finish_commit_receipt_error(LABEL, !owner.has_real_commit(), error)
+            }
         })?;
     }
     let parent = committed.value.parent.clone();
