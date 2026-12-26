@@ -1092,6 +1092,7 @@ CREATE TABLE IF NOT EXISTS vault_observations (
     disk_digest BYTEA NOT NULL CHECK (octet_length(disk_digest) = 32),
     observed_revision TEXT NOT NULL,
     carrier_digest BYTEA NOT NULL CHECK (octet_length(carrier_digest) = 32),
+    ancestors_json TEXT NOT NULL,
     PRIMARY KEY (space_id, binding_generation, note_id),
     FOREIGN KEY (space_id, binding_generation) REFERENCES vault_bindings (space_id, binding_generation),
     FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
@@ -1128,6 +1129,7 @@ CREATE TABLE IF NOT EXISTS vault_handoffs (
     disk_digest BYTEA NOT NULL CHECK (octet_length(disk_digest) = 32),
     observed_revision TEXT NOT NULL,
     carrier_digest BYTEA NOT NULL CHECK (octet_length(carrier_digest) = 32),
+    ancestors_json TEXT NOT NULL,
     successor_note_id TEXT,
     successor_revision TEXT,
     purge_seq BIGINT NOT NULL CHECK (purge_seq >= 1),

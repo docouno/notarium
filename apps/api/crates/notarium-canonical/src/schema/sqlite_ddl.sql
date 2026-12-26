@@ -1096,6 +1096,7 @@ CREATE TABLE IF NOT EXISTS vault_observations (
     disk_digest BLOB NOT NULL CHECK (typeof(disk_digest) = 'blob' AND length(disk_digest) = 32),
     observed_revision TEXT NOT NULL,
     carrier_digest BLOB NOT NULL CHECK (typeof(carrier_digest) = 'blob' AND length(carrier_digest) = 32),
+    ancestors_json TEXT NOT NULL,
     PRIMARY KEY (space_id, binding_generation, note_id),
     FOREIGN KEY (space_id, binding_generation) REFERENCES vault_bindings (space_id, binding_generation),
     FOREIGN KEY (space_id, note_id) REFERENCES note_heads (space_id, note_id)
@@ -1130,6 +1131,7 @@ CREATE TABLE IF NOT EXISTS vault_handoffs (
     disk_digest BLOB NOT NULL CHECK (typeof(disk_digest) = 'blob' AND length(disk_digest) = 32),
     observed_revision TEXT NOT NULL,
     carrier_digest BLOB NOT NULL CHECK (typeof(carrier_digest) = 'blob' AND length(carrier_digest) = 32),
+    ancestors_json TEXT NOT NULL,
     successor_note_id TEXT,
     successor_revision TEXT,
     purge_seq INTEGER NOT NULL CHECK (purge_seq >= 1),

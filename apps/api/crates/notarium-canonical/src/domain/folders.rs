@@ -67,6 +67,7 @@ pub(crate) struct VaultFolderRenameGuard {
     pub(crate) expected_note_revision: RevisionId,
     pub(crate) expected_ancestors: Vec<FolderId>,
     pub(crate) expected_folder_path: String,
+    pub(crate) watch_fence: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 pub(super) fn write<T>(
@@ -94,7 +95,7 @@ pub(crate) async fn rename_for_vault_note(
     mut guard: VaultFolderRenameGuard,
 ) -> Result<Committed<FolderRevision>, PortError> {
     ctx.scope().check(&guard.binding.scope)?;
-    if guard.expected_ancestors.last() != Some(&request.input.folder) {
+    if guard.expected_ancestors.last() != Some(&request.input.folder) || !(guard.watch_fence)() {
         return Err(crate::vault::observation_changed());
     }
     guard.expected_folder_path = notarium_syntax::unicode::lookup_key(&guard.expected_folder_path);
@@ -222,6 +223,9 @@ async fn submit(
             Box::pin(async move {
                 let live = load_space_record(tx, &item.scope.space_id).await?;
                 if let Some(guard) = &vault_guard {
+                    if !(guard.watch_fence)() {
+                        return Err(crate::vault::observation_changed());
+                    }
                     crate::vault::require_active_binding_tx(
                         tx,
                         &live.scope,
@@ -243,6 +247,17 @@ async fn submit(
                 }
                 let (before, after, _, contains_project) =
                     apply_change(tx, &live, &auth, &folder, expected, request.input).await?;
+                if let Some(guard) = &vault_guard {
+                    if !(guard.watch_fence)() {
+                        return Err(crate::vault::observation_changed());
+                    }
+                    let fence = std::sync::Arc::clone(&guard.watch_fence);
+                    item.require_before_commit(move || {
+                        fence()
+                            .then_some(())
+                            .ok_or_else(crate::vault::observation_changed)
+                    });
+                }
                 let seq = item.alloc_next_seq()?;
                 commit_change(
                     tx,

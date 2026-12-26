@@ -334,7 +334,11 @@ impl ControlService {
             command.save(tx.inner_mut(), revision, &saved, self.clock.now_ms()?).await?;
             Ok((revision, saved, false))
         }, CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
         Ok(ControlCommit {
             revision,
             value: saved.value,

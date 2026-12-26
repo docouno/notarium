@@ -406,7 +406,11 @@ impl ControlService {
                 return Err(err);
             }
         };
-        self.commit_revocations(tx, &budget, &enqueued).await?;
+        if enqueued.is_empty() {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.commit_revocations(tx, &budget, &enqueued).await?;
+        }
         self.flush_pending_events(&budget, &events, &enqueued)
             .await?;
         Ok(receipt)

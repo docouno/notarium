@@ -437,7 +437,11 @@ impl ControlService {
             command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&operation),now).await?;
             Ok((revision,saved,false))
         },CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
         let current = self
             .finish_space_operation(&budget, &saved.value.operation)
             .await?;
@@ -588,7 +592,11 @@ impl ControlService {
             command.save(tx.inner_mut(),revision,&saved,now).await?;
             Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
-        self.commit_revocations(tx, &budget, &enqueued).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.commit_revocations(tx, &budget, &enqueued).await?;
+        }
         self.flush_pending_events(&budget, &saved.events, &enqueued)
             .await?;
         Ok(ControlCommit {

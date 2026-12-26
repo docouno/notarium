@@ -19,8 +19,10 @@ struct Cursor {
     version: u8,
     owner: PrincipalId,
     kind: String,
+    #[serde(deserialize_with = "deserialize_required_option")]
     resource: Option<ProviderResourceId>,
     owner_revision: i64,
+    #[serde(deserialize_with = "deserialize_required_option")]
     resource_revision: Option<i64>,
     last: String,
 }

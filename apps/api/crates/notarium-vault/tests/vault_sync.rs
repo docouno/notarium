@@ -838,7 +838,7 @@ async fn restart_replaces_a_proven_unapplied_stage_with_the_current_revision() {
         "target": name,
         "disposing": false,
         "action": { "Publish": {
-            "desired": { "note": id, "revision": revision,
+            "desired": { "ancestors": [], "note": id, "revision": revision,
                 "carrier_digest": hash(staged_body), "disk_digest": hash(&projected) },
             "purpose": "Note", "expected": expected, "staged": staged, "retire": null,
             "abandoned": false,
@@ -951,7 +951,7 @@ async fn restart_conversion(interrupted_probe: bool) {
         "target": name,
         "disposing": false,
         "action": { "Publish": {
-            "desired": { "note": successor, "revision": revision,
+            "desired": { "ancestors": [], "note": successor, "revision": revision,
                 "carrier_digest": digest(&first), "disk_digest": digest(&bytes),
                 "conversion_path": "requested-name.md" },
             "purpose": "Conversion", "expected": expected, "staged": staged,
@@ -1194,7 +1194,7 @@ fn stage_note(
         "scope": binding.scope, "generation": binding.generation, "id": operation, "target": target,
         "disposing": false,
         "action": { "Publish": {
-            "desired": { "note": note, "revision": head.note.revision,
+            "desired": { "ancestors": [], "note": note, "revision": head.note.revision,
                 "carrier_digest": head.carrier_digest, "disk_digest": staged.digest },
             "purpose": "Note", "expected": expected, "staged": staged,
             "retire": retire, "abandoned": false,

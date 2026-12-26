@@ -1624,6 +1624,7 @@ async fn offline_case_rename_after_project_swap_reports_canonical_diverged_witho
                     name: "Team".into(),
                 },
             },
+            || true,
         )
         .await
         .unwrap_err();
@@ -1665,6 +1666,7 @@ async fn offline_case_rename_after_project_swap_reports_canonical_diverged_witho
                     name: "Team".into(),
                 },
             },
+            || true,
         )
         .await
         .unwrap_err();
@@ -1701,6 +1703,7 @@ async fn offline_case_rename_after_project_swap_reports_canonical_diverged_witho
                     name: "Team".into(),
                 },
             },
+            || true,
         )
         .await
         .unwrap_err();
@@ -2147,6 +2150,289 @@ async fn convergent_offline_ancestor_rename_without_note_revision_change_converg
         .unwrap()
         .expect("updated observation at archive/team/guide.md");
     assert_eq!(obs.path.key, "archive/team/guide.md");
+
+    worker.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let space = fixture
+        .store
+        .read_space(&fixture.scope.space_id)
+        .await
+        .unwrap();
+    let (project_a, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([211; 16]),
+            parent: None,
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: true,
+            project_slug: Some("team".into()),
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let (docs, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([212; 16]),
+            parent: Some(project_a.folder_id.clone()),
+            slug: "docs".into(),
+            display_name: "docs".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let (archive, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([213; 16]),
+            parent: None,
+            slug: "archive".into(),
+            display_name: "archive".into(),
+            is_project: false,
+            project_slug: None,
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let note = NoteId::from_bytes([214; 16]);
+    fixture
+        .store
+        .create_note(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 214),
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    folder_page: false,
+                    note: note.clone(),
+                    parent: Some(docs.folder_id.clone()),
+                    slug: "guide".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Guide\n\ninitial\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    ready(&mut status, |_| {
+        disk_id(&fixture.root.join("team/docs/guide.md")) == Some(note.clone())
+    })
+    .await;
+    let binding = fixture.store.vault_binding(&ctx).await.unwrap().unwrap();
+    let initial_obs = fixture
+        .store
+        .vault_observation_for(&ctx, &binding, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        initial_obs.ancestors,
+        vec![project_a.folder_id.clone(), docs.folder_id.clone()]
+    );
+    worker.shutdown().await.unwrap();
+
+    // Move project A under `archive`, create replacement project B at `team`,
+    // move `docs` into B, and rename `docs -> manual` (note revision unchanged).
+    let proj_a_snap = fixture
+        .store
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(project_a.folder_id.clone()),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .store
+        .move_folder(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 215),
+                preconditions: Preconditions {
+                    revision: Some(proj_a_snap.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::MoveFolder {
+                    folder: project_a.folder_id.clone(),
+                    new_parent: Some(archive.folder_id.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (project_b, _, _) = fixture
+        .store
+        .create_folder(notarium_canonical::CreateFolderSpec {
+            scope: fixture.scope.clone(),
+            active_epoch: space.active_epoch,
+            folder_id: FolderId::from_bytes([216; 16]),
+            parent: None,
+            slug: "team".into(),
+            display_name: "team".into(),
+            is_project: true,
+            project_slug: Some("team-b".into()),
+            actor: principal(),
+            timestamp: None,
+        })
+        .await
+        .unwrap();
+    let docs_snap = fixture
+        .store
+        .resolve_folder_path(ctx.clone(), Some(docs.folder_id.clone()), String::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let docs_moved = fixture
+        .store
+        .move_folder(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 217),
+                preconditions: Preconditions {
+                    revision: Some(docs_snap.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::MoveFolder {
+                    folder: docs.folder_id.clone(),
+                    new_parent: Some(project_b.folder_id.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .store
+        .rename_folder(
+            ctx.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 218),
+                preconditions: Preconditions {
+                    revision: Some(docs_moved.value.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::RenameFolder {
+                    folder: docs.folder_id.clone(),
+                    name: "manual".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    // Also verify watch_fence rejection on `rename_vault_folder_for_note`.
+    let b_snap = fixture
+        .store
+        .resolve_folder_path(
+            ctx.clone(),
+            Some(project_b.folder_id.clone()),
+            String::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let live_head = fixture
+        .store
+        .vault_note_head(&ctx, &note)
+        .await
+        .unwrap()
+        .unwrap();
+    let fence_err = fixture
+        .store
+        .rename_vault_folder_for_note(
+            ctx.clone(),
+            &binding,
+            note.clone(),
+            live_head.revision.clone(),
+            vec![project_b.folder_id.clone()],
+            live_head.folder_path.clone(),
+            Mutation {
+                identity: identity(&fixture.scope, 219),
+                preconditions: Preconditions {
+                    revision: Some(b_snap.revision),
+                    ..Default::default()
+                },
+                input: notarium_core::ports::RenameFolder {
+                    folder: project_b.folder_id.clone(),
+                    name: "Team".into(),
+                },
+            },
+            || false,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            fence_err,
+            notarium_core::error::PortError::Domain(
+                notarium_core::DomainError::ValidationFailed { ref diagnostic }
+            ) if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
+        ),
+        "rename_vault_folder_for_note must fail closed on invalidated watch_fence: {fence_err:?}"
+    );
+
+    // Offline disk rename `team/docs/guide.md` -> `Team/manual/guide.md`:
+    // stale-move spelling must detect that `old.ancestors[0]` (`project_a`) !=
+    // `current.ancestors[0]` (`project_b`) and refuse to rename replacement project B.
+    fs::rename(
+        fixture.root.join("team/docs"),
+        fixture.root.join("team/manual"),
+    )
+    .unwrap();
+    fs::rename(fixture.root.join("team"), fixture.root.join("Team")).unwrap();
+
+    let worker = fixture.start().await;
+    let mut status = worker.status();
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        ready(&mut status, |state| {
+            state.conflicts.iter().any(|issue| {
+                issue.path == "Team/manual/guide.md"
+                    && issue.reason == notarium_vault::ConflictReason::CanonicalDiverged
+            })
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("expected CanonicalDiverged conflict: {:?}", status.borrow()));
+    assert!(
+        settled.conflicts.iter().any(|issue| {
+            issue.path == "Team/manual/guide.md"
+                && issue.reason == notarium_vault::ConflictReason::CanonicalDiverged
+        }),
+        "stale move across replaced project must record CanonicalDiverged: {settled:?}"
+    );
+    let b_after = fixture
+        .store
+        .vault_folder_at(&ctx, &binding, None, "team")
+        .await
+        .unwrap()
+        .expect("project B must remain at /team");
+    assert_eq!(b_after.id, project_b.folder_id);
+    assert_eq!(
+        b_after.name, "team",
+        "stale move must never rename replaced project B to Team"
+    );
 
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();

@@ -463,6 +463,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
         .settle_batch_proposal_egress(
             batch_checkpoint,
             Some(required_scope),
+            &[],
             invalid_deltas,
             std::collections::BTreeMap::new(),
             std::collections::BTreeMap::new(),

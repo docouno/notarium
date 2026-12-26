@@ -857,7 +857,7 @@ impl Destination {
         tx: &mut BackendConn<'_>,
         space: &SpaceRecord,
         path: &VaultPath,
-    ) -> Result<(), PortError> {
+    ) -> Result<Vec<FolderId>, PortError> {
         let parent = self.parent.as_ref().unwrap_or(&space.root_folder_id);
         let ancestors = load_folder_ancestry_tx(tx, &space.scope.space_id, parent, true).await?;
         let filename = PortableFilename::note_slug(&self.slug)?;
@@ -869,7 +869,7 @@ impl Destination {
         if lookup_key(&name) != lookup_key(&path.relative) {
             return Err(observation_changed());
         }
-        Ok(())
+        Ok(ancestors.ancestors.iter().rev().skip(1).cloned().collect())
     }
 }
 
@@ -948,7 +948,7 @@ impl VaultWrite {
         let inner = std::sync::Arc::clone(&store.inner);
         let expected = self.binding.clone();
         let import_class = self.import_class;
-        store
+        let result = store
             .with_read_tx_budget(Some(&ctx.budget), |tx| {
                 let ctx = ctx.clone();
                 Box::pin(async move {
@@ -963,11 +963,11 @@ impl VaultWrite {
                     Ok(())
                 })
             })
-            .await?;
+            .await;
         if let Some(guard) = ctx.canonical_effect() {
             guard.check()?;
         }
-        Ok(())
+        result
     }
 
     pub(crate) fn bind_command(&self, idemp: &mut CommandIdentitySpec) -> Result<(), PortError> {
@@ -1000,11 +1000,11 @@ impl VaultWrite {
         let original = intent.execute;
         intent.execute = Box::new(move |tx, item| {
             Box::pin(async move {
-                self.check(tx, &ctx).await?;
+                let dest_ancestors = self.check(tx, &ctx).await?;
                 self.check_watch_fence()?;
                 let fence = self.watch_fence.clone();
                 let result = original(tx, item).await?;
-                self.apply(tx, &result.response_bytes, create_digest)
+                self.apply(tx, &result.response_bytes, create_digest, dest_ancestors)
                     .await?;
                 if let Some(fence) = fence {
                     if !fence() {
@@ -1024,7 +1024,7 @@ impl VaultWrite {
         &self,
         tx: &mut BackendConn<'_>,
         ctx: &SpaceContext,
-    ) -> Result<(), PortError> {
+    ) -> Result<Option<Vec<FolderId>>, PortError> {
         let space = load_space_record(tx, &ctx.scope().space_id).await?;
         require_binding_tx(tx, ctx, &space, &self.binding).await?;
         match &self.change {
@@ -1054,7 +1054,7 @@ impl VaultWrite {
                 {
                     return Err(path_conflict(&self.binding, path));
                 }
-                destination.require_path(tx, &space, path).await?;
+                let dest_ancestors = destination.require_path(tx, &space, path).await?;
                 guarded_candidate_tx(
                     tx,
                     &self.binding,
@@ -1064,7 +1064,8 @@ impl VaultWrite {
                     claimed.as_ref(),
                     false,
                 )
-                .await
+                .await?;
+                Ok(Some(dest_ancestors))
             }
             VaultChange::Move { expected, .. }
             | VaultChange::Trash { expected }
@@ -1089,7 +1090,7 @@ impl VaultWrite {
                         destination,
                         path,
                     } => {
-                        destination.require_path(tx, &space, path).await?;
+                        let dest_ancestors = destination.require_path(tx, &space, path).await?;
                         guarded_candidate_tx(
                             tx,
                             &self.binding,
@@ -1112,6 +1113,7 @@ impl VaultWrite {
                                 return Err(observation_changed());
                             }
                         }
+                        Ok(Some(dest_ancestors))
                     }
                     VaultChange::Edit {
                         expected,
@@ -1128,10 +1130,10 @@ impl VaultWrite {
                             true,
                         )
                         .await?;
+                        Ok(None)
                     }
-                    VaultChange::Trash { .. } | VaultChange::Import { .. } => {}
+                    VaultChange::Trash { .. } | VaultChange::Import { .. } => Ok(None),
                 }
-                Ok(())
             }
         }
     }
@@ -1141,6 +1143,7 @@ impl VaultWrite {
         tx: &mut BackendConn<'_>,
         response: &[u8],
         create_digest: Option<ContentDigest>,
+        dest_ancestors: Option<Vec<FolderId>>,
     ) -> Result<(), PortError> {
         match self.change {
             VaultChange::Import {
@@ -1156,11 +1159,18 @@ impl VaultWrite {
                         "creation digest not available",
                     )
                 })?;
+                let ancestors = dest_ancestors.ok_or_else(|| {
+                    internal_not_committed(
+                        "vault_import_ancestors_missing",
+                        "destination ancestors not available",
+                    )
+                })?;
                 let stored: StoredCommittedNoteRevV1 = decode_note_result(response)?;
                 let observed = VaultObservation {
                     note,
                     revision: stored.value.revision,
                     path,
+                    ancestors,
                     file,
                     carrier_digest,
                 };
@@ -1173,8 +1183,15 @@ impl VaultWrite {
                 path,
                 destination,
             } => {
+                let ancestors = dest_ancestors.ok_or_else(|| {
+                    internal_not_committed(
+                        "vault_move_ancestors_missing",
+                        "destination ancestors not available",
+                    )
+                })?;
                 let stored: StoredCommittedNoteRevV1 = decode_note_result(response)?;
                 expected.path = path;
+                expected.ancestors = ancestors;
                 expected.revision = stored.value.revision;
                 upsert_indexed_observation_tx(tx, &self.binding, &expected, destination.key_digest)
                     .await?;

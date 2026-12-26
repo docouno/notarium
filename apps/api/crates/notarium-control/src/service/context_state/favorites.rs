@@ -91,7 +91,11 @@ impl ControlService {
             command.save(tx.inner_mut(), revision, &SavedResult { value: (), events: vec![] }, self.clock.now_ms()?).await?;
             Ok((revision, false))
         }, CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
         Ok(ControlCommit {
             revision,
             value: (),

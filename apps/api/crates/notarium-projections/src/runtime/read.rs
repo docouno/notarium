@@ -933,11 +933,16 @@ impl ProjectionEngine {
             .map_err(|error| if after.is_some() { stale() } else { error })?;
         let scoped_folder =
             folder.is_some() && !ctx.auth().can_access_space_wide(&cut.cut.scope.space_id);
-        let (mut candidates, head, origins, source_folder) = {
+        let (mut candidates, head, origins, source_folder, live_project) = {
             let permit = cut.live.try_read()?;
             let entry = query::view_authorization_folder(source, folder.as_ref());
             let authorized_folder =
                 authorize_query(&permit, ctx, &cut.root_folder_id, entry, true)?;
+            let live_project = permit
+                .active_folder_facts(&authorized_folder, true)
+                .ok_or(DomainError::ResourceNotFound)?
+                .project
+                .clone();
             let mut universe = query::structural_universe(&index, permit.space(), ctx.auth())?;
             if scoped_folder {
                 query::exclude_space_service(&index, &mut universe)?;
@@ -967,7 +972,24 @@ impl ProjectionEngine {
                     space_id: cut.cut.scope.space_id.clone(),
                     folder_id: authorized_folder,
                 },
+                live_project,
             )
+        };
+        let source_project = if cut.cut.projected_seq < head {
+            match cut
+                .store
+                .folder_by_id(
+                    &cut.cut.scope,
+                    cut.cut.projected_seq,
+                    &source_folder.folder_id,
+                )
+                .await?
+            {
+                Some(recorded) => recorded.project_folder_id,
+                None => live_project,
+            }
+        } else {
+            live_project
         };
         let mut exact = BTreeMap::new();
         for (id, row) in &state.overlay {
@@ -1078,7 +1100,8 @@ impl ProjectionEngine {
             groups: selection.groups,
             effective_read: state.read.id.clone(),
             view_revision: view_revision.clone(),
-            source_folder: Some(source_folder),
+            source_folder,
+            source_project,
         })
     }
 

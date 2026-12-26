@@ -715,7 +715,11 @@ impl ControlService {
             command.save_with_operation(tx.inner_mut(),revision,&saved,Some(&operation),now).await?;
             Ok((revision,saved,false))
         },CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
         let space = saved
             .value
             .personal_space

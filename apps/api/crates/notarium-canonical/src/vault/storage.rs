@@ -5,7 +5,7 @@ use notarium_core::{
     auth::{EngineAuthContext, SpaceKind},
     classes::DocClass,
     error::{PortError, ValidationReason},
-    ids::{ContentDigest, HistoryIncarnation, NoteId, RevisionId, SpaceSeq},
+    ids::{ContentDigest, FolderId, HistoryIncarnation, NoteId, RevisionId, SpaceSeq},
     model::{HistoryScope, PathTarget},
     ports::{NoteRevision, SpaceContext},
 };
@@ -28,7 +28,7 @@ pub const MAX_RELATIVE_PATH_BYTES: usize = 32760;
 macro_rules! observation_fields {
     () => {
         "note_id, rel_path, path_key, disk_identity, byte_size, mtime_seconds,
-         mtime_nanos, disk_digest, observed_revision, carrier_digest"
+         mtime_nanos, disk_digest, observed_revision, carrier_digest, ancestors_json"
     };
 }
 
@@ -46,12 +46,15 @@ struct ObservationRow {
     disk_digest: Vec<u8>,
     observed_revision: String,
     carrier_digest: Vec<u8>,
+    ancestors_json: String,
 }
 
 impl TryFrom<ObservationRow> for VaultObservation {
     type Error = PortError;
 
     fn try_from(row: ObservationRow) -> Result<Self, PortError> {
+        let ancestors = parse_vault_ancestors_json(&row.rel_path, &row.ancestors_json)
+            .map_err(|_| corrupt("bad observation ancestors"))?;
         let result = Self {
             note: NoteId::parse(&row.note_id)?,
             revision: RevisionId::parse(&row.observed_revision)?,
@@ -59,6 +62,7 @@ impl TryFrom<ObservationRow> for VaultObservation {
                 relative: row.rel_path,
                 key: row.path_key,
             },
+            ancestors,
             file: VaultFileStamp {
                 identity: digest(row.disk_identity)?,
                 size: u64::try_from(row.byte_size).map_err(|_| corrupt("negative file size"))?,
@@ -186,6 +190,21 @@ pub fn validate_vault_path(relative: &str, key: &str) -> Result<(), PortError> {
         return Err(invalid().into());
     }
     Ok(())
+}
+
+pub fn check_vault_ancestors(relative: &str, ancestors: &[FolderId]) -> Result<(), PortError> {
+    let depth = relative.matches('/').count();
+    if depth > notarium_core::model::MAX_FOLDER_DEPTH || ancestors.len() != depth {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    Ok(())
+}
+
+pub fn parse_vault_ancestors_json(relative: &str, raw: &str) -> Result<Vec<FolderId>, PortError> {
+    let ancestors: Vec<FolderId> = serde_json::from_str(raw)
+        .map_err(|_| DomainError::validation(ValidationReason::InvalidState))?;
+    check_vault_ancestors(relative, &ancestors)?;
+    Ok(ancestors)
 }
 
 pub(super) fn check_path(path: &VaultPath) -> Result<(), PortError> {
@@ -589,6 +608,7 @@ impl CanonicalStore {
         observation: VaultObservation,
     ) -> Result<(), PortError> {
         check_path(&observation.path)?;
+        check_vault_ancestors(&observation.path.relative, &observation.ancestors)?;
         check_file(&observation.file)?;
         let binding = binding.clone();
         self.write_vault_state(ctx, "put_vault_observation", None, move |tx, ctx, space| {
@@ -857,8 +877,10 @@ impl CanonicalStore {
         successor: VaultObservation,
     ) -> Result<(), PortError> {
         check_file(&successor.file)?;
+        check_vault_ancestors(&successor.path.relative, &successor.ancestors)?;
         if expected.new_note.as_ref().map(|n| &n.note) != Some(&successor.note)
             || expected.observation.path != successor.path
+            || expected.observation.ancestors != successor.ancestors
             || expected.observation.file.identity == successor.file.identity
         {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -1148,20 +1170,24 @@ pub(super) async fn upsert_indexed_observation_tx(
     {
         return Err(path_conflict(binding, &observation.path));
     }
+    check_vault_ancestors(&observation.path.relative, &observation.ancestors)?;
+    let ancestors_json = serde_json::to_string(&observation.ancestors)
+        .map_err(|err| internal_not_committed("vault_ancestors_encode", err.to_string()))?;
     execute!(
         tx,
         "INSERT INTO vault_observations (
              space_id, binding_generation, note_id, rel_path, path_key, disk_identity,
              byte_size, mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest,
-             path_key_blake3
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             ancestors_json, path_key_blake3
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (space_id, binding_generation, note_id) DO UPDATE SET
             rel_path = excluded.rel_path, path_key = excluded.path_key,
             path_key_blake3 = excluded.path_key_blake3,
             disk_identity = excluded.disk_identity, byte_size = excluded.byte_size,
             mtime_seconds = excluded.mtime_seconds, mtime_nanos = excluded.mtime_nanos,
             disk_digest = excluded.disk_digest, observed_revision = excluded.observed_revision,
-            carrier_digest = excluded.carrier_digest",
+            carrier_digest = excluded.carrier_digest,
+            ancestors_json = excluded.ancestors_json",
         binding.scope.space_id.as_str(),
         binding.generation.as_bytes().as_slice(),
         observation.note.as_str(),
@@ -1174,6 +1200,7 @@ pub(super) async fn upsert_indexed_observation_tx(
         observation.file.digest.as_bytes().as_slice(),
         observation.revision.as_str(),
         observation.carrier_digest.as_bytes().as_slice(),
+        &ancestors_json,
         digest.as_bytes().as_slice()
     )?;
     Ok(())
@@ -1232,10 +1259,10 @@ pub(crate) async fn handoff_purged_note_tx(
         tx,
         "INSERT INTO vault_handoffs (
             space_id, binding_generation, note_id, rel_path, path_key, path_key_blake3, disk_identity, byte_size,
-            mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest,
+            mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest, ancestors_json,
             successor_note_id, successor_revision, purge_seq
          ) SELECT space_id, binding_generation, note_id, rel_path, path_key, path_key_blake3, disk_identity, byte_size,
-            mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest, $3, $4, $5
+            mtime_seconds, mtime_nanos, disk_digest, observed_revision, carrier_digest, ancestors_json, $3, $4, $5
          FROM vault_observations WHERE space_id = $1 AND note_id = $2",
         sid, note.as_str(), new_note, new_revision, seq.get() as i64
     )?;

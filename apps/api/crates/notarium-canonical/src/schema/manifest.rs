@@ -997,6 +997,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("disk_digest", Bytes, false),
             col("observed_revision", Text, false),
             col("carrier_digest", Bytes, false),
+            col("ancestors_json", Text, false),
         ],
         indexes: &[
             "uq_vault_observations_path",
@@ -1024,6 +1025,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
             col("disk_digest", Bytes, false),
             col("observed_revision", Text, false),
             col("carrier_digest", Bytes, false),
+            col("ancestors_json", Text, false),
             col("successor_note_id", Text, true),
             col("successor_revision", Text, true),
             col("purge_seq", Int, false),

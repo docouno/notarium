@@ -176,9 +176,9 @@ impl CanonicalStore {
         .await
     }
 
-    /// Renames a vault ancestor folder only while the active binding and the
-    /// note's live ancestor chain and folded folder path still match the
-    /// observed state inside the write transaction.
+    /// Renames a vault ancestor folder only while the active binding, the
+    /// note's live ancestor chain and folded folder path, and the disk watch
+    /// fence still match the observed state inside the write transaction.
     #[allow(clippy::too_many_arguments)]
     pub async fn rename_vault_folder_for_note(
         &self,
@@ -189,6 +189,7 @@ impl CanonicalStore {
         expected_ancestors: Vec<FolderId>,
         expected_folder_path: String,
         request: notarium_core::ports::Mutation<notarium_core::ports::RenameFolder>,
+        watch_fence: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<notarium_core::ports::Committed<notarium_core::ports::FolderRevision>, PortError>
     {
         crate::domain::folders::rename_for_vault_note(
@@ -201,6 +202,7 @@ impl CanonicalStore {
                 expected_note_revision,
                 expected_ancestors,
                 expected_folder_path,
+                watch_fence: std::sync::Arc::new(watch_fence),
             },
         )
         .await
@@ -229,7 +231,7 @@ impl CanonicalStore {
         let folded = vault_folder_key(name)?;
         let slug = name.to_owned();
         let deadline = CommandDeadline::start(&ctx.budget, "resolve_vault_folder");
-        let (space, folder, existing) = deadline
+        let prepared = deadline
             .prepare(&ctx.budget, || {
                 self.with_read_tx_budget(Some(&ctx.budget), |tx| {
                     let ctx = ctx.clone();
@@ -248,14 +250,15 @@ impl CanonicalStore {
                         };
                         let existing = folder.resolve_existing(tx, &ctx, &space, class).await?;
                         inner.check_writer_epoch(&space.scope.space_id, space.active_epoch)?;
-                        if let Some(guard) = ctx.canonical_effect() {
-                            guard.check()?;
-                        }
                         Ok((space, folder, existing))
                     })
                 })
             })
-            .await?;
+            .await;
+        if let Some(guard) = &authority {
+            guard.check()?;
+        }
+        let (space, folder, existing) = prepared?;
         if let Some(existing) = existing {
             return Ok(existing);
         }

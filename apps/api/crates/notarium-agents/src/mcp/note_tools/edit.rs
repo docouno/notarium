@@ -1117,8 +1117,9 @@ async fn preserve_edit_body_witness_on_error(
         }
         Err(err) => return Err(call.collapse_hidden(err)),
     };
-    if route.project.is_some() && live_project != route.project {
-        corpus::witness_space_metadata(call, &confined).map_err(|err| call.collapse_hidden(err))?;
+    if live_project != route.project {
+        corpus::witness_folder_project_change(call, &confined)
+            .map_err(|err| call.collapse_hidden(err))?;
     }
     if !crate::mcp::egress_allowed_under_scope(&confined, &call.egress_delta_since(pre_commit)) {
         return Err(DomainError::ResourceNotFound.into());

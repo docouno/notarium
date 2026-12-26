@@ -11,7 +11,7 @@ use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use notarium_canonical::vault::{VaultBinding, VaultObservation};
 use notarium_core::{
-    ids::{CommandKey, ContentDigest, NoteId, RevisionId},
+    ids::{CommandKey, ContentDigest, FolderId, NoteId, RevisionId},
     model::HistoryScope,
 };
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,7 @@ pub(crate) enum PublishPurpose {
 pub(crate) struct DesiredFile {
     pub note: NoteId,
     pub revision: RevisionId,
+    pub ancestors: Vec<FolderId>,
     pub carrier_digest: ContentDigest,
     pub disk_digest: ContentDigest,
     pub conversion_path: Option<PathBuf>,
@@ -1412,6 +1413,7 @@ mod tests {
             desired: DesiredFile {
                 note: note.clone(),
                 revision: RevisionId::from_bytes([7; 16]),
+                ancestors: vec![],
                 carrier_digest: expected.digest,
                 disk_digest: expected.digest,
                 conversion_path: None,
@@ -1472,6 +1474,7 @@ mod tests {
             note: note.clone(),
             revision: RevisionId::from_bytes([1; 16]),
             path: vault_path(Path::new(rel)).unwrap(),
+            ancestors: vec![],
             file: VaultFileStamp {
                 identity,
                 size: 10,
@@ -1699,6 +1702,7 @@ mod tests {
         let desired = |tag: u8| DesiredFile {
             note: NoteId::from_bytes([1; 16]),
             revision: RevisionId::from_bytes([tag; 16]),
+            ancestors: vec![],
             carrier_digest: ContentDigest::from_bytes([tag; 32]),
             disk_digest: ContentDigest::from_bytes([tag + 1; 32]),
             conversion_path: None,
@@ -1806,6 +1810,7 @@ mod tests {
                     desired: DesiredFile {
                         note: NoteId::from_bytes([23; 16]),
                         revision: RevisionId::from_bytes([23; 16]),
+                        ancestors: vec![],
                         carrier_digest: ContentDigest::from_bytes([23; 32]),
                         disk_digest: ContentDigest::from_bytes([24; 32]),
                         conversion_path: None,

@@ -3281,21 +3281,50 @@ async fn cut_and_fingerprint_regressions(
         (fenced, lease)
     };
 
+    // Positive controls on the unrevoked credential prove both calls succeed
+    // (`WouldApply` / `Ok`) before `CountdownLease` revokes mid-read.
+    let valid_display_rename = notarium_core::ports::FolderChangePreflight::RenameProject {
+        project_slug: None,
+        display_name: Some("Mid Revoked Display".into()),
+    };
+    let control_preflight = store
+        .preflight_folder_change(
+            cred_ctx.clone(),
+            alias_folders[0].0.folder_id.clone(),
+            live_alias_rev.clone(),
+            valid_display_rename.clone(),
+        )
+        .await
+        .expect("positive control RenameProject preflight must succeed");
+    assert!(
+        matches!(
+            control_preflight,
+            notarium_core::ports::FolderPreflightOutcome::WouldApply { .. }
+        ),
+        "positive control RenameProject preflight must return WouldApply, got {control_preflight:?}"
+    );
+    store
+        .authorize_folder_subtree_write(
+            cred_ctx.clone(),
+            alias_folders[0].0.folder_id.clone(),
+            notarium_core::ports::FolderWriteCheck::Live(live_alias_rev.clone()),
+        )
+        .await
+        .expect("positive control authorize_folder_subtree_write must succeed on live revision");
+
     let (mid_ok_ctx, mid_ok_lease) = make_mid_revoked_ctx();
     assert_eq!(
         store
             .preflight_folder_change(
                 mid_ok_ctx,
                 alias_folders[0].0.folder_id.clone(),
-                live_alias_rev,
-                notarium_core::ports::FolderChangePreflight::Rename {
-                    name: "mid-revoked-ok".into(),
-                },
+                live_alias_rev.clone(),
+                valid_display_rename,
             )
             .await
             .unwrap_err(),
         PortError::Domain(DomainError::AccessDenied),
-        "preflight_folder_change must recheck canonical_effect after successful read tx"
+        "preflight_folder_change must recheck canonical_effect after successful WouldApply read tx"
     );
     assert_eq!(
         mid_ok_lease
@@ -3323,6 +3352,26 @@ async fn cut_and_fingerprint_regressions(
     );
     assert_eq!(
         mid_err_lease
+            .checks
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+
+    let (mid_sub_ok_ctx, mid_sub_ok_lease) = make_mid_revoked_ctx();
+    assert_eq!(
+        store
+            .authorize_folder_subtree_write(
+                mid_sub_ok_ctx,
+                alias_folders[0].0.folder_id.clone(),
+                notarium_core::ports::FolderWriteCheck::Live(live_alias_rev),
+            )
+            .await
+            .unwrap_err(),
+        PortError::Domain(DomainError::AccessDenied),
+        "authorize_folder_subtree_write must recheck canonical_effect after successful Ok read tx"
+    );
+    assert_eq!(
+        mid_sub_ok_lease
             .checks
             .load(std::sync::atomic::Ordering::SeqCst),
         2

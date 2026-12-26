@@ -90,6 +90,7 @@ async fn authorize_confirmed_link(
                 call,
                 scope,
                 &plan.source,
+                None,
                 corpus::ReadOnlyReconfinement::Immediate,
             )
             .await?;
@@ -395,7 +396,15 @@ pub(in crate::mcp) async fn plan_links(
                 }
                 let known_count = item_known_notes.as_deref().map_or(0, |notes| notes.len());
                 let mut extra_known: Vec<crate::mcp::RejectedKnownScope<'_>> =
-                    Vec::with_capacity(item_required_scopes.len() + known_count);
+                    Vec::with_capacity(item_required_scopes.len() + known_count + planned.len());
+                let mut seen_ready = std::collections::BTreeSet::<&HistoryScope>::new();
+                for item in &planned {
+                    if let ProposalLink::Ready(plan) = item
+                        && seen_ready.insert(&plan.scope)
+                    {
+                        extra_known.push(crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope));
+                    }
+                }
                 for (history, class, project) in &item_required_scopes {
                     extra_known.push(crate::mcp::RejectedKnownScope::Boundary {
                         history,
@@ -441,10 +450,21 @@ pub(in crate::mcp) async fn plan_links(
             .await;
         return Err(settled);
     }
+    let mut ready_scopes = std::collections::BTreeSet::<&HistoryScope>::new();
+    let ready_known_scopes: Vec<crate::mcp::RejectedKnownScope<'_>> = planned
+        .iter()
+        .filter_map(|item| match item {
+            ProposalLink::Ready(plan) if ready_scopes.insert(&plan.scope) => {
+                Some(crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope))
+            }
+            _ => None,
+        })
+        .collect();
     let (collapse_indices, live_foreign) = provider
         .settle_batch_proposal_egress(
             batch_checkpoint,
             None,
+            &ready_known_scopes,
             rejected_deltas,
             observed_non_primary_spaces.clone(),
             trigger_foreign_spaces.clone(),
@@ -487,6 +507,7 @@ pub(in crate::mcp) async fn describe_links(
             plan.source_project.as_ref(),
             None,
             false,
+            None,
             None,
             corpus::ReadOnlyReconfinement::Immediate,
         )

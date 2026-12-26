@@ -567,9 +567,8 @@ pub(in crate::mcp) async fn witness_commit_note_error(
             Ok::<_, PortError>(post_scope)
         };
         let witness_project_drift = |scope: &SpaceContext, project: Option<FolderId>| {
-            if project.as_ref() != note_project && (destination.is_some() || note_project.is_some())
-            {
-                return corpus::witness_space_metadata(call, scope)
+            if project.as_ref() != note_project {
+                return corpus::witness_folder_project_change(call, scope)
                     .map_err(|err| call.collapse_hidden(err));
             }
             Ok(())
@@ -1420,7 +1419,7 @@ async fn route_inner(
                 && live_project != saved.route.project
                 && (is_move || saved.route.project.is_some())
             {
-                corpus::witness_space_metadata(call, &scope)?;
+                corpus::witness_folder_project_change(call, &scope)?;
                 space_metadata_probed = true;
                 if let DirectProof::Move {
                     space_metadata_probed: move_probed,
@@ -1923,7 +1922,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
             if call.is_in_app()
                 && before.metadata.current_project().map(|p| p.folder_id) != route.project
             {
-                corpus::witness_space_metadata(call, &scope)?;
+                corpus::witness_folder_project_change(call, &scope)?;
             }
             Ok(())
         }
@@ -2169,8 +2168,9 @@ async fn witness_move_destination(
         if !scope_allowed(&scope) {
             return Err(DomainError::ResourceNotFound.into());
         }
-        if origin.project != route.project
-            || origin.project.is_none()
+        if origin.project != route.project {
+            corpus::witness_folder_project_change(call, &scope)?;
+        } else if origin.project.is_none()
             || (base_is_none
                 && notarium_core::classes::project_path_requires_space_wide(
                     &space_id,
@@ -2248,7 +2248,9 @@ async fn witness_move_destination(
             } else {
                 Some(project.folder_id)
             };
-            if needs_space_meta || live_project != route.project {
+            if live_project != route.project {
+                corpus::witness_folder_project_change(call, &scope)?;
+            } else if needs_space_meta {
                 corpus::witness_space_metadata(call, &scope)?;
             }
             if !crate::mcp::egress_allowed_under_scope(&scope, &call.egress_delta_since(pre_commit))
@@ -2942,7 +2944,7 @@ async fn read_note_receipt(
             return Err(DomainError::ResourceNotFound.into());
         }
         if project != route.project && (outcome == "moved" || route.project.is_some()) {
-            corpus::witness_space_metadata(call, &confined)?;
+            corpus::witness_folder_project_change(call, &confined)?;
         }
         if !crate::mcp::egress_allowed_under_scope(&confined, &call.egress_delta_since(pre_commit))
         {

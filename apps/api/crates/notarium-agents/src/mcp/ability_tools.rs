@@ -925,7 +925,27 @@ async fn resolve_ability_target_scope(
             );
             Some(resolved_proj.folder)
         }
-        _ => session::selected_project_for_episode(call, explicit_project, loaded_episode).await?,
+        _ => {
+            if !external
+                && explicit_project.is_none()
+                && let Some(ep) = loaded_episode
+                && !ep
+                    .diagnostics
+                    .contains(&EpisodeDiagnostic::ProjectUnavailable)
+                && let Some(hint) = ep.project_hint.as_ref()
+                && is_foreign_non_instance(call, &hint.space_id)
+            {
+                let _ = admit_and_witness_foreign_ability_target(
+                    call,
+                    &mut space_cache,
+                    &hint.space_id,
+                    Some(hint),
+                    err_witnesses,
+                )
+                .await?;
+            }
+            session::selected_project_for_episode(call, explicit_project, loaded_episode).await?
+        }
     };
     let mut project_is_implicit_default = !has_explicit_project && project.is_some();
     let mut default_space: Option<SpaceId> = None;
@@ -1951,7 +1971,7 @@ pub(super) async fn parse_explicit_identity_scoped(
                 .flatten()
         });
         if let Some(space_id) = target_space {
-            return Ok(Box::pin(scoped_note_identity(
+            let summary = Box::pin(scoped_note_identity(
                 call.registry,
                 |candidate_space| {
                     let candidate_space = candidate_space.clone();
@@ -1975,7 +1995,8 @@ pub(super) async fn parse_explicit_identity_scoped(
                 |id| allow_any_project || project.is_some_and(|p| &p.folder_id == id),
             ))
             .await?
-            .map(|summary| ExplicitAbility::Loaded(Box::new(summary))));
+            .ok_or(DomainError::ResourceNotFound)?;
+            return Ok(Some(ExplicitAbility::Loaded(Box::new(summary))));
         }
         let mut matched: Option<AbilitySummary> = None;
         for summary in call
@@ -1997,7 +2018,8 @@ pub(super) async fn parse_explicit_identity_scoped(
                 return Err(invalid(ValidationReason::ScopeMismatch));
             }
         }
-        return Ok(matched.map(|summary| ExplicitAbility::Loaded(Box::new(summary))));
+        let summary = matched.ok_or(DomainError::ResourceNotFound)?;
+        return Ok(Some(ExplicitAbility::Loaded(Box::new(summary))));
     }
     Ok(None)
 }
@@ -3910,7 +3932,7 @@ pub async fn bind_chat_role(
                 .await?,
         )
     } else if let Ok(note_id) = NoteId::parse_v1(trimmed) {
-        scoped_note_identity(
+        let summary = scoped_note_identity(
             registry,
             |_| {
                 let acc = run_account.clone();
@@ -3925,6 +3947,8 @@ pub async fn bind_chat_role(
             },
         )
         .await?
+        .ok_or(DomainError::ResourceNotFound)?;
+        Some(summary)
     } else {
         None
     };

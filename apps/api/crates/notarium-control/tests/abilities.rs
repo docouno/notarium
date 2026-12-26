@@ -669,6 +669,52 @@ async fn instance_space_and_ability_mutes(pg: bool) {
         .lifecycle = Lifecycle::Trashed;
     assert_eq!(unmute().await.unwrap().revision, receipt.revision);
 
+    // Pure replay of `set_ability_mute` with `expected: Some(...)` must report
+    // `CommitEffect::NotCommitted` when `check_mute_replay` hits a deadline.
+    fixture
+        .catalog
+        .ability_tip_gate
+        .enabled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut short_budget = budget();
+    short_budget.remaining = std::time::Duration::from_millis(60);
+    let short_ctx = AccountContext::new(owner_auth.clone(), short_budget);
+    let replay_err = service
+        .set_ability_mute(short_ctx, request.clone())
+        .await
+        .expect_err("expired deadline during check_mute_replay must fail");
+    fixture.catalog.ability_tip_gate.release.add_permits(1);
+    assert!(
+        matches!(
+            replay_err,
+            PortError::DeadlineExceeded(ref failure)
+                if failure.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ),
+        "pure replay check_mute_replay timeout must report CommitEffect::NotCommitted, got {replay_err:?}"
+    );
+
+    // Strict DTO deserialization: `SetAbilityMute` requires an explicit `expected`
+    // field (`null` is allowed, omission is rejected) and rejects unknown nested fields.
+    assert!(
+        serde_json::from_str::<SetAbilityMute>(
+            r#"{"ability":{"kind":"system","name":"helper"},"muted":true}"#
+        )
+        .is_err(),
+        "SetAbilityMute must reject JSON omitting expected"
+    );
+    let explicit_null: SetAbilityMute = serde_json::from_str(
+        r#"{"ability":{"kind":"system","name":"helper"},"muted":true,"expected":null}"#,
+    )
+    .expect("SetAbilityMute must accept explicit expected: null");
+    assert!(explicit_null.expected.is_none());
+    assert!(
+        serde_json::from_str::<SetAbilityMute>(
+            r#"{"ability":{"kind":"system","name":"helper","extra":1},"muted":true,"expected":null}"#
+        )
+        .is_err(),
+        "AbilityIdentity must reject unknown fields"
+    );
+
     fixture.close().await;
 }
 

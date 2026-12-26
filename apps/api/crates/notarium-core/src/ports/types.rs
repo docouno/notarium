@@ -1743,8 +1743,11 @@ pub struct ViewResult {
     pub groups: Vec<GroupCount>,
     pub effective_read: EffectiveReadId,
     pub view_revision: RevisionId,
-    /// Folder whose read authority admitted this view query, when resolved.
-    pub source_folder: Option<FolderRef>,
+    /// Folder whose read authority admitted this view query.
+    pub source_folder: FolderRef,
+    /// Project owning `source_folder` on the retained projection cut (falling
+    /// back to live head only when `source_folder` postdates the cut).
+    pub source_project: Option<FolderId>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GroupCount {

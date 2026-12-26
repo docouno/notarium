@@ -1367,6 +1367,7 @@ async fn check_vault_observation_on_live_room(
             relative: "live-vault-note.md".into(),
             key: "live-vault-note.md".into(),
         },
+        ancestors: vec![],
         file: VaultFileStamp {
             identity: ContentDigest::from_bytes([3; 32]),
             size: base.len() as u64,

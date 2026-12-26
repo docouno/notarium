@@ -867,6 +867,7 @@ impl Worker<'_> {
             note: desired.note.clone(),
             revision: desired.revision.clone(),
             path: vault_path(&intent.target)?,
+            ancestors: desired.ancestors.clone(),
             file: file_stamp(&stamp),
             carrier_digest: desired.carrier_digest,
         };
@@ -2475,6 +2476,7 @@ impl Worker<'_> {
             return Ok(ConversionPublication::Pending);
         };
         let mut desired = desired(&current, bytes.as_bytes());
+        desired.ancestors = handoff.observation.ancestors.clone();
         desired.conversion_path = note_path(&current.folders, &current.slug).ok();
         // The worker may have replaced the source just before the writer
         // converted the previous binding, or previous conversion intents
@@ -2710,6 +2712,7 @@ impl Worker<'_> {
             note: desired.note.clone(),
             revision: desired.revision.clone(),
             path: vault_path(&intent.target)?,
+            ancestors: desired.ancestors.clone(),
             file: file_stamp(&stamp),
             carrier_digest: desired.carrier_digest,
         };
@@ -3109,6 +3112,7 @@ fn desired(current: &VaultNote, bytes: &[u8]) -> DesiredFile {
     DesiredFile {
         note: current.note.note.clone(),
         revision: current.note.revision.clone(),
+        ancestors: current.ancestors.clone(),
         carrier_digest: current.carrier_digest,
         disk_digest: digest(bytes),
         conversion_path: None,
@@ -3124,6 +3128,7 @@ fn observation(
         note: current.note.note.clone(),
         revision: current.note.revision.clone(),
         path: vault_path(target)?,
+        ancestors: current.ancestors.clone(),
         file: file_stamp(stamp),
         carrier_digest: current.carrier_digest,
     })

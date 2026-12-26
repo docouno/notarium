@@ -73,7 +73,7 @@ async fn rebind_confirmed_move(withdrawal: bool) {
         (source, action)
     } else {
         let action = serde_json::json!({"Publish": {
-            "desired": { "note": old, "revision": observed.revision,
+            "desired": { "ancestors": [], "note": old, "revision": observed.revision,
                 "carrier_digest": observed.carrier_digest, "disk_digest": installed.stamp.digest },
             "purpose": "Note", "expected": null, "staged": installed.stamp,
             "retire": [source, previous], "abandoned": false,

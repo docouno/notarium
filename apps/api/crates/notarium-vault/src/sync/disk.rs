@@ -1900,18 +1900,24 @@ impl Worker<'_> {
         } else {
             vault_path(Path::new(&head.folder_path)).is_ok_and(|live| live.key == old_parent_key)
         };
-        let moved = if head.revision != old.revision || !same_folder_path {
+        let moved = if head.revision != old.revision
+            || !same_folder_path
+            || head.ancestors != old.ancestors
+        {
             None
         } else {
             if !self
                 .reconcile_folder_spelling_or_conflict(
                     &old.note,
                     &head.revision,
+                    &old.ancestors,
                     &head.ancestors,
                     &head.folder_path,
                     &old.path,
                     &path,
                     &relative,
+                    loss,
+                    &watched,
                     sibling_cache,
                 )
                 .await?
@@ -2080,19 +2086,26 @@ impl Worker<'_> {
             .reconcile_folder_spelling_or_conflict(
                 &old.note,
                 &current.note.revision,
+                &old.ancestors,
                 &current.ancestors,
                 &current_folder_path,
                 &old.path,
                 &path,
                 relative,
+                loss,
+                watched,
                 sibling_cache,
             )
             .await?
         {
             return Ok(None);
         }
+        if !self.verify_move_current(&old, relative, stamp, loss, watched)? {
+            return Ok(None);
+        }
         let mut attached = old.clone();
         attached.path = path;
+        attached.ancestors = current.ancestors.clone();
         if current.carrier_digest == old.carrier_digest {
             attached.revision = current.note.revision;
         }
@@ -2243,6 +2256,7 @@ impl Worker<'_> {
             note: old.note.clone(),
             revision,
             path: old.path.clone(),
+            ancestors: old.ancestors.clone(),
             file: file_stamp(stamp),
             carrier_digest,
         };
@@ -2711,26 +2725,38 @@ impl Worker<'_> {
         &mut self,
         note: &NoteId,
         expected_note_revision: &RevisionId,
+        old_ancestors: &[FolderId],
         note_ancestors: &[FolderId],
         expected_folder_path: &str,
         old: &VaultPath,
         path: &VaultPath,
         relative: &Path,
+        loss: u64,
+        watched: &[PathBuf],
         sibling_cache: &mut SiblingCache,
     ) -> Result<bool, VaultError> {
         let reason = match self
             .reconcile_folder_spelling(
                 note,
                 expected_note_revision,
+                old_ancestors,
                 note_ancestors,
                 expected_folder_path,
                 old,
                 path,
+                loss,
+                watched,
                 sibling_cache,
             )
             .await
         {
             Ok(()) => return Ok(true),
+            Err(SpellingError::WatchChanged) => {
+                for watched_path in watched {
+                    self.retry_paths.insert(watched_path.clone());
+                }
+                return Ok(false);
+            }
             Err(SpellingError::Diverged) => ConflictReason::CanonicalDiverged,
             Err(SpellingError::Collision) => ConflictReason::NameCollision,
             Err(SpellingError::Vault(
@@ -2751,10 +2777,13 @@ impl Worker<'_> {
         &mut self,
         note: &NoteId,
         expected_note_revision: &RevisionId,
+        old_ancestors: &[FolderId],
         note_ancestors: &[FolderId],
         expected_folder_path: &str,
         old: &VaultPath,
         new: &VaultPath,
+        loss: u64,
+        watched: &[PathBuf],
         sibling_cache: &mut SiblingCache,
     ) -> Result<(), SpellingError> {
         // A shared ancestor can change spelling during a move to a different
@@ -2784,6 +2813,9 @@ impl Worker<'_> {
                 .ok_or(SpellingError::Collision)?;
             let new = new.as_os_str().to_str().ok_or(SpellingError::Collision)?;
             let expected_id = note_ancestors.get(depth).ok_or(SpellingError::Diverged)?;
+            if old_ancestors.get(depth) != Some(expected_id) {
+                return Err(SpellingError::Diverged);
+            }
             new_prefix.push(new);
             let Some(folder) = (match self
                 .store
@@ -2852,6 +2884,9 @@ impl Worker<'_> {
             parent = Some(folder.id);
         }
         for (folder_id, revision, new, depth) in planned {
+            if self.git_busy() || !self.watcher.paths_quiet_since(loss, watched) {
+                return Err(SpellingError::WatchChanged);
+            }
             let identity = self.command(
                 "folder spelling",
                 &[
@@ -2880,6 +2915,7 @@ impl Worker<'_> {
                             name: new,
                         },
                     },
+                    self.watcher.path_fence(loss, watched.to_vec()),
                 )
                 .await
             {
@@ -2890,6 +2926,9 @@ impl Worker<'_> {
                 Err(PortError::Domain(DomainError::ValidationFailed { ref diagnostic }))
                     if diagnostic.reason == ValidationReason::CursorStale =>
                 {
+                    if self.git_busy() || !self.watcher.paths_quiet_since(loss, watched) {
+                        return Err(SpellingError::WatchChanged);
+                    }
                     return Err(SpellingError::Diverged);
                 }
                 Err(error) => return Err(SpellingError::Vault(error.into())),
@@ -3292,6 +3331,7 @@ fn derived_id(digest: ContentDigest, domain: &str) -> [u8; 16] {
 }
 
 enum SpellingError {
+    WatchChanged,
     Diverged,
     Collision,
     Vault(VaultError),

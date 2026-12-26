@@ -168,7 +168,11 @@ impl ControlService {
             let revision=ControlRevision::new(revision as u64)?;
             let saved=SavedResult{value:TelemetrySettings{revision:ControlRevision::new(version as u64)?,..input},events:vec![]};command.save(tx.inner_mut(),revision,&saved,now).await?;Ok((revision,saved,false))
         },CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            budget.commit_tx(tx).await?;
+        }
         Ok(ControlCommit {
             revision,
             value: saved.value,

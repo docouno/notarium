@@ -476,6 +476,7 @@ mod tests {
             let desired = DesiredFile {
                 note: note.clone(),
                 revision: rev.clone(),
+                ancestors: vec![],
                 carrier_digest: digest(new_bytes),
                 disk_digest: digest(new_bytes),
                 conversion_path: None,

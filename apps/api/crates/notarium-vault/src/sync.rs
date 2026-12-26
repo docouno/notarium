@@ -1454,6 +1454,7 @@ mod tests {
         let desired = crate::journal::DesiredFile {
             note: note.clone(),
             revision: current.note.revision.clone(),
+            ancestors: current.ancestors.clone(),
             carrier_digest: current.carrier_digest,
             disk_digest: crate::paths::digest(bytes2.as_bytes()),
             conversion_path: None,
@@ -1633,6 +1634,7 @@ mod tests {
             note: old_note.clone(),
             revision: RevisionId::from_bytes([72; 16]),
             path: vault_path(Path::new("ghost.md")).unwrap(),
+            ancestors: vec![],
             file: worker
                 .known
                 .values()
@@ -1977,6 +1979,7 @@ mod tests {
         let make_desired = |tag: u8| crate::journal::DesiredFile {
             note: NoteId::from_bytes([tag; 16]),
             revision: RevisionId::from_bytes([tag + 1; 16]),
+            ancestors: vec![],
             carrier_digest: ContentDigest::from_bytes([tag; 32]),
             disk_digest: ContentDigest::from_bytes([tag + 1; 32]),
             conversion_path: None,
@@ -2132,6 +2135,7 @@ mod tests {
                     desired: crate::journal::DesiredFile {
                         note: alpha_id.clone(),
                         revision: RevisionId::from_bytes([114; 16]),
+                        ancestors: vec![],
                         carrier_digest: ContentDigest::from_bytes([114; 32]),
                         disk_digest: ContentDigest::from_bytes([115; 32]),
                         conversion_path: None,
@@ -2253,6 +2257,7 @@ mod tests {
                 crate::journal::DesiredFile {
                     note: alpha_id.clone(),
                     revision: RevisionId::from_bytes([116; 16]),
+                    ancestors: vec![],
                     carrier_digest: crate::paths::digest(body),
                     disk_digest: crate::paths::digest(body),
                     conversion_path: None,
@@ -2739,6 +2744,7 @@ mod tests {
                     desired: crate::journal::DesiredFile {
                         note: a_id.clone(),
                         revision: RevisionId::from_bytes([142; 16]),
+                        ancestors: vec![],
                         carrier_digest: ContentDigest::from_bytes([142; 32]),
                         disk_digest: ContentDigest::from_bytes([143; 32]),
                         conversion_path: None,
@@ -2761,6 +2767,7 @@ mod tests {
                 crate::journal::DesiredFile {
                     note: b_id.clone(),
                     revision: RevisionId::from_bytes([144; 16]),
+                    ancestors: vec![],
                     carrier_digest: crate::paths::digest(body),
                     disk_digest: crate::paths::digest(body),
                     conversion_path: None,
@@ -2856,6 +2863,7 @@ mod tests {
                     desired: crate::journal::DesiredFile {
                         note: note.clone(),
                         revision: RevisionId::from_bytes([151; 16]),
+                        ancestors: vec![],
                         carrier_digest: ContentDigest::from_bytes([151; 32]),
                         disk_digest: ContentDigest::from_bytes([152; 32]),
                         conversion_path: None,
@@ -3124,6 +3132,7 @@ mod tests {
         let desired = crate::journal::DesiredFile {
             note: note.clone(),
             revision: current.note.revision.clone(),
+            ancestors: current.ancestors.clone(),
             carrier_digest: current.carrier_digest,
             disk_digest: crate::paths::digest(bytes2.as_bytes()),
             conversion_path: None,
@@ -3444,8 +3453,18 @@ mod tests {
         let file = worker.read_disk(source).unwrap().unwrap();
         let target = crate::filesystem::tests::oversized_slot_target();
         let old = worker.known["owned.md"].clone();
+        let active_path = vault_path(&target).unwrap();
+        let active_ancestors = (0..active_path.relative.matches('/').count())
+            .map(|i| {
+                let mut bytes = [0u8; 16];
+                bytes[0] = 0xC0;
+                bytes[12..16].copy_from_slice(&(i as u32).to_be_bytes());
+                FolderId::from_bytes(bytes)
+            })
+            .collect();
         let active = VaultObservation {
-            path: vault_path(&target).unwrap(),
+            path: active_path,
+            ancestors: active_ancestors,
             ..old.clone()
         };
         worker
@@ -3532,6 +3551,7 @@ mod tests {
             crate::journal::DesiredFile {
                 note,
                 revision: current.note.revision,
+                ancestors: current.ancestors,
                 carrier_digest: current.carrier_digest,
                 disk_digest: crate::paths::digest(bytes.as_bytes()),
                 conversion_path: None,
@@ -3898,6 +3918,7 @@ mod tests {
             DesiredFile {
                 note: note.clone(),
                 revision: RevisionId::from_bytes([0x99; 16]),
+                ancestors: current.ancestors.clone(),
                 carrier_digest: current.carrier_digest,
                 disk_digest: disk_stamp.digest,
                 conversion_path: None,
@@ -3951,6 +3972,7 @@ mod tests {
             DesiredFile {
                 note: note.clone(),
                 revision: current.note.revision.clone(),
+                ancestors: current.ancestors.clone(),
                 carrier_digest: current.carrier_digest,
                 disk_digest: disk_stamp.digest,
                 conversion_path: None,
@@ -4230,6 +4252,7 @@ mod tests {
             DesiredFile {
                 note: note_a.clone(),
                 revision: RevisionId::from_bytes([0x88; 16]),
+                ancestors: current_a.ancestors.clone(),
                 carrier_digest: current_a.carrier_digest,
                 disk_digest: ContentDigest::from_bytes([0x89; 32]),
                 conversion_path: None,
@@ -4452,6 +4475,7 @@ mod tests {
             DesiredFile {
                 note: successor,
                 revision: minted.value.new_note.revision,
+                ancestors: vec![],
                 carrier_digest: notarium_syntax::content_digest(&cipher),
                 disk_digest: crate::paths::digest(fake_enc.as_bytes()),
                 conversion_path: Some(target.to_owned()),
@@ -4627,6 +4651,7 @@ mod tests {
             DesiredFile {
                 note: successor.clone(),
                 revision: minted.value.new_note.revision,
+                ancestors: vec![],
                 carrier_digest: notarium_syntax::content_digest(&cipher),
                 disk_digest: confirmed_stamp.digest,
                 conversion_path: Some(conv_target.to_owned()),
@@ -4695,6 +4720,7 @@ mod tests {
             DesiredFile {
                 note,
                 revision: note_head.note.revision,
+                ancestors: note_head.ancestors,
                 carrier_digest: note_head.carrier_digest,
                 disk_digest: note_obs.stamp.digest,
                 conversion_path: None,
@@ -4749,6 +4775,7 @@ mod tests {
             DesiredFile {
                 note: note.clone(),
                 revision: head.note.revision,
+                ancestors: head.ancestors,
                 carrier_digest: head.carrier_digest,
                 disk_digest: stamp.digest,
                 conversion_path: Some(old_path.to_owned()),
@@ -5125,6 +5152,7 @@ mod tests {
             DesiredFile {
                 note: other,
                 revision: other_head.note.revision,
+                ancestors: other_head.ancestors,
                 carrier_digest: other_head.carrier_digest,
                 disk_digest: ContentDigest::from_bytes([0xd1; 32]),
                 conversion_path: None,
@@ -5215,6 +5243,7 @@ mod tests {
             DesiredFile {
                 note,
                 revision: head.note.revision,
+                ancestors: head.ancestors,
                 carrier_digest: head.carrier_digest,
                 disk_digest: stamp.digest,
                 conversion_path: None,
@@ -5291,6 +5320,7 @@ mod tests {
         let desired = crate::journal::DesiredFile {
             note: observation.note.clone(),
             revision: observation.revision.clone(),
+            ancestors: observation.ancestors.clone(),
             carrier_digest: observation.carrier_digest,
             disk_digest: installed.digest,
             conversion_path: (purpose == PublishPurpose::Conversion).then(|| target.clone()),
@@ -5734,6 +5764,7 @@ mod tests {
                 crate::journal::DesiredFile {
                     note,
                     revision: head.note.revision.clone(),
+                    ancestors: head.ancestors.clone(),
                     carrier_digest: head.carrier_digest,
                     disk_digest: crate::paths::digest(bytes.as_bytes()),
                     conversion_path: None,
@@ -5927,8 +5958,18 @@ mod tests {
         let source = env.root.join("short.md");
         fs::rename(&source, env.root.join(&target)).unwrap();
         let previous = worker.known["short.md"].clone();
+        let old_path = vault_path(&target).unwrap();
+        let old_ancestors = (0..old_path.relative.matches('/').count())
+            .map(|i| {
+                let mut bytes = [0u8; 16];
+                bytes[0] = 0xD0;
+                bytes[12..16].copy_from_slice(&(i as u32).to_be_bytes());
+                FolderId::from_bytes(bytes)
+            })
+            .collect();
         let old = VaultObservation {
-            path: vault_path(&target).unwrap(),
+            path: old_path,
+            ancestors: old_ancestors,
             ..previous.clone()
         };
         worker
@@ -6013,6 +6054,7 @@ mod tests {
             crate::journal::DesiredFile {
                 note: successor.note.clone(),
                 revision: successor.revision,
+                ancestors: vec![],
                 carrier_digest: notarium_syntax::content_digest(cipher),
                 disk_digest: crate::paths::digest(bytes.as_bytes()),
                 conversion_path: Some(PathBuf::from("short.md")),
@@ -6642,6 +6684,7 @@ mod tests {
             note: note.clone(),
             revision: head.note.revision.clone(),
             path: vault_path(Path::new("beta.md")).unwrap(),
+            ancestors: vec![],
             file: crate::paths::file_stamp(&installed),
             carrier_digest: notarium_syntax::content_digest(&head.carrier),
         };
@@ -6723,6 +6766,7 @@ mod tests {
             note: note.clone(),
             revision: head.note.revision.clone(),
             path: vault_path(Path::new("beta.md")).unwrap(),
+            ancestors: vec![],
             file: crate::paths::file_stamp(&installed),
             carrier_digest: notarium_syntax::content_digest(&head.carrier),
         };
@@ -6815,6 +6859,7 @@ mod tests {
             note: note.clone(),
             revision: r2.note.revision.clone(),
             path: vault_path(Path::new("beta.md")).unwrap(),
+            ancestors: vec![],
             file: crate::paths::file_stamp(&installed),
             carrier_digest: notarium_syntax::content_digest(&r2.carrier),
         };
@@ -6911,6 +6956,7 @@ mod tests {
             note: note.clone(),
             revision: head.note.revision.clone(),
             path: vault_path(Path::new("beta.md")).unwrap(),
+            ancestors: vec![],
             file: crate::paths::file_stamp(&installed),
             carrier_digest: notarium_syntax::content_digest(&head.carrier),
         };

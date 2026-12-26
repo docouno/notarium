@@ -252,11 +252,17 @@ pub(in super::super) async fn resolve_project_for_direct_write(
     let scope = if let Some(pin) = call.auth.pinned_write_space() {
         let entry = readable_space(call, pin).await?;
         let scope = call.confined_space(entry.history.clone()).await?;
+        if scope.auth().is_instance_space(&scope.scope().space_id) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         authorize(&scope)?;
         resolve_space_slug(space, [(entry.slug, entry.history)])?;
         scope
     } else {
         let scope = space_by_slug(call, space).await?;
+        if scope.auth().is_instance_space(&scope.scope().space_id) {
+            return Err(DomainError::ResourceNotFound.into());
+        }
         authorize(&scope)?;
         scope
     };
@@ -296,20 +302,63 @@ async fn settle_project_lookup_error(
     if notarium_core::auth::PendingTaint::commits_on_error(&err) {
         let space_id = &scope.scope().space_id;
         if foreign_in_app {
-            if !call
-                .witness_foreign_space_error_if_live(
-                    space_id,
-                    super::super::ForeignSpaceWitnessKind::Projects,
-                )
-                .await?
+            if matches!(
+                call.auth.kind(),
+                notarium_core::auth::PrincipalKind::Keeper(_)
+            ) || call.auth.pinned_write_space() == Some(space_id)
             {
                 return Ok(DomainError::ResourceNotFound.into());
             }
+            call.invalidate_provider_selection(space_id);
+            let live_space = match readable_space(call, space_id).await {
+                Ok(live_space) => live_space,
+                Err(recheck_err) if super::super::corpus::hidden(&recheck_err) => {
+                    return Ok(DomainError::ResourceNotFound.into());
+                }
+                Err(recheck_err) => return Err(recheck_err),
+            };
+            if live_space.history != *scope.scope() {
+                return Ok(DomainError::ResourceNotFound.into());
+            }
+            let live = match call.confined_space(live_space.history).await {
+                Ok(live) => live,
+                Err(recheck_err)
+                    if super::super::corpus::hidden(&recheck_err)
+                        || super::super::is_history_incarnation_mismatch(&recheck_err) =>
+                {
+                    return Ok(DomainError::ResourceNotFound.into());
+                }
+                Err(recheck_err) => return Err(recheck_err),
+            };
+            if !super::super::foreign_space_error_allowed(
+                &live,
+                space_id,
+                super::super::ForeignSpaceWitnessKind::Projects,
+            ) {
+                return Ok(DomainError::ResourceNotFound.into());
+            }
+            call.witness_foreign_space_error(
+                space_id,
+                super::super::ForeignSpaceWitnessKind::Projects,
+            )?;
         } else if call.is_in_app() && !scope.auth().is_instance_space(space_id) {
             call.invalidate_provider_selection(space_id);
+            let live_space = match readable_space(call, space_id).await {
+                Ok(live_space) => live_space,
+                Err(recheck_err) if super::super::corpus::hidden(&recheck_err) => {
+                    return Ok(DomainError::ResourceNotFound.into());
+                }
+                Err(recheck_err) => return Err(recheck_err),
+            };
+            if live_space.history != *scope.scope() {
+                return Ok(DomainError::ResourceNotFound.into());
+            }
             let live = match call.confine_scope(call.refresh_space(scope)?).await {
                 Ok(live) => live,
-                Err(recheck_err) if super::super::corpus::hidden(&recheck_err) => {
+                Err(recheck_err)
+                    if super::super::corpus::hidden(&recheck_err)
+                        || super::super::is_history_incarnation_mismatch(&recheck_err) =>
+                {
                     return Ok(DomainError::ResourceNotFound.into());
                 }
                 Err(recheck_err) => return Err(recheck_err),

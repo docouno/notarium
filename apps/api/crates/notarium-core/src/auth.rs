@@ -1886,6 +1886,61 @@ impl EngineAuthContext {
     }
 
     /// Retain the credential and its existing ceilings in one admitted Space.
+    /// Produce an `O(1)` single-Space view of this context for retained cuts
+    /// and collision metadata without cloning unrelated Space grants.
+    pub fn compact_for_space(&self, space: &SpaceId) -> DomainResult<Self> {
+        let grant = self
+            .spaces
+            .get(space)
+            .ok_or(DomainError::ResourceNotFound)?;
+        let mut spaces = BTreeMap::from([(space.clone(), grant.clone())]);
+        if self.is_instance_space(space) {
+            if let Some(primary) = self
+                .in_app_provider
+                .as_deref()
+                .map(|iap| &iap.primary_space)
+                && primary != space
+                && let Some(primary_grant) = self.spaces.get(primary)
+            {
+                spaces.insert(primary.clone(), primary_grant.clone());
+            } else if matches!(self.kind, PrincipalKind::Keeper(_))
+                && let Some(ws) = self.write_space.as_ref()
+                && ws != space
+                && let Some(ws_grant) = self.spaces.get(ws)
+            {
+                spaces.insert(ws.clone(), ws_grant.clone());
+            }
+        }
+        let spaces_narrowed = self.spaces_narrowed || spaces.len() < self.spaces.len();
+        let explicit_project_pinned = self.explicit_project_pinned
+            || Self::has_project_pin(&spaces, self.instance_space.as_ref());
+        let ability_write = self.ability_write && Self::has_writable_space(&spaces);
+        let compacted = Self {
+            principal: self.principal.clone(),
+            grant: self.grant.clone(),
+            kind: self.kind.clone(),
+            spaces,
+            instance_space: self.instance_space.clone(),
+            inactive_management_space: self.inactive_management_space.clone(),
+            spaces_narrowed,
+            explicit_project_pinned,
+            human_management: self.human_management,
+            proposal_read: self.proposal_read,
+            ability_write,
+            write_space: self.write_space.clone(),
+            chat_audience: self.chat_audience,
+            chat_episode: self.chat_episode.clone(),
+            taint: self.taint.clone(),
+            keeper: self.keeper.clone(),
+            in_app_provider: self.in_app_provider.clone(),
+            credential: self.credential.clone(),
+            bearer_scope: self.bearer_scope,
+            observed_versions: self.observed_versions.clone(),
+        };
+        compacted.debug_assert_invariants();
+        Ok(compacted)
+    }
+
     pub fn restrict_to_space(&self, space: &SpaceId) -> DomainResult<Self> {
         let grant = self
             .spaces

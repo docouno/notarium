@@ -416,11 +416,26 @@ async fn describe_view(
             return Ok(item);
         }
         if page_idx == 0 {
-            if let Some(folder) = &page.source_folder {
-                if folder.space_id != query_scope.scope().space_id {
-                    return Err(invalid(ValidationReason::SourceMismatch));
-                }
-                if let Err(error) = corpus::record_folder_origin(call, &query_scope, folder).await {
+            if page.source_folder.space_id != query_scope.scope().space_id {
+                return Err(invalid(ValidationReason::SourceMismatch));
+            }
+            let view_origin =
+                match corpus::record_folder_origin_info(call, &query_scope, &page.source_folder)
+                    .await
+                {
+                    Ok(origin) => origin,
+                    Err(error) => match view_error_status(&error) {
+                        Some(status) => {
+                            item["status"] = json!(status);
+                            return Ok(item);
+                        }
+                        None => return Err(error),
+                    },
+                };
+            if let Some(origin) = view_origin {
+                if origin.project != page.source_project
+                    && let Err(error) = corpus::witness_folder_project_change(call, &query_scope)
+                {
                     match view_error_status(&error) {
                         Some(status) => {
                             item["status"] = json!(status);
@@ -428,6 +443,12 @@ async fn describe_view(
                         }
                         None => return Err(error),
                     }
+                }
+                let space_id = &query_scope.scope().space_id;
+                if !query_scope.auth().is_instance_space(space_id)
+                    && query_scope.auth().can_access_space_wide(space_id)
+                {
+                    call.record_space_metadata_witness(space_id)?;
                 }
             }
             projected_seq = page.rows.projected_seq;

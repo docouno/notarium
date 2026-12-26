@@ -136,7 +136,16 @@ pub struct MembershipChange {
     pub role: Option<SpaceRole>,
     pub expected: ControlRevision,
 }
+pub fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer)
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MembershipResult {
     pub space: SpaceId,
     pub member: PrincipalId,
@@ -165,6 +174,7 @@ pub const MAX_PROJECT_ABILITIES_BATCH: usize = 4096;
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub enum AbilityScope {
     Project(FolderRef),
     Space(SpaceId),
@@ -209,7 +219,7 @@ impl AbilityScope {
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AbilityIdentity {
     System { name: String },
     Note { note: NoteRef },
@@ -263,6 +273,7 @@ impl AbilityIdentity {
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct AbilityRef {
     pub identity: AbilityIdentity,
     pub scope: AbilityScope,
@@ -292,6 +303,7 @@ impl AbilityRef {
 #[derive(
     Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub enum AbilitySkillLink {
     System(String),
     Note {
@@ -316,6 +328,7 @@ pub struct SetAbilityMute {
     pub ability: AbilityIdentity,
     pub muted: bool,
     /// When supplied, both placement and content must match the observation.
+    #[serde(deserialize_with = "deserialize_required_option")]
     pub expected: Option<AbilityVersion>,
 }
 
@@ -338,6 +351,7 @@ pub enum EpisodeDiagnostic {
     RoleUnavailable,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum EpisodeSelector {
     New {
         requested: EpisodeId,
@@ -347,7 +361,12 @@ pub enum EpisodeSelector {
     Name(String),
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "mode", content = "project", rename_all = "snake_case")]
+#[serde(
+    tag = "mode",
+    content = "project",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum ExpectedEpisodeProject {
     /// No optimistic precondition on the session's stored `project_hint`.
     #[default]
@@ -389,6 +408,7 @@ impl ExpectedEpisodeProject {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartEpisode {
     pub selector: EpisodeSelector,
     /// Initial hint for a new session. Resume retains the stored selection;
@@ -408,6 +428,7 @@ pub enum EpisodeStartResult {
     Resumed(AgentEpisode),
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpisodeUpdate {
     pub episode: EpisodeId,
     pub name: Option<String>,
@@ -415,6 +436,7 @@ pub struct EpisodeUpdate {
     pub project_hint: Option<FolderRef>,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BindEpisodeRole {
     pub episode: EpisodeId,
     pub active_role: AbilityRef,
@@ -425,6 +447,7 @@ pub struct BindEpisodeRole {
     pub expected_project_hint: ExpectedEpisodeProject,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum EpisodeMutation {
     Full(EpisodeUpdate),
     BindRole(BindEpisodeRole),

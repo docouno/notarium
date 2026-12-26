@@ -98,9 +98,13 @@ impl OAuthService {
             command.save(tx.inner_mut(),revision,&saved,now).await?;
             Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
-        self.control
-            .commit_revocations(tx, &budget, &enqueued)
-            .await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.control
+                .commit_revocations(tx, &budget, &enqueued)
+                .await?;
+        }
         self.control
             .flush_pending_events(&budget, &saved.events, &enqueued)
             .await?;

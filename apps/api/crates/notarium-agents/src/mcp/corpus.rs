@@ -93,7 +93,45 @@ pub(super) async fn locate_note_preflight_deferred(
         .locate_notes(call.account(), id.clone())
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    let mut admitted = Vec::new();
+    let is_keeper = matches!(
+        call.auth.kind(),
+        notarium_core::auth::PrincipalKind::Keeper(_)
+    );
+    let is_foreign_wide = |scope: &SpaceContext| {
+        let space_id = &scope.scope().space_id;
+        call.auth.pinned_write_space() != Some(space_id)
+            && !is_keeper
+            && scope.auth().can_access_space_wide(space_id)
+    };
+    let mut first: Option<(SpaceContext, CatalogNote)> = None;
+    let mut collided = false;
+    let mut foreign = std::collections::BTreeMap::new();
+    let mut known_notes = Vec::new();
+    let mut witness_targets = Vec::new();
+    let push_collision_entry =
+        |scope: SpaceContext,
+         note: CatalogNote,
+         foreign: &mut std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
+         known_notes: &mut Vec<(
+            notarium_core::model::HistoryScope,
+            notarium_core::auth::ResourceFacts,
+        )>,
+         witness_targets: &mut Vec<(SpaceContext, NoteId)>|
+         -> Result<(), PortError> {
+            known_notes.push((scope.scope().clone(), note.facts.clone()));
+            if is_foreign_wide(&scope) {
+                let kind = if note.facts.class == DocClass::Skill {
+                    super::ForeignSpaceWitnessKind::Skill
+                } else {
+                    super::ForeignSpaceWitnessKind::Metadata
+                };
+                super::merge_foreign_space(foreign, scope.scope().space_id.clone(), kind);
+            } else {
+                let compact = super::compact_space_context(&scope)?;
+                witness_targets.push((compact, note.reference.note_id));
+            }
+            Ok(())
+        };
     for note in candidates {
         if note.reference.note_id != *id || note.facts.space.id != note.reference.space_id {
             return Err(invalid(ValidationReason::SourceMismatch));
@@ -127,69 +165,71 @@ pub(super) async fn locate_note_preflight_deferred(
         } else {
             scope
         };
-        admitted.push((scope, note));
-    }
-    match admitted.len() {
-        0 => Err(DomainError::ResourceNotFound.into()),
-        1 => {
-            let (scope, note) = admitted.into_iter().next().expect("checked single match");
-            Ok(PreflightNoteLocation::Single(Box::new((scope, note))))
-        }
-        _ => {
-            let error = invalid(ValidationReason::ScopeMismatch);
-            if !call.is_in_app() {
-                return Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
-                    foreign: std::collections::BTreeMap::new(),
-                    known_notes: std::sync::Arc::from([]),
-                    error,
-                }));
-            }
-            let cp = call.egress_checkpoint();
-            let is_keeper = matches!(
-                call.auth.kind(),
-                notarium_core::auth::PrincipalKind::Keeper(_)
-            );
-            let is_foreign_wide = |scope: &SpaceContext| {
-                let space_id = &scope.scope().space_id;
-                call.auth.pinned_write_space() != Some(space_id)
-                    && !is_keeper
-                    && scope.auth().can_access_space_wide(space_id)
-            };
-            let mut foreign = std::collections::BTreeMap::new();
-            let mut known_notes = Vec::with_capacity(admitted.len());
-            for (scope, note) in &admitted {
-                known_notes.push((scope.scope().clone(), note.facts.clone()));
-                if is_foreign_wide(scope) {
-                    let kind = if note.facts.class == DocClass::Skill {
-                        super::ForeignSpaceWitnessKind::Skill
-                    } else {
-                        super::ForeignSpaceWitnessKind::Metadata
-                    };
-                    super::merge_foreign_space(&mut foreign, scope.scope().space_id.clone(), kind);
-                }
-            }
-            let mut witness_err = None;
-            for (scope, note) in &admitted {
-                if !is_foreign_wide(scope)
-                    && let Err(err) =
-                        record_note_origin_by_id(call, scope, &note.reference.note_id).await
-                {
-                    let collapsed = call.collapse_hidden(err);
-                    if !notarium_core::auth::PendingTaint::commits_on_error(&collapsed) {
-                        call.rollback_egress(cp);
-                        return Err(collapsed);
-                    }
-                    witness_err = Some(collapsed);
+        if !collided {
+            if let Some((first_scope, first_note)) = first.take() {
+                collided = true;
+                if !call.is_in_app() {
                     break;
                 }
+                push_collision_entry(
+                    first_scope,
+                    first_note,
+                    &mut foreign,
+                    &mut known_notes,
+                    &mut witness_targets,
+                )?;
+                push_collision_entry(
+                    scope,
+                    note,
+                    &mut foreign,
+                    &mut known_notes,
+                    &mut witness_targets,
+                )?;
+            } else {
+                first = Some((scope, note));
             }
-            Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
-                foreign,
-                known_notes: known_notes.into(),
-                error: witness_err.unwrap_or(error),
-            }))
+        } else {
+            push_collision_entry(
+                scope,
+                note,
+                &mut foreign,
+                &mut known_notes,
+                &mut witness_targets,
+            )?;
         }
     }
+    if !collided {
+        return match first {
+            None => Err(DomainError::ResourceNotFound.into()),
+            Some((scope, note)) => Ok(PreflightNoteLocation::Single(Box::new((scope, note)))),
+        };
+    }
+    let error = invalid(ValidationReason::ScopeMismatch);
+    if !call.is_in_app() {
+        return Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
+            foreign: std::collections::BTreeMap::new(),
+            known_notes: std::sync::Arc::from([]),
+            error,
+        }));
+    }
+    let cp = call.egress_checkpoint();
+    let mut witness_err = None;
+    for (scope, note_id) in &witness_targets {
+        if let Err(err) = record_note_origin_by_id(call, scope, note_id).await {
+            let collapsed = call.collapse_hidden(err);
+            if !notarium_core::auth::PendingTaint::commits_on_error(&collapsed) {
+                call.rollback_egress(cp);
+                return Err(collapsed);
+            }
+            witness_err = Some(collapsed);
+            break;
+        }
+    }
+    Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
+        foreign,
+        known_notes: known_notes.into(),
+        error: witness_err.unwrap_or(error),
+    }))
 }
 
 pub(super) async fn locate_note_preflight(
@@ -1679,7 +1719,7 @@ pub(super) async fn witness_readonly_folder_or_trashed_ancestry(
     let can_wide = post_scope.auth().can_access_space_wide(space_id);
     match record_folder_origin_info(call, post_scope, folder).await {
         Ok(Some(origin)) => {
-            if can_wide && origin.project.as_ref() != expected_project {
+            if origin.project.as_ref() != expected_project {
                 witness_folder_project_change(call, post_scope)?;
             }
             return Ok(());
@@ -1704,9 +1744,7 @@ pub(super) async fn witness_readonly_folder_or_trashed_ancestry(
         };
         match record_folder_origin_info(call, post_scope, &ancestor).await {
             Ok(Some(origin)) => {
-                if can_wide
-                    && (origin.project != trashed.project
-                        || trashed.project.as_ref() != expected_project)
+                if origin.project != trashed.project || trashed.project.as_ref() != expected_project
                 {
                     witness_folder_project_change(call, post_scope)?;
                 }

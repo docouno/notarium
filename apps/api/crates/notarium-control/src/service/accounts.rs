@@ -68,7 +68,11 @@ impl ControlService {
             command.save(tx.inner_mut(),revision,&saved,now).await?;
             Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
-        self.commit_revocations(tx, &budget, &enqueued).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.commit_revocations(tx, &budget, &enqueued).await?;
+        }
         self.flush_pending_events(&budget, &saved.events, &enqueued)
             .await?;
         Ok(ControlCommit {

@@ -235,7 +235,11 @@ impl ControlService {
             Ok((revision,saved,enqueued,false))
         },CommitEffect::NotCommitted).await?;
         let delivered_locally = !enqueued.is_empty();
-        self.commit_revocations(tx, &budget, &enqueued).await?;
+        if replayed {
+            budget.rollback_tx(tx).await;
+        } else {
+            self.commit_revocations(tx, &budget, &enqueued).await?;
+        }
         let current =
             Box::pin(self.finish_lifecycle(&budget, &saved.value.operation, delivered_locally))
                 .await?;

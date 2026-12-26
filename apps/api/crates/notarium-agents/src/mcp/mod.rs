@@ -2228,6 +2228,7 @@ impl<'a> ToolCallContext<'a> {
                 (HistoryScope, notarium_core::ids::SpaceSeq),
             >::new();
             let mut spaces_with_async_reads = std::collections::BTreeSet::<SpaceId>::new();
+            let mut need_retry = false;
             for space_id in &spaces {
                 self.invalidate_provider_selection(space_id);
                 let live_space = match session::readable_space(self, space_id).await {
@@ -2246,8 +2247,13 @@ impl<'a> ToolCallContext<'a> {
                     Err(err) => return Err(err),
                 };
                 let pre_snapshot = (live_space.history.clone(), live_space.last_seq);
-                let live = match self.confined_space(live_space.history).await {
+                let mut incarnation_drifted = false;
+                let mut live = match self.confined_space(live_space.history).await {
                     Ok(scope) => Some(scope),
+                    Err(err) if is_history_incarnation_mismatch(&err) => {
+                        incarnation_drifted = true;
+                        None
+                    }
                     Err(err) if corpus::hidden(&err) => None,
                     Err(err) => return Err(err),
                 };
@@ -2267,21 +2273,39 @@ impl<'a> ToolCallContext<'a> {
                                     }
                                 }
                             }
+                            Err(err) if is_history_incarnation_mismatch(&err) => {
+                                incarnation_drifted = true;
+                            }
                             Err(err) if corpus::hidden(&err) => {}
                             Err(err) => return Err(err),
                         }
                     }
-                    if let Some(folder_set) = folders_by_space.get(space_id)
+                    if !incarnation_drifted
+                        && let Some(folder_set) = folders_by_space.get(space_id)
                         && !folder_set.is_empty()
                     {
                         spaces_with_async_reads.insert(space_id.clone());
                         let fids: Vec<_> = folder_set.iter().cloned().collect();
                         match self.fetch_live_folder_projects(scope, &fids).await {
                             Ok(folders) => live_folders = folders,
+                            Err(err) if is_history_incarnation_mismatch(&err) => {
+                                incarnation_drifted = true;
+                            }
                             Err(err) if corpus::hidden(&err) => {}
                             Err(err) => return Err(err),
                         }
                     }
+                }
+                if incarnation_drifted {
+                    if attempt + 1 < MAX_VERIFY_ATTEMPTS {
+                        need_retry = true;
+                        break;
+                    }
+                    live = None;
+                    live_notes.clear();
+                    live_folders.clear();
+                } else if let Some(scope) = live.take() {
+                    live = compact_space_context(&scope).ok();
                 }
                 snapshots.insert(space_id.clone(), pre_snapshot);
                 cut.spaces.insert(
@@ -2293,12 +2317,14 @@ impl<'a> ToolCallContext<'a> {
                     },
                 );
             }
+            if need_retry {
+                continue;
+            }
             // Re-verify space incarnation, sequence stability across async
             // reads, and live provider confinement after all async fetches
             // complete. Retry once if any Space moved concurrently, otherwise
             // fail closed on the drifting Space.
             let any_async_reads = !spaces_with_async_reads.is_empty();
-            let mut need_retry = false;
             if any_async_reads || multi_space {
                 for (space_id, entry) in &mut cut.spaces {
                     let Some(prev) = entry.live.take() else {
@@ -2309,12 +2335,16 @@ impl<'a> ToolCallContext<'a> {
                         Ok(space) => space,
                         Err(err) if corpus::hidden(&err) => {
                             entry.live = None;
+                            entry.notes.clear();
+                            entry.folders.clear();
                             continue;
                         }
                         Err(err) => return Err(err),
                     };
                     let Some((prev_history, prev_seq)) = snapshots.get(space_id) else {
                         entry.live = None;
+                        entry.notes.clear();
+                        entry.folders.clear();
                         continue;
                     };
                     let history_drifted = post_space.history != *prev_history;
@@ -2326,13 +2356,28 @@ impl<'a> ToolCallContext<'a> {
                             break;
                         }
                         entry.live = None;
+                        entry.notes.clear();
+                        entry.folders.clear();
                         continue;
                     }
                     let base =
                         SpaceContext::new(self.auth.clone(), prev.scope().clone(), self.budget())?;
                     entry.live = match self.confine_scope(base).await {
-                        Ok(scope) => Some(scope),
-                        Err(err) if corpus::hidden(&err) => None,
+                        Ok(scope) => compact_space_context(&scope).ok(),
+                        Err(err) if is_history_incarnation_mismatch(&err) => {
+                            if attempt + 1 < MAX_VERIFY_ATTEMPTS {
+                                need_retry = true;
+                                break;
+                            }
+                            entry.notes.clear();
+                            entry.folders.clear();
+                            None
+                        }
+                        Err(err) if corpus::hidden(&err) => {
+                            entry.notes.clear();
+                            entry.folders.clear();
+                            None
+                        }
                         Err(err) => return Err(err),
                     };
                 }
@@ -2759,10 +2804,22 @@ impl<'a> ToolCallContext<'a> {
             let extra_foreign_ok = extra_foreign
                 .iter()
                 .all(|(id, kind)| cut.foreign_allowed(self, id, *kind));
-            let known_scope_ok = !check_known_scope
-                || known_scopes
+            let known_scope_ok = if check_known_scope {
+                known_scopes
                     .iter()
-                    .all(|scope| cut.known_scope_allowed(scope));
+                    .all(|scope| cut.known_scope_allowed(scope))
+            } else {
+                hint_scopes
+                    .iter()
+                    .all(|scope| cut.known_scope_allowed(scope))
+            };
+            let foreign_incarnation_ok = |cut: &EgressBatchCut, id: &SpaceId| -> bool {
+                known_scopes
+                    .iter()
+                    .map(|scope| scope.history())
+                    .filter(|history| &history.space_id == id)
+                    .all(|history| cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(history)))
+            };
             let emit_foreign = |cut: &EgressBatchCut,
                                 entries: &[(&SpaceId, ForeignSpaceWitnessKind)]|
              -> Result<(), PortError> {
@@ -2770,7 +2827,7 @@ impl<'a> ToolCallContext<'a> {
                     return Ok(());
                 }
                 for (id, kind) in entries {
-                    if cut.foreign_allowed(self, id, *kind) {
+                    if cut.foreign_allowed(self, id, *kind) && foreign_incarnation_ok(cut, id) {
                         self.witness_foreign_space_error(id, *kind)?;
                     }
                 }
@@ -2822,6 +2879,7 @@ impl<'a> ToolCallContext<'a> {
             Option<notarium_core::classes::DocClass>,
             Option<RequiredProjectScope<'_>>,
         )>,
+        ready_known_scopes: &[RejectedKnownScope<'_>],
         rejected_deltas: Vec<RejectedProposalDelta>,
         rollback_foreign: std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>,
         mut required_foreign: std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>,
@@ -2886,6 +2944,8 @@ impl<'a> ToolCallContext<'a> {
                     project,
                 });
             }
+            known_scopes.extend_from_slice(ready_known_scopes);
+            let mut seen_known_note_arcs = std::collections::HashSet::<usize>::new();
             for rejected in &rejected_deltas {
                 for (history, class, project) in &rejected.required_scopes {
                     known_scopes.push(RejectedKnownScope::Boundary {
@@ -2894,7 +2954,10 @@ impl<'a> ToolCallContext<'a> {
                         project: Some(RequiredProjectScope::from_option(project.as_ref())),
                     });
                 }
-                if let Some(known_notes) = &rejected.known_notes {
+                if let Some(known_notes) = &rejected.known_notes
+                    && seen_known_note_arcs
+                        .insert(std::sync::Arc::as_ptr(known_notes) as *const () as usize)
+                {
                     for (history, facts) in known_notes.iter() {
                         known_scopes.push(RejectedKnownScope::NoteFacts { history, facts });
                     }
@@ -2916,10 +2979,16 @@ impl<'a> ToolCallContext<'a> {
                     return Err(err);
                 }
             };
+            let ready_scopes_ok = ready_known_scopes
+                .iter()
+                .all(|scope| cut.known_scope_allowed(scope));
             let required_foreign_ok = required_foreign
                 .iter()
                 .all(|(id, kind)| cut.foreign_allowed(self, id, *kind));
-            if !cut.delta_allowed(self, &ready_delta, required_scope) || !required_foreign_ok {
+            if !cut.delta_allowed(self, &ready_delta, required_scope)
+                || !ready_scopes_ok
+                || !required_foreign_ok
+            {
                 self.rollback_egress(batch_checkpoint);
                 if !overflowed {
                     let mut all_foreign = rollback_foreign;
@@ -2938,9 +3007,17 @@ impl<'a> ToolCallContext<'a> {
                         }
                     }
                     for (id, kind) in all_foreign {
+                        let ready_incarnation_ok = ready_known_scopes
+                            .iter()
+                            .map(|scope| scope.history())
+                            .filter(|history| history.space_id == id)
+                            .all(|history| {
+                                cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(history))
+                            });
                         if !is_keeper
                             && self.auth.pinned_write_space() != Some(&id)
                             && cut.foreign_allowed(self, &id, kind)
+                            && ready_incarnation_ok
                         {
                             self.witness_foreign_space_error(&id, kind)?;
                         }
@@ -2951,12 +3028,10 @@ impl<'a> ToolCallContext<'a> {
             let mut live_foreign =
                 std::collections::BTreeMap::<SpaceId, ForeignSpaceWitnessKind>::new();
             for (id, kind) in required_foreign {
-                if !overflowed {
-                    self.witness_foreign_space_error(&id, kind)?;
-                }
                 merge_foreign_space(&mut live_foreign, id, kind);
             }
             let mut collapse_indices = Vec::new();
+            let mut cached_known_notes_ok = std::collections::HashMap::<usize, bool>::new();
             for RejectedProposalDelta {
                 index,
                 mut delta,
@@ -2967,23 +3042,30 @@ impl<'a> ToolCallContext<'a> {
             {
                 let delta_spaces = delta.spaces();
                 let delta_ok = delta.is_empty() || cut.delta_allowed(self, &delta, required_scope);
-                let item_scope_ok = item_required_scopes
-                    .iter()
-                    .all(|(history, class, project)| {
-                        cut.known_scope_allowed(&RejectedKnownScope::Boundary {
-                            history,
-                            class: Some(*class),
-                            project: Some(RequiredProjectScope::from_option(project.as_ref())),
-                        })
-                    })
-                    && item_known_notes.as_deref().is_none_or(|notes| {
-                        notes.iter().all(|(history, facts)| {
-                            cut.known_scope_allowed(&RejectedKnownScope::NoteFacts {
-                                history,
-                                facts,
+                let item_notes_ok = match item_known_notes.as_ref() {
+                    None => true,
+                    Some(notes) => {
+                        let key = std::sync::Arc::as_ptr(notes) as *const () as usize;
+                        *cached_known_notes_ok.entry(key).or_insert_with(|| {
+                            notes.iter().all(|(history, facts)| {
+                                cut.known_scope_allowed(&RejectedKnownScope::NoteFacts {
+                                    history,
+                                    facts,
+                                })
                             })
                         })
-                    });
+                    }
+                };
+                let item_scope_ok = item_notes_ok
+                    && item_required_scopes
+                        .iter()
+                        .all(|(history, class, project)| {
+                            cut.known_scope_allowed(&RejectedKnownScope::Boundary {
+                                history,
+                                class: Some(*class),
+                                project: Some(RequiredProjectScope::from_option(project.as_ref())),
+                            })
+                        });
                 let required_item_foreign_ok = foreign.iter().all(|(id, kind)| {
                     if is_keeper || self.auth.pinned_write_space() == Some(id) {
                         return true;
@@ -3012,9 +3094,6 @@ impl<'a> ToolCallContext<'a> {
                             && self.auth.pinned_write_space() != Some(&id)
                             && cut.foreign_allowed(self, &id, kind)
                         {
-                            if !overflowed {
-                                self.witness_foreign_space_error(&id, kind)?;
-                            }
                             merge_foreign_space(&mut live_foreign, id, kind);
                         }
                     }
@@ -3027,13 +3106,15 @@ impl<'a> ToolCallContext<'a> {
                             && self.auth.pinned_write_space() != Some(&id)
                             && cut.foreign_allowed(self, &id, kind)
                         {
-                            if !overflowed {
-                                self.witness_foreign_space_error(&id, kind)?;
-                            }
                             merge_foreign_space(&mut live_foreign, id, kind);
                         }
                     }
                     collapse_indices.push(index);
+                }
+            }
+            if !overflowed {
+                for (id, kind) in &live_foreign {
+                    self.witness_foreign_space_error(id, *kind)?;
                 }
             }
             Ok((collapse_indices, live_foreign))
@@ -3111,6 +3192,7 @@ impl<'a> ToolCallContext<'a> {
                 };
             }
             let mut all_known: Vec<RejectedKnownScope<'_>> = Vec::new();
+            let mut hidden_hint_scopes: Vec<RejectedKnownScope<'_>> = Vec::new();
             if let Some((history, class, project)) = required_scope {
                 all_known.push(RejectedKnownScope::Boundary {
                     history,
@@ -3120,6 +3202,19 @@ impl<'a> ToolCallContext<'a> {
             }
             if check_required {
                 all_known.extend_from_slice(extra_known_scopes);
+            } else {
+                for history in extra_known_scopes
+                    .iter()
+                    .map(|scope| scope.history())
+                    .filter(|history| {
+                        batch_delta_spaces.contains(&history.space_id)
+                            || all_foreign.contains_key(&history.space_id)
+                    })
+                {
+                    let hint = RejectedKnownScope::SpaceOnly(history);
+                    all_known.push(hint);
+                    hidden_hint_scopes.push(hint);
+                }
             }
             let cut = match Box::pin(self.verify_egress_batch_fresh(
                 &deltas,
@@ -3139,10 +3234,15 @@ impl<'a> ToolCallContext<'a> {
             } else {
                 cut.delta_allowed(self, &batch_delta, required_scope)
             };
-            let extra_scopes_ok = !check_required
-                || extra_known_scopes
+            let extra_scopes_ok = if check_required {
+                extra_known_scopes
                     .iter()
-                    .all(|s| cut.known_scope_allowed(s));
+                    .all(|s| cut.known_scope_allowed(s))
+            } else {
+                hidden_hint_scopes
+                    .iter()
+                    .all(|s| cut.known_scope_allowed(s))
+            };
             let required_foreign_ok = preserved_foreign.iter().all(|(id, kind)| {
                 if delta_covers_foreign(&batch_delta, &batch_delta_spaces, id, *kind) {
                     return true;
@@ -3167,14 +3267,22 @@ impl<'a> ToolCallContext<'a> {
                         cut.foreign_allowed(self, &id, kind)
                     })
             });
+            let foreign_incarnation_ok = |id: &SpaceId| -> bool {
+                all_known
+                    .iter()
+                    .map(|scope| scope.history())
+                    .filter(|history| &history.space_id == id)
+                    .all(|history| cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(history)))
+            };
             if !delta_ok
-                || (!hidden_error
-                    && (!extra_scopes_ok || !required_foreign_ok || !rejected_skill_ok))
+                || !extra_scopes_ok
+                || (!hidden_error && (!required_foreign_ok || !rejected_skill_ok))
             {
                 self.rollback_egress(batch_checkpoint);
                 if !overflowed {
                     for (id, kind) in all_foreign {
                         if cut.foreign_allowed(self, &id, kind)
+                            && foreign_incarnation_ok(&id)
                             && let Err(err) = self.witness_foreign_space_error(&id, kind)
                         {
                             return err;
@@ -3187,6 +3295,7 @@ impl<'a> ToolCallContext<'a> {
                 for (id, kind) in all_foreign {
                     if !delta_covers_foreign(&batch_delta, &batch_delta_spaces, &id, kind)
                         && cut.foreign_allowed(self, &id, kind)
+                        && foreign_incarnation_ok(&id)
                         && let Err(err) = self.witness_foreign_space_error(&id, kind)
                     {
                         return err;
@@ -3797,6 +3906,19 @@ pub(super) struct RejectedProposalDelta {
     )>,
     pub(super) known_notes:
         Option<std::sync::Arc<[(HistoryScope, notarium_core::auth::ResourceFacts)]>>,
+}
+
+pub(super) fn is_history_incarnation_mismatch(err: &PortError) -> bool {
+    matches!(
+        err,
+        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+            if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+    )
+}
+
+pub(super) fn compact_space_context(scope: &SpaceContext) -> Result<SpaceContext, PortError> {
+    let auth = scope.auth().compact_for_space(&scope.scope().space_id)?;
+    SpaceContext::new(auth, scope.scope().clone(), scope.budget.clone()).map_err(Into::into)
 }
 
 struct SpaceFreshCut {

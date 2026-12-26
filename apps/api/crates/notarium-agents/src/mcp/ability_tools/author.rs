@@ -404,6 +404,7 @@ async fn verify_ability_replay_write(
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateAbilityPlan {
     history: HistoryScope,
     scope: AbilityScope,
@@ -637,12 +638,14 @@ fn build_edit_plan(
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NoteSpaceAnchor {
     note: NoteRef,
     history: HistoryScope,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 enum MuteTarget {
     System { name: String },
     Note(NoteSpaceAnchor),
@@ -660,6 +663,7 @@ impl MuteTarget {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 enum MutePlanMode {
     Live {
         kind: AbilityKind,
@@ -669,12 +673,14 @@ enum MutePlanMode {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MuteAbilityPlan {
     target: MuteTarget,
     mode: MutePlanMode,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EditContentPlan {
     identity: AbilityIdentity,
     history: HistoryScope,
@@ -1324,6 +1330,7 @@ async fn edit_content(call: &mut ToolCallContext<'_>, args: EditArgs) -> Result<
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeleteAbilityPlan {
     history: HistoryScope,
     note_id: NoteId,

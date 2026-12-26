@@ -7865,7 +7865,6 @@ pub(super) enum SettlementFault {
     FolderDisclosureBudget(notarium_core::model::FolderRef),
     ProjectBySlugAuthFailed(SpaceId),
     ProjectAuthFailed(notarium_core::model::FolderRef),
-    ProjectBudget(notarium_core::model::FolderRef),
     ProjectCursorStale(notarium_core::model::FolderRef),
     ProjectBySlugCursorStale {
         space: SpaceId,
@@ -7883,10 +7882,22 @@ pub(super) enum SettlementFault {
         entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
         release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     },
+    PauseOnNthNoteRead {
+        note: NoteId,
+        skip: Arc<std::sync::atomic::AtomicUsize>,
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    },
     ArchiveSpaceOnCall {
         space: SpaceId,
         target_call: usize,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+    },
+    SpaceBudgetOnCall {
+        space: SpaceId,
+        target_call: usize,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        fired: Arc<std::sync::atomic::AtomicBool>,
     },
     SwapSpaceIncarnationAfterN {
         space: SpaceId,
@@ -8017,6 +8028,22 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
         budget: CallBudget,
         space: SpaceId,
     ) -> notarium_core::ports::PortFuture<'_, notarium_core::ports::CatalogSpace> {
+        if let Some(SettlementFault::SpaceBudgetOnCall {
+            space: target,
+            target_call,
+            calls,
+            fired,
+        }) = &self.settlement
+            && target == &space
+        {
+            let call_idx = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call_idx == *target_call {
+                fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Box::pin(async {
+                    Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
+                });
+            }
+        }
         if let Some(SettlementFault::ArchiveSpaceOnCall {
             space: target,
             target_call,
@@ -8087,13 +8114,6 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
             && target == &folder
         {
             return Box::pin(async { Err(DomainError::AuthenticationFailed.into()) });
-        }
-        if let Some(SettlementFault::ProjectBudget(ref target)) = self.settlement
-            && target == &folder
-        {
-            return Box::pin(async {
-                Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
-            });
         }
         if let Some(SettlementFault::ProjectCursorStale(ref target)) = self.settlement
             && target == &folder
@@ -8215,6 +8235,33 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
                 fired.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Box::pin(async {
                     Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
+                });
+            }
+        }
+        if let Some(SettlementFault::PauseOnNthNoteRead {
+            note: target,
+            skip,
+            entered,
+            release,
+        }) = &self.settlement
+            && target == &note.note_id
+        {
+            let prev = skip.try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| Some(n.saturating_sub(1)),
+            );
+            if prev == Ok(0) {
+                let entered_tx = entered.lock().unwrap().take();
+                let release_rx = release.lock().unwrap().take();
+                return Box::pin(async move {
+                    if let Some(tx) = entered_tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx {
+                        let _ = rx.await;
+                    }
+                    self.inner.note(ctx, note).await
                 });
             }
         }

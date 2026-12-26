@@ -1442,6 +1442,28 @@ impl ViewGraphPort for TestEngine {
                     },
                 )
                 .await?;
+            let grant = ctx
+                .auth()
+                .spaces()
+                .get(&cut.scope.space_id)
+                .ok_or(DomainError::ResourceNotFound)?;
+            let source_folder_id = match &grant.project_root {
+                Some(pin) => pin.clone(),
+                None => self.0.read_space(&cut.scope.space_id).await?.root_folder_id,
+            };
+            let source_folder = FolderRef {
+                space_id: cut.scope.space_id.clone(),
+                folder_id: source_folder_id,
+            };
+            let source_project = self
+                .0
+                .resolve_folder_path(
+                    ctx.clone(),
+                    Some(source_folder.folder_id.clone()),
+                    String::new(),
+                )
+                .await?
+                .and_then(|snap| snap.project);
             Ok(ViewResult {
                 rows: CursorPage {
                     items,
@@ -1458,7 +1480,8 @@ impl ViewGraphPort for TestEngine {
                 }],
                 effective_read: read,
                 view_revision: view_meta.metadata.revision().clone(),
-                source_folder: None,
+                source_folder,
+                source_project,
             })
         })
     }

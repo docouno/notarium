@@ -266,6 +266,7 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
         note: original.note.clone(),
         revision: original.revision.clone(),
         path: path("published.md"),
+        ancestors: vec![],
         carrier_digest: file.digest,
         file,
     };
@@ -625,6 +626,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
         note: original.clone(),
         revision: edited.value.revision,
         path: moved_path,
+        ancestors: vec![directory_id.clone()],
         file: fresh_stamp.clone(),
         carrier_digest: fresh_stamp.digest,
     };
@@ -823,10 +825,20 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 .create_note(ctx.clone(), mutation(&ctx, input.create))
                 .await
                 .unwrap();
+            let obs_path = path(&format!("{folder}{suffix}"));
+            let depth = obs_path.relative.matches('/').count();
+            let ancestors = (0..depth)
+                .map(|i| {
+                    FolderId::from_bytes([
+                        serial, i as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ])
+                })
+                .collect();
             let stamp = VaultObservation {
                 note: created.value.note,
                 revision: created.value.revision,
-                path: path(&format!("{folder}{suffix}")),
+                path: obs_path,
+                ancestors,
                 carrier_digest: input.file.digest,
                 file: input.file,
             };
@@ -1732,6 +1744,7 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
         note: new_note.clone(),
         revision: converted.value.new_note.revision.clone(),
         path: stamp_before.path,
+        ancestors: stamp_before.ancestors,
         file: stamp(&encrypted, 41),
         carrier_digest: notarium_syntax::content_digest(&encrypted),
     };
@@ -4082,6 +4095,7 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
         note: target.value.note.clone(),
         revision: target.value.revision,
         path: path("target-g2.md"),
+        ancestors: vec![],
         file: stamp("target body", 162),
         carrier_digest: notarium_syntax::content_digest("target body"),
     };
@@ -4190,6 +4204,7 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
         note: successor_note.clone(),
         revision: converted.value.new_note.revision,
         path: obs_convert.path.clone(),
+        ancestors: obs_convert.ancestors.clone(),
         file: stamp(&encrypted, 165),
         carrier_digest: notarium_syntax::content_digest(&encrypted),
     };

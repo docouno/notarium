@@ -55,6 +55,7 @@ struct ProjectCursor {
     version: u8,
     scope: ContentDigest,
     space: SpaceId,
+    #[serde(deserialize_with = "deserialize_required_option")]
     inner: Option<String>,
 }
 impl ControlService {

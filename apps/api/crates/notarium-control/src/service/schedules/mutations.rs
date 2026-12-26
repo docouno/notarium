@@ -561,8 +561,12 @@ impl ControlService {
                     return Err(err);
                 }
             };
-            self.commit_revocations(tx, &write_budget, &enqueued)
-                .await?;
+            if replayed {
+                write_budget.rollback_tx(tx).await;
+            } else {
+                self.commit_revocations(tx, &write_budget, &enqueued)
+                    .await?;
+            }
             self.flush_pending_events(&budget, &events, &enqueued)
                 .await?;
             Ok(ControlCommit {

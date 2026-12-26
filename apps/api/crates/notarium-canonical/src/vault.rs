@@ -58,7 +58,9 @@ pub use content::{
     SQLITE_VAULT_FOLDER_NOTES_SQL,
 };
 pub use notarium_core::ports::VaultFileStamp;
-pub use storage::{MAX_RELATIVE_PATH_BYTES, validate_vault_path};
+pub use storage::{
+    MAX_RELATIVE_PATH_BYTES, check_vault_ancestors, parse_vault_ancestors_json, validate_vault_path,
+};
 pub(crate) use storage::{
     active_binding_tx, check_write_actor, handoff_purged_note_tx, observation_changed,
     require_active_binding_tx, upsert_observation_tx,
@@ -86,6 +88,9 @@ pub struct VaultObservation {
     /// this at the prior revision while `file` records the accepted disk edit.
     pub revision: RevisionId,
     pub path: VaultPath,
+    /// Active non-root ancestor folders (shallowest to deepest) when this
+    /// observation was bound; length matches the parent directory depth of `path`.
+    pub ancestors: Vec<FolderId>,
     pub file: VaultFileStamp,
     pub carrier_digest: ContentDigest,
 }

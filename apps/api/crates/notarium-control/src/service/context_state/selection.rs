@@ -179,13 +179,6 @@ struct BootstrapFavCursor {
     space: SpaceId,
     note: NoteId,
 }
-fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer)
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -193,7 +186,7 @@ struct BootstrapCursor {
     version: u8,
     scope: ContentDigest,
     after: i64,
-    #[serde(deserialize_with = "deserialize_required_option")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     fav_after: Option<BootstrapFavCursor>,
 }
 #[derive(sqlx::FromRow)]

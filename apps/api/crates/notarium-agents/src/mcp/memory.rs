@@ -247,9 +247,17 @@ pub(super) async fn witness_memory_revision(
         MemoryTarget::User { .. } => corpus::admit_space_root_boundary(call, scope, read).await,
     }
     .map_err(|err| call.collapse_hidden(err))?;
-    corpus::record_note_origin_by_id(call, scope, note)
+    let live_project = corpus::record_note_origin_by_id(call, scope, note)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
+    let expected_project = match target {
+        MemoryTarget::Project { folder } => Some(&folder.folder_id),
+        MemoryTarget::User { .. } => None,
+    };
+    if call.is_in_app() && live_project.as_ref() != expected_project {
+        corpus::witness_folder_project_change(call, scope)
+            .map_err(|err| call.collapse_hidden(err))?;
+    }
     Ok(())
 }
 
@@ -296,9 +304,15 @@ async fn record_memory_target_origin(
 ) -> Result<(), PortError> {
     match target {
         MemoryTarget::Project { folder } => {
-            corpus::record_folder_origin(witness_call, fresh_scope, folder)
-                .await
-                .map_err(|err| witness_call.collapse_hidden(err))?;
+            if let Some(origin) =
+                corpus::record_folder_origin_info(witness_call, fresh_scope, folder)
+                    .await
+                    .map_err(|err| witness_call.collapse_hidden(err))?
+                && origin.project.as_ref() != Some(&folder.folder_id)
+            {
+                corpus::witness_folder_project_change(witness_call, fresh_scope)
+                    .map_err(|err| witness_call.collapse_hidden(err))?;
+            }
         }
         MemoryTarget::User { .. } => {
             corpus::record_nearest_live_folder_origin(witness_call, fresh_scope, None, "").await?;

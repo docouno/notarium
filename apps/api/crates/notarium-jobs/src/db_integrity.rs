@@ -914,11 +914,14 @@ fn check_vault_path_row(
     key_blake3: &[u8],
     note_id: &str,
     observed_revision: &str,
+    ancestors_json: &str,
 ) -> Result<(), PortError> {
     let malformed = |_| invalid(ValidationReason::InvalidArchive);
     notarium_core::ids::NoteId::parse(note_id).map_err(malformed)?;
     RevisionId::parse(observed_revision).map_err(malformed)?;
     notarium_canonical::vault::validate_vault_path(relative, key)
+        .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
+    notarium_canonical::vault::parse_vault_ancestors_json(relative, ancestors_json)
         .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
     if blake3::hash(key.as_bytes()).as_bytes() != key_blake3 {
         return Err(invalid(ValidationReason::InvalidDigest));
@@ -944,6 +947,7 @@ fn check_sqlite_vault_state(db: &Connection, cancellation: &Cancellation) -> Res
                    OR typeof(o.rel_path)<>'text'
                    OR typeof(o.path_key)<>'text'
                    OR typeof(o.observed_revision)<>'text'
+                   OR typeof(o.ancestors_json)<>'text'
                    OR typeof(o.byte_size)<>'integer'
                    OR typeof(o.mtime_seconds)<>'integer'
                    OR typeof(o.mtime_nanos)<>'integer'
@@ -952,6 +956,7 @@ fn check_sqlite_vault_state(db: &Connection, cancellation: &Cancellation) -> Res
                 WHERE typeof(rel_path)<>'text'
                    OR typeof(path_key)<>'text'
                    OR typeof(observed_revision)<>'text'
+                   OR typeof(ancestors_json)<>'text'
                    OR typeof(byte_size)<>'integer'
                    OR typeof(mtime_seconds)<>'integer'
                    OR typeof(mtime_nanos)<>'integer'
@@ -981,7 +986,7 @@ fn check_sqlite_vault_state(db: &Connection, cancellation: &Cancellation) -> Res
     }
     let mut observations = db
         .prepare(
-            "SELECT note_id, rel_path, path_key, path_key_blake3, observed_revision
+            "SELECT note_id, rel_path, path_key, path_key_blake3, observed_revision, ancestors_json
              FROM vault_observations",
         )
         .map_err(sql_error)?;
@@ -999,12 +1004,12 @@ fn check_sqlite_vault_state(db: &Connection, cancellation: &Cancellation) -> Res
             .map_err(sql_error)?
             .as_blob()
             .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
-        check_vault_path_row(text(1)?, text(2)?, digest, text(0)?, text(4)?)?;
+        check_vault_path_row(text(1)?, text(2)?, digest, text(0)?, text(4)?, text(5)?)?;
     }
     let mut handoffs = db
         .prepare(
             "SELECT note_id, rel_path, path_key, path_key_blake3, observed_revision,
-                    successor_note_id, successor_revision
+                    ancestors_json, successor_note_id, successor_revision
              FROM vault_handoffs",
         )
         .map_err(sql_error)?;
@@ -1022,14 +1027,14 @@ fn check_sqlite_vault_state(db: &Connection, cancellation: &Cancellation) -> Res
             .map_err(sql_error)?
             .as_blob()
             .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
-        check_vault_path_row(text(1)?, text(2)?, digest, text(0)?, text(4)?)?;
+        check_vault_path_row(text(1)?, text(2)?, digest, text(0)?, text(4)?, text(5)?)?;
         if let Some(succ_note) =
-            revisions::sqlite_optional_text(row.get_ref(5).map_err(sql_error)?)?
+            revisions::sqlite_optional_text(row.get_ref(6).map_err(sql_error)?)?
         {
             notarium_core::ids::NoteId::parse(succ_note)
                 .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
         }
-        if let Some(succ_rev) = revisions::sqlite_optional_text(row.get_ref(6).map_err(sql_error)?)?
+        if let Some(succ_rev) = revisions::sqlite_optional_text(row.get_ref(7).map_err(sql_error)?)?
         {
             RevisionId::parse(succ_rev).map_err(|_| invalid(ValidationReason::InvalidArchive))?;
         }
@@ -2091,7 +2096,16 @@ impl Partition<'_> {
                     r.bytes(const { col("vault_observations", "path_key_blake3") })?;
                 let observed_revision =
                     r.text(const { col("vault_observations", "observed_revision") })?;
-                check_vault_path_row(rel_path, path_key, path_key_blake3, note, observed_revision)?;
+                let ancestors_json =
+                    r.text(const { col("vault_observations", "ancestors_json") })?;
+                check_vault_path_row(
+                    rel_path,
+                    path_key,
+                    path_key_blake3,
+                    note,
+                    observed_revision,
+                    ancestors_json,
+                )?;
                 self.domain_key("vault_obs_note", &[space, note], &[], PRESENT);
                 // Enforce PostgreSQL's expression unique index
                 // `uq_vault_observations_path(space_id, binding_generation, substr(path_key, 1, 512), path_key_blake3)`.
@@ -2115,7 +2129,15 @@ impl Partition<'_> {
                     r.bytes(const { col("vault_handoffs", "path_key_blake3") })?;
                 let observed_revision =
                     r.text(const { col("vault_handoffs", "observed_revision") })?;
-                check_vault_path_row(rel_path, path_key, path_key_blake3, note, observed_revision)?;
+                let ancestors_json = r.text(const { col("vault_handoffs", "ancestors_json") })?;
+                check_vault_path_row(
+                    rel_path,
+                    path_key,
+                    path_key_blake3,
+                    note,
+                    observed_revision,
+                    ancestors_json,
+                )?;
                 if let Some(succ_note) =
                     r.opt_text(const { col("vault_handoffs", "successor_note_id") })?
                 {
@@ -3490,8 +3512,9 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
             ],
         )
         .unwrap();
+        let team_ancestors = serde_json::to_string(&vec![FolderId::from_bytes([2; 16])]).unwrap();
         db.execute(
-            "INSERT INTO vault_observations VALUES (?1,?2,?3,?4,?5,?6,?7,10,100,0,?8,?9,?10)",
+            "INSERT INTO vault_observations VALUES (?1,?2,?3,?4,?5,?6,?7,10,100,0,?8,?9,?10,?11)",
             params![
                 space.as_str(),
                 vec![0xAAu8; 32],
@@ -3503,11 +3526,12 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
                 vec![0xDDu8; 32],
                 rev.as_str(),
                 vec![0xEEu8; 32],
+                team_ancestors.as_str(),
             ],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO vault_handoffs VALUES (?1,?2,?3,?4,?5,?6,?7,10,100,0,?8,?9,?10,?11,?12,2)",
+            "INSERT INTO vault_handoffs VALUES (?1,?2,?3,?4,?5,?6,?7,10,100,0,?8,?9,?10,?11,?12,?13,2)",
             params![
                 space.as_str(),
                 vec![0xAAu8; 32],
@@ -3519,6 +3543,7 @@ VALUES (1, 'oversized', 1, zeroblob(40000000), 1);",
                 vec![0x22u8; 32],
                 rev.as_str(),
                 vec![0x33u8; 32],
+                team_ancestors.as_str(),
                 note_live.as_str(),
                 rev.as_str(),
             ],

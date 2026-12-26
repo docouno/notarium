@@ -526,7 +526,7 @@ async fn witness_folder_pair(
             && origin.project.as_ref() != planned_project
         {
             authorize_space_wide_project_folder_op(call, scope).await?;
-            call.record_space_metadata_witness(&scope.scope().space_id)?;
+            corpus::witness_folder_project_change(call, scope)?;
         }
     }
     Ok(())
