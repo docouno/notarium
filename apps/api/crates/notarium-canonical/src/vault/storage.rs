@@ -335,8 +335,9 @@ impl CanonicalStore {
         root_identity: ContentDigest,
         new_generation: ContentDigest,
         expected_generation: Option<ContentDigest>,
+        before_commit: Option<Box<dyn Fn() -> Result<(), PortError> + Send + Sync>>,
     ) -> Result<VaultBinding, PortError> {
-        self.write_vault_state(ctx, "bind_vault", None, move |tx, ctx, space| {
+        self.write_vault_state(ctx, "bind_vault", before_commit, move |tx, ctx, space| {
             Box::pin(async move {
                 let old = active_binding_tx(tx, &space.scope, ctx.auth()).await?;
                 if let Some(binding) = &old

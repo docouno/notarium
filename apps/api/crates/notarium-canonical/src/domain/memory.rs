@@ -41,8 +41,8 @@ const MAX_CONFLICT_RETRIES: usize = 3;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredMemoryAppend {
-    value: NoteRevision,
+pub(crate) struct StoredMemoryAppend {
+    pub(crate) value: NoteRevision,
     receipt: MutationReceiptToken,
     created: bool,
     summary_updated: bool,

@@ -133,10 +133,12 @@ pub enum ReadyState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EpochManifestV1 {
     pub epoch_version: u32,
     pub installation_id: InstallationId,
     pub state: ReadyState,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub receipt_sha256: Option<ContentDigest>,
 }
 

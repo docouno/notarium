@@ -558,7 +558,15 @@ impl ControlService {
                 "SELECT * FROM v1_control.users WHERE user_id IN ($1,$2) ORDER BY user_id FOR UPDATE";ctx.auth().principal().as_str(),request.member.as_str())?;
             let actor=accounts.iter().find(|user|user.user_id==ctx.auth().principal().as_str()).ok_or_else(denied)?;
             self.live_human(tx.inner_mut(),ctx.auth(),actor).await?;
-            if let Some((revision,saved))=command.replay::<MembershipResult>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new(),true));}
+            if let Some((revision,saved))=command.replay::<MembershipResult>(tx.inner_mut()).await? {
+                if saved.value.space != *space
+                    || saved.value.member != request.member
+                    || saved.value.role != request.role
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                return Ok((revision,saved,Vec::new(),true));
+            }
             let target=accounts.iter().find(|user|user.user_id==request.member.as_str()).ok_or(DomainError::ResourceNotFound)?;
             if request.role.is_some() && target.disabled_at.is_some() {return Err(access_denied());}
             let current=admission(tx.inner_mut(),space,true).await?;

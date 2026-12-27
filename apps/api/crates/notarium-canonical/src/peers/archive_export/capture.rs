@@ -878,7 +878,7 @@ pub(super) mod tests {
             kind: "model".into(),
             author: PrincipalId::from_bytes([1; 16]).as_str().to_owned(),
             inline_text: Some(
-                r#"{"text":"answer","interruption":null,"tool_calls":[{"id":"a","name":"read","arguments":{}}]}"#
+                r#"{"text":"answer","interruption":null,"tool_calls":[{"id":"cmd_01010101010101010101010101010101","name":"read","arguments":{}}]}"#
                     .into(),
             ),
             payload_blake3: None,
@@ -897,7 +897,10 @@ pub(super) mod tests {
         };
         let turn = entry.decode_body(raw.clone()).unwrap();
         assert_eq!(turn.text, "answer");
-        assert_eq!(turn.tool_calls[0].id.as_str(), "a");
+        assert_eq!(
+            turn.tool_calls[0].id.as_str(),
+            "cmd_01010101010101010101010101010101"
+        );
 
         let mut stale = row();
         stale.kind = "compaction".into();

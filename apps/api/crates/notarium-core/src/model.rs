@@ -52,8 +52,10 @@ pub struct FolderRef {
     pub folder_id: FolderId,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PathTarget {
     pub space_id: SpaceId,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub parent: Option<FolderId>,
     pub component: String,
 }

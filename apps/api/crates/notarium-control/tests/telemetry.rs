@@ -146,6 +146,26 @@ async fn exercise(pg: bool) {
     );
     let delegated = AccountContext::new(ctx.auth().for_pat(BTreeMap::new()).unwrap(), budget());
     assert!(service.telemetry_settings(delegated.clone()).await.is_err());
+    // Bump the admin's user revision independently of `agent_telemetry_config.version`
+    // so live `update_telemetry_settings` and replay exercise diverging counters.
+    let _ep = service
+        .start_or_resume_episode(
+            ctx.clone(),
+            AccountMutation {
+                identity: identity(&service, &ctx, 90).await,
+                input: StartEpisode {
+                    selector: EpisodeSelector::New {
+                        requested: EpisodeId::from_bytes([0x90; 16]),
+                        name: Some("bump-owner-rev".into()),
+                    },
+                    project_hint: None,
+                    active_role: None,
+                    expected_project_hint: ExpectedEpisodeProject::Any,
+                },
+            },
+        )
+        .await
+        .unwrap();
     let enable = AccountMutation {
         identity: identity(&service, &ctx, 1).await,
         input: TelemetrySettings {
@@ -153,15 +173,22 @@ async fn exercise(pg: bool) {
             ..settings
         },
     };
+    assert_ne!(
+        enable.identity.expected, enable.input.revision,
+        "owner.revision must diverge from agent_telemetry_config.version before update"
+    );
     let enabled = service
         .update_telemetry_settings(ctx.clone(), enable.clone())
         .await
         .unwrap();
     assert!(enabled.value.detailed_enabled);
-    service
+    assert_eq!(enabled.value.revision.get(), 1);
+    let replayed = service
         .update_telemetry_settings(ctx.clone(), enable)
         .await
         .unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.value.revision, enabled.value.revision);
     service
         .begin_agent_call(ctx.clone(), start(2))
         .await

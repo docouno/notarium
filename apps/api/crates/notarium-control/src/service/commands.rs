@@ -84,6 +84,9 @@ struct OperationCommand<'a> {
 
 impl OperationCommand<'_> {
     fn committed(&self) -> Result<(CommandKey, i64), PortError> {
+        if self.expected < 0 || self.request_hash.len() != 32 {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
         let revision = next(self.expected)?;
         if self.state != "committed"
             || self.owner != self.actor
@@ -289,7 +292,8 @@ pub(crate) fn validate_command_operation_ref(
                 let saved = closed_json::<SavedResult<TelemetrySettings>>(result)?;
                 if row.owner != row.actor
                     || result_revision != next(row.expected)?
-                    || saved.value.revision.get() as i64 != result_revision
+                    || saved.value.revision == ControlRevision::ZERO
+                    || !saved.events.is_empty()
                 {
                     return Err(invalid_state());
                 }
@@ -303,19 +307,27 @@ pub(crate) fn validate_command_operation_ref(
                 let _ = closed_json::<SavedResult<OidcIdentity>>(result)?;
             }
             "create-provider-credential" | "update-provider-credential" => {
-                require_monotonic()?;
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
                 let _ = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
             }
             "create-provider-resource" | "update-provider-resource" => {
-                require_monotonic()?;
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
                 let _ = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
             }
             "put-provider-model" => {
-                require_monotonic()?;
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
                 let _ = closed_json::<SavedResult<ProviderModelInfo>>(result)?;
             }
             "request-provider-attachment" | "approve-provider-attachment" => {
-                require_monotonic()?;
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
                 let _ = closed_json::<SavedResult<ProviderAttachmentInfo>>(result)?;
             }
             "revoke-provider-attachment" => {

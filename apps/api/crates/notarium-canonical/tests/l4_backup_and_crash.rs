@@ -4199,6 +4199,7 @@ async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
             ContentDigest::from_bytes([61; 32]),
             ContentDigest::from_bytes([62; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4628,6 +4629,7 @@ async fn verify_restore_cursors_rotates_space_schema_clears(case: BackendCase) {
             binding.root_identity,
             ContentDigest::from_bytes([63; 32]),
             Some(binding.generation),
+            None,
         )
         .await
         .unwrap();

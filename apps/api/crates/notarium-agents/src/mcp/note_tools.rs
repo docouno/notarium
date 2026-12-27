@@ -443,9 +443,10 @@ async fn record_known_or_id_note_witness(
         }
         Ok(())
     } else {
-        let live_project = corpus::record_note_origin_by_id(provider, provider_scope, note)
+        let live_project = corpus::record_note_origin_scope_by_id(provider, provider_scope, note)
             .await
-            .map_err(|err| provider.collapse_hidden(err))?;
+            .map_err(|err| provider.collapse_hidden(err))?
+            .and_then(|(project, _)| project);
         if live_project.as_ref() != expected_project {
             corpus::witness_folder_project_change(provider, provider_scope)
                 .map_err(|err| provider.collapse_hidden(err))?;
@@ -613,9 +614,10 @@ pub(in crate::mcp) async fn witness_commit_note_error(
         match error {
             PortError::Domain(domain) if requires_note_origin_only(domain) => {
                 let post_scope = confined().await?;
-                let project = corpus::record_note_origin_by_id(call, &post_scope, note)
+                let project = corpus::record_note_origin_scope_by_id(call, &post_scope, note)
                     .await
-                    .map_err(|err| call.collapse_hidden(err))?;
+                    .map_err(|err| call.collapse_hidden(err))?
+                    .and_then(|(project, _)| project);
                 // Re-confine after the async metadata read so consent narrowing
                 // in flight cannot retain a revoked origin witness.
                 let post_scope = confined().await?;
@@ -632,9 +634,10 @@ pub(in crate::mcp) async fn witness_commit_note_error(
                     || crate::mcp::is_destination_validation_error(error) =>
             {
                 let post_scope = confined().await?;
-                let project = corpus::record_note_origin_by_id(call, &post_scope, note)
+                let project = corpus::record_note_origin_scope_by_id(call, &post_scope, note)
                     .await
-                    .map_err(|err| call.collapse_hidden(err))?;
+                    .map_err(|err| call.collapse_hidden(err))?
+                    .and_then(|(project, _)| project);
                 let expected_dest_project = destination
                     .and_then(|dest| dest.base.as_ref())
                     .or(note_project);
@@ -1425,10 +1428,13 @@ async fn route_inner(
                             // Preserve the plaintext body-read witness at the live
                             // post-move project so Space-level `SpaceReadOnly` or
                             // `IdempotencyKeyReused` cannot drop it.
-                            let _ =
-                                corpus::record_note_origin_by_id(call, &scope, &saved.route.note)
-                                    .await
-                                    .map_err(|err| call.collapse_hidden(err))?;
+                            let _ = corpus::record_note_origin_scope_by_id(
+                                call,
+                                &scope,
+                                &saved.route.note,
+                            )
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))?;
                         }
                         authorize_note_write_with_witness(
                             &scope,

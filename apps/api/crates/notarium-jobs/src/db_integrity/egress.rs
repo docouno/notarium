@@ -236,14 +236,18 @@ mod tests {
         scope.space_metadata.insert(SpaceId::from_bytes([0; 16]));
         replace(&serde_json::to_string(&scope).unwrap());
         check(false, "source limit includes the chat Space");
-        for raw in ["CAST(x'ff' AS TEXT)", "x'7b7d'"] {
-            db.execute(
-                &format!("UPDATE chat_entries SET branch_egress_json={raw} WHERE entry_seq=3"),
-                [],
-            )
-            .unwrap();
-            assert!(check_sqlite_chat_entries(&db, &cancellation).is_err());
-        }
+        db.execute(
+            "UPDATE chat_entries SET branch_egress_json=CAST(x'ff' AS TEXT) WHERE entry_seq=3",
+            [],
+        )
+        .unwrap();
+        assert!(check_sqlite_chat_entries(&db, &cancellation).is_err());
+        db.execute(
+            "UPDATE chat_entries SET branch_egress_json=?1 WHERE entry_seq=3",
+            [empty_scope.as_bytes()],
+        )
+        .unwrap();
+        assert!(check_sqlite_chat_entries(&db, &cancellation).is_err());
     }
 
     #[test]

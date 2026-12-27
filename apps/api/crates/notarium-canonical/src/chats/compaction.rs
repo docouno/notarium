@@ -75,6 +75,7 @@ struct PrefixChainRow {
     created_space_seq: i64,
     body_format: i32,
     compacts_through: Option<i64>,
+    has_branch_egress_json: i32,
     egress_anchor_seq: Option<i64>,
 }
 
@@ -434,10 +435,8 @@ async fn load_prefix_rows_by_seq_tx(
                         e.anc_16_seq, e.anc_256_seq, e.created_space_seq,
                         CAST(e.body_format AS INTEGER) AS body_format,
                         CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through,
-                        CASE
-                            WHEN e.branch_egress_json IS NOT NULL THEN e.entry_seq
-                            ELSE e.egress_anchor_seq
-                        END AS egress_anchor_seq
+                        CASE WHEN e.branch_egress_json IS NOT NULL THEN 1 ELSE 0 END AS has_branch_egress_json,
+                        e.egress_anchor_seq
                  FROM chat_entries e
                  WHERE e.space_id = ",
             );
@@ -464,10 +463,8 @@ async fn load_prefix_rows_by_seq_tx(
                         e.anc_16_seq, e.anc_256_seq, e.created_space_seq,
                         CAST(e.body_format AS INTEGER) AS body_format,
                         CASE WHEN e.checkpoint_stale <> 0 THEN NULL ELSE e.compacts_through END AS compacts_through,
-                        CASE
-                            WHEN e.branch_egress_json IS NOT NULL THEN e.entry_seq
-                            ELSE e.egress_anchor_seq
-                        END AS egress_anchor_seq
+                        CASE WHEN e.branch_egress_json IS NOT NULL THEN 1 ELSE 0 END AS has_branch_egress_json,
+                        e.egress_anchor_seq
                  FROM unnest($3::BIGINT[]) AS req(entry_seq)
                  JOIN LATERAL (
                      SELECT entry_seq, parent_seq, revision_id, checkpoint_stale, kind,
@@ -528,6 +525,7 @@ fn decode_prefix_row(
         body_format: row.body_format,
         created_space_seq: row.created_space_seq,
         branch_depth: row.branch_depth,
+        has_branch_egress_json: row.has_branch_egress_json,
         egress_anchor_seq: row.egress_anchor_seq,
     };
     Ok((entry, payload))

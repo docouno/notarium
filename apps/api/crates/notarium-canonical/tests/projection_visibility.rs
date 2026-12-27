@@ -581,8 +581,7 @@ async fn postgres_next_epoch_requires_the_previous_runtime_to_drain() {
     // reply wait. The command has passed its early local lease check while
     // drain holds the topology gate and waits for the old delivery permit.
     let budget = maintenance_ctx(ServicePurpose::Projection).budget;
-    let mut queued =
-        pin!(first.submit_fixture_write_command::<u64>(&budget, queued_owner_write(&space)));
+    let mut queued = pin!(first.submit_fixture_write_command(&budget, queued_owner_write(&space)));
     poll_fn(|cx| {
         assert!(queued.as_mut().poll(cx).is_pending());
         Poll::Ready(())
@@ -1209,10 +1208,7 @@ async fn postgres_pool_size_one_back_to_back_writes_racing_admit_never_abba_dead
                 let space_rec = space.clone();
                 writers.push(tokio::spawn(async move {
                     store
-                        .submit_fixture_write_command::<u64>(
-                            &budget,
-                            queued_owner_write(&space_rec),
-                        )
+                        .submit_fixture_write_command(&budget, queued_owner_write(&space_rec))
                         .await
                 }));
             }
@@ -1294,7 +1290,7 @@ async fn postgres_multi_space_trickle_writes_never_starve_admit() {
             while !stop.load(Ordering::Acquire) {
                 seq += 1;
                 store
-                    .submit_fixture_write_command::<u64>(&budget, queued_owner_write(&space_rec))
+                    .submit_fixture_write_command(&budget, queued_owner_write(&space_rec))
                     .await
                     .unwrap_or_else(|err| panic!("trickle writer {idx} seq {seq} failed: {err:?}"));
                 if seq == 1 {
@@ -1359,7 +1355,7 @@ async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_deli
     // purge and ordinary write together on the next mailbox drain.
     let hold = store.acquire_writer_safe_point().await.unwrap();
     tokio::select! {
-        result = store.submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space)) =>
+        result = store.submit_fixture_write_command(&projection.budget, queued_owner_write(&space)) =>
             panic!("writer bypassed safe point: {result:?}"),
         blocked = store.wait_for_writer_safe_point_block_for_test() => blocked.unwrap(),
         _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("writer did not reach safe point"),
@@ -1388,9 +1384,8 @@ async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_deli
         }
     })
     .await;
-    let mut tail = pin!(
-        store.submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space))
-    );
+    let mut tail =
+        pin!(store.submit_fixture_write_command(&projection.budget, queued_owner_write(&space)));
     poll_fn(|cx| {
         assert!(tail.as_mut().poll(cx).is_pending());
         Poll::Ready(())
@@ -1432,7 +1427,7 @@ async fn mixed_batch_retires_lookups_at_the_purge_but_waits_for_the_tail_on_deli
     // A later ordinary batch must neither clear the delivery floor nor
     // force recovery to wait for unrelated commands at the current head.
     let later = store
-        .submit_fixture_write_command::<u64>(&projection.budget, queued_owner_write(&space))
+        .submit_fixture_write_command(&projection.budget, queued_owner_write(&space))
         .await
         .unwrap();
     assert!(later > through.get());

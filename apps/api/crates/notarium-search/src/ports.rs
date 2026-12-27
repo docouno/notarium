@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResolvedEmbeddingTarget {
     pub model: ModelProfileId,
     pub dimension: u32,
@@ -52,6 +53,7 @@ impl ResolvedEmbeddingTarget {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum EmbeddingBackendTarget {
     /// Token-level output uses masked mean pooling.
     LocalOnnx,
@@ -60,6 +62,7 @@ pub enum EmbeddingBackendTarget {
     Remote {
         provider: ProviderResourceId,
         runtime_epochs: ProviderRuntimeEpochs,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         project: Option<FolderRef>,
     },
 }
@@ -142,13 +145,7 @@ pub trait SearchCarrierReadPort: Send + Sync {
         targets: Vec<(NoteId, RevisionId)>,
     ) -> PortFuture<'_, Vec<(NoteId, Option<SearchOverlayNote>)>>;
 
-    fn read_authorized_documents_for_search(
-        &self,
-        ctx: SpaceContext,
-        targets: Vec<SearchDocumentTarget>,
-    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>>;
-
-    /// Bounded variant that stops adding targets to a batch once cumulative
+    /// Bounded carrier fetch that stops adding targets to a batch once cumulative
     /// carrier `byte_size` exceeds `max_batch_bytes` (always fetching at least
     /// the first target). Returns a prefix `1..=targets.len()`.
     fn read_authorized_documents_for_search_bounded(
@@ -156,10 +153,7 @@ pub trait SearchCarrierReadPort: Send + Sync {
         ctx: SpaceContext,
         targets: Vec<SearchDocumentTarget>,
         max_batch_bytes: u64,
-    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
-        let _ = max_batch_bytes;
-        self.read_authorized_documents_for_search(ctx, targets)
-    }
+    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>>;
 
     fn visible_chat_hit_keys<'a>(
         &'a self,
@@ -221,16 +215,6 @@ impl SearchCarrierReadPort for CanonicalStore {
             self.read_note_revisions_for_overlay(&authority, ctx, filter_cut, targets)
                 .await
         })
-    }
-
-    fn read_authorized_documents_for_search(
-        &self,
-        ctx: SpaceContext,
-        targets: Vec<SearchDocumentTarget>,
-    ) -> PortFuture<'_, Vec<Option<Arc<ClassifiedDocument>>>> {
-        Box::pin(CanonicalStore::read_authorized_documents_for_search(
-            self, ctx, targets,
-        ))
     }
 
     fn read_authorized_documents_for_search_bounded(

@@ -874,6 +874,35 @@ mod tests {
             ..mean.clone()
         };
         assert_ne!(model_epoch_name(&mean), model_epoch_name(&cls));
+
+        // Nested SearchManifest.active_model.backend.Remote must also reject
+        // omitted `project` and unknown fields instead of silently widening to Space-wide.
+        let remote_target = ResolvedEmbeddingTarget {
+            model: profile,
+            dimension: 384,
+            max_input_tokens: 512,
+            backend: crate::ports::EmbeddingBackendTarget::Remote {
+                provider: notarium_core::ids::ProviderResourceId::from_bytes([2; 16]),
+                runtime_epochs: notarium_core::ports::ProviderRuntimeEpochs {
+                    resource: std::num::NonZeroU64::new(1).unwrap(),
+                    credential: None,
+                },
+                project: None,
+            },
+        };
+        let mut target_val = serde_json::to_value(&remote_target).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ResolvedEmbeddingTarget>(target_val.clone()).unwrap(),
+            remote_target
+        );
+        target_val["backend"]["Remote"]
+            .as_object_mut()
+            .unwrap()
+            .remove("project");
+        assert!(serde_json::from_value::<ResolvedEmbeddingTarget>(target_val).is_err());
+        let mut unknown_val = serde_json::to_value(&remote_target).unwrap();
+        unknown_val["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ResolvedEmbeddingTarget>(unknown_val).is_err());
     }
 
     #[test]

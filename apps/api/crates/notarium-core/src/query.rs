@@ -93,6 +93,7 @@ impl<T: Ord> ValueRange<T> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Predicate {
     Eq {
         key: String,
@@ -128,6 +129,7 @@ pub enum Predicate {
     Not(Box<Predicate>),
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FieldFilterAstV1 {
     pub version: u8,
     pub predicate: Predicate,
@@ -303,11 +305,13 @@ pub enum Direction {
     Desc,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SortColumn {
     UpdatedAt,
     Field { key: String, schema: FieldSchema },
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SortKey {
     pub column: SortColumn,
     pub direction: Direction,
@@ -388,6 +392,7 @@ impl From<SortSpec> for Vec<SortKey> {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SortCell {
     Value(ScalarValue),
     Null,
@@ -395,6 +400,7 @@ pub enum SortCell {
     Absent,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SortTuple<I = NoteId> {
     pub cells: Vec<SortCell>,
     pub entity_id: I,
@@ -423,6 +429,7 @@ fn normalize_cell<'a>(cell: &'a SortCell, key: &SortKey) -> &'a SortCell {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeysetCursor<I = NoteId> {
     pub version: u8,
     pub scope: HistoryScope,

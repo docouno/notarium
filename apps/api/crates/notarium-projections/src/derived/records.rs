@@ -20,6 +20,7 @@ macro_rules! record {
     }) => {
         $(#[$attrs])*
         #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
         $vis struct $name {
             $( $(#[$field_attrs])* pub $field: $ty),+
         }
@@ -48,6 +49,7 @@ macro_rules! record {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectionWatermark {
     pub scope: HistoryScope,
     pub root_folder_id: FolderId,
@@ -56,12 +58,14 @@ pub struct ProjectionWatermark {
     pub projected_seq: SpaceSeq,
     pub snapshot_seq: SpaceSeq,
     pub graph_settled_seq: SpaceSeq,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub schema: Option<ProjectionSchema>,
     pub seed_in_progress: bool,
     pub updated_at_ms: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectionSchema {
     pub note_id: NoteId,
     pub revision: RevisionId,
@@ -80,9 +84,13 @@ record! {
         projected_seq: SpaceSeq,
         snapshot_seq: SpaceSeq,
         graph_settled_seq: SpaceSeq,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         schema_note_id: Option<NoteId>,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         schema_rev_id: Option<RevisionId>,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         schema_fingerprint: Option<ContentDigest>,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         schema_msgpack: Option<Vec<u8>>,
         seed_in_progress: bool,
         updated_at_ms: i64,
@@ -163,9 +171,11 @@ record! {
         title_fold: String,
         preview: String,
         doc_class: DocClass,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         memory_slot: Option<MemorySlotBinding>,
         lifecycle: Lifecycle,
         byte_size: u64,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         content_digest: Option<ContentDigest>,
         #[serde(with = "msgpack_bytes")]
         tags_msgpack: Vec<u8>,
@@ -240,15 +250,20 @@ record! {
         space_id: SpaceId,
         folder_id: FolderId,
         dense_folder_id: u32,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         parent_folder_id: Option<FolderId>,
         slug: String,
         slug_fold: String,
         display_name: String,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         norm_path_prefix: Option<String>,
         display_path_prefix: String,
         is_project: bool,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         project_slug: Option<String>,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         project_folder_id: Option<FolderId>,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         cover_note_id: Option<NoteId>,
         write_locked: bool,
         lifecycle: Lifecycle,
@@ -262,9 +277,11 @@ record! {
     pub(crate) struct CardFolder = "projected_folders";
     key(folder_id) {
         folder_id: FolderId,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         parent_folder_id: Option<FolderId>,
         slug: String,
         is_project: bool,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         project_folder_id: Option<FolderId>,
         write_locked: bool,
         lifecycle: Lifecycle,
@@ -306,9 +323,12 @@ record! {
         view_note_id: NoteId,
         view_key: ViewKey,
         view_note_rev_id: RevisionId,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         schema_rev_id: Option<RevisionId>,
         state: String,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         view_kind: Option<String>,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         view_fingerprint: Option<ContentDigest>,
         #[serde(with = "msgpack_bytes::optional")]
         compiled_msgpack: Option<Vec<u8>>,
@@ -376,7 +396,9 @@ record! {
         dir_norm_prefix: String,
         leaf_norm_key: String,
         uses_relative_prefix: bool,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         resolved_dense_id: Option<u32>,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         resolved_tier: Option<u32>,
     }
 }
@@ -388,6 +410,7 @@ record! {
         thread_id: ChatThreadId,
         kind: ChatThreadKind,
         owner_id: PrincipalId,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         project_folder_id: Option<FolderId>,
         tainted: bool,
         updated_seq: SpaceSeq,
@@ -451,16 +474,13 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PortError> 
     rmp_serde::from_slice(bytes).map_err(|_| super::invalid_row())
 }
 
-// Serialize already encoded blobs as MessagePack binary values. Encoding
-// each byte as an integer would inflate staging and consume one serializer
-// call per byte. Keep the ordinary sequence form readable as well.
+// Serialize already encoded blobs strictly as MessagePack binary values.
+// Encoding each byte as an integer would inflate staging and consume one
+// serializer call per byte.
 mod msgpack_bytes {
     use std::fmt;
 
-    use serde::{
-        Deserialize, Deserializer, Serialize, Serializer,
-        de::{SeqAccess, Visitor},
-    };
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Visitor};
 
     pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_bytes(bytes)
@@ -483,14 +503,6 @@ mod msgpack_bytes {
             }
 
             fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
-                Ok(bytes)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut bytes = Vec::new();
-                while let Some(byte) = seq.next_element()? {
-                    bytes.push(byte);
-                }
                 Ok(bytes)
             }
         }

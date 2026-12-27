@@ -934,6 +934,14 @@ async fn prepare_links_journaled(
             .into_iter()
             .collect();
         let scope = call.refresh_space(&placement.read_scope)?;
+        // Snapshot the Space sequence BEFORE the initial batch read so concurrent
+        // purges of previously admitted trashed targets are detected even if
+        // later links refresh only a subset.
+        if trashed_target_snap.is_none() {
+            let live_space =
+                super::super::session::readable_space(call, &scope.scope().space_id).await?;
+            *trashed_target_snap = Some((live_space.history, live_space.last_seq));
+        }
         match call
             .fetch_live_note_metadata_chunked(&scope, &unique_planned_ids)
             .await
@@ -958,6 +966,8 @@ async fn prepare_links_journaled(
     let mut link_target_notes = LinkTargetNotes::new();
     let mut created_meta_verified = false;
     let mut visited_ids = BTreeSet::new();
+    let mut batch_refreshes: usize = 0;
+    const MAX_REPLAY_BATCH_REFRESHES: usize = 8;
     let mut trashed_replay_targets: Vec<(
         NoteId,
         Option<FolderId>,
@@ -1012,10 +1022,19 @@ async fn prepare_links_journaled(
                                         return Ok(target);
                                     }
                                     Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                        if batch_refreshes >= MAX_REPLAY_BATCH_REFRESHES {
+                                            return Err(DomainError::ResourceNotFound.into());
+                                        }
+                                        batch_refreshes += 1;
                                         let mut seen = BTreeSet::new();
                                         let mut ids_to_refresh: Vec<NoteId> = Vec::new();
                                         if seen.insert(note.clone()) {
                                             ids_to_refresh.push(note.clone());
+                                        }
+                                        for (trashed_id, _, _) in &trashed_replay_targets {
+                                            if seen.insert(trashed_id.clone()) {
+                                                ids_to_refresh.push(trashed_id.clone());
+                                            }
                                         }
                                         for later in &draft.draft.links[link_idx + 1..] {
                                             if let Some(id) = later
@@ -1154,17 +1173,48 @@ async fn prepare_links_journaled(
     {
         let trashed_res: Result<(), PortError> = async {
             let scope = call.refresh_space(&placement.read_scope)?;
+            // If the Space advanced since the initial snapshot (e.g. a previously
+            // admitted trashed target was purged before a duplicate reference or
+            // loop completion), batch-revalidate all trashed replay targets while
+            // keeping the original metadata for container error witnesses.
+            let live_space =
+                super::super::session::readable_space(call, &scope.scope().space_id).await?;
+            let changed_since_snap = match trashed_target_snap {
+                Some((snap_history, snap_seq)) => {
+                    snap_history != &live_space.history || live_space.last_seq > *snap_seq
+                }
+                None => {
+                    *trashed_target_snap = Some((live_space.history, live_space.last_seq));
+                    false
+                }
+            };
+            if changed_since_snap && loop_err.is_none() {
+                let unique_trashed_ids: Vec<NoteId> = trashed_replay_targets
+                    .iter()
+                    .map(|(note, _, _)| note.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let live_metas = call
+                    .fetch_live_note_metadata_chunked(&scope, &unique_trashed_ids)
+                    .await?;
+                for id in &unique_trashed_ids {
+                    let Some(live) = live_metas.get(id) else {
+                        return Err(DomainError::ResourceNotFound.into());
+                    };
+                    if live.lifecycle() == Lifecycle::Purged
+                        || super::is_note_metadata_hidden(live, true)
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                }
+            }
             let mut preload_ids = BTreeSet::new();
             let preload_metas: Vec<_> = trashed_replay_targets
                 .iter()
                 .filter(|(note, _, _)| preload_ids.insert(note))
                 .map(|(_, _, observed)| observed.clone())
                 .collect();
-            if trashed_target_snap.is_none() {
-                let live_space =
-                    super::super::session::readable_space(call, &scope.scope().space_id).await?;
-                *trashed_target_snap = Some((live_space.history, live_space.last_seq));
-            }
             super::preload_hidden_note_containers(call, &scope, &preload_metas).await?;
             let mut scope = call.reconfine_post_write_keeping_caches(scope).await?;
             for (_, planned_project, observed) in &trashed_replay_targets {
@@ -1465,10 +1515,14 @@ async fn execute(
                         PortError::Domain(DomainError::RevisionConflict { .. })
                         | PortError::Domain(DomainError::AbilityWriteForbidden) => {
                             let (_, wide_scope) = confined().await?;
-                            let live_project =
-                                corpus::record_note_origin_by_id(call, &wide_scope, &prepared.note)
-                                    .await
-                                    .map_err(|err| call.collapse_hidden(err))?;
+                            let live_project = corpus::record_note_origin_scope_by_id(
+                                call,
+                                &wide_scope,
+                                &prepared.note,
+                            )
+                            .await
+                            .map_err(|err| call.collapse_hidden(err))?
+                            .and_then(|(project, _)| project);
                             if live_project.as_ref() != Some(&project_id) {
                                 corpus::witness_folder_project_change(call, &wide_scope)
                                     .map_err(|err| call.collapse_hidden(err))?;

@@ -155,7 +155,13 @@ impl ControlService {
         let mut tx = self.store.write(budget.clone()).await?;
         let (revision,saved,replayed)=budget.run(async{
             let (owner,_)=self.manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;if owner.is_admin!=1{return Err(access_denied());}
-            if let Some((revision,saved))=command.replay::<TelemetrySettings>(tx.inner_mut()).await?{return Ok((revision,saved,true));}
+            if let Some((revision,saved))=command.replay::<TelemetrySettings>(tx.inner_mut()).await?{
+                let expected_version = next(i64::try_from(input.revision.get()).map_err(|_| invalid(ValidationReason::InvalidState))?)?;
+                if saved.value.revision.get() as i64 != expected_version {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+                return Ok((revision,saved,true));
+            }
             expect_revision(&owner,command.identity.expected)?;
             // Materialize the default before locking so two administrators
             // updating an empty table have the same CAS serialization point.

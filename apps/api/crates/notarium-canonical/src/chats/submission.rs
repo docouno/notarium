@@ -23,6 +23,8 @@ pub(super) enum StoredUserChatSubmissionV1 {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredQueuedChatMetadataV1 {
+    pub(super) receipt: MutationReceiptToken,
+    pub(super) thread: ChatThreadId,
     pub(super) id: PendingInputId,
     pub(super) sender: PrincipalId,
     pub(super) queued_base_leaf: ThreadEntrySeq,
@@ -64,9 +66,13 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredUserChatSubmissionV1
         match self {
             Self::Appended(entry) => entry.verify_replayed(scope, canonical_seq, idemp),
             Self::Queued(input) => {
-                if !idemp.is_chat_policy() || input.sender != idemp.actor {
+                crate::writer::replay::verify_receipt_token(&input.receipt, scope, canonical_seq)?;
+                if !idemp.matches_chat_thread(&input.thread)
+                    || !idemp.matches_chat_input(&input.id)
+                    || input.sender != idemp.actor
+                {
                     return Err(crate::writer::replay::corrupt_replayed_target(
-                        "replayed queued chat receipt does not match actor or chat policy",
+                        "replayed queued chat receipt does not match thread, input, or actor",
                     ));
                 }
                 Ok(())
@@ -104,7 +110,7 @@ pub(super) fn identity(
         COMMAND,
         fingerprint.finalize().as_bytes(),
     )
-    .for_chat(ctx.auth(), &request.thread, Vec::new(), boundary))
+    .for_chat_input(ctx.auth(), &request.thread, request.id.clone(), boundary))
 }
 
 pub(super) async fn lookup(

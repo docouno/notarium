@@ -264,7 +264,7 @@ async fn run_core_writer_batch_suite(store: &CanonicalStore, seed: u8) {
         let st1 = store.clone();
         let sc1 = scope.clone();
         let h_a = tokio::spawn(async move {
-            st1.submit_fixture_write_command::<u64>(
+            st1.submit_fixture_write_command(
                 &default_budget(),
                 make_simple_intent(sc1, epoch, None, None, false, "intra_a"),
             )
@@ -276,7 +276,7 @@ async fn run_core_writer_batch_suite(store: &CanonicalStore, seed: u8) {
         let st2 = store.clone();
         let sc2 = scope.clone();
         let h_b = tokio::spawn(async move {
-            st2.submit_fixture_write_command::<u64>(
+            st2.submit_fixture_write_command(
                 &default_budget(),
                 make_simple_intent(
                     sc2,
@@ -315,7 +315,7 @@ async fn run_core_writer_batch_suite(store: &CanonicalStore, seed: u8) {
         let st1 = store.clone();
         let sc1 = scope.clone();
         let h_c = tokio::spawn(async move {
-            st1.submit_fixture_write_command::<u64>(
+            st1.submit_fixture_write_command(
                 &default_budget(),
                 make_simple_intent(sc1, epoch, None, None, true, "intra_c_fails"),
             )
@@ -326,7 +326,7 @@ async fn run_core_writer_batch_suite(store: &CanonicalStore, seed: u8) {
         let st2 = store.clone();
         let sc2 = scope.clone();
         let h_d = tokio::spawn(async move {
-            st2.submit_fixture_write_command::<u64>(
+            st2.submit_fixture_write_command(
                 &default_budget(),
                 make_simple_intent(
                     sc2,
@@ -546,7 +546,7 @@ async fn l3_postgres_and_s3_writer_cross_space_independence_and_epoch_takeover()
     let st_a = pg_store.clone();
     let sc_a = space_a.scope.clone();
     let slow_task = tokio::spawn(async move {
-        st_a.submit_fixture_write_command::<u64>(
+        st_a.submit_fixture_write_command(
             &default_budget(),
             make_simple_intent(sc_a, epoch1, None, None, false, "slow_a_1"),
         )

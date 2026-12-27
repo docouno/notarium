@@ -321,11 +321,20 @@ fn clear_unfinished_note_records(dir: &Dir) -> io::Result<()> {
 }
 
 impl Journal {
+    pub(crate) fn prepare_generation_dir(
+        private: &Dir,
+        space_id: &notarium_core::ids::SpaceId,
+        generation: &ContentDigest,
+    ) -> io::Result<()> {
+        let space = open_private_state_dir(private, &format!("vault-notes-{space_id}"))?;
+        let _dir = open_private_state_dir(&space, &generation.to_hex())?;
+        Ok(())
+    }
+
     pub fn open(private: &Dir, binding: &VaultBinding) -> io::Result<Self> {
         let space =
             open_private_state_dir(private, &format!("vault-notes-{}", binding.scope.space_id))?;
         let dir = open_private_state_dir(&space, &binding.generation.to_hex())?;
-        clear_unfinished_writes(private)?;
         clear_unfinished_note_records(&dir)?;
         let mut journal = Self {
             dir,

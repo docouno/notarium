@@ -254,9 +254,10 @@ pub(super) async fn witness_memory_revision(
         MemoryTarget::User { .. } => corpus::admit_space_root_boundary(call, scope, read).await,
     }
     .map_err(|err| call.collapse_hidden(err))?;
-    let live_project = corpus::record_note_origin_by_id(call, scope, note)
+    let live_project = corpus::record_note_origin_scope_by_id(call, scope, note)
         .await
-        .map_err(|err| call.collapse_hidden(err))?;
+        .map_err(|err| call.collapse_hidden(err))?
+        .and_then(|(project, _)| project);
     let expected_project = match target {
         MemoryTarget::Project { folder } => Some(&folder.folder_id),
         MemoryTarget::User { .. } => None,

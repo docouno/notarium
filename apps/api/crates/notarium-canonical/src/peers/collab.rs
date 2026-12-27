@@ -316,6 +316,23 @@ async fn load_collab_session_opt_tx(
     space_id: &SpaceId,
     note_id: &NoteId,
 ) -> Result<Option<CollabSessionRecord>, PortError> {
+    load_collab_session_opt_tx_inner(tx, space_id, note_id, true).await
+}
+
+async fn load_collab_session_meta_opt_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    note_id: &NoteId,
+) -> Result<Option<CollabSessionRecord>, PortError> {
+    load_collab_session_opt_tx_inner(tx, space_id, note_id, false).await
+}
+
+async fn load_collab_session_opt_tx_inner(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    note_id: &NoteId,
+    include_blob: bool,
+) -> Result<Option<CollabSessionRecord>, PortError> {
     #[allow(clippy::type_complexity)]
     let raw: Option<(
         i64,
@@ -331,20 +348,32 @@ async fn load_collab_session_opt_tx(
         i64,
     )> = match tx {
         BackendConn::Sqlite(conn) => {
-            let r = sqlx::query(
+            let query = if include_blob {
                 "SELECT lease_epoch, lineage_epoch, carrier_rev_id, yrs_snapshot_blob,
                         yrs_snapshot_blake3, room_state, owner_id, updated_seq,
                         COALESCE(snapshot_lease_epoch, 0) AS snapshot_lease_epoch,
                         COALESCE(snapshot_update_seq, 0) AS snapshot_update_seq,
                         COALESCE(carrier_dirty, 0) AS carrier_dirty
                  FROM collab_sessions LEFT JOIN collab_checkpoints USING (space_id, note_id)
-                 WHERE space_id = ? AND note_id = ?",
-            )
-            .bind(space_id.as_str())
-            .bind(note_id.as_str())
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_load_collab_sess", err.to_string()))?;
+                 WHERE space_id = ? AND note_id = ?"
+            } else {
+                "SELECT lease_epoch, lineage_epoch, carrier_rev_id,
+                        CASE WHEN yrs_snapshot_blob IS NULL THEN NULL ELSE X'' END AS yrs_snapshot_blob,
+                        yrs_snapshot_blake3, room_state, owner_id, updated_seq,
+                        COALESCE(snapshot_lease_epoch, 0) AS snapshot_lease_epoch,
+                        COALESCE(snapshot_update_seq, 0) AS snapshot_update_seq,
+                        COALESCE(carrier_dirty, 0) AS carrier_dirty
+                 FROM collab_sessions LEFT JOIN collab_checkpoints USING (space_id, note_id)
+                 WHERE space_id = ? AND note_id = ?"
+            };
+            let r = sqlx::query(query)
+                .bind(space_id.as_str())
+                .bind(note_id.as_str())
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_load_collab_sess", err.to_string())
+                })?;
             r.map(|row| {
                 (
                     row.get("lease_epoch"),
@@ -362,20 +391,30 @@ async fn load_collab_session_opt_tx(
             })
         }
         BackendConn::Postgres(conn) => {
-            let r = sqlx::query(
+            let query = if include_blob {
                 "SELECT lease_epoch, lineage_epoch, carrier_rev_id, yrs_snapshot_blob,
                         yrs_snapshot_blake3, room_state, owner_id, updated_seq,
                         COALESCE(snapshot_lease_epoch, 0) AS snapshot_lease_epoch,
                         COALESCE(snapshot_update_seq, 0) AS snapshot_update_seq,
                         COALESCE(carrier_dirty, 0) AS carrier_dirty
                  FROM collab_sessions LEFT JOIN collab_checkpoints USING (space_id, note_id)
-                 WHERE space_id = $1 AND note_id = $2",
-            )
-            .bind(space_id.as_str())
-            .bind(note_id.as_str())
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_load_collab_sess", err))?;
+                 WHERE space_id = $1 AND note_id = $2"
+            } else {
+                "SELECT lease_epoch, lineage_epoch, carrier_rev_id,
+                        CASE WHEN yrs_snapshot_blob IS NULL THEN NULL ELSE ''::bytea END AS yrs_snapshot_blob,
+                        yrs_snapshot_blake3, room_state, owner_id, updated_seq,
+                        COALESCE(snapshot_lease_epoch, 0) AS snapshot_lease_epoch,
+                        COALESCE(snapshot_update_seq, 0) AS snapshot_update_seq,
+                        COALESCE(carrier_dirty, 0) AS carrier_dirty
+                 FROM collab_sessions LEFT JOIN collab_checkpoints USING (space_id, note_id)
+                 WHERE space_id = $1 AND note_id = $2"
+            };
+            let r = sqlx::query(query)
+                .bind(space_id.as_str())
+                .bind(note_id.as_str())
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_load_collab_sess", err))?;
             r.map(|row| {
                 (
                     row.get("lease_epoch"),
@@ -1896,6 +1935,7 @@ async fn settle_and_update_collab_session(
                         &base_head.head_rev_id,
                         &new_rev,
                         seq,
+                        Some(room),
                     )
                     .await?;
                 let stored_wire = StoredCollabSessionV1::from(&out_rec);
@@ -2019,7 +2059,7 @@ impl RoomPreflightCheck {
             }
             .into());
         }
-        let room = load_collab_session_opt_tx(tx, &scope.space_id, note)
+        let room = load_collab_session_meta_opt_tx(tx, &scope.space_id, note)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
         validate_settlement_room(
@@ -2124,6 +2164,7 @@ impl RoomCarrierTransition {
         base_revision: &RevisionId,
         new_rev: &RevisionId,
         seq: SpaceSeq,
+        loaded_room: Option<CollabSessionRecord>,
     ) -> Result<CollabSessionRecord, PortError> {
         let Self {
             expected_owner,
@@ -2146,8 +2187,11 @@ impl RoomCarrierTransition {
             None
         };
 
-        let Some(mut cur) = load_collab_session_opt_tx(tx, &scope_cl.space_id, note).await? else {
-            return Err(DomainError::ResourceNotFound.into());
+        let mut cur = match loaded_room {
+            Some(room) => room,
+            None => load_collab_session_opt_tx(tx, &scope_cl.space_id, note)
+                .await?
+                .ok_or(DomainError::ResourceNotFound)?,
         };
         validate_settlement_room(
             &cur,

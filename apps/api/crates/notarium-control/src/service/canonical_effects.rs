@@ -87,11 +87,11 @@ impl ControlService {
         // Space membership, credential expiry, provider consent, and revocation
         // selector versions come from the same commit point without duplicate
         // provider/attachment queries.
-        let reval_scope = if effect == CanonicalEffect::ChatClaim
+        let reval_all = effect == CanonicalEffect::ChatClaim
             || effect == CanonicalEffect::ChatInput
             || (effect == CanonicalEffect::AgentRuntimeWrite
-                && authority.in_app_provider().is_none())
-        {
+                && authority.in_app_provider().is_none());
+        let reval_scope = if reval_all {
             // `ChatClaim`, `ChatInput`, and non-provider `AgentRuntimeWrite`
             // (`AgentRunSupervisor::append`) may authorize cross-Space
             // `referenced_notes` or `egress_delta` / bucket-collapse checks
@@ -103,19 +103,14 @@ impl ControlService {
         let (mut tx, mut auth, reval_facts) = self
             .open_revalidated_read_with_provider_scope(&budget, &request, &authority, reval_scope)
             .await?;
-        let (now_ms, cred_expiry) = budget
+        let cred_expiry = budget
             .run(
                 async {
-                    let now_ms = self.clock.now_ms()?;
-                    let cred_expiry = super::sessions::credential_expiry(
+                    super::sessions::credential_expiry(
                         tx.inner_mut(),
                         auth.credential().ok_or(DomainError::AuthenticationFailed)?,
                     )
-                    .await?;
-                    if cred_expiry.is_some_and(|exp| exp <= now_ms) {
-                        return Err(DomainError::AuthenticationFailed.into());
-                    }
-                    Ok::<_, PortError>((now_ms, cred_expiry))
+                    .await
                 },
                 CommitEffect::NotCommitted,
             )
@@ -147,12 +142,13 @@ impl ControlService {
                 auth = auth.restrict_to_project(required_project)?;
             }
         }
+        let now_ms = self.clock.now_ms()?;
+        let start = std::time::Instant::now();
         let expiry_ms = [cred_expiry, live_expiry_ms].into_iter().flatten().min();
         let expires_at = if let Some(exp) = expiry_ms {
             if exp <= now_ms {
                 return Err(DomainError::AuthenticationFailed.into());
             }
-            let start = std::time::Instant::now();
             Some(
                 start
                     .checked_add(std::time::Duration::from_millis(exp.abs_diff(now_ms)))
@@ -164,7 +160,11 @@ impl ControlService {
         if source.is_some_and(|scope| !auth.spaces().contains_key(&scope.space_id)) {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let mut selectors = auth.selectors_for_revocation(spaces)?;
+        let mut selectors = if reval_all {
+            auth.selectors_for_revocation(auth.spaces().keys())?
+        } else {
+            auth.selectors_for_revocation(spaces)?
+        };
         selectors.extend(provider_selectors);
         if let PrincipalKind::AgentRun(run) | PrincipalKind::Keeper(run) = ctx.auth().kind()
             && let Some(space) = ctx.auth().pinned_write_space()

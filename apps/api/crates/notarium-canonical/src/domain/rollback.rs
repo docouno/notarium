@@ -28,7 +28,7 @@ use crate::{
     changes::{EffectBodyV1, StoredAwaitReasonV1, build_effect_payload_draft},
     codec::{
         NoteRevisionMetadata, RevisionMetadataEnvelope, RevisionMetadataPayload, doc_class_to_db,
-        encode_msgpack, encode_timestamp_parts, evaluate_fields_with_schema, i64_to_space_seq,
+        encode_timestamp_parts, evaluate_fields_with_schema, i64_to_space_seq,
         internal_not_committed, lifecycle_to_db, new_prefixed_hex_id, new_revision_id,
         normalize_title_key, now_utc_timestamp, unavailable_retryable,
     },
@@ -1503,8 +1503,10 @@ async fn execute_unified_rollback_tx(
         skipped_room_active,
         receipt: receipt_token.clone(),
     };
-    let resp_bytes = encode_msgpack(&wire)?;
-    let sanitized = encode_msgpack(&StoredCommittedRollbackV1::sanitized(receipt_token))?;
+    let resp_bytes = CanonicalStore::encode_command_outcome(&wire)?;
+    let sanitized = CanonicalStore::encode_command_outcome(&StoredCommittedRollbackV1::sanitized(
+        receipt_token,
+    ))?;
 
     Ok(ItemCommitArtifacts {
         command_id: new_prefixed_hex_id("cmd_")?,

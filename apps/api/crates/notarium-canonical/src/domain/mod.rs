@@ -25,7 +25,7 @@ pub mod common;
 pub(crate) mod folder_cover;
 pub(crate) mod folder_paths;
 pub mod folders;
-mod memory;
+pub(crate) mod memory;
 pub mod notes;
 pub mod purge;
 pub mod rollback;

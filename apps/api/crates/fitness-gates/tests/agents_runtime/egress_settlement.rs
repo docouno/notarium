@@ -19499,42 +19499,54 @@ async fn incarnation_destination_and_ability_regressions(
             note_id: scoped_note(15, 41),
         };
         let selector = AbilityIdentity::Note { note: dummy_note }.mute_key();
-        let (err, egress) = *static_reg
-            .call_tool_with_egress_for_test(
-                McpInvocationContext {
-                    account: AccountContext::new(restricted_auth, budget()),
-                    target: EgressTarget::InAppProvider {
-                        provider: foreign_prov.resource.id.clone(),
-                        model: foreign_prov.model.clone(),
-                        primary_project: None,
-                    },
-                    request_key: scoped_key(15, key_tag),
-                },
-                "get_ability",
+        for (include_space, sub_tag) in [(true, key_tag), (false, key_tag + 10)] {
+            static_list_spaces.store(0, Ordering::SeqCst);
+            shared_calls.store(0, Ordering::SeqCst);
+            let args = if include_space {
                 json!({
                     "ref": selector,
                     "project": work_handle,
                     "space": shared_space_id.as_str()
-                }),
-            )
-            .await
-            .err()
-            .expect(
-                "get_ability with unconsented or missing-grant foreign SpaceId must fail closed",
+                })
+            } else {
+                json!({
+                    "ref": selector,
+                    "project": work_handle
+                })
+            };
+            let (err, egress) = *static_reg
+                .call_tool_with_egress_for_test(
+                    McpInvocationContext {
+                        account: AccountContext::new(restricted_auth.clone(), budget()),
+                        target: EgressTarget::InAppProvider {
+                            provider: foreign_prov.resource.id.clone(),
+                            model: foreign_prov.model.clone(),
+                            primary_project: None,
+                        },
+                        request_key: scoped_key(15, sub_tag),
+                    },
+                    "get_ability",
+                    args,
+                )
+                .await
+                .err()
+                .expect(
+                    "get_ability with unconsented or missing-grant foreign SpaceId must fail closed",
+                );
+            assert_eq!(err, PortError::Domain(DomainError::ResourceNotFound));
+            assert!(egress.is_empty());
+            assert_eq!(
+                static_list_spaces.load(Ordering::SeqCst),
+                0,
+                "static foreign SpaceId check in resolve_ability must reject before control.list_spaces (remove_grant={remove_grant}, include_space={include_space})"
             );
-        assert_eq!(err, PortError::Domain(DomainError::ResourceNotFound));
-        assert!(egress.is_empty());
-        assert_eq!(
-            static_list_spaces.load(Ordering::SeqCst),
-            0,
-            "static foreign SpaceId check in resolve_ability must reject before control.list_spaces (remove_grant={remove_grant})"
-        );
-        assert_eq!(
-            shared_calls.load(Ordering::SeqCst),
-            0,
-            "static foreign SpaceId check in resolve_ability must reject before catalog.space(shared) (remove_grant={remove_grant})"
-        );
-        assert!(!shared_fired.load(Ordering::SeqCst));
+            assert_eq!(
+                shared_calls.load(Ordering::SeqCst),
+                0,
+                "static foreign SpaceId check in resolve_ability must reject before catalog.space(shared) (remove_grant={remove_grant}, include_space={include_space})"
+            );
+            assert!(!shared_fired.load(Ordering::SeqCst));
+        }
     }
 }
 

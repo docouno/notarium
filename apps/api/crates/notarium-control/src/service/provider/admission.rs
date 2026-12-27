@@ -115,14 +115,11 @@ pub(super) async fn required_query_source_disclosure(
         let Some((classes, call_project_only)) = parse_logged_disclosure(&raw_epochs) else {
             return Ok(fail_closed());
         };
-        let classes: BTreeSet<DocClass> = classes
-            .into_iter()
-            .filter(|class| *class != DocClass::EncryptedNote)
-            .collect();
-        if classes.is_empty() {
-            // Query-only embedding calls record empty classes and disclose no
-            // new corpus scope to the model.
-            continue;
+        // Provider calls logged with a non-null `run_id` always disclose at
+        // least one non-encrypted class; an empty set or `EncryptedNote`
+        // indicates a corrupt history row and must fail closed.
+        if classes.is_empty() || classes.contains(&DocClass::EncryptedNote) {
+            return Ok(fail_closed());
         }
         required.extend(classes);
         confined_project = match (confined_project, call_project_only) {
@@ -150,11 +147,13 @@ type LoggedDisclosureTuple = (
 fn parse_logged_disclosure(raw: &str) -> Option<(BTreeSet<DocClass>, Option<FolderRef>)> {
     let (version, res_consent, res_runtime, credential, classes, project_only): LoggedDisclosureTuple =
         serde_json::from_str(raw).ok()?;
-    if version != 2 || res_consent < 0 || res_runtime < 0 {
+    if version != 2 || res_consent <= 0 || res_runtime <= 0 {
         return None;
     }
     if let Some((cred_id, cred_consent, cred_runtime)) = credential
-        && (cred_id.is_empty() || cred_consent < 0 || cred_runtime < 0)
+        && (notarium_core::ids::CredentialId::parse(&cred_id).is_err()
+            || cred_consent <= 0
+            || cred_runtime <= 0)
     {
         return None;
     }
@@ -923,7 +922,48 @@ mod disclosure_tests {
             serde_json::json!([2, 1, 2, null, ["user-doc"]]).to_string(),
             serde_json::json!([2, 1, 2, null, ["user-doc"], null, "extra"]).to_string(),
             serde_json::json!([2, 1, 2, 3, ["user-doc"], null]).to_string(),
+            serde_json::json!([2, 0, 2, null, ["user-doc"], null]).to_string(),
             serde_json::json!([2, -1, 2, null, ["user-doc"], null]).to_string(),
+            serde_json::json!([2, 1, 0, null, ["user-doc"], null]).to_string(),
+            serde_json::json!([2, 1, -2, null, ["user-doc"], null]).to_string(),
+            serde_json::json!([2, 1, 2, ["", 3, 4], ["user-doc"], null]).to_string(),
+            serde_json::json!([2, 1, 2, ["not-a-cred-id", 3, 4], ["user-doc"], null]).to_string(),
+            serde_json::json!([
+                2,
+                1,
+                2,
+                ["crd_01010101010101010101010101010101", 0, 4],
+                ["user-doc"],
+                null
+            ])
+            .to_string(),
+            serde_json::json!([
+                2,
+                1,
+                2,
+                ["crd_01010101010101010101010101010101", -1, 4],
+                ["user-doc"],
+                null
+            ])
+            .to_string(),
+            serde_json::json!([
+                2,
+                1,
+                2,
+                ["crd_01010101010101010101010101010101", 3, 0],
+                ["user-doc"],
+                null
+            ])
+            .to_string(),
+            serde_json::json!([
+                2,
+                1,
+                2,
+                ["crd_01010101010101010101010101010101", 3, -4],
+                ["user-doc"],
+                null
+            ])
+            .to_string(),
             serde_json::json!([1, 1, 2, null, ["user-doc"], null]).to_string(),
             serde_json::json!([3, 1, 2, null, ["user-doc"], null]).to_string(),
             serde_json::json!({"version": 2}).to_string(),

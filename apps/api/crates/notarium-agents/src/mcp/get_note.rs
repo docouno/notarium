@@ -228,7 +228,8 @@ async fn read(call: &mut ToolCallContext<'_>, args: Value) -> Result<NoteOutput,
             && !body_recorded
             && notarium_core::auth::PendingTaint::commits_on_error(&final_error)
             && !corpus::provider_hidden(&final_error)
-            && let Err(witness_err) = corpus::record_note_origin_by_id(call, &ctx, &note).await
+            && let Err(witness_err) =
+                corpus::record_note_origin_scope_by_id(call, &ctx, &note).await
         {
             final_error = call.collapse_hidden(witness_err);
         }

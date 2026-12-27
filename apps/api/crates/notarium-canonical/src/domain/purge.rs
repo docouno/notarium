@@ -636,6 +636,19 @@ async fn purge_note_inner(
                 })
                 .await?
             {
+                let stored: StoredCommittedNoteRevV1 =
+                    match decode_and_verify_replayed_purge_receipt(
+                        &response,
+                        &pending.scope,
+                        pending.canonical_seq,
+                        &idemp,
+                    ) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            pending_taint.discard();
+                            return Err(err);
+                        }
+                    };
                 store.record_replayed_erasure(
                     &pending.scope,
                     pending.active_epoch,
@@ -643,13 +656,6 @@ async fn purge_note_inner(
                     true,
                 );
                 finish_committed_purge(store, &pending, &ctx.budget, &deadline).await?;
-                let stored: StoredCommittedNoteRevV1 = crate::codec::decode_msgpack_bounded(
-                    &response,
-                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
-                )
-                .map_err(|err| {
-                    unknown_commit_outcome("decode_resumed_purge_resp", err.to_string())
-                })?;
                 pending_taint.commit(ctx.auth());
                 return Ok(stored.into_committed(true));
             }
@@ -664,18 +670,24 @@ async fn purge_note_inner(
                 })
                 .await?
             {
-                let stored: StoredCommittedNoteRevV1 = crate::codec::decode_msgpack_bounded(
-                    &receipt.response_blob,
-                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
-                )
-                .map_err(|err| {
-                    unknown_commit_outcome("decode_completed_purge_resp", err.to_string())
-                })?;
+                let stored: StoredCommittedNoteRevV1 =
+                    match decode_and_verify_replayed_purge_receipt(
+                        &receipt.response_blob,
+                        &space_rec.scope,
+                        receipt.canonical_seq,
+                        &idemp,
+                    ) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            receipt.pending_taint.discard();
+                            return Err(err);
+                        }
+                    };
                 let committed = stored.into_committed(true);
                 store.record_replayed_erasure(
-                    committed.receipt.scope(),
+                    &space_rec.scope,
                     completed_epoch,
-                    committed.receipt.seq(),
+                    receipt.canonical_seq,
                     true,
                 );
                 receipt.pending_taint.commit(ctx.auth());
@@ -965,17 +977,24 @@ pub(crate) async fn mint_and_purge_impl(
                 ));
             }
         }
-        let stored: StoredCommittedMintAndPurgeV1 = crate::codec::decode_msgpack_bounded(
+        let stored: StoredCommittedMintAndPurgeV1 = match decode_and_verify_replayed_purge_receipt(
             &receipt.response_blob,
-            crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
-        )
-        .map_err(|err| unknown_commit_outcome("decode_replayed_mint_purge", err.to_string()))?;
+            &space_rec.scope,
+            receipt.canonical_seq,
+            &idemp,
+        ) {
+            Ok(val) => val,
+            Err(err) => {
+                receipt.pending_taint.discard();
+                return Err(err);
+            }
+        };
         let committed = stored.into_committed(true);
         if receipt.status == "completed" {
             store.record_replayed_erasure(
-                committed.receipt.scope(),
+                &space_rec.scope,
                 receipt_epoch,
-                committed.receipt.seq(),
+                receipt.canonical_seq,
                 true,
             );
         }
@@ -1362,6 +1381,19 @@ pub(crate) async fn mint_and_purge_impl(
                 })
                 .await?
             {
+                let stored: StoredCommittedMintAndPurgeV1 =
+                    match decode_and_verify_replayed_purge_receipt(
+                        &response,
+                        &pending.scope,
+                        pending.canonical_seq,
+                        &idemp,
+                    ) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            pending_taint.discard();
+                            return Err(err);
+                        }
+                    };
                 store.record_replayed_erasure(
                     &pending.scope,
                     pending.active_epoch,
@@ -1369,13 +1401,6 @@ pub(crate) async fn mint_and_purge_impl(
                     true,
                 );
                 finish_committed_purge(store, &pending, &ctx.budget, &deadline).await?;
-                let stored: StoredCommittedMintAndPurgeV1 = crate::codec::decode_msgpack_bounded(
-                    &response,
-                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
-                )
-                .map_err(|err| {
-                    unknown_commit_outcome("decode_resumed_mint_purge_resp", err.to_string())
-                })?;
                 pending_taint.commit(ctx.auth());
                 return Ok(stored.into_committed(true));
             }
@@ -1390,18 +1415,24 @@ pub(crate) async fn mint_and_purge_impl(
                 })
                 .await?
             {
-                let stored: StoredCommittedMintAndPurgeV1 = crate::codec::decode_msgpack_bounded(
-                    &receipt.response_blob,
-                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
-                )
-                .map_err(|err| {
-                    unknown_commit_outcome("decode_completed_mint_purge_resp", err.to_string())
-                })?;
+                let stored: StoredCommittedMintAndPurgeV1 =
+                    match decode_and_verify_replayed_purge_receipt(
+                        &receipt.response_blob,
+                        &space_rec.scope,
+                        receipt.canonical_seq,
+                        &idemp,
+                    ) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            receipt.pending_taint.discard();
+                            return Err(err);
+                        }
+                    };
                 let committed = stored.into_committed(true);
                 store.record_replayed_erasure(
-                    committed.receipt.scope(),
+                    &space_rec.scope,
                     completed_epoch,
-                    committed.receipt.seq(),
+                    receipt.canonical_seq,
                     true,
                 );
                 receipt.pending_taint.commit(ctx.auth());
@@ -1415,6 +1446,21 @@ pub(crate) async fn mint_and_purge_impl(
         }
         Err(other) => Err(other),
     }
+}
+
+fn decode_and_verify_replayed_purge_receipt<T: crate::writer::replay::VerifyReplayedOutcome>(
+    response_blob: &[u8],
+    scope: &HistoryScope,
+    canonical_seq: SpaceSeq,
+    idemp: &crate::writer::CommandIdentitySpec,
+) -> Result<T, PortError> {
+    let stored: T = crate::codec::decode_msgpack_bounded(
+        response_blob,
+        crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+    )
+    .map_err(|err| internal_not_committed("decode_replayed_receipt", err.to_string()))?;
+    stored.verify_replayed(scope, canonical_seq, idemp)?;
+    Ok(stored)
 }
 
 async fn finish_committed_purge(

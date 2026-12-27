@@ -205,12 +205,34 @@ pub(super) fn encode_egress_scope(scope: &BranchEgressScope) -> Result<String, P
     Ok(value)
 }
 
-pub(super) fn decode_egress_scope(raw: &str) -> Result<BranchEgressScope, PortError> {
+pub(super) fn decode_egress_scope(
+    space: &SpaceId,
+    raw: &str,
+) -> Result<BranchEgressScope, PortError> {
     if raw.len() > BranchEgressScope::MAX_BYTES {
-        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
+        return Err(internal_not_committed(
+            "corrupt_egress_anchor",
+            format!(
+                "persisted branch_egress_json ({} bytes) exceeds limit ({})",
+                raw.len(),
+                BranchEgressScope::MAX_BYTES
+            ),
+        ));
     }
-    serde_json::from_str(raw)
-        .map_err(|error| internal_not_committed("decode_branch_egress", error.to_string()))
+    let scope: BranchEgressScope = serde_json::from_str(raw)
+        .map_err(|error| internal_not_committed("decode_branch_egress", error.to_string()))?;
+    scope
+        .validate(BranchEgressScope::MAX_WITNESSES)
+        .map_err(|_| {
+            internal_not_committed("corrupt_egress_anchor", "invalid branch_egress_json scope")
+        })?;
+    check_egress_spaces(space, &scope).map_err(|_| {
+        internal_not_committed(
+            "corrupt_egress_anchor",
+            "branch_egress_json exceeds provider source space limit",
+        )
+    })?;
+    Ok(scope)
 }
 
 pub(super) fn check_egress_spaces(
@@ -228,9 +250,7 @@ pub(super) fn check_egress_spaces(
 /// Check a persisted anchor with the transcript decoder and storage limits.
 /// The referenced resources and grants may have changed since the append.
 pub fn verify_chat_egress_scope(space: &SpaceId, raw: &str) -> Result<(), PortError> {
-    let scope = decode_egress_scope(raw)?;
-    scope.validate(BranchEgressScope::MAX_WITNESSES)?;
-    check_egress_spaces(space, &scope)
+    decode_egress_scope(space, raw).map(|_| ())
 }
 
 pub(super) fn authorize_recorded_egress_delta(
@@ -279,10 +299,23 @@ pub(super) struct PayloadRow {
     pub(super) body_format: i32,
     pub(super) created_space_seq: i64,
     pub(super) branch_depth: i32,
+    pub(super) has_branch_egress_json: i32,
     pub(super) egress_anchor_seq: Option<i64>,
 }
 
 impl PayloadRow {
+    fn check_egress_anchor_invariant(&self) -> Result<(), PortError> {
+        if self.has_branch_egress_json != 0 && self.egress_anchor_seq != Some(self.entry_seq) {
+            return Err(internal_not_committed(
+                "corrupt_egress_anchor",
+                format!(
+                    "chat entry {} has branch_egress_json without matching egress_anchor_seq ({:?})",
+                    self.entry_seq, self.egress_anchor_seq
+                ),
+            ));
+        }
+        Ok(())
+    }
     fn seq(&self) -> Result<ThreadEntrySeq, PortError> {
         queue::seq_from_db(self.entry_seq)
     }
@@ -310,6 +343,7 @@ impl PayloadRow {
         anchors: &HashMap<i64, Arc<BranchEgressScope>>,
         empty: &Arc<BranchEgressScope>,
     ) -> Result<Option<Arc<BranchEgressScope>>, PortError> {
+        self.check_egress_anchor_invariant()?;
         if self.kind == "human" {
             return Ok(None);
         }
@@ -422,7 +456,7 @@ async fn load_egress_anchors_by_seq_tx(
                     format!("branch egress anchor {seq} has null branch_egress_json"),
                 ));
             };
-            decoded.insert(seq, Arc::new(decode_egress_scope(&raw)?));
+            decoded.insert(seq, Arc::new(decode_egress_scope(space_id, &raw)?));
         }
     }
     Ok(decoded)
@@ -511,7 +545,10 @@ async fn load_egress_anchors_for_space_tx(
                     ),
                 ));
             };
-            decoded.insert((thread_id, seq), Arc::new(decode_egress_scope(&raw)?));
+            decoded.insert(
+                (thread_id, seq),
+                Arc::new(decode_egress_scope(space_id, &raw)?),
+            );
         }
     }
     Ok(decoded)
@@ -637,6 +674,7 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
                 return Err(DomainError::ResourceNotFound.into());
             }
             let seq = row.seq()?;
+            row.check_egress_anchor_invariant()?;
             let is_human = row.kind == "human";
             if !is_human && let Some(anchor) = row.egress_anchor_seq {
                 distinct_anchors.insert((thread_id.clone(), anchor));
@@ -819,9 +857,41 @@ pub(super) async fn hydrate_body(
     String::from_utf8(raw).map_err(|_| internal_not_committed("chat_body_utf8", "invalid UTF-8"))
 }
 
+fn validate_model_turn(turn: &ModelTurn) -> Result<(), PortError> {
+    if turn
+        .interruption
+        .is_some_and(|reason| reason.interruption().is_none() || !turn.tool_calls.is_empty())
+    {
+        return Err(internal_not_committed(
+            "decode_chat_model",
+            "invalid model turn interruption state",
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    if turn.tool_calls.len() > MAX_TURN_CALLS
+        || turn.tool_calls.iter().any(|call| {
+            CommandKey::parse(call.id.as_str()).is_err() || !ids.insert(call.id.as_str())
+        })
+    {
+        return Err(internal_not_committed(
+            "decode_chat_model",
+            "invalid or duplicate model turn tool calls",
+        ));
+    }
+    if turn.text.len() > MAX_TURN_BYTES {
+        return Err(internal_not_committed(
+            "decode_chat_model",
+            "model turn text exceeds byte limit",
+        ));
+    }
+    Ok(())
+}
+
 fn decode_model(text: &str) -> Result<ModelTurn, PortError> {
-    serde_json::from_str(text)
-        .map_err(|error| internal_not_committed("decode_chat_model", error.to_string()))
+    let turn: ModelTurn = serde_json::from_str(text)
+        .map_err(|error| internal_not_committed("decode_chat_model", error.to_string()))?;
+    validate_model_turn(&turn)?;
+    Ok(turn)
 }
 
 /// Verify the stored format and decode any supplied structured body.
@@ -1821,10 +1891,8 @@ const COLUMNS: &str = "e.entry_seq, e.revision_id,
     e.author_id, e.agent_run_id, e.tool_call_id, e.inline_text, e.payload_blake3,
     CAST(e.ext_space_tainted AS INTEGER) AS ext_space_tainted, e.body_format,
     e.created_space_seq, e.branch_depth,
-    CASE
-        WHEN e.branch_egress_json IS NOT NULL THEN e.entry_seq
-        ELSE e.egress_anchor_seq
-    END AS egress_anchor_seq";
+    CASE WHEN e.branch_egress_json IS NOT NULL THEN 1 ELSE 0 END AS has_branch_egress_json,
+    e.egress_anchor_seq";
 
 async fn load_payload(
     tx: &mut BackendConn<'_>,
@@ -1935,18 +2003,21 @@ mod format_tests {
 
     #[test]
     fn stored_formats_match_transcript_decoding() {
-        let structured = r#"{"text":"answer","interruption":null,"tool_calls":[{"id":"call","name":"read","arguments":{}}]}"#;
+        let valid_id = "cmd_01010101010101010101010101010101";
+        let structured = format!(
+            r#"{{"text":"answer","interruption":null,"tool_calls":[{{"id":"{valid_id}","name":"read","arguments":{{}}}}]}}"#
+        );
         for kind in ["human", "model", "tool", "compaction"] {
             verify_chat_body(0, kind, Some("plain")).unwrap();
             assert_eq!(decode_turn(0, kind, "plain".into()).unwrap().text, "plain");
             verify_chat_body(0, kind, None).unwrap();
             assert_eq!(verify_chat_body(1, kind, None).is_ok(), kind == "model");
             assert_eq!(
-                verify_chat_body(1, kind, Some(structured)).is_ok(),
+                verify_chat_body(1, kind, Some(&structured)).is_ok(),
                 kind == "model"
             );
             assert_eq!(
-                decode_turn(1, kind, structured.into()).is_ok(),
+                decode_turn(1, kind, structured.clone()).is_ok(),
                 kind == "model"
             );
         }
@@ -1972,9 +2043,37 @@ mod format_tests {
             verify_chat_body(
                 1,
                 "model",
+                Some(&format!(
+                    r#"{{"text":"extra call field","interruption":null,"tool_calls":[{{"id":"{valid_id}","name":"read","arguments":{{}},"extra":1}}]}}"#
+                ))
+            )
+            .is_err()
+        );
+        assert!(
+            verify_chat_body(
+                1,
+                "model",
+                Some(r#"{"text":"bad interruption","interruption":"Stop","tool_calls":[]}"#)
+            )
+            .is_err()
+        );
+        assert!(
+            verify_chat_body(
+                1,
+                "model",
                 Some(
-                    r#"{"text":"extra call field","interruption":null,"tool_calls":[{"id":"call","name":"read","arguments":{},"extra":1}]}"#
+                    r#"{"text":"bad call id","interruption":null,"tool_calls":[{"id":"call","name":"read","arguments":{}}]}"#
                 )
+            )
+            .is_err()
+        );
+        assert!(
+            verify_chat_body(
+                1,
+                "model",
+                Some(&format!(
+                    r#"{{"text":"dup call id","interruption":null,"tool_calls":[{{"id":"{valid_id}","name":"read","arguments":{{}}}},{{"id":"{valid_id}","name":"read","arguments":{{}}}}]}}"#
+                ))
             )
             .is_err()
         );

@@ -585,9 +585,12 @@ fn create_note_at_fields_identity(
             .with_ability_scope(expected_scope)
             .with_confirmed_chat_step(ctx, "create_note");
     match resolved {
-        super::folder_paths::ResolvedNoteDestination::Existing(_) => {
-            unbound.for_create(ctx.auth(), note, base_opt.as_ref(), class)
-        }
+        super::folder_paths::ResolvedNoteDestination::Existing(_) => unbound.for_create(
+            ctx.auth(),
+            note,
+            Some(base_opt.as_ref().unwrap_or(root)),
+            class,
+        ),
         super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. } => {
             unbound.for_create_at(ctx.auth(), note, class)
         }
@@ -2308,7 +2311,7 @@ impl CarrierRoomCommit {
         match self {
             Self::Accepted(transition) => {
                 transition
-                    .commit_revision(tx, item_ctx, store, note, base, revision, seq)
+                    .commit_revision(tx, item_ctx, store, note, base, revision, seq, None)
                     .await?;
             }
             Self::Direct {

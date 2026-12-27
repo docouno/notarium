@@ -2877,9 +2877,22 @@ impl<'a> ToolCallContext<'a> {
                 if overflowed {
                     return Ok(());
                 }
+                let has_live_foreign_non_instance = !is_keeper
+                    && entries.iter().any(|(id, kind)| {
+                        self.auth.pinned_write_space() != Some(*id)
+                            && !self.auth.is_instance_space(id)
+                            && cut.foreign_allowed(self, id, *kind)
+                            && !drifted.contains(*id)
+                    });
                 for (id, kind) in entries {
-                    if cut.foreign_allowed(self, id, *kind) && !drifted.contains(*id) {
-                        self.witness_foreign_space_error(id, *kind)?;
+                    if cut.foreign_allowed(self, id, *kind)
+                        && !drifted.contains(*id)
+                        && let Err(err) = self.witness_foreign_space_error(id, *kind)
+                    {
+                        if has_live_foreign_non_instance {
+                            self.auth.taint().mark_external_read();
+                        }
+                        return Err(err);
                     }
                 }
                 Ok(())
@@ -2902,9 +2915,6 @@ impl<'a> ToolCallContext<'a> {
             // normalize Space-wide foreign `Skill` note/bucket witnesses into
             // `skill_spaces` while preserving exact project-pinned witnesses.
             let stripped_skills = self.normalize_foreign_skill_delta(&cut, &mut settled_delta);
-            if !settled_delta.is_empty() {
-                self.merge_egress(settled_delta)?;
-            }
             let mut live_on_ok: std::collections::BTreeMap<&SpaceId, ForeignSpaceWitnessKind> =
                 extra_foreign.iter().map(|(id, kind)| (id, *kind)).collect();
             for id in &stripped_skills {
@@ -2912,6 +2922,21 @@ impl<'a> ToolCallContext<'a> {
             }
             let live_entries: Vec<(&SpaceId, ForeignSpaceWitnessKind)> =
                 live_on_ok.into_iter().collect();
+            let has_live_foreign_non_instance = !is_keeper
+                && live_entries.iter().any(|(id, kind)| {
+                    self.auth.pinned_write_space() != Some(*id)
+                        && !self.auth.is_instance_space(id)
+                        && cut.foreign_allowed(self, id, *kind)
+                        && !drifted.contains(*id)
+                });
+            if !settled_delta.is_empty()
+                && let Err(err) = self.merge_egress(settled_delta)
+            {
+                if has_live_foreign_non_instance {
+                    self.auth.taint().mark_external_read();
+                }
+                return Err(err);
+            }
             emit_foreign(&cut, &live_entries)?;
             if options.force_commit {
                 self.preserve_egress_on_transient_error();
@@ -3079,6 +3104,56 @@ impl<'a> ToolCallContext<'a> {
             let required_foreign_ok = required_foreign
                 .iter()
                 .all(|(id, kind)| cut.foreign_allowed(self, id, *kind) && !drifted.contains(id));
+            // Precompute whether ANY live, non-drifted, non-primary, non-Instance
+            // foreign Space exists across all settlement inputs so witness-cap
+            // overflow on an earlier delta or Instance-Space witness never drops
+            // `TAINT_EXTERNAL_SPACE`.
+            let mut has_live_foreign_non_instance = false;
+            let mut note_live_foreign_non_instance =
+                |id: &SpaceId, kind: ForeignSpaceWitnessKind| {
+                    if !is_keeper
+                        && self.auth.pinned_write_space() != Some(id)
+                        && !self.auth.is_instance_space(id)
+                        && cut.foreign_allowed(self, id, kind)
+                        && !drifted.contains(id)
+                    {
+                        has_live_foreign_non_instance = true;
+                    }
+                };
+            for (id, kind) in &rollback_foreign {
+                note_live_foreign_non_instance(id, *kind);
+            }
+            for (id, kind) in &required_foreign {
+                note_live_foreign_non_instance(id, *kind);
+            }
+            for (id, kind) in &ready_foreign {
+                note_live_foreign_non_instance(id, *kind);
+            }
+            let mut seen_shared_taint = std::collections::HashSet::<usize>::new();
+            for rejected in &rejected_deltas {
+                for (id, kind) in &rejected.foreign {
+                    note_live_foreign_non_instance(id, *kind);
+                }
+                for (id, kind) in self.foreign_error_spaces(&rejected.delta) {
+                    note_live_foreign_non_instance(&id, kind);
+                }
+                if let Some(shared) = &rejected.shared_collision
+                    && seen_shared_taint
+                        .insert(std::sync::Arc::as_ptr(shared) as *const () as usize)
+                {
+                    for (id, kind) in &*shared.foreign {
+                        note_live_foreign_non_instance(id, *kind);
+                    }
+                    for (id, kind) in self.foreign_error_spaces(&shared.delta) {
+                        note_live_foreign_non_instance(&id, kind);
+                    }
+                }
+            }
+            let mark_foreign_taint_on_overflow = || {
+                if has_live_foreign_non_instance {
+                    self.auth.taint().mark_external_read();
+                }
+            };
             if !cut.delta_allowed(self, &ready_delta, required_scope)
                 || !ready_scopes_ok
                 || !required_foreign_ok
@@ -3117,8 +3192,10 @@ impl<'a> ToolCallContext<'a> {
                             && self.auth.pinned_write_space() != Some(&id)
                             && cut.foreign_allowed(self, &id, kind)
                             && !drifted.contains(&id)
+                            && let Err(err) = self.witness_foreign_space_error(&id, kind)
                         {
-                            self.witness_foreign_space_error(&id, kind)?;
+                            mark_foreign_taint_on_overflow();
+                            return Err(err);
                         }
                     }
                 }
@@ -3136,7 +3213,10 @@ impl<'a> ToolCallContext<'a> {
                     && cut.foreign_allowed(self, &id, kind)
                     && !drifted.contains(&id)
                 {
-                    self.witness_foreign_space_error(&id, kind)?;
+                    if let Err(err) = self.witness_foreign_space_error(&id, kind) {
+                        mark_foreign_taint_on_overflow();
+                        return Err(err);
+                    }
                     merge_foreign_space(&mut emitted_foreign, id, kind);
                 }
             }
@@ -3146,17 +3226,6 @@ impl<'a> ToolCallContext<'a> {
             let mut cached_shared_collision_ok = std::collections::HashMap::<usize, bool>::new();
             let mut merged_shared_collisions = std::collections::HashSet::<usize>::new();
             let mut rolled_back_shared_collisions = std::collections::HashSet::<usize>::new();
-            let mark_foreign_taint_on_merge_err =
-                |live: &std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>| {
-                    if !is_keeper
-                        && live.keys().any(|id| {
-                            self.auth.pinned_write_space() != Some(id)
-                                && !self.auth.is_instance_space(id)
-                        })
-                    {
-                        self.auth.taint().mark_external_read();
-                    }
-                };
             for RejectedProposalDelta {
                 index,
                 mut delta,
@@ -3281,7 +3350,7 @@ impl<'a> ToolCallContext<'a> {
                             if !shared_delta.is_empty()
                                 && let Err(err) = self.merge_egress(shared_delta.clone())
                             {
-                                mark_foreign_taint_on_merge_err(&live_foreign);
+                                mark_foreign_taint_on_overflow();
                                 return Err(err);
                             }
                         }
@@ -3308,7 +3377,7 @@ impl<'a> ToolCallContext<'a> {
                     if !delta.is_empty()
                         && let Err(err) = self.merge_egress(delta)
                     {
-                        mark_foreign_taint_on_merge_err(&live_foreign);
+                        mark_foreign_taint_on_overflow();
                         return Err(err);
                     }
                 } else {
@@ -3352,8 +3421,11 @@ impl<'a> ToolCallContext<'a> {
             }
             if !overflowed {
                 for (id, kind) in &live_foreign {
-                    if emitted_foreign.get(id) != Some(kind) {
-                        self.witness_foreign_space_error(id, *kind)?;
+                    if emitted_foreign.get(id) != Some(kind)
+                        && let Err(err) = self.witness_foreign_space_error(id, *kind)
+                    {
+                        mark_foreign_taint_on_overflow();
+                        return Err(err);
                     }
                 }
             }
@@ -3428,11 +3500,23 @@ impl<'a> ToolCallContext<'a> {
                 }
             }
             all_foreign.retain(|id, _| !is_keeper && self.auth.pinned_write_space() != Some(id));
-            let deltas: Vec<&BranchEgressScope> = if batch_delta.is_empty() {
-                Vec::new()
-            } else {
-                vec![&batch_delta]
-            };
+            let mut deltas: Vec<&BranchEgressScope> = Vec::with_capacity(rejected_deltas.len() + 1);
+            if !batch_delta.is_empty() {
+                deltas.push(&batch_delta);
+            }
+            let mut seen_shared_fatal_deltas = std::collections::HashSet::<usize>::new();
+            for rejected in rejected_deltas {
+                if !rejected.delta.is_empty() {
+                    deltas.push(&rejected.delta);
+                }
+                if let Some(shared) = &rejected.shared_collision
+                    && seen_shared_fatal_deltas
+                        .insert(std::sync::Arc::as_ptr(shared) as *const () as usize)
+                    && !shared.delta.is_empty()
+                {
+                    deltas.push(&shared.delta);
+                }
+            }
             let foreign_checks: Vec<SpaceId> = all_foreign.keys().cloned().collect();
             let check_required = !hidden_error
                 && (required_scope.is_some()
@@ -3601,6 +3685,18 @@ impl<'a> ToolCallContext<'a> {
             let personal_source_ok = self.personal_source.as_ref().is_none_or(|source| {
                 cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(source))
             });
+            let has_live_foreign_non_instance = !is_keeper
+                && all_foreign.iter().any(|(id, kind)| {
+                    self.auth.pinned_write_space() != Some(id)
+                        && !self.auth.is_instance_space(id)
+                        && cut.foreign_allowed(self, id, *kind)
+                        && !drifted.contains(id)
+                });
+            let mark_foreign_taint_on_overflow = || {
+                if has_live_foreign_non_instance {
+                    self.auth.taint().mark_external_read();
+                }
+            };
             if !delta_ok
                 || !extra_scopes_ok
                 || !personal_source_ok
@@ -3613,19 +3709,84 @@ impl<'a> ToolCallContext<'a> {
                             && !drifted.contains(&id)
                             && let Err(err) = self.witness_foreign_space_error(&id, kind)
                         {
+                            mark_foreign_taint_on_overflow();
                             return err;
                         }
                     }
                 }
                 return DomainError::ResourceNotFound.into();
             }
+            if !overflowed && !hidden_error {
+                let mut merged_shared = std::collections::HashSet::<usize>::new();
+                for rejected in rejected_deltas {
+                    let delta_ok = rejected.delta.is_empty()
+                        || cut.delta_allowed(self, &rejected.delta, required_scope);
+                    let shared_ok = rejected.shared_collision.as_ref().is_none_or(|shared| {
+                        shared.delta.is_empty()
+                            || cut.delta_allowed(self, &shared.delta, required_scope)
+                    });
+                    let item_scopes_ok =
+                        rejected
+                            .required_scopes
+                            .iter()
+                            .all(|(history, class, project)| {
+                                cut.known_scope_allowed(&RejectedKnownScope::Boundary {
+                                    history,
+                                    class: Some(*class),
+                                    project: Some(RequiredProjectScope::from_option(
+                                        project.as_ref(),
+                                    )),
+                                })
+                            })
+                            && rejected.known_notes.as_ref().is_none_or(|notes| {
+                                notes.iter().all(|(history, facts)| {
+                                    cut.known_scope_allowed(&RejectedKnownScope::NoteFacts {
+                                        history,
+                                        facts,
+                                    })
+                                })
+                            })
+                            && rejected.observed_histories.iter().all(|history| {
+                                cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(history))
+                            });
+                    if delta_ok && shared_ok && item_scopes_ok {
+                        if let Some(shared) = &rejected.shared_collision
+                            && merged_shared
+                                .insert(std::sync::Arc::as_ptr(shared) as *const () as usize)
+                            && !shared.delta.is_empty()
+                        {
+                            let mut shared_delta = shared.delta.clone();
+                            let _ = self.normalize_foreign_skill_delta(&cut, &mut shared_delta);
+                            if !shared_delta.is_empty()
+                                && let Err(err) = self.merge_egress(shared_delta)
+                            {
+                                mark_foreign_taint_on_overflow();
+                                return err;
+                            }
+                        }
+                        if !rejected.delta.is_empty() {
+                            let mut item_delta = rejected.delta.clone();
+                            let _ = self.normalize_foreign_skill_delta(&cut, &mut item_delta);
+                            if !item_delta.is_empty()
+                                && let Err(err) = self.merge_egress(item_delta)
+                            {
+                                mark_foreign_taint_on_overflow();
+                                return err;
+                            }
+                        }
+                    }
+                }
+            }
             if !overflowed {
+                let live_delta = self.egress_delta_since(&batch_checkpoint);
+                let live_delta_spaces = live_delta.spaces();
                 for (id, kind) in all_foreign {
-                    if !delta_covers_foreign(&batch_delta, &batch_delta_spaces, &id, kind)
+                    if !delta_covers_foreign(&live_delta, &live_delta_spaces, &id, kind)
                         && cut.foreign_allowed(self, &id, kind)
                         && !drifted.contains(&id)
                         && let Err(err) = self.witness_foreign_space_error(&id, kind)
                     {
+                        mark_foreign_taint_on_overflow();
                         return err;
                     }
                 }

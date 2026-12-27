@@ -256,7 +256,7 @@ async fn admit_proposal_targets(
             .await?;
             if call.tool == ToolName::MoveNote {
                 if owner_note.fixed_memory {
-                    corpus::record_note_origin_by_id(call, &scope, &note_id)
+                    let _ = corpus::record_note_origin_scope_by_id(call, &scope, &note_id)
                         .await
                         .map_err(|err| call.collapse_hidden(err))?;
                     return Err(invalid(ValidationReason::InvalidState));
@@ -285,7 +285,7 @@ async fn admit_proposal_targets(
                         _ => super::is_destination_validation_error(&error),
                     };
                     if witness_source {
-                        corpus::record_note_origin_by_id(call, &scope, &note_id)
+                        let _ = corpus::record_note_origin_scope_by_id(call, &scope, &note_id)
                             .await
                             .map_err(|err| call.collapse_hidden(err))?;
                     }

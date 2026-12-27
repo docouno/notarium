@@ -425,13 +425,16 @@ impl ProviderService {
             target_spaces.len() < MAX_PROVIDER_SOURCE_SPACES
         };
         let mut capped = false;
+        let mut fallback_all = false;
         if let Some(scope) = &job.scope {
             capped = !push_target(&scope.space_id);
         }
         if !capped && parts.len() <= MAX_PROVIDER_ORIGINS {
             let mut seen_scope_ptrs = std::collections::HashSet::new();
             let mut scanned_witnesses: usize = 0;
-            'parts: for part in &parts {
+            // Scan newest parts first so cumulative branch egress anchors hit
+            // the superset anchor before older prefixes.
+            'parts: for part in parts.iter().rev() {
                 if let Some(space_id) = part.origin().space_id()
                     && !push_target(space_id)
                 {
@@ -444,24 +447,34 @@ impl ProviderService {
                     && scope.skill_spaces.len() <= MAX_PROVIDER_SOURCE_SPACES
                 {
                     let count = scope.witness_count();
-                    let Some(next_total) = scanned_witnesses.checked_add(count) else {
+                    if count > BranchEgressScope::MAX_WITNESSES {
+                        continue;
+                    }
+                    let scan_cost = count
+                        .saturating_add(scope.space_metadata.len())
+                        .saturating_add(scope.space_projects.len())
+                        .saturating_add(scope.skill_spaces.len());
+                    let Some(next_total) = scanned_witnesses.checked_add(scan_cost) else {
+                        fallback_all = true;
                         break;
                     };
-                    if count <= BranchEgressScope::MAX_WITNESSES
-                        && next_total <= BranchEgressScope::MAX_WITNESSES * 8
-                    {
-                        scanned_witnesses = next_total;
-                        for space_id in scope.spaces() {
-                            if !push_target(&space_id) {
-                                break 'parts;
-                            }
+                    if next_total > BranchEgressScope::MAX_WITNESSES * 8 {
+                        fallback_all = true;
+                        break;
+                    }
+                    scanned_witnesses = next_total;
+                    for space_id in scope.spaces() {
+                        if !push_target(&space_id) {
+                            break 'parts;
                         }
                     }
                 }
             }
         }
         let target_spaces: Vec<SpaceId> = target_spaces.into_iter().collect();
-        let provider_scope = if target_spaces.is_empty() {
+        let provider_scope = if fallback_all {
+            selection::ProviderRevalidationScope::All
+        } else if target_spaces.is_empty() {
             selection::ProviderRevalidationScope::PrimaryOnly
         } else {
             selection::ProviderRevalidationScope::Spaces(&target_spaces)

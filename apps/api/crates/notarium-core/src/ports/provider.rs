@@ -432,6 +432,7 @@ impl fmt::Debug for ProviderToolDefinition {
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderUsage {
     Exact {
         input_tokens: u64,
@@ -478,17 +479,22 @@ pub enum ProviderErrorCode {
     BudgetMismatch,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderCallStatus {
     pub id: RequestId,
     pub resource: ProviderResourceId,
     /// None identifies a non-inference connection check.
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub model: Option<ModelProfileId>,
     pub state: ProviderDeliveryState,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub outcome: Option<ProviderOutcome>,
     pub usage: ProviderUsage,
     pub reserved_tokens: u64,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub diagnostic: Option<ProviderErrorCode>,
     pub created_at_ms: i64,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub settled_at_ms: Option<i64>,
 }
 #[derive(Clone, Debug)]

@@ -19,8 +19,6 @@ use notarium_core::{
     ports::{AuthorityGuard, CallBudget, ConfirmedChatStep},
 };
 use serde::Serialize;
-#[cfg(feature = "test-support")]
-use serde::de::DeserializeOwned;
 use sqlx::Row;
 use tokio::{
     sync::{Mutex, Notify, OwnedRwLockWriteGuard, RwLock, mpsc, oneshot},
@@ -1501,59 +1499,12 @@ impl crate::CanonicalStore {
     }
 
     #[cfg(feature = "test-support")]
-    pub async fn submit_fixture_write_command<R>(
+    pub async fn submit_fixture_write_command(
         &self,
         budget: &CallBudget,
         intent: PreparedWriteIntent,
-    ) -> Result<R, PortError>
-    where
-        R: Serialize + DeserializeOwned + Send + 'static,
-    {
-        let deadline =
-            crate::runtime::deadline_after(tokio::time::Instant::now(), budget.remaining);
-        let batch_intent: BatchWriteIntent = intent.into();
-        let is_idempotent = batch_intent.prepared.idempotency.is_some();
-        let writer = self.inner.writer()?;
-        let outcome = writer
-            .submit_raw_inner(
-                &self.inner,
-                WriterWait {
-                    budget,
-                    deadline,
-                    room_wal_admission: None,
-                },
-                batch_intent,
-                None,
-            )
-            .await?;
-        let decoded = crate::codec::decode_msgpack_bounded(
-            &outcome.bytes,
-            crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
-        )
-        .map_err(|err| {
-            if outcome.replayed {
-                internal_not_committed("decode_replayed_receipt", err.to_string())
-            } else if is_idempotent {
-                unknown_commit_outcome("decode_writer_command_outcome", err.to_string())
-            } else {
-                unknown_commit_non_idempotent("decode_writer_command_outcome", err.to_string())
-            }
-        });
-        let decoded = match decoded {
-            Ok(val) => val,
-            Err(err) => {
-                if let Some(boxed) = outcome.delivery_taint {
-                    let (_, pending_taint) = *boxed;
-                    pending_taint.discard();
-                }
-                return Err(err);
-            }
-        };
-        if let Some(boxed) = outcome.delivery_taint {
-            let (auth, pending_taint) = *boxed;
-            pending_taint.commit(&auth);
-        }
-        Ok(decoded)
+    ) -> Result<u64, PortError> {
+        self.submit_write_command(budget, intent).await
     }
 
     pub(crate) async fn submit_write_command_until<R>(
@@ -2042,6 +1993,13 @@ impl crate::CanonicalStore {
                                 let (_, pending_taint) = *boxed;
                                 pending_taint.discard();
                             }
+                            if outcome.replayed {
+                                decoded.push(Err(internal_not_committed(
+                                    "decode_replayed_receipt",
+                                    err.to_string(),
+                                )));
+                                continue;
+                            }
                             for (_, rest) in raw_iter {
                                 if let Ok(RawWriteOutcome {
                                     delivery_taint: Some(boxed),
@@ -2053,10 +2011,16 @@ impl crate::CanonicalStore {
                                 }
                             }
                             discard_all(pending_taints);
-                            return Err(if outcome.replayed {
-                                internal_not_committed("decode_replayed_receipt", err.to_string())
-                            } else {
+                            let is_idempotent = replay_meta
+                                .get(idx)
+                                .is_some_and(|(_, idemp)| idemp.is_some());
+                            return Err(if is_idempotent {
                                 unknown_commit_outcome(
+                                    "decode_writer_batch_item_outcome",
+                                    err.to_string(),
+                                )
+                            } else {
+                                unknown_commit_non_idempotent(
                                     "decode_writer_batch_item_outcome",
                                     err.to_string(),
                                 )
@@ -2099,20 +2063,19 @@ impl crate::CanonicalStore {
 
     /// Helper to encode a typed command response into both `receipt_response_blob` and `response_bytes`.
     pub fn encode_command_outcome<R: Serialize>(outcome: &R) -> Result<Vec<u8>, PortError> {
-        let bytes = rmp_serde::to_vec_named(outcome).map_err(|err| {
-            internal_not_committed("encode_writer_command_outcome", err.to_string())
-        })?;
-        if bytes.len() > crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES {
-            return Err(internal_not_committed(
+        crate::codec::encode_msgpack_bounded::<{ crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES }>(
+            outcome,
+            "encode_writer_command_outcome",
+        )?
+        .ok_or_else(|| {
+            internal_not_committed(
                 "command_outcome_too_large",
                 format!(
-                    "encoded command outcome ({} bytes) exceeds limit ({} bytes)",
-                    bytes.len(),
+                    "encoded command outcome exceeds limit ({} bytes)",
                     crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES
                 ),
-            ));
-        }
-        Ok(bytes)
+            )
+        })
     }
 
     #[cfg(feature = "test-support")]
@@ -4520,7 +4483,7 @@ async fn lookup_active_command_receipt_tx(
     };
 
     if let Err(err) = idemp
-        .authorize_replayed_outcome(tx, scope, &status, &effective_blob)
+        .authorize_replayed_outcome(tx, scope, canonical_seq, &status, &effective_blob)
         .await
     {
         pending_taint.discard();

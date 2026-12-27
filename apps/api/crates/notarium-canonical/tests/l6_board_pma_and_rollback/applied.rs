@@ -1355,6 +1355,7 @@ async fn check_vault_observation_on_live_room(
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();

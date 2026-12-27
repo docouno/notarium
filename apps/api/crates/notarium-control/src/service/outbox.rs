@@ -64,6 +64,9 @@ pub(super) async fn enqueue_at(
     version: i64,
     now: i64,
 ) -> Result<RequestId, PortError> {
+    if version < 1 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
     let authority_version =
         AuthorityVersion::try_from(version).map_err(|_| invalid(ValidationReason::InvalidState))?;
     let selector_json = serde_json::to_string(&SelectorEnvelope {
@@ -108,8 +111,18 @@ pub(super) async fn enqueue_at(
     Ok(id)
 }
 
-pub(crate) fn validate_revocation_event_row(event: &RevocationEventsRow) -> Result<(), PortError> {
-    let _ = RequestId::parse(&event.event_id)?;
+fn parse_revocation_event_row(
+    event: &RevocationEventsRow,
+) -> Result<
+    (
+        RequestId,
+        RevocationSelector,
+        AuthorityVersion,
+        RevocationReason,
+    ),
+    PortError,
+> {
+    let request = RequestId::parse(&event.event_id)?;
     let envelope: SelectorEnvelope = serde_json::from_str(&event.selector)
         .map_err(|_| invalid(ValidationReason::InvalidState))?;
     if envelope.version != 1 {
@@ -120,10 +133,13 @@ pub(crate) fn validate_revocation_event_row(event: &RevocationEventsRow) -> Resu
     if event.selector != canonical {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    let _reason: RevocationReason =
+    let reason: RevocationReason =
         serde_json::from_value(serde_json::Value::String(event.reason.clone()))
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
-    let _authority_version = AuthorityVersion::try_from(event.authority_version)
+    if event.authority_version < 1 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let authority_version = AuthorityVersion::try_from(event.authority_version)
         .map_err(|_| invalid(ValidationReason::InvalidState))?;
     if event.attempts < 0
         || event
@@ -132,7 +148,11 @@ pub(crate) fn validate_revocation_event_row(event: &RevocationEventsRow) -> Resu
     {
         return Err(invalid(ValidationReason::InvalidState));
     }
-    Ok(())
+    Ok((request, envelope.selector, authority_version, reason))
+}
+
+pub(crate) fn validate_revocation_event_row(event: &RevocationEventsRow) -> Result<(), PortError> {
+    parse_revocation_event_row(event).map(|_| ())
 }
 
 fn decode_event(
@@ -147,21 +167,8 @@ fn decode_event(
     ),
     PortError,
 > {
-    validate_revocation_event_row(&event)?;
-    let request = RequestId::parse(&event.event_id)?;
-    let envelope: SelectorEnvelope = serde_json::from_str(&event.selector)
-        .map_err(|_| invalid(ValidationReason::InvalidState))?;
-    let reason: RevocationReason = serde_json::from_value(serde_json::Value::String(event.reason))
-        .map_err(|_| invalid(ValidationReason::InvalidState))?;
-    let authority_version = AuthorityVersion::try_from(event.authority_version)
-        .map_err(|_| invalid(ValidationReason::InvalidState))?;
-    Ok((
-        event.event_id,
-        request,
-        envelope.selector,
-        authority_version,
-        reason,
-    ))
+    let (request, selector, authority_version, reason) = parse_revocation_event_row(&event)?;
+    Ok((event.event_id, request, selector, authority_version, reason))
 }
 
 use std::{sync::Arc, time::Duration};
@@ -460,8 +467,8 @@ impl ControlService {
                                 for event_id in &delivered_ids {
                                     execute!(
                                         mark_tx.inner_mut(),
-                                        "UPDATE revocation_events SET attempts=attempts+1, delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL",
-                                        "UPDATE v1_control.revocation_events SET attempts=attempts+1, delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL";
+                                        "UPDATE revocation_events SET attempts=attempts+1, delivered_at=MAX(committed_at,$1) WHERE event_id=$2 AND delivered_at IS NULL",
+                                        "UPDATE v1_control.revocation_events SET attempts=attempts+1, delivered_at=GREATEST(committed_at,$1) WHERE event_id=$2 AND delivered_at IS NULL";
                                         now,
                                         event_id
                                     )?;
@@ -766,8 +773,8 @@ async fn deliver_revocation_parts(
                 async {
                     settle_archive_effects(tx.inner_mut()).await?;
                     execute!(tx.inner_mut(),
-                        "UPDATE revocation_events SET delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL",
-                        "UPDATE v1_control.revocation_events SET delivered_at=$1 WHERE event_id=$2 AND delivered_at IS NULL";
+                        "UPDATE revocation_events SET delivered_at=MAX(committed_at,$1) WHERE event_id=$2 AND delivered_at IS NULL",
+                        "UPDATE v1_control.revocation_events SET delivered_at=GREATEST(committed_at,$1) WHERE event_id=$2 AND delivered_at IS NULL";
                         now,
                         &event_id)
                 },

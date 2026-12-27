@@ -197,7 +197,7 @@ pub(super) async fn locate_note_preflight_deferred(
     let cp = call.egress_checkpoint();
     let mut witness_err = None;
     for scope in &witness_targets {
-        if let Err(err) = record_note_origin_by_id(call, scope, id).await {
+        if let Err(err) = record_note_origin_scope_by_id(call, scope, id).await {
             let collapsed = call.collapse_hidden(err);
             if !notarium_core::auth::PendingTaint::commits_on_error(&collapsed) {
                 call.rollback_egress(cp);
@@ -882,16 +882,6 @@ pub(super) async fn record_note_origin_scope_by_id(
         observed.metadata.current_project().map(|p| p.folder_id),
         observed.metadata.current_class(),
     )))
-}
-
-pub(super) async fn record_note_origin_by_id(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    note: &NoteId,
-) -> Result<Option<FolderId>, PortError> {
-    Ok(record_note_origin_scope_by_id(call, scope, note)
-        .await?
-        .and_then(|(project, _)| project))
 }
 
 // Folder paths and ancestor witnesses must use the same grant as the

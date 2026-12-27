@@ -530,9 +530,10 @@ async fn plan_link_located(
                         note: target_id, ..
                     } = &target
                     {
-                        corpus::record_note_origin_by_id(check, check_scope, target_id)
-                            .await
-                            .map_err(|err| check.collapse_hidden(err))?;
+                        let _ =
+                            corpus::record_note_origin_scope_by_id(check, check_scope, target_id)
+                                .await
+                                .map_err(|err| check.collapse_hidden(err))?;
                     }
                     if project_changed {
                         corpus::witness_folder_project_change(check, check_scope)
@@ -586,7 +587,7 @@ async fn plan_link_located(
                         .await
                         .map_err(|err| check.collapse_hidden(err))?;
                 } else {
-                    corpus::record_note_origin_by_id(check, check_scope, &source)
+                    let _ = corpus::record_note_origin_scope_by_id(check, check_scope, &source)
                         .await
                         .map_err(|err| check.collapse_hidden(err))?;
                 }
@@ -760,11 +761,11 @@ async fn authorize_source(
                         call.rollback_egress(checkpoint.clone());
                     }
                     let witness: Result<(), PortError> = async {
-                        corpus::record_note_origin_by_id(call, scope, source_id)
+                        let _ = corpus::record_note_origin_scope_by_id(call, scope, source_id)
                             .await
                             .map_err(|err| call.collapse_hidden(err))?;
                         if let Some(target_id) = target_note {
-                            corpus::record_note_origin_by_id(call, scope, target_id)
+                            let _ = corpus::record_note_origin_scope_by_id(call, scope, target_id)
                                 .await
                                 .map_err(|err| call.collapse_hidden(err))?;
                         }
@@ -826,10 +827,10 @@ async fn authorize_target(
                     call.rollback_egress(checkpoint.clone());
                 }
                 let witness: Result<(), PortError> = async {
-                    corpus::record_note_origin_by_id(call, scope, source_id)
+                    let _ = corpus::record_note_origin_scope_by_id(call, scope, source_id)
                         .await
                         .map_err(|err| call.collapse_hidden(err))?;
-                    corpus::record_note_origin_by_id(call, scope, note)
+                    let _ = corpus::record_note_origin_scope_by_id(call, scope, note)
                         .await
                         .map_err(|err| call.collapse_hidden(err))?;
                     if project_changed {
@@ -1895,7 +1896,53 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
         Err(error) => {
             if corpus::provider_hidden(&error) {
                 let collapsed = call.collapse_hidden(error);
+                let had_target_witness = call.is_in_app()
+                    && matches!(
+                        &plan.target,
+                        Target::Stable { note, .. }
+                            if call
+                                .egress_delta_since(&pre_commit)
+                                .notes
+                                .iter()
+                                .any(|w| w.reference.note_id == *note)
+                    );
                 call.rollback_uncommitted_hidden(pre_commit, &collapsed);
+                // If target `T` was already admitted during hydration and remains
+                // live, visible, and unchanged after `S` vanished before write,
+                // preserve its confirmed egress witness on `commits_on_error`.
+                if had_target_witness
+                    && notarium_core::auth::PendingTaint::commits_on_error(&collapsed)
+                    && let Target::Stable {
+                        note,
+                        project,
+                        class,
+                        ..
+                    } = &plan.target
+                    && let Ok(post_confined) = call.confine_post_write_scope(post_scope).await
+                    && let Ok(metas) = call
+                        .fetch_live_note_metadata_chunked(
+                            &post_confined,
+                            std::slice::from_ref(note),
+                        )
+                        .await
+                    && let Some(meta) = metas.get(note).filter(|meta| {
+                        !is_note_metadata_hidden(meta, false)
+                            && meta.can_view(post_confined.auth()).is_ok()
+                            && post_confined
+                                .auth()
+                                .spaces()
+                                .get(&post_confined.scope().space_id)
+                                .is_some_and(|grant| {
+                                    grant.read_classes.contains(&meta.current_class())
+                                })
+                            && meta.current_project().map(|p| p.folder_id) == *project
+                            && meta.current_class() == *class
+                    })
+                    && let Err(err) = corpus::note_metadata(call, &post_confined, meta).await
+                    && !corpus::hidden(&err)
+                {
+                    return Err(err);
+                }
                 return Err(collapsed);
             }
             if !PendingTaint::commits_on_error(&error) {

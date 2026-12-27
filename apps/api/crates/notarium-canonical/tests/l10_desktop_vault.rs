@@ -222,6 +222,7 @@ async fn changed_head_is_reread_and_exact_prior_publication_can_be_stamped() {
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -354,6 +355,7 @@ async fn folder_resolution_recovers_after_lost_reply_and_reuses_vacated_name() {
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -495,6 +497,7 @@ async fn guarded_purge_roundtrip(config: CanonicalConfig) {
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -816,6 +819,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 ContentDigest::from_bytes([1; 32]),
                 ContentDigest::from_bytes([2; 32]),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1018,6 +1022,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 binding.root_identity,
                 ContentDigest::from_bytes([3; 32]),
                 Some(binding.generation),
+                None,
             )
             .await
             .unwrap();
@@ -1088,6 +1093,7 @@ async fn long_vault_keys_preserve_exact_ownership_order_and_purge_on_both_dialec
                 ContentDigest::from_bytes([5; 32]),
                 ContentDigest::from_bytes([6; 32]),
                 Some(next.generation),
+                None,
             )
             .await
             .unwrap();
@@ -1123,6 +1129,7 @@ async fn assert_vault_import_rejects_coalesced_conversion(watch_displaced_owner:
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -1285,6 +1292,7 @@ async fn vault_edit_rejects_anonymous_handoff_evidence_during_and_after_a_coales
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1435,6 +1443,7 @@ async fn assert_vault_write_loses_to_coalesced_purge(edit: bool) {
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1568,6 +1577,7 @@ async fn room_observation_replay_rejects_a_rebound_vault_in_the_same_incarnation
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1666,6 +1676,7 @@ async fn room_observation_replay_rejects_a_rebound_vault_in_the_same_incarnation
             binding.root_identity,
             ContentDigest::from_bytes([3; 32]),
             Some(binding.generation),
+            None,
         )
         .await
         .unwrap();
@@ -1688,6 +1699,7 @@ async fn postgres_mint_purge_handoff_keeps_path_and_completes_with_authenticated
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -1831,6 +1843,7 @@ async fn case_only_folder_rename_keeps_folder_and_note_identity_and_records_exac
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1920,6 +1933,7 @@ async fn watcher_fence_invalidated_at_commit_rolls_back_trash_receipt_and_stamp(
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -2012,6 +2026,7 @@ async fn trash_vault_note_preserves_unknown_commit_and_isolates_coalesced_batch(
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -2243,6 +2258,7 @@ async fn guarded_candidate_handoff_digest_is_scoped_to_root_and_sqlite_path_inde
             root_a,
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2289,6 +2305,7 @@ async fn guarded_candidate_handoff_digest_is_scoped_to_root_and_sqlite_path_inde
             root_a,
             ContentDigest::from_bytes([3; 32]),
             Some(gen_a1.generation),
+            None,
         )
         .await
         .unwrap();
@@ -2318,6 +2335,7 @@ async fn guarded_candidate_handoff_digest_is_scoped_to_root_and_sqlite_path_inde
             root_b,
             ContentDigest::from_bytes([4; 32]),
             Some(gen_a2.generation),
+            None,
         )
         .await
         .unwrap();
@@ -2355,6 +2373,7 @@ async fn vault_observation_no_change_and_put_observation_enforce_handoff_quarant
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -2566,6 +2585,7 @@ async fn write_vault_state_enforces_canonical_effect_guard_and_rejects_confirmed
                 ContentDigest::from_bytes([1; 32]),
                 ContentDigest::from_bytes([2; 32]),
                 None,
+                None,
             )
             .await,
         ValidationReason::InvalidAuthority,
@@ -2610,6 +2630,7 @@ async fn write_vault_state_enforces_canonical_effect_guard_and_rejects_confirmed
                 ContentDigest::from_bytes([1; 32]),
                 ContentDigest::from_bytes([2; 32]),
                 None,
+                None,
             )
             .await,
         ValidationReason::InvalidAuthority,
@@ -2620,6 +2641,7 @@ async fn write_vault_state_enforces_canonical_effect_guard_and_rejects_confirmed
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -2697,6 +2719,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             root_id,
             ContentDigest::from_bytes([11; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2736,6 +2759,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             root_id,
             ContentDigest::from_bytes([12; 32]),
             Some(g1.generation),
+            None,
         )
         .await
         .unwrap();
@@ -2839,6 +2863,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             root_id,
             ContentDigest::from_bytes([13; 32]),
             Some(g2.generation),
+            None,
         )
         .await
         .unwrap();
@@ -2922,6 +2947,7 @@ async fn vault_command_replay_rejects_rebound_generation_in_same_incarnation() {
             root_id,
             ContentDigest::from_bytes([14; 32]),
             Some(g3.generation),
+            None,
         )
         .await
         .unwrap();
@@ -2945,6 +2971,7 @@ async fn vault_publication_ids_paginates_bounded_union_and_ignores_tombstones() 
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -3123,6 +3150,7 @@ async fn rejected_batch_does_not_trigger_visibility_commit_or_refresh() {
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -3543,6 +3571,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3922,6 +3951,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
             ContentDigest::from_bytes([32; 32]),
             ContentDigest::from_bytes([33; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4016,6 +4046,7 @@ async fn vault_folder_traversal_roundtrip(config: CanonicalConfig) -> (SpaceId, 
                 ContentDigest::from_bytes([34; 32]),
                 ContentDigest::from_bytes([35; 32]),
                 None,
+                None,
             )
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound))
@@ -4040,6 +4071,7 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
             ctx.clone(),
             root_id,
             ContentDigest::from_bytes([11; 32]),
+            None,
             None,
         )
         .await
@@ -4091,6 +4123,7 @@ async fn vault_quarantine_rejects_prior_generation_and_handoff_identities() {
             root_id,
             ContentDigest::from_bytes([12; 32]),
             Some(g1.generation),
+            None,
         )
         .await
         .unwrap();
@@ -4313,6 +4346,7 @@ async fn move_vault_note_aborts_when_watch_fence_trips() {
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4400,6 +4434,7 @@ async fn move_vault_note_with_collab_interceptor_checks_vault_guard_and_watch_fe
             ctx.clone(),
             ContentDigest::from_bytes([1; 32]),
             ContentDigest::from_bytes([2; 32]),
+            None,
             None,
         )
         .await
@@ -4619,6 +4654,7 @@ async fn vault_replay_policy_rejects_instance_space_and_non_vault_write_classes_
             ctx.clone(),
             ContentDigest::from_bytes([3; 32]),
             ContentDigest::from_bytes([4; 32]),
+            None,
             None,
         )
         .await

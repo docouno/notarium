@@ -460,9 +460,11 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedRedactedCha
         idemp: &crate::writer::CommandIdentitySpec,
     ) -> Result<(), PortError> {
         crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_chat_thread(&self.value.thread) {
+        if !idemp.matches_chat_thread(&self.value.thread)
+            || !idemp.matches_chat_entry(self.value.entry)
+        {
             return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed redacted chat receipt does not match target thread",
+                "replayed redacted chat receipt does not match target thread or entry",
             ));
         }
         Ok(())
@@ -1347,9 +1349,12 @@ async fn compute_skip_pointers_for_parent_tx(
             parent_run_id: None,
         });
     }
-    let parent_row: Option<(i64, i64, Option<i64>, Option<String>)> = match tx {
+    type ParentSkipRow = (i64, i64, Option<i64>, i64, Option<String>);
+    let parent_row: Option<ParentSkipRow> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
-            "SELECT branch_depth, ext_space_tainted, egress_anchor_seq, agent_run_id
+            "SELECT branch_depth, ext_space_tainted, egress_anchor_seq,
+                    CASE WHEN branch_egress_json IS NOT NULL THEN 1 ELSE 0 END AS has_egress_json,
+                    agent_run_id
              FROM chat_entries
              WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
         )
@@ -1360,7 +1365,9 @@ async fn compute_skip_pointers_for_parent_tx(
         .await
         .map_err(|err| internal_not_committed("sqlite_parent_skip_info", err.to_string()))?,
         BackendConn::Postgres(conn) => sqlx::query_as(
-            "SELECT branch_depth::BIGINT, ext_space_tainted::BIGINT, egress_anchor_seq, agent_run_id
+            "SELECT branch_depth::BIGINT, ext_space_tainted::BIGINT, egress_anchor_seq,
+                    CASE WHEN branch_egress_json IS NOT NULL THEN 1::BIGINT ELSE 0::BIGINT END AS has_egress_json,
+                    agent_run_id
              FROM chat_entries
              WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
         )
@@ -1371,9 +1378,20 @@ async fn compute_skip_pointers_for_parent_tx(
         .await
         .map_err(|err| crate::runtime::pg_read_error("pg_parent_skip_info", err))?,
     };
-    let Some((parent_depth_raw, parent_tainted_raw, anchor_raw, parent_run_id)) = parent_row else {
+    let Some((parent_depth_raw, parent_tainted_raw, anchor_raw, has_egress_json, parent_run_id)) =
+        parent_row
+    else {
         return Err(DomainError::ResourceNotFound.into());
     };
+    if has_egress_json != 0 && anchor_raw != Some(parent.get() as i64) {
+        return Err(internal_not_committed(
+            "corrupt_egress_anchor",
+            format!(
+                "parent entry {} has branch_egress_json without matching egress_anchor_seq ({anchor_raw:?})",
+                parent.get()
+            ),
+        ));
+    }
     let parent_depth = u32::try_from(parent_depth_raw)
         .map_err(|_| internal_not_committed("corrupt_branch_depth", "invalid branch_depth"))?;
     let parent_egress_anchor = anchor_raw.map(queue::seq_from_db).transpose()?;
@@ -2648,7 +2666,7 @@ async fn compute_entry_egress_tx(
     let Some(delta) = delta.filter(|d| !d.is_empty()) else {
         if let Some(anchor_seq) = inherited_anchor {
             let raw = load_anchor_egress_json_tx(tx, space_id, thread_id, anchor_seq).await?;
-            let _ = content::decode_egress_scope(&raw)?;
+            let _ = content::decode_egress_scope(space_id, &raw)?;
         }
         return Ok((
             None,
@@ -2658,7 +2676,7 @@ async fn compute_entry_egress_tx(
     };
     let mut merged = if let Some(anchor_seq) = inherited_anchor {
         let raw = load_anchor_egress_json_tx(tx, space_id, thread_id, anchor_seq).await?;
-        content::decode_egress_scope(&raw)?
+        content::decode_egress_scope(space_id, &raw)?
     } else {
         notarium_core::ports::BranchEgressScope::default()
     };
@@ -3580,8 +3598,11 @@ async fn enqueue_chat_tx(
         }
     }
 
+    let receipt = MutationReceiptToken::new(scope.clone(), seq)?;
     let resp_bytes = CanonicalStore::encode_command_outcome(&StoredUserChatSubmissionV1::Queued(
         StoredQueuedChatMetadataV1 {
+            receipt,
+            thread: input.thread.clone(),
             id: input.id,
             sender: input.sender,
             queued_base_leaf: input.queued_base_leaf,
@@ -3952,6 +3973,12 @@ async fn consume_chat_input_impl(
                     input.current_leaf,
                 )
                 .await?;
+                if let Some(anchor_seq) = skip.parent_egress_anchor {
+                    let raw =
+                        load_anchor_egress_json_tx(tx, &scope.space_id, &input.thread, anchor_seq)
+                            .await?;
+                    let _ = content::decode_egress_scope(&scope.space_id, &raw)?;
+                }
 
                 let author = PrincipalId::parse(&author_raw).map_err(|_| {
                     internal_not_committed("corrupt_pending_author", "invalid PrincipalId")
@@ -4273,7 +4300,12 @@ async fn redact_chat_entry_impl(
     let idemp =
         derive_command_identity_spec(&ctx, &request.identity, "redact_chat_entry", fp.as_bytes())
             .with_preconditions(&request.preconditions)
-            .for_chat(ctx.auth(), &request.input.thread, Vec::new(), &boundary);
+            .for_chat_redaction(
+                ctx.auth(),
+                &request.input.thread,
+                request.input.entry,
+                &boundary,
+            );
 
     if idemp.canonical_effect().is_none() {
         let replayed = match deadline

@@ -432,6 +432,7 @@ fn in_app_allows_system_abilities(call: &ToolCallContext<'_>) -> bool {
 pub(super) struct AbilityErrorWitnesses {
     skill_spaces: BTreeSet<SpaceId>,
     system_ability: bool,
+    foreign_incarnation_mismatch: bool,
     observed_scopes: Vec<(HistoryScope, Option<DocClass>, Option<FolderId>)>,
     observed_notes: BTreeMap<
         (SpaceId, NoteId, Option<FolderId>),
@@ -516,7 +517,48 @@ impl AbilityErrorWitnesses {
             self.system_ability = true;
         }
     }
+}
 
+async fn settle_foreign_incarnation_mismatch(
+    call: &ToolCallContext<'_>,
+    space_ctx: &SpaceContext,
+    space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+    err_witnesses: &mut AbilityErrorWitnesses,
+    err: PortError,
+) -> PortError {
+    if !call.is_in_app() {
+        return err;
+    }
+    let space_id = space_ctx.scope().space_id.clone();
+    let is_keeper = matches!(call.auth.kind(), PrincipalKind::Keeper(_));
+    if is_foreign_non_instance(call, &space_id) {
+        if !is_space_wide_skill_consent(call, space_ctx).await {
+            return DomainError::ResourceNotFound.into();
+        }
+        if !is_keeper && call.auth.pinned_write_space() != Some(&space_id) {
+            err_witnesses.skill_spaces.insert(space_id);
+            err_witnesses.foreign_incarnation_mismatch = true;
+        }
+        return err;
+    }
+    if call.auth.is_instance_space(&space_id) {
+        match witness_scanned_instance_space(call, space_cache, &space_id, Some(err_witnesses))
+            .await
+        {
+            Ok(true) => {
+                if !is_keeper {
+                    err_witnesses.foreign_incarnation_mismatch = true;
+                }
+                return err;
+            }
+            Ok(false) => return DomainError::ResourceNotFound.into(),
+            Err(check_err) => return call.collapse_hidden(check_err),
+        }
+    }
+    call.collapse_hidden(err)
+}
+
+impl AbilityErrorWitnesses {
     async fn finish_error(
         &mut self,
         call: &ToolCallContext<'_>,
@@ -537,7 +579,8 @@ impl AbilityErrorWitnesses {
             PortError::Domain(DomainError::ValidationFailed { diagnostic })
                 if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
         );
-        let force_commit = force_commit && is_incarnation_mismatch;
+        let force_commit =
+            (force_commit || self.foreign_incarnation_mismatch) && is_incarnation_mismatch;
         let extra_foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind> =
             self.skill_spaces
                 .iter()
@@ -930,6 +973,7 @@ async fn resolve_ability_target_scope(
     // the Space. Keep that admitted context for the actual project lookup.
     // For ExternalMcp, also reuse any preloaded project Space context so
     // Stage 3 does not re-scan `list_spaces`.
+    let mut admitted_project_slug: Option<(&str, SpaceContext)> = None;
     let admitted_project = if project_ref.is_none()
         && let Some(handle) = explicit_project
     {
@@ -940,19 +984,20 @@ async fn resolve_ability_target_scope(
         };
         let space_id = scope.scope().space_id.clone();
         space_cache.insert(space_id.clone(), Some(scope.clone()));
-        if !external {
-            let scope = admit_and_witness_foreign_ability_target(
+        let scope = if !external {
+            admit_and_witness_foreign_ability_target(
                 call,
                 &mut space_cache,
                 &space_id,
                 None,
                 err_witnesses,
             )
-            .await?;
-            Some((scope, slug))
+            .await?
         } else {
-            Some((scope, slug))
-        }
+            scope
+        };
+        admitted_project_slug = Some((space_slug, scope.clone()));
+        Some((scope, slug))
     } else {
         None
     };
@@ -1126,7 +1171,26 @@ async fn resolve_ability_target_scope(
                 .get(&scope.scope().space_id)
                 .and_then(|grant| grant.project_root.as_ref());
             err_witnesses.record_observed_scope(call, &scope, None, initial_project);
-            let resolved_proj = session::resolve_project_in(call, &scope, slug).await?;
+            let resolved_proj = match session::resolve_project_in(call, &scope, slug).await {
+                Ok(resolved) => resolved,
+                Err(err)
+                    if matches!(
+                        &err,
+                        PortError::Domain(DomainError::ValidationFailed { diagnostic })
+                            if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+                    ) =>
+                {
+                    return Err(settle_foreign_incarnation_mismatch(
+                        call,
+                        &scope,
+                        &mut space_cache,
+                        err_witnesses,
+                        err,
+                    )
+                    .await);
+                }
+                Err(err) => return Err(err),
+            };
             err_witnesses.record_observed_scope(
                 call,
                 &scope,
@@ -1182,13 +1246,35 @@ async fn resolve_ability_target_scope(
                     session::admit_in_app_address(call, &resolved, matching_project).await?;
                     resolved
                 }
+                None if SpaceId::parse(sp).is_err()
+                    && admitted_project_slug
+                        .as_ref()
+                        .is_some_and(|(proj_slug, _)| {
+                            notarium_syntax::unicode::lookup_key(sp)
+                                == notarium_syntax::unicode::lookup_key(proj_slug)
+                        }) =>
+                {
+                    let (_, resolved) = admitted_project_slug.as_ref().expect("checked above");
+                    let matching_project = project
+                        .as_ref()
+                        .filter(|proj| proj.space_id == resolved.scope().space_id);
+                    session::admit_in_app_address(call, resolved, matching_project).await?;
+                    resolved.clone()
+                }
                 None => session::resolve_space_for_project(call, sp, project.as_ref()).await?,
             };
             let space_id = resolved.scope().space_id.clone();
-            if let Some(Some(prev)) = space_cache.get(&space_id) {
-                prev.scope()
-                    .check(resolved.scope())
-                    .map_err(|err| call.collapse_hidden(err.into()))?;
+            if let Some(Some(prev)) = space_cache.get(&space_id)
+                && let Err(err) = prev.scope().check(resolved.scope())
+            {
+                return Err(settle_foreign_incarnation_mismatch(
+                    call,
+                    &resolved,
+                    &mut space_cache,
+                    err_witnesses,
+                    err.into(),
+                )
+                .await);
             }
             err_witnesses.record_observed_scope(
                 call,
@@ -1631,17 +1717,20 @@ async fn list_with_project(
                 && explicit.scope().space_id == space_id
                 && let Err(err) = explicit.scope().check(resolved_space.scope())
             {
-                if !external && is_foreign_non_instance(call, &space_id) {
-                    if !matches!(call.auth.kind(), PrincipalKind::Keeper(_))
-                        && call.auth.pinned_write_space() != Some(&space_id)
-                        && is_space_wide_skill_consent(call, &resolved_space).await
-                    {
-                        err_witnesses.skill_spaces.insert(space_id.clone());
-                        foreign_cursor_incarnation = true;
-                    }
-                    return Err(err.into());
+                let mut tmp_cache = std::collections::HashMap::new();
+                tmp_cache.insert(space_id.clone(), Some(resolved_space.clone()));
+                let settled = settle_foreign_incarnation_mismatch(
+                    call,
+                    &resolved_space,
+                    &mut tmp_cache,
+                    &mut err_witnesses,
+                    err.into(),
+                )
+                .await;
+                if err_witnesses.foreign_incarnation_mismatch {
+                    foreign_cursor_incarnation = true;
                 }
-                return Err(call.collapse_hidden(err.into()));
+                return Err(settled);
             }
             preloaded_project_space = Some(resolved_space);
             has_project_target = true;
@@ -1790,18 +1879,22 @@ async fn list_with_project(
                     PortError::Domain(DomainError::ValidationFailed { diagnostic })
                         if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
                 );
+                let mut denied_foreign_incarnation = false;
                 for s in &bound_scopes {
                     let prev_scope = saved.scopes.iter().find(|prev| prev.space_id == s.space_id);
                     let incarnation_changed =
                         prev_scope.is_some_and(|prev| prev.incarnation != s.incarnation);
                     let can_emit_foreign =
                         !is_keeper && call.auth.pinned_write_space() != Some(&s.space_id);
-                    if is_foreign_non_instance(call, &s.space_id) && incarnation_changed {
+                    if !external && is_foreign_non_instance(call, &s.space_id) && incarnation_changed
+                    {
                         let space_wide = match plan.space_cache.get(&s.space_id).and_then(|c| c.as_ref()) {
                             Some(ctx) => is_space_wide_skill_consent(call, ctx).await,
                             None => false,
                         };
-                        if can_emit_foreign && space_wide {
+                        if !space_wide {
+                            denied_foreign_incarnation = true;
+                        } else if can_emit_foreign {
                             err_witnesses.skill_spaces.insert(s.space_id.clone());
                             if is_incarnation_mismatch {
                                 foreign_cursor_incarnation = true;
@@ -1810,18 +1903,25 @@ async fn list_with_project(
                     } else if !external
                         && call.auth.is_instance_space(&s.space_id)
                         && prev_scope.is_none_or(|prev| prev.incarnation != s.incarnation)
-                        && witness_scanned_instance_space(
+                    {
+                        if witness_scanned_instance_space(
                             call,
                             &mut plan.space_cache,
                             &s.space_id,
                             Some(&mut err_witnesses),
                         )
                         .await?
-                        && can_emit_foreign
-                        && is_incarnation_mismatch
-                    {
-                        foreign_cursor_incarnation = true;
+                        {
+                            if can_emit_foreign && is_incarnation_mismatch {
+                                foreign_cursor_incarnation = true;
+                            }
+                        } else {
+                            denied_foreign_incarnation = true;
+                        }
                     }
+                }
+                if !external && is_incarnation_mismatch && denied_foreign_incarnation {
+                    return Err(DomainError::ResourceNotFound.into());
                 }
                 return Err(err);
             }
@@ -2335,40 +2435,42 @@ async fn resolve_ability(
     if explicit_syntax {
         let identity = AbilityIdentity::parse_mute_key(trimmed)
             .map_err(|_| invalid(ValidationReason::InvalidId))?;
-        // A foreign note key is statically incompatible with a primary project.
-        // Reject it before resolving or witnessing the project slug.
+        // A foreign note key requires a live static Space grant before any
+        // `list_spaces` probe and is statically incompatible with a primary project.
         if call.is_in_app()
             && let AbilityIdentity::Note { note } = identity
             && is_foreign_non_instance(call, &note.space_id)
-            && let Some(handle) = explicit_project
         {
-            let (space, _) = session::project_handle(handle)?;
-            if let Some(sp) = explicit_space {
-                check_static_foreign_ability_space_id(call, sp)?;
-            }
-            let project_space = session::space_by_slug(call, space).await?;
-            let project_space_id = project_space.scope().space_id.clone();
-            if call.auth.pinned_write_space() == Some(&project_space_id) {
-                // Conflicting selectors still go through normal scope validation.
-                let explicit_resolved = match explicit_space {
-                    Some(sp)
-                        if notarium_syntax::unicode::lookup_key(sp)
-                            == notarium_syntax::unicode::lookup_key(space) =>
-                    {
-                        Some(project_space.clone())
-                    }
-                    Some(sp) => Some(session::resolve_space_raw(call, sp).await?),
-                    None => None,
-                };
-                let same_space = explicit_resolved
-                    .as_ref()
-                    .is_none_or(|resolved| resolved.scope().space_id == project_space_id);
-                if same_space {
-                    return Err(DomainError::ResourceNotFound.into());
+            check_static_foreign_ability_space_id(call, note.space_id.as_str())?;
+            if let Some(handle) = explicit_project {
+                let (space, _) = session::project_handle(handle)?;
+                if let Some(sp) = explicit_space {
+                    check_static_foreign_ability_space_id(call, sp)?;
                 }
-                preloaded_explicit_space = explicit_resolved;
+                let project_space = session::space_by_slug(call, space).await?;
+                let project_space_id = project_space.scope().space_id.clone();
+                if call.auth.pinned_write_space() == Some(&project_space_id) {
+                    // Conflicting selectors still go through normal scope validation.
+                    let explicit_resolved = match explicit_space {
+                        Some(sp)
+                            if notarium_syntax::unicode::lookup_key(sp)
+                                == notarium_syntax::unicode::lookup_key(space) =>
+                        {
+                            Some(project_space.clone())
+                        }
+                        Some(sp) => Some(session::resolve_space_raw(call, sp).await?),
+                        None => None,
+                    };
+                    let same_space = explicit_resolved
+                        .as_ref()
+                        .is_none_or(|resolved| resolved.scope().space_id == project_space_id);
+                    if same_space {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    preloaded_explicit_space = explicit_resolved;
+                }
+                preloaded_project_space = Some(project_space);
             }
-            preloaded_project_space = Some(project_space);
         }
     }
     if !explicit_syntax && NoteId::parse_v1(trimmed).is_err() {

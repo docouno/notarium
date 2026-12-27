@@ -2245,7 +2245,7 @@ struct PendingSeedNote {
 
 struct RawChangePayload {
     codec: String,
-    erased_by_purge: i64,
+    erased_by_purge: Option<i64>,
     effect_msgpack: Option<Vec<u8>>,
 }
 
@@ -2428,10 +2428,7 @@ async fn load_log_rows_with_budget(
                     row.get::<Option<String>, _>("cp_codec")
                         .map(|codec| RawChangePayload {
                             codec,
-                            erased_by_purge: row
-                                .get::<Option<$int>, _>("cp_erased")
-                                .map(i64::from)
-                                .unwrap_or(0),
+                            erased_by_purge: row.get::<Option<$int>, _>("cp_erased").map(i64::from),
                             effect_msgpack: row.get("cp_msgpack"),
                         });
                 let preloaded_rev = if preload_revisions {
@@ -2656,16 +2653,18 @@ async fn load_decoded_effect_tx(
         scope,
         payload_id,
         raw.as_ref()
-            .map(|(codec, erased, bytes)| (codec.as_str(), *erased, bytes.as_deref())),
+            .map(|(codec, erased, bytes)| (codec.as_str(), Some(*erased), bytes.as_deref())),
         command_range,
         command_kind,
     )
 }
 
+type RawChangePayloadRef<'a> = (&'a str, Option<i64>, Option<&'a [u8]>);
+
 fn decode_change_payload_row(
     scope: &HistoryScope,
     payload_id: &str,
-    raw: Option<(&str, i64, Option<&[u8]>)>,
+    raw: Option<RawChangePayloadRef<'_>>,
     command_range: CommandSeqRange,
     command_kind: Option<&str>,
 ) -> Result<MutationEffect, PortError> {
@@ -2676,26 +2675,29 @@ fn decode_change_payload_row(
         ));
     };
 
-    // Erased payload => mandatory `PurgeResync` with zero sequence holes in `change_log`!
-    if erased == 1 {
-        return Err(DomainError::validation(ValidationReason::PurgeResync).into());
-    }
-    if erased != 0 {
-        return Err(internal_not_committed(
-            "corrupt_change_payload",
-            format!("invalid change_payloads.erased_by_purge {erased}"),
-        ));
-    }
-    let Some(bytes) = bytes_opt else {
-        return Err(DomainError::validation(ValidationReason::PurgeResync).into());
-    };
-
     if codec != EFFECT_CODEC_V1 {
         return Err(internal_not_committed(
             "unexpected_change_payload_codec",
             format!("expected {EFFECT_CODEC_V1}, got {codec}"),
         ));
     }
+
+    let bytes = match (erased, bytes_opt) {
+        (Some(0), Some(bytes)) => bytes,
+        (Some(1), None) => {
+            // Erased payload => mandatory `PurgeResync` with zero sequence holes in `change_log`!
+            return Err(DomainError::validation(ValidationReason::PurgeResync).into());
+        }
+        (erased_val, has_bytes) => {
+            return Err(internal_not_committed(
+                "corrupt_change_payload",
+                format!(
+                    "inconsistent change_payloads row '{payload_id}': erased_by_purge={erased_val:?}, has_effect_msgpack={}",
+                    has_bytes.is_some()
+                ),
+            ));
+        }
+    };
 
     let env = EffectEnvelopeV1::decode(bytes)?;
     // Restores rebind the enclosing journal to a new history without rewriting

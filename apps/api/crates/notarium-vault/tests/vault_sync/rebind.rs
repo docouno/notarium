@@ -724,15 +724,92 @@ async fn corrupt_prior_intent_fails_before_replacing_active_binding() {
 #[cfg(unix)]
 #[test]
 fn non_utf8_vault_root_path_rejected_by_selection_json() {
+    use notarium_vault::sync::SavedVault;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
 
-    let path = PathBuf::from(OsStr::from_bytes(b"vault-non-utf8-\xff"));
-    assert!(
-        serde_json::to_vec(&path).is_err(),
-        "serde_json must reject non-UTF-8 vault paths before bind_vault"
+    let scope = HistoryScope {
+        space_id: SpaceId::from_bytes([0x11; 16]),
+        incarnation: HistoryIncarnation::from_bytes([0x22; 16]),
+    };
+    let root_identity = ContentDigest::from_bytes([0x33; 32]);
+    let valid = SavedVault {
+        scope: scope.clone(),
+        root: PathBuf::from("/tmp/valid-utf8-vault"),
+        root_identity,
+    };
+    let encoded = serde_json::to_vec(&valid).expect("valid UTF-8 SavedVault must serialize");
+    assert_eq!(
+        serde_json::from_slice::<SavedVault>(&encoded).unwrap(),
+        valid
     );
+
+    let invalid = SavedVault {
+        scope,
+        root: PathBuf::from(OsStr::from_bytes(b"/tmp/vault-non-utf8-\xff")),
+        root_identity,
+    };
+    assert!(
+        serde_json::to_vec(&invalid).is_err(),
+        "SavedVault serialization must reject non-UTF-8 vault paths before bind_vault"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stray_vault_tmp_dir_in_private_root_fails_before_replacing_active_binding() {
+    let fixture = Fixture::open().await;
+    let worker = fixture.start().await;
+    worker.shutdown().await.unwrap();
+
+    let original_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("initial vault binding must exist");
+
+    let replacement = fixture.base.join("replacement-vault-tmp-dir");
+    fs::create_dir(&replacement).unwrap();
+    let stray_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!(".vault-{}.tmp", "aa".repeat(32)));
+    fs::create_dir(&stray_dir).unwrap();
+
+    let roots = ValidatedRoots::open(fixture.roots.data_root(), Some(&replacement)).unwrap();
+    let err = VaultSupervisor::start(
+        Arc::new(roots),
+        fixture.store.clone(),
+        VaultConfig {
+            context: context(&fixture.scope),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: true,
+        },
+    )
+    .await
+    .err()
+    .expect("stray .vault-<hex>.tmp directory must fail before bind_vault");
+    assert!(
+        matches!(err, notarium_vault::sync::VaultError::Journal(_)),
+        "expected VaultError::Journal, got {err:?}"
+    );
+
+    let after_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("original vault binding must remain active after pre-bind cleanup failure");
+    assert_eq!(after_binding.generation, original_binding.generation);
+    assert_eq!(after_binding.root_identity, original_binding.root_identity);
+
+    fs::remove_dir(&stray_dir).unwrap();
+    let restarted = fixture.start().await;
+    restarted.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
 }
 
 #[cfg(target_os = "linux")]

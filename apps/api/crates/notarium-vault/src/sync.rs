@@ -417,6 +417,11 @@ impl<'a> Worker<'a> {
             _ => None,
         };
         let replaced_binding = existing.as_ref().filter(|_| reuse_generation.is_none());
+        // Clean unfinished private-root temporary files under the worker lock
+        // before mutating SQL bindings so a stray directory or permission error
+        // cannot split SQL state from `vault-selection.json`.
+        crate::journal::clear_unfinished_writes(roots.private_dir())
+            .map_err(VaultError::Journal)?;
         let prior_displacements = Journal::load_and_clean_prior_displacements(
             roots.private_dir(),
             config.context.scope(),
@@ -424,11 +429,22 @@ impl<'a> Worker<'a> {
             replaced_binding,
         )
         .map_err(VaultError::Journal)?;
-        ReservedMaterials::check_state_dir(roots.private_dir(), &config.context.scope().space_id)
-            .map_err(|error| match error {
-            MaterialError::Io(error) | MaterialError::Journal(error) => VaultError::Journal(error),
-            error => error.into(),
-        })?;
+        let target_generation = match reuse_generation {
+            Some(generation) => generation,
+            None => random_digest()?,
+        };
+        Journal::prepare_generation_dir(
+            roots.private_dir(),
+            &config.context.scope().space_id,
+            &target_generation,
+        )
+        .map_err(VaultError::Journal)?;
+        ReservedMaterials::prepare_generation_dir(
+            roots.private_dir(),
+            &config.context.scope().space_id,
+            &target_generation,
+        )
+        .map_err(VaultError::Journal)?;
         let binding = match existing {
             Some(ref binding)
                 if binding.root_identity == root_identity
@@ -438,12 +454,30 @@ impl<'a> Worker<'a> {
             }
             previous => {
                 roots.verify_current()?;
+                let verifier = roots.root_verifier()?;
+                let before_commit: Box<dyn Fn() -> Result<(), PortError> + Send + Sync> =
+                    Box::new(move || {
+                        verifier().map_err(|err| {
+                            PortError::Unavailable(
+                                notarium_core::error::OperationalFailure::new(
+                                    notarium_core::ids::ContentDigest::from_bytes(
+                                        *blake3::hash(err.to_string().as_bytes()).as_bytes(),
+                                    ),
+                                    notarium_core::error::CommitEffect::NotCommitted,
+                                    notarium_core::error::RetryAdvice::Never,
+                                    false,
+                                )
+                                .expect("non-idempotent Never failure is always valid"),
+                            )
+                        })
+                    });
                 store
                     .bind_vault(
                         config.context.clone(),
                         root_identity,
-                        random_digest()?,
+                        target_generation,
                         previous.map(|binding| binding.generation),
+                        Some(before_commit),
                     )
                     .await?
             }

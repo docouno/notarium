@@ -1932,27 +1932,43 @@ fn active_plan_prevents_overlap_and_reopen_skips_fully_tombstoned_newer_notes() 
         let reopen_epoch = VectorEpoch::open(reopen_layout.clone(), model(), 64).unwrap();
         let valid = reopen_epoch.snapshot().manifest().clone();
         drop(reopen_epoch);
+        reopen_layout.publish_epoch(&valid).unwrap();
 
         let manifest_path = epoch_dir.join("epoch_manifest.json");
-        let base_json: serde_json::Value = serde_json::to_value(&valid).unwrap();
-        for mut tampered in [
+        let checked_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        // Positive control: untampered Checked<EpochManifest> opens cleanly.
+        assert!(VectorEpoch::open(reopen_layout.clone(), model(), 64).is_ok());
+        assert_eq!(
+            serde_json::from_value::<crate::layout::EpochManifest>(checked_json["payload"].clone())
+                .unwrap(),
+            valid
+        );
+        for tampered in [
             {
-                let mut v = base_json.clone();
-                v.as_object_mut().unwrap().remove("recovery");
+                let mut v = checked_json.clone();
+                v["payload"].as_object_mut().unwrap().remove("recovery");
                 v
             },
             {
-                let mut v = base_json.clone();
-                v["recovery"] = serde_json::json!("legacy");
+                let mut v = checked_json.clone();
+                v["payload"]["recovery"] = serde_json::json!("legacy");
                 v
             },
             {
-                let mut v = base_json.clone();
-                v["model"].as_object_mut().unwrap().remove("pooling");
+                let mut v = checked_json.clone();
+                v["payload"]["model"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("pooling");
                 v
             },
         ] {
-            let _ = &mut tampered;
+            assert!(
+                serde_json::from_value::<crate::layout::EpochManifest>(tampered["payload"].clone())
+                    .is_err(),
+                "tampered EpochManifest payload must fail strict deserialization: {tampered}"
+            );
             std::fs::write(&manifest_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
             assert!(
                 VectorEpoch::open(reopen_layout.clone(), model(), 64).is_err(),

@@ -26,7 +26,7 @@ use crate::{
     },
     codec::{
         EFFECT_MAX_NOTES, MAX_MSGPACK_DECODE_BYTES, NoteRevisionMetadata, RankRevisionMetadata,
-        RevisionMetadataEnvelope, RevisionMetadataPayload, decode_msgpack_bounded, encode_msgpack,
+        RevisionMetadataEnvelope, RevisionMetadataPayload, decode_msgpack_bounded,
         encode_timestamp_parts, evaluate_fields_with_schema, group_key_hex, internal_not_committed,
         new_prefixed_hex_id, new_revision_id, now_utc_timestamp, unavailable_retryable,
     },
@@ -1851,8 +1851,8 @@ impl CanonicalStore {
                         receipt: receipt_token,
                         originating_grant: None,
                     };
-                    let resp_bytes = encode_msgpack(&wire)?;
-                    let sanitized = encode_msgpack(&wire.receipt)?;
+                    let resp_bytes = CanonicalStore::encode_command_outcome(&wire)?;
+                    let sanitized = CanonicalStore::encode_command_outcome(&wire.receipt)?;
                     let receipt_detail = if let Some(settlement) = settlement {
                         settlement
                             .commit_revision(
@@ -1863,12 +1863,15 @@ impl CanonicalStore {
                                 &head.head_rev_id,
                                 &wire.revision.revision,
                                 visibility_seq,
+                                None,
                             )
                             .await?;
-                        Some(encode_msgpack(&StoredCommittedBoardMoveV1 {
-                            originating_grant: Some(auth.grant().clone()),
-                            ..wire
-                        })?)
+                        Some(CanonicalStore::encode_command_outcome(
+                            &StoredCommittedBoardMoveV1 {
+                                originating_grant: Some(auth.grant().clone()),
+                                ..wire
+                            },
+                        )?)
                     } else {
                         Some(resp_bytes.clone())
                     };

@@ -3094,19 +3094,31 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
         final_branch.thread.active_run.is_none(),
         "supervised run {run_id} must finish cleanly"
     );
-    assert!(
-        final_branch
-            .entries
-            .iter()
-            .any(|entry| entry.kind == ChatEntryKind::Model && entry.tainted),
-        "supervised model entry after cross-Space tool read must be committed and tainted"
-    );
-    let tool_entry = final_branch
+    let run_entries: Vec<_> = final_branch
         .entries
         .iter()
-        .find(|entry| matches!(entry.kind, ChatEntryKind::Tool { .. }))
-        .expect("cross-Space tool entry must be committed");
-    let tool_contents = fixture
+        .filter(|entry| entry.run.as_ref() == Some(&run_id))
+        .collect();
+    assert_eq!(
+        run_entries.len(),
+        3,
+        "supervised run {run_id} must commit exact Model -> Tool -> Model sequence, got {run_entries:?}"
+    );
+    assert_eq!(run_entries[0].kind, ChatEntryKind::Model);
+    assert!(matches!(run_entries[1].kind, ChatEntryKind::Tool { .. }));
+    assert_eq!(run_entries[2].kind, ChatEntryKind::Model);
+    assert!(
+        run_entries[2].tainted,
+        "final model entry after cross-Space tool read must be committed and tainted"
+    );
+    let tool_entry = run_entries[1];
+    let final_model_entry = run_entries[2];
+    assert_eq!(
+        final_model_entry.body,
+        ChatBody::Inline("Read foreign note successfully.".into()),
+        "final model entry must carry completed assistant response"
+    );
+    let committed_contents = fixture
         .canonical
         .read_chat_contents(
             personal_scope.clone(),
@@ -3118,7 +3130,7 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
         )
         .await
         .unwrap();
-    let scope = tool_contents[0]
+    let scope = committed_contents[0]
         .content
         .egress_scope_arc()
         .expect("committed cross-Space tool entry must carry persisted branch_egress_json");

@@ -4359,9 +4359,11 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedNotePlaceme
         idemp: &crate::writer::CommandIdentitySpec,
     ) -> Result<(), PortError> {
         crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_note_target(&self.value.note) {
+        if !idemp.matches_note_target(&self.value.note)
+            || !idemp.matches_explicit_placement_parent(&self.value.parent)
+        {
             return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed note placement receipt does not match target note",
+                "replayed note placement receipt does not match target note or parent",
             ));
         }
         Ok(())
@@ -4412,9 +4414,12 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedMintAndPurg
         idemp: &crate::writer::CommandIdentitySpec,
     ) -> Result<(), PortError> {
         crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_note_target(&self.old_note) || self.new_note.note == self.old_note {
+        if !idemp.matches_note_target(&self.old_note)
+            || !idemp.matches_mint_new_note(&self.new_note.note)
+            || self.new_note.note == self.old_note
+        {
             return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed mint_and_purge receipt does not match source note",
+                "replayed mint_and_purge receipt does not match source or target note",
             ));
         }
         Ok(())
@@ -4454,9 +4459,15 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedSchemaRevV1
         &self,
         scope: &HistoryScope,
         canonical_seq: SpaceSeq,
-        _idemp: &crate::writer::CommandIdentitySpec,
+        idemp: &crate::writer::CommandIdentitySpec,
     ) -> Result<(), PortError> {
-        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_schema_note(&self.value.schema_note) {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed schema receipt does not match target schema note",
+            ));
+        }
+        Ok(())
     }
 }
 

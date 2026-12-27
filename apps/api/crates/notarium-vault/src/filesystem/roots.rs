@@ -92,23 +92,38 @@ impl ValidatedRoots {
     /// Repeat namespace validation near handoff to ambient storage use and
     /// before starting an ambient watcher.
     pub fn verify_current(&self) -> io::Result<()> {
-        let private = walk_private(self.data.root())?;
-        if !private.missing.is_empty() || private.identity != self.private_id {
-            return Err(invalid("private desktop data directory was replaced"));
-        }
-        platform::verify_private_dir(&private.dir)?;
-        let lock = self.data.sidecar_lock();
-        let name = lock.file_name().expect("DataRoot defines a lock filename");
-        drop(private_file_entry(&private.dir, name)?);
-        self.storage.verify(&private.dir)?;
-        if let Some(vault) = &self.vault {
-            let current = walk_absolute(&vault.path)?;
-            if !current.missing.is_empty() || current.identity != vault.identity {
-                return Err(invalid("selected vault directory was replaced"));
-            }
-            disjoint(&private, &current)?;
-        }
-        Ok(())
+        verify_current_parts(
+            &self.data,
+            self.private_id,
+            &self.storage,
+            self.vault
+                .as_ref()
+                .map(|vault| (vault.path.as_path(), vault.identity)),
+        )
+    }
+
+    /// Build a standalone verification closure for pre-commit checks while
+    /// waiting on asynchronous storage writers.
+    pub(crate) fn root_verifier(
+        &self,
+    ) -> io::Result<impl Fn() -> io::Result<()> + Send + Sync + 'static> {
+        let data = self.data.clone();
+        let private_id = self.private_id;
+        let storage = self.storage.try_clone()?;
+        let vault = self
+            .vault
+            .as_ref()
+            .map(|vault| (vault.path.clone(), vault.identity));
+        Ok(move || {
+            verify_current_parts(
+                &data,
+                private_id,
+                &storage,
+                vault
+                    .as_ref()
+                    .map(|(path, identity)| (path.as_path(), *identity)),
+            )
+        })
     }
 
     /// A sidecar can outlive a vault selection. Stop the old worker before
@@ -148,6 +163,13 @@ pub(super) const STORAGE_FILES: &[&str] = &[
 ];
 
 impl StorageLayout {
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            dir: self.dir.try_clone()?,
+            identity: self.identity,
+        })
+    }
+
     fn open(private: &Dir) -> io::Result<Self> {
         let dir = open_or_create_private_dir(private, OsStr::new("v1"))?;
         platform::verify_storage_dir(&dir)?;
@@ -324,6 +346,31 @@ fn walk(path: &Path, verify_ancestors: bool) -> io::Result<WalkedPath> {
         reached,
         missing,
     })
+}
+
+fn verify_current_parts(
+    data: &DataRoot,
+    private_id: FileIdentity,
+    storage: &StorageLayout,
+    vault: Option<(&Path, FileIdentity)>,
+) -> io::Result<()> {
+    let private = walk_private(data.root())?;
+    if !private.missing.is_empty() || private.identity != private_id {
+        return Err(invalid("private desktop data directory was replaced"));
+    }
+    platform::verify_private_dir(&private.dir)?;
+    let lock = data.sidecar_lock();
+    let name = lock.file_name().expect("DataRoot defines a lock filename");
+    drop(private_file_entry(&private.dir, name)?);
+    storage.verify(&private.dir)?;
+    if let Some((vault_path, vault_identity)) = vault {
+        let current = walk_absolute(vault_path)?;
+        if !current.missing.is_empty() || current.identity != vault_identity {
+            return Err(invalid("selected vault directory was replaced"));
+        }
+        disjoint(&private, &current)?;
+    }
+    Ok(())
 }
 
 fn disjoint(private: &WalkedPath, vault: &WalkedPath) -> io::Result<()> {
