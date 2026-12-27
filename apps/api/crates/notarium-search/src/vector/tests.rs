@@ -1916,63 +1916,121 @@ fn active_plan_prevents_overlap_and_reopen_skips_fully_tombstoned_newer_notes() 
         .unwrap();
     assert!(epoch.matches_note_chunks(&c2.metadata.note, std::slice::from_ref(&c2_v2)));
 
-    // 2. Reopen reconciliation must skip notes whose slots are all tombstoned
-    // in a newer segment (both merge and small-newer binary-search branches).
-    for (tag, older_count) in [(7u8, 2u32), (8u8, 25u32)] {
+    // 2. Strict epoch manifests reject missing required `recovery`/`pooling` fields
+    //    and legacy recovery variants instead of silently applying compatibility defaults.
+    {
         let reopen_scratch = Scratch::new();
         let reopen_scope = HistoryScope {
-            space_id: SpaceId::from_bytes([tag; 16]),
-            incarnation: HistoryIncarnation::from_bytes([tag; 16]),
+            space_id: SpaceId::from_bytes([7; 16]),
+            incarnation: HistoryIncarnation::from_bytes([7; 16]),
         };
         let reopen_layout =
             Arc::new(SearchLayout::open(&DataRoot::new(&reopen_scratch.0), reopen_scope).unwrap());
         let epoch_dir = reopen_layout
             .model_epoch(&VectorModel::local(model(), 64))
             .unwrap();
-        let mut reopen_epoch = VectorEpoch::open(reopen_layout.clone(), model(), 64).unwrap();
-
-        let mut a_v2 = fixture(1, 64);
-        a_v2.metadata.spans = vec![ByteSpan::new(10, 22).unwrap()];
-        let mut older_rows = vec![a_v2.clone()];
-        for idx in 2..=older_count {
-            older_rows.push(fixture(idx, 64));
-        }
-        let seg1 = SegmentBuilder::with_test_rows(&model(), 64, older_rows)
-            .finish(&segment_file_path(&epoch_dir, 1))
-            .unwrap()
-            .unwrap();
-
-        let a_v1 = fixture(1, 64);
-        let newer_rows = if older_count == 2 {
-            vec![a_v1.clone(), fixture(100, 64)]
-        } else {
-            vec![a_v1.clone()]
-        };
-        let seg2 = SegmentBuilder::with_test_rows(&model(), 64, newer_rows)
-            .finish(&segment_file_path(&epoch_dir, 2))
-            .unwrap()
-            .unwrap();
-        let mut tomb2 = Tombstones::default();
-        for slot in seg2.note_slots(&a_v1.metadata.note).unwrap() {
-            tomb2.mark(slot);
-        }
-        tomb2
-            .persist(&epoch_dir.join("seg_0000000000000002.tomb"))
-            .unwrap();
-
-        reopen_epoch
-            .seed_segments(vec![(1, seg1), (2, seg2)], seq(1))
-            .unwrap();
-        let mut legacy = reopen_epoch.snapshot().manifest().clone();
-        legacy.recovery = crate::layout::SegmentRecovery::Legacy;
-        reopen_layout.publish_epoch(&legacy).unwrap();
+        let reopen_epoch = VectorEpoch::open(reopen_layout.clone(), model(), 64).unwrap();
+        let valid = reopen_epoch.snapshot().manifest().clone();
         drop(reopen_epoch);
 
-        let reopened = VectorEpoch::open(reopen_layout, model(), 64).unwrap();
-        assert!(
-            !epoch_dir.join("seg_0000000000000001.tomb").exists(),
-            "fully tombstoned note in newer segment must not tombstone live note in older segment"
-        );
-        assert!(reopened.matches_note_chunks(&a_v2.metadata.note, std::slice::from_ref(&a_v2)));
+        let manifest_path = epoch_dir.join("epoch_manifest.json");
+        let base_json: serde_json::Value = serde_json::to_value(&valid).unwrap();
+        for mut tampered in [
+            {
+                let mut v = base_json.clone();
+                v.as_object_mut().unwrap().remove("recovery");
+                v
+            },
+            {
+                let mut v = base_json.clone();
+                v["recovery"] = serde_json::json!("legacy");
+                v
+            },
+            {
+                let mut v = base_json.clone();
+                v["model"].as_object_mut().unwrap().remove("pooling");
+                v
+            },
+        ] {
+            let _ = &mut tampered;
+            std::fs::write(&manifest_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+            assert!(
+                VectorEpoch::open(reopen_layout.clone(), model(), 64).is_err(),
+                "tampered manifest without strict pooling/recovery must be rejected: {tampered}"
+            );
+        }
     }
+}
+
+#[test]
+fn selective_node_slots_skips_vanished_note_id() {
+    use crate::lexical::tests::Snapshot;
+    use notarium_core::ports::StructuralSnapshot;
+
+    let scratch = Scratch::new();
+    let scope = HistoryScope {
+        space_id: SpaceId::from_bytes([8; 16]),
+        incarnation: HistoryIncarnation::from_bytes([9; 16]),
+    };
+    let layout = Arc::new(SearchLayout::open(&DataRoot::new(&scratch.0), scope).unwrap());
+    let mut epoch = VectorEpoch::open(layout, model(), 64).unwrap();
+    let count = EXACT_SCAN_LIMIT as u32 + 1;
+    let rows: Vec<_> = (0..count)
+        .map(|slot| {
+            let mut chunk = fixture(slot, 64);
+            chunk.metadata.class = DocClass::Skill;
+            chunk
+        })
+        .collect();
+    let survivor = rows[count as usize - 1].clone();
+    let vanished_row = rows[count as usize - 2].clone();
+    let docs: Vec<_> = rows
+        .iter()
+        .map(|chunk| (chunk.metadata.note.clone(), DocClass::Skill))
+        .collect();
+    let mut view = Snapshot::with_classes(docs);
+    let generation = view.cut().generation;
+    let vanished_node = view
+        .lookup(&vanished_row.metadata.note)
+        .unwrap()
+        .expect("vanished row node");
+    let survivor_node = view
+        .lookup(&survivor.metadata.note)
+        .unwrap()
+        .expect("survivor row node");
+    view.vanished_on_note_id
+        .insert(vanished_row.metadata.note.clone());
+    let mut nodes = Bitmap::new();
+    nodes.add(vanished_node.index(generation).unwrap());
+    nodes.add(survivor_node.index(generation).unwrap());
+    epoch
+        .seed(
+            SegmentBuilder::with_test_rows(&model(), 64, rows),
+            SpaceSeq::new(1).unwrap(),
+        )
+        .unwrap();
+    let cancellation = Cancellation::default();
+    let budget = SearchBudget {
+        cancellation: &cancellation,
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    let classes = BTreeSet::from([DocClass::Skill]);
+    let result = epoch
+        .snapshot()
+        .search_projected(
+            &survivor.vector,
+            ProjectedVectorFilter {
+                snapshot: &view,
+                classes: &classes,
+                folders: None,
+                nodes: Some(&nodes),
+                excluded: &BTreeSet::new(),
+            },
+            10,
+            budget,
+        )
+        .expect("vanished note_id in selective_node_slots must be skipped, not return 404");
+    assert_eq!(result.hnsw_hops, 0);
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].metadata, survivor.metadata);
 }

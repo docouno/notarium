@@ -419,51 +419,25 @@ impl Journal {
         Ok(journal)
     }
 
-    /// Validate all prior-generation journal directories before replacing the
-    /// active SQL vault binding so a corrupt prior intent never orphans the
+    /// Validate, clean unfinished note records, and collect prior-generation
+    /// displacements in a single pass BEFORE replacing the active SQL vault
+    /// binding so a corrupt prior intent or directory error never orphans the
     /// previous binding.
-    pub fn validate_prior_generations(
+    pub fn load_and_clean_prior_displacements(
         private: &Dir,
         scope: &HistoryScope,
         current_generation: Option<ContentDigest>,
-    ) -> io::Result<()> {
+        replaced_binding: Option<&VaultBinding>,
+    ) -> io::Result<PriorDisplacements> {
         let space_name = format!("vault-notes-{}", scope.space_id);
         let space =
             match open_existing_private_state_dir(private, std::ffi::OsStr::new(&space_name)) {
                 Ok(dir) => dir,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(PriorDisplacements::default());
+                }
                 Err(error) => return Err(error),
             };
-        for entry in space.entries()? {
-            let name = entry?.file_name();
-            let Some(generation) = name.to_str().and_then(|s| ContentDigest::parse_hex(s).ok())
-            else {
-                continue;
-            };
-            if current_generation == Some(generation) {
-                continue;
-            }
-            let dir = open_existing_private_state_dir(&space, &name)?;
-            for (record_name, capture) in
-                read_records::<ArchivedCapture>(&dir, "capture", MAX_ENTRY_BYTES)?
-            {
-                validate_prior_capture(&record_name, &capture)?;
-            }
-            for (record_name, intent) in read_records::<Intent>(&dir, "intent", MAX_ENTRY_BYTES)? {
-                validate_prior_intent(scope, generation, &record_name, &intent)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Rebinding invalidates mutation authority, not the evidence that a
-    /// previous conversion displaced a plaintext file. Keep its ownership
-    /// for receipt replay even when its file identity is already fenced.
-    /// An ordinary publication can have installed a second copy before
-    /// conversion took over. Its note must be checked against the purge fence.
-    pub fn prior_displacements(&self, private: &Dir) -> io::Result<PriorDisplacements> {
-        let space_name = format!("vault-notes-{}", self.binding.scope.space_id);
-        let space = open_existing_private_state_dir(private, std::ffi::OsStr::new(&space_name))?;
         let mut prior = PriorDisplacements::default();
         for entry in space.entries()? {
             let name = entry?.file_name();
@@ -471,7 +445,7 @@ impl Journal {
             else {
                 continue;
             };
-            if generation == self.binding.generation {
+            if current_generation == Some(generation) {
                 continue;
             }
             let dir = open_existing_private_state_dir(&space, &name)?;
@@ -491,8 +465,11 @@ impl Journal {
                     .or_default()
                     .push(owner);
             }
+            let replaced_scope = replaced_binding
+                .filter(|binding| binding.generation == generation)
+                .map(|binding| &binding.scope);
             for (record_name, intent) in read_records::<Intent>(&dir, "intent", MAX_ENTRY_BYTES)? {
-                validate_prior_intent(&self.binding.scope, generation, &record_name, &intent)?;
+                validate_prior_intent(scope, generation, &record_name, &intent, replaced_scope)?;
                 match &intent.action {
                     Action::Withdraw { owner, .. } => prior.record_owner(owner),
                     Action::Publish(action) if action.purpose == PublishPurpose::Conversion => {
@@ -1285,8 +1262,13 @@ fn validate_prior_intent(
     generation: ContentDigest,
     name: &str,
     intent: &Intent,
+    replaced_scope: Option<&HistoryScope>,
 ) -> io::Result<()> {
-    if intent.scope.space_id != scope.space_id || intent.generation != generation {
+    let scope_ok = match replaced_scope {
+        Some(expected) => intent.scope == *expected,
+        None => intent.scope.space_id == scope.space_id,
+    };
+    if !scope_ok || intent.generation != generation {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "stale vault publication",
@@ -1662,12 +1644,15 @@ mod tests {
             .unwrap();
         let rebound = VaultBinding {
             generation: random_digest().unwrap(),
-            ..binding
+            ..binding.clone()
         };
-        Journal::open(&private, &rebound)
-            .unwrap()
-            .prior_displacements(&private)
-            .unwrap();
+        Journal::load_and_clean_prior_displacements(
+            &private,
+            &rebound.scope,
+            Some(rebound.generation),
+            Some(&binding),
+        )
+        .unwrap();
         assert!(!reopened.dir.exists(temporary));
         assert!(!reopened.dir.exists(orphan));
         assert_eq!(reopened.dir.read(paired).unwrap(), b"required");

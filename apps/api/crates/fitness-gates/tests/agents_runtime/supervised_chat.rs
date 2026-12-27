@@ -2785,3 +2785,348 @@ async fn sqlite_claim_settlement_uncertain_retries_and_shutdown_dismisses_all_pe
 
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
+    let _guard = support::AUTH_TEST_LOCK.lock().await;
+    let fixture = Box::pin(RuntimeFixture::open_named(false, "supervised_chat_cross")).await;
+    let actor = fixture.human.auth().principal().clone();
+    let personal = fixture
+        .control
+        .list_spaces(
+            fixture.human.clone(),
+            ControlPageRequest::new(8, None).unwrap(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|access| access.space.kind == SpaceKind::Personal)
+        .unwrap();
+    let account_rev = fixture
+        .control
+        .account(fixture.human.clone(), actor.clone())
+        .await
+        .unwrap()
+        .revision;
+    let shared = fixture
+        .control
+        .create_space(
+            fixture.human.clone(),
+            AccountMutation {
+                identity: notarium_core::receipt::AccountCommandIdentity {
+                    owner: actor.clone(),
+                    actor: actor.clone(),
+                    expected: account_rev,
+                    key: CommandKey::from_bytes([0xe2; 16]),
+                    hash: ContentDigest::from_bytes([0xe2; 32]),
+                },
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xe2; 16]),
+                    kind: SpaceKind::Shared,
+                    name: "CrossSpaceChat".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let owner = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked().with_human_management(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let personal_scope =
+        SpaceContext::new(owner.auth().clone(), personal.history.clone(), budget()).unwrap();
+    let shared_scope =
+        SpaceContext::new(owner.auth().clone(), shared.history.clone(), budget()).unwrap();
+    let foreign_note = NoteId::from_bytes([0xe3; 16]);
+    fixture
+        .canonical
+        .create_note(
+            shared_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: shared.history.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([0xe3; 16]),
+                    hash: ContentDigest::from_bytes([0xe3; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateNote {
+                    note: foreign_note.clone(),
+                    parent: None,
+                    slug: "foreign-note".into(),
+                    folder_page: false,
+                    class: DocClass::UserDoc,
+                    carrier: "# Foreign Note\n\nCross-space content.\n".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = loopback_provider(&fixture, &owner, &listener, 0xe4, true).await;
+    for (tag, target, classes) in [
+        (
+            0x10_u8,
+            ProviderAttachmentTarget::Personal {
+                owner: actor.clone(),
+                space: personal.history.space_id.clone(),
+            },
+            [DocClass::UserDoc, DocClass::Profile].into(),
+        ),
+        (
+            0x20_u8,
+            ProviderAttachmentTarget::Personal {
+                owner: actor.clone(),
+                space: shared.history.space_id.clone(),
+            },
+            [DocClass::UserDoc].into(),
+        ),
+        (
+            0x30_u8,
+            ProviderAttachmentTarget::Space(shared.history.space_id.clone()),
+            [DocClass::UserDoc].into(),
+        ),
+    ] {
+        approve_disclosure(&fixture, &owner, &local, tag, target, classes).await;
+    }
+    let thread = ChatThreadId::from_bytes([0xe6; 16]);
+    fixture
+        .canonical
+        .create_chat(
+            personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.history.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([0xe6; 16]),
+                    hash: ContentDigest::from_bytes([0xe6; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Cross-space supervised run".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let supervisor = AgentRunSupervisor::new_local(
+        local.registry.clone(),
+        fixture.revocations.clone(),
+        ExclusiveDataRoot::attest_open_writer(),
+    );
+    let options = ChatRunOptions {
+        provider: Some(local.resource.id.clone()),
+        model: Some(local.model.clone()),
+        limits: RunLimits {
+            max_steps: 4,
+            max_tokens: 100_000,
+            timeout_ms: 30_000,
+        },
+        ..ChatRunOptions::default()
+    };
+    // 1. Human ChatInput with cross-Space `referenced_notes` through real
+    //    `ControlService::fence_canonical_effect(..., CanonicalEffect::ChatInput)`.
+    let fenced_human = ControlPlane::new(local.provider.clone())
+        .fence_canonical_effect(
+            owner.auth().clone(),
+            personal_scope.clone(),
+            CanonicalEffect::ChatInput,
+        )
+        .await
+        .expect("ChatInput fence must preserve foreign Space grants");
+    let human_entry = fixture
+        .canonical
+        .append_chat(
+            fenced_human,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.history.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([0xe7; 16]),
+                    hash: ContentDigest::from_bytes([0xe7; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Read the foreign note.".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: vec![notarium_core::model::NoteRef {
+                        space_id: shared.history.space_id.clone(),
+                        note_id: foreign_note.clone(),
+                    }],
+                    egress_delta: None,
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .expect(
+            "ChatInput with cross-Space referenced_notes must succeed through real ControlService",
+        )
+        .value;
+    assert!(human_entry.tainted);
+
+    // 2. Supervised run calling `get_note` on Space B and appending cross-Space
+    //    `egress_delta` via `AgentRunSupervisor::append` (`CanonicalEffect::AgentRuntimeWrite`).
+    let run_owner = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked().with_human_management(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let run_id = supervisor
+        .start(
+            run_owner.clone(),
+            StartChatRun {
+                scope: personal.history.clone(),
+                thread: thread.clone(),
+                expected_leaf: human_entry.seq,
+                options,
+            },
+        )
+        .await
+        .expect("supervised run start must succeed");
+    let mut sub = supervisor
+        .subscribe(
+            run_owner.clone(),
+            personal.history.clone(),
+            thread.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("active run stream must be open");
+    let (mut step1, _) = tokio::select! {
+        req = timeout(Duration::from_secs(15), read_request(&listener)) => req.expect("step1 timed out"),
+        snap = async {
+            loop {
+                match sub.next().await {
+                    StreamRead::Snapshot(s) if s.terminal.is_some() => break s,
+                    StreamRead::Closed => panic!("stream closed before step1"),
+                    _ => {}
+                }
+            }
+        } => panic!("run terminated before step1: {snap:?}"),
+    };
+    send_ollama(
+        &mut step1,
+        json!({
+            "role": "assistant",
+            "tool_calls": [{
+                "function": {
+                    "index": 0,
+                    "name": "get_note",
+                    "arguments": {"ref": foreign_note.as_str()}
+                }
+            }]
+        }),
+        "tool_calls",
+    )
+    .await;
+    drop(step1);
+    let (mut step2, step2_req) = tokio::select! {
+        req = timeout(Duration::from_secs(15), read_request(&listener)) => req.expect("step2 timed out"),
+        snap = async {
+            loop {
+                match sub.next().await {
+                    StreamRead::Snapshot(s) if s.terminal.is_some() => break s,
+                    StreamRead::Closed => panic!("stream closed before step2"),
+                    _ => {}
+                }
+            }
+        } => panic!("run terminated before step2: {snap:?}"),
+    };
+    assert!(
+        step2_req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|msg| msg["role"] == "tool"
+                && msg["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("Cross-space content."))),
+        "tool step must deliver cross-Space note content after real ControlService AgentRuntimeWrite append"
+    );
+    send_ollama(
+        &mut step2,
+        json!({"role": "assistant", "content": "Read foreign note successfully."}),
+        "stop",
+    )
+    .await;
+    drop(step2);
+    timeout(Duration::from_secs(15), async {
+        while supervisor.active_task_count() > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let head = branch(&fixture, &personal_scope, &thread, ThreadEntrySeq::ZERO)
+        .await
+        .thread
+        .head;
+    let final_branch = branch(&fixture, &personal_scope, &thread, head).await;
+    assert!(
+        final_branch.thread.active_run.is_none(),
+        "supervised run {run_id} must finish cleanly"
+    );
+    assert!(
+        final_branch
+            .entries
+            .iter()
+            .any(|entry| entry.kind == ChatEntryKind::Model && entry.tainted),
+        "supervised model entry after cross-Space tool read must be committed and tainted"
+    );
+    let tool_entry = final_branch
+        .entries
+        .iter()
+        .find(|entry| matches!(entry.kind, ChatEntryKind::Tool { .. }))
+        .expect("cross-Space tool entry must be committed");
+    let tool_contents = fixture
+        .canonical
+        .read_chat_contents(
+            personal_scope.clone(),
+            ChatContentRead {
+                thread: thread.clone(),
+                leaf: final_branch.thread.head,
+                entries: vec![tool_entry.seq],
+            },
+        )
+        .await
+        .unwrap();
+    let scope = tool_contents[0]
+        .content
+        .egress_scope_arc()
+        .expect("committed cross-Space tool entry must carry persisted branch_egress_json");
+    assert!(
+        scope.notes.iter().any(|w| {
+            w.reference.space_id == shared.history.space_id && w.reference.note_id == foreign_note
+        }),
+        "persisted branch egress scope must record foreign Space B note witness: {scope:?}"
+    );
+    fixture.close().await;
+}

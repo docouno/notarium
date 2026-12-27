@@ -415,31 +415,52 @@ impl ProviderService {
             super::super::authority::require_unpinned_human(job.ctx.auth())?;
         }
         let parts = job.parts();
-        let mut target_spaces: Vec<SpaceId> = Vec::new();
-        let mut push_target = |space_id: &SpaceId| {
-            if !job.ctx.auth().is_instance_space(space_id) && !target_spaces.contains(space_id) {
-                target_spaces.push(space_id.clone());
+        let mut target_spaces: std::collections::BTreeSet<SpaceId> =
+            std::collections::BTreeSet::new();
+        let auth_spaces = job.ctx.auth().spaces();
+        let mut push_target = |space_id: &SpaceId| -> bool {
+            if !job.ctx.auth().is_instance_space(space_id) && auth_spaces.contains_key(space_id) {
+                target_spaces.insert(space_id.clone());
             }
+            target_spaces.len() < MAX_PROVIDER_SOURCE_SPACES
         };
+        let mut capped = false;
         if let Some(scope) = &job.scope {
-            push_target(&scope.space_id);
+            capped = !push_target(&scope.space_id);
         }
-        if parts.len() <= MAX_PROVIDER_ORIGINS {
+        if !capped && parts.len() <= MAX_PROVIDER_ORIGINS {
             let mut seen_scope_ptrs = std::collections::HashSet::new();
-            for part in &parts {
-                if let Some(space_id) = part.origin().space_id() {
-                    push_target(space_id);
+            let mut scanned_witnesses: usize = 0;
+            'parts: for part in &parts {
+                if let Some(space_id) = part.origin().space_id()
+                    && !push_target(space_id)
+                {
+                    break;
                 }
                 if let Some(scope) = part.egress_scope_arc()
                     && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope) as usize)
-                    && scope.witness_count() <= BranchEgressScope::MAX_WITNESSES
+                    && scope.space_metadata.len() <= MAX_PROVIDER_SOURCE_SPACES
+                    && scope.space_projects.len() <= MAX_PROVIDER_SOURCE_SPACES
+                    && scope.skill_spaces.len() <= MAX_PROVIDER_SOURCE_SPACES
                 {
-                    for space_id in scope.spaces() {
-                        push_target(&space_id);
+                    let count = scope.witness_count();
+                    let Some(next_total) = scanned_witnesses.checked_add(count) else {
+                        break;
+                    };
+                    if count <= BranchEgressScope::MAX_WITNESSES
+                        && next_total <= BranchEgressScope::MAX_WITNESSES * 8
+                    {
+                        scanned_witnesses = next_total;
+                        for space_id in scope.spaces() {
+                            if !push_target(&space_id) {
+                                break 'parts;
+                            }
+                        }
                     }
                 }
             }
         }
+        let target_spaces: Vec<SpaceId> = target_spaces.into_iter().collect();
         let provider_scope = if target_spaces.is_empty() {
             selection::ProviderRevalidationScope::PrimaryOnly
         } else {

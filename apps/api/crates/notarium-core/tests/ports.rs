@@ -1102,8 +1102,11 @@ impl StructuralSnapshot for PinnedGraph {
     fn enclosing_project<'a>(&'a self, _: &'a FolderId) -> PortFuture<'a, Option<FolderId>> {
         Box::pin(async move { Ok(None) })
     }
-    fn validate_filter<'a>(&'a self, _: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            filter.validate_declared(&std::collections::BTreeMap::new())?;
+            Ok(())
+        })
     }
     fn filter_notes<'a>(
         &'a self,

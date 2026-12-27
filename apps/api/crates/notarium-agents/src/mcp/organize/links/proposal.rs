@@ -175,10 +175,6 @@ pub(in crate::mcp) async fn plan_links(
         )> = None;
         let mut item_shared_collision: Option<std::sync::Arc<crate::mcp::SharedCollisionEgress>> =
             None;
-        let item_extra_foreign = std::collections::BTreeMap::<
-            SpaceId,
-            super::super::super::ForeignSpaceWitnessKind,
-        >::new();
         let mut item_required_scopes: Vec<(
             notarium_core::model::HistoryScope,
             DocClass,
@@ -384,7 +380,7 @@ pub(in crate::mcp) async fn plan_links(
                     )) =>
             {
                 let delta = provider.take_egress_since(item_checkpoint);
-                let mut foreign = item_extra_foreign;
+                let mut foreign = std::collections::BTreeMap::new();
                 if let Some((id, kind)) = item_non_primary_space {
                     super::super::super::merge_foreign_space(&mut foreign, id, kind);
                 }
@@ -429,7 +425,7 @@ pub(in crate::mcp) async fn plan_links(
                 });
             }
             Err(error) => {
-                let mut extra_item_foreign = item_extra_foreign;
+                let mut extra_item_foreign = std::collections::BTreeMap::new();
                 if let Some(shared) = item_shared_collision {
                     for (id, kind) in &*shared.foreign {
                         super::super::super::merge_foreign_space(
@@ -527,33 +523,26 @@ pub(in crate::mcp) async fn plan_links(
         .iter()
         .all(|item| matches!(item, ProposalLink::Rejected { .. }))
     {
-        for (id, kind) in trigger_foreign_spaces {
-            if provider.auth.pinned_write_space() != Some(id)
-                && provider.auth.can_access_space_wide(id)
-            {
-                super::super::super::merge_foreign_space(
-                    &mut observed_non_primary_spaces,
-                    id.clone(),
-                    *kind,
-                );
-            }
-        }
         let trigger_known: Vec<crate::mcp::RejectedKnownScope<'_>> = trigger_histories
             .iter()
             .map(crate::mcp::RejectedKnownScope::SpaceOnly)
             .collect();
-        let settled = provider
-            .settle_proposal_fatal_error(
+        if let Err(err) = provider
+            .settle_batch_proposal_egress(
                 batch_checkpoint,
                 None,
                 &trigger_known,
-                &rejected_deltas,
+                rejected_deltas,
                 observed_non_primary_spaces,
-                DomainError::ResourceNotFound.into(),
+                trigger_foreign_spaces.clone(),
             )
-            .await;
+            .await
+        {
+            *already_settled = true;
+            return Err(err);
+        }
         *already_settled = true;
-        return Err(settled);
+        return Err(DomainError::ResourceNotFound.into());
     }
     let mut ready_scopes = std::collections::BTreeSet::<&HistoryScope>::new();
     let mut ready_known_scopes: Vec<crate::mcp::RejectedKnownScope<'_>> = planned

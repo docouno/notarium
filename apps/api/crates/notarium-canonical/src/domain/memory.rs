@@ -67,6 +67,23 @@ impl StoredMemoryAppend {
     }
 }
 
+impl crate::writer::replay::VerifyReplayedOutcome for StoredMemoryAppend {
+    fn verify_replayed(
+        &self,
+        scope: &notarium_core::model::HistoryScope,
+        canonical_seq: notarium_core::ids::SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_note_target(&self.value.note) {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed memory receipt does not match target note",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn append(
     store: &CanonicalStore,
     mut ctx: SpaceContext,

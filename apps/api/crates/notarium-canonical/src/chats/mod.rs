@@ -130,6 +130,23 @@ impl StoredCommittedChatThreadV1 {
     }
 }
 
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedChatThreadV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_chat_thread(&self.value.id) {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed chat thread receipt does not match target thread",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum StoredChatEntryKindV1 {
@@ -286,6 +303,23 @@ impl StoredCommittedChatEntryV1 {
     }
 }
 
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedChatEntryV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_chat_thread(&self.value.thread) {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed chat entry receipt does not match target thread",
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct PendingChatInput {
     id: PendingInputId,
     thread: ChatThreadId,
@@ -360,6 +394,30 @@ impl StoredCommittedConsumedPendingV1 {
     }
 }
 
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedConsumedPendingV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.is_chat_policy() {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed pending chat receipt policy mismatch",
+            ));
+        }
+        if let StoredConsumedPendingV1::AppendedWithIntervention { entry, .. } = &self.value
+            && !idemp.matches_chat_thread(&entry.thread)
+        {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed consumed chat entry does not match target thread",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredRedactedChatV1 {
@@ -391,6 +449,23 @@ impl StoredCommittedRedactedChatV1 {
             receipt: self.receipt,
             replayed,
         }
+    }
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedRedactedChatV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_chat_thread(&self.value.thread) {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed redacted chat receipt does not match target thread",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -2510,6 +2585,47 @@ async fn validate_compaction_cut_tx_with_limits(
     Ok(())
 }
 
+async fn load_anchor_egress_json_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    thread_id: &ChatThreadId,
+    anchor_seq: ThreadEntrySeq,
+) -> Result<String, PortError> {
+    let anchor_raw: Option<String> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_scalar(
+            "SELECT branch_egress_json FROM chat_entries
+             WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(anchor_seq.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| internal_not_committed("sqlite_egress_anchor", err.to_string()))?
+        .flatten(),
+        BackendConn::Postgres(conn) => sqlx::query_scalar(
+            "SELECT branch_egress_json FROM chat_entries
+             WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+        )
+        .bind(space_id.as_str())
+        .bind(thread_id.as_str())
+        .bind(anchor_seq.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_egress_anchor", err))?
+        .flatten(),
+    };
+    anchor_raw.ok_or_else(|| {
+        internal_not_committed(
+            "corrupt_egress_anchor",
+            format!(
+                "inherited branch egress anchor {} missing or null",
+                anchor_seq.get()
+            ),
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn compute_entry_egress_tx(
     tx: &mut BackendConn<'_>,
@@ -2530,6 +2646,10 @@ async fn compute_entry_egress_tx(
     PortError,
 > {
     let Some(delta) = delta.filter(|d| !d.is_empty()) else {
+        if let Some(anchor_seq) = inherited_anchor {
+            let raw = load_anchor_egress_json_tx(tx, space_id, thread_id, anchor_seq).await?;
+            let _ = content::decode_egress_scope(&raw)?;
+        }
         return Ok((
             None,
             inherited_anchor,
@@ -2537,40 +2657,8 @@ async fn compute_entry_egress_tx(
         ));
     };
     let mut merged = if let Some(anchor_seq) = inherited_anchor {
-        let anchor_raw: Option<String> = match tx {
-            BackendConn::Sqlite(conn) => sqlx::query_scalar(
-                "SELECT branch_egress_json FROM chat_entries
-                 WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(anchor_seq.get() as i64)
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| internal_not_committed("sqlite_egress_anchor", err.to_string()))?
-            .flatten(),
-            BackendConn::Postgres(conn) => sqlx::query_scalar(
-                "SELECT branch_egress_json FROM chat_entries
-                 WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(anchor_seq.get() as i64)
-            .fetch_optional(&mut **conn)
-            .await
-            .map_err(|err| crate::runtime::pg_read_error("pg_egress_anchor", err))?
-            .flatten(),
-        };
-        let Some(raw) = anchor_raw else {
-            return Err(internal_not_committed(
-                "corrupt_egress_anchor",
-                format!(
-                    "inherited branch egress anchor {} missing or null",
-                    anchor_seq.get()
-                ),
-            ));
-        };
-        content::decode_egress_scope(Some(raw.as_str()))?
+        let raw = load_anchor_egress_json_tx(tx, space_id, thread_id, anchor_seq).await?;
+        content::decode_egress_scope(&raw)?
     } else {
         notarium_core::ports::BranchEgressScope::default()
     };

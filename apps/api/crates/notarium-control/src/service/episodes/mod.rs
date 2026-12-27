@@ -747,7 +747,7 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision, current, started_value, replayed_loaded) = budget
+        let outcome = budget
             .run(
                 async {
                     let auth = self
@@ -771,6 +771,22 @@ impl ControlService {
                     if let Some((revision, saved)) =
                         command.replay::<Started>(tx.inner_mut()).await?
                     {
+                        let matches_selector = match (&request.input.selector, &saved.value) {
+                            (
+                                EpisodeSelector::New { requested, .. },
+                                Started::New(actual),
+                            ) => actual == requested,
+                            (EpisodeSelector::Id(expected), Started::Resumed(actual)) => {
+                                actual == expected
+                            }
+                            (EpisodeSelector::Name(_), Started::New(_) | Started::Resumed(_)) => {
+                                true
+                            }
+                            _ => false,
+                        };
+                        if !matches_selector {
+                            return Err(invalid(ValidationReason::InvalidState));
+                        }
                         let loaded = self
                             .load_started_db(tx.inner_mut(), &current, saved.value)
                             .await?;
@@ -995,7 +1011,14 @@ impl ControlService {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
+            .await;
+        let (revision, current, started_value, replayed_loaded) = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
         let replayed = replayed_loaded.is_some();
         if replayed {
             budget.rollback_tx(tx).await;

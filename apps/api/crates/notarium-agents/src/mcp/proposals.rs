@@ -281,6 +281,7 @@ async fn admit_proposal_targets(
                             .auth()
                             .authorize_space_write(&owner_note.facts.space)
                             .is_ok(),
+                        PortError::Domain(DomainError::RevisionConflict { .. }) => true,
                         _ => super::is_destination_validation_error(&error),
                     };
                     if witness_source {

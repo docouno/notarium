@@ -4,18 +4,21 @@ use crate::{ids::*, model::*};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ContextScope {
     Personal,
     Space(SpaceId),
     Project(FolderRef),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PutContextSet {
     pub id: ContextSetId,
     pub home: SpaceId,
     pub name: String,
     pub notes: Vec<NoteRef>,
     /// None creates a new identity; edits compare the existing bundle revision.
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub expected: Option<ControlRevision>,
 }
 #[derive(Clone, Debug)]
@@ -29,6 +32,7 @@ pub struct ContextSetInfo {
     pub revision: ControlRevision,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteContextSet {
     pub id: ContextSetId,
     pub expected: ControlRevision,
@@ -51,6 +55,7 @@ pub struct ContextEntryInfo {
     pub rank: i64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetContextAttachment {
     pub scope: ContextScope,
     pub expected: ControlRevision,
@@ -60,6 +65,7 @@ pub struct SetContextAttachment {
     pub attached: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetContextPin {
     pub scope: ContextScope,
     pub expected: ControlRevision,
@@ -67,22 +73,26 @@ pub struct SetContextPin {
     pub pinned: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContextRank {
     pub entry: ContextEntry,
     pub rank: i64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetContextOrder {
     pub scope: ContextScope,
     pub expected: ControlRevision,
     pub entries: Vec<ContextRank>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FavoriteRef {
     Note(NoteRef),
     Folder(FolderRef),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetFavorite {
     pub reference: FavoriteRef,
     pub saved: bool,

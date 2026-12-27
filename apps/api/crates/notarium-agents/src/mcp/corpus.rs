@@ -852,11 +852,11 @@ pub(super) fn record_note_path(
     Ok(())
 }
 
-pub(super) async fn record_note_origin_by_id(
+pub(super) async fn record_note_origin_scope_by_id(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     note: &NoteId,
-) -> Result<Option<FolderId>, PortError> {
+) -> Result<Option<(Option<FolderId>, DocClass)>, PortError> {
     if !call.is_in_app() {
         return Ok(None);
     }
@@ -878,7 +878,20 @@ pub(super) async fn record_note_origin_by_id(
         .await
         .map_err(|err| call.collapse_hidden(err))?;
     note_metadata(call, &scope, &observed.metadata).await?;
-    Ok(observed.metadata.current_project().map(|p| p.folder_id))
+    Ok(Some((
+        observed.metadata.current_project().map(|p| p.folder_id),
+        observed.metadata.current_class(),
+    )))
+}
+
+pub(super) async fn record_note_origin_by_id(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    note: &NoteId,
+) -> Result<Option<FolderId>, PortError> {
+    Ok(record_note_origin_scope_by_id(call, scope, note)
+        .await?
+        .and_then(|(project, _)| project))
 }
 
 // Folder paths and ancestor witnesses must use the same grant as the
@@ -1659,10 +1672,7 @@ pub(super) async fn witness_folder_readonly_in_writable_space(
         let project_changed = folder_project != expected_project
             || origin
                 .as_ref()
-                .is_some_and(|info| info.project.as_ref() != expected_project)
-            || origin
-                .as_ref()
-                .is_some_and(|info| info.project.as_ref() != folder_project);
+                .is_some_and(|info| info.project.as_ref() != expected_project);
         if project_changed {
             witness_folder_project_change(witness_call, witness_scope)
                 .map_err(|err| witness_call.collapse_hidden(err))?;

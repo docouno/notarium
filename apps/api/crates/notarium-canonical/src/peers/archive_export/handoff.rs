@@ -41,6 +41,7 @@ use crate::peers::{
 /// The immutable descriptor binds the reader's taint to the exported cut.
 /// A descriptor missing the mask cannot authorize a download.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoredExport {
     pub object: ArchiveObject,
     pub chat_taint_mask: u32,

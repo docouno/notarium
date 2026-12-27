@@ -22,7 +22,6 @@ use notarium_core::{
     ports::{Cancellation, StructuralSnapshot},
 };
 use std::{
-    cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
@@ -906,7 +905,6 @@ impl VectorEpoch {
             });
         }
         match &manifest.recovery {
-            SegmentRecovery::Legacy => reconcile_superseded_tombstones(&path, &mut segments)?,
             SegmentRecovery::Retire {
                 note,
                 through_segment,
@@ -1756,77 +1754,6 @@ fn segment_note_has_live_slots(segment: &Segment, note_ord: u32) -> Result<bool,
         .ok_or(VectorError::CorruptIndex)?;
     let dead = segment.tombstones.bitmap();
     Ok(slots.any(|slot| !dead.contains(slot)))
-}
-
-fn reconcile_superseded_tombstones(
-    path: &Path,
-    segments: &mut [Segment],
-) -> Result<(), VectorError> {
-    if segments.len() < 2 {
-        return Ok(());
-    }
-    for older_idx in 0..segments.len() - 1 {
-        let (left, newer_slice) = segments.split_at_mut(older_idx + 1);
-        let older = &mut left[older_idx];
-        let before = older.tombstones.bitmap().cardinality();
-        let older_notes = older.data.num_notes();
-        for newer in newer_slice {
-            let newer_notes = newer.data.num_notes();
-            if (newer_notes as usize).saturating_mul(20) < (older_notes as usize) {
-                for n_ord in 0..newer_notes {
-                    if !segment_note_has_live_slots(newer, n_ord)? {
-                        continue;
-                    }
-                    let bytes = newer
-                        .data
-                        .note_bytes_by_ord(n_ord)
-                        .ok_or(VectorError::CorruptIndex)?;
-                    if let Some(o_ord) = older.data.find_note_ord(bytes) {
-                        let slots = older
-                            .data
-                            .note_slots_by_ord(o_ord)
-                            .ok_or(VectorError::CorruptIndex)?;
-                        for slot in slots {
-                            older.tombstones.mark(slot);
-                        }
-                    }
-                }
-            } else {
-                let (mut oi, mut ni) = (0u32, 0u32);
-                while oi < older_notes && ni < newer_notes {
-                    let o_bytes = older
-                        .data
-                        .note_bytes_by_ord(oi)
-                        .ok_or(VectorError::CorruptIndex)?;
-                    let n_bytes = newer
-                        .data
-                        .note_bytes_by_ord(ni)
-                        .ok_or(VectorError::CorruptIndex)?;
-                    match o_bytes.cmp(n_bytes) {
-                        Ordering::Less => oi += 1,
-                        Ordering::Greater => ni += 1,
-                        Ordering::Equal => {
-                            if segment_note_has_live_slots(newer, ni)? {
-                                let slots = older
-                                    .data
-                                    .note_slots_by_ord(oi)
-                                    .ok_or(VectorError::CorruptIndex)?;
-                                for slot in slots {
-                                    older.tombstones.mark(slot);
-                                }
-                            }
-                            oi += 1;
-                            ni += 1;
-                        }
-                    }
-                }
-            }
-        }
-        if older.tombstones.bitmap().cardinality() != before {
-            older.tombstones.persist(&tombstone_path(path, older.id))?;
-        }
-    }
-    Ok(())
 }
 
 pub fn segment_file_path(path: &Path, id: u64) -> PathBuf {

@@ -295,6 +295,23 @@ impl StoredCommittedJobV1 {
     }
 }
 
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedJobV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_job_target(&self.value.id) {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed job receipt does not match target job",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Canonical worker lease claim returned by [`CanonicalStore::claim_next_job`].
 #[derive(Clone, Debug)]
 pub struct ClaimedContentJob {

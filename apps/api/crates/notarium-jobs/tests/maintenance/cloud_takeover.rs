@@ -1176,17 +1176,17 @@ pub(super) async fn exercise(
     // `import_diagnostic` in every default test run (not only behind opt-in
     // `NOTARIUM_CLOUD_ARCHIVE_TAKEOVER`).
     let event = RequestId::from_bytes(codec::ordered_id_16().unwrap());
-    let selector = serde_json::json!({
-        "version": 1,
-        "selector": RevocationSelector::Principal(owner.clone()),
-    });
+    let selector = format!(
+        r#"{{"version":1,"selector":{}}}"#,
+        serde_json::to_string(&RevocationSelector::Principal(owner.clone())).unwrap()
+    );
     sqlx::query(
         "INSERT INTO v1_control.revocation_events
             (event_id,selector,reason,authority_version,committed_at,attempts)
          VALUES($1,$2,'permission_changed',1,1,0)",
     )
     .bind(event.as_str())
-    .bind(selector.to_string())
+    .bind(selector)
     .execute(&mut backstop)
     .await
     .unwrap();

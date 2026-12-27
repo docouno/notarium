@@ -2245,7 +2245,7 @@ struct PendingSeedNote {
 
 struct RawChangePayload {
     codec: String,
-    erased_by_purge: i32,
+    erased_by_purge: i64,
     effect_msgpack: Option<Vec<u8>>,
 }
 
@@ -2428,8 +2428,10 @@ async fn load_log_rows_with_budget(
                     row.get::<Option<String>, _>("cp_codec")
                         .map(|codec| RawChangePayload {
                             codec,
-                            erased_by_purge: row.get::<Option<$int>, _>("cp_erased").unwrap_or(0)
-                                as i32,
+                            erased_by_purge: row
+                                .get::<Option<$int>, _>("cp_erased")
+                                .map(i64::from)
+                                .unwrap_or(0),
                             effect_msgpack: row.get("cp_msgpack"),
                         });
                 let preloaded_rev = if preload_revisions {
@@ -2611,7 +2613,7 @@ async fn load_decoded_effect_tx(
     command_kind: Option<&str>,
 ) -> Result<MutationEffect, PortError> {
     let space_id = &scope.space_id;
-    let raw: Option<(String, i32, Option<Vec<u8>>)> = match tx {
+    let raw: Option<(String, i64, Option<Vec<u8>>)> = match tx {
         BackendConn::Sqlite(conn) => {
             let r = sqlx::query(
                 "SELECT codec, erased_by_purge, effect_msgpack FROM change_payloads
@@ -2625,7 +2627,7 @@ async fn load_decoded_effect_tx(
             r.map(|row| {
                 (
                     row.get("codec"),
-                    row.get::<i64, _>("erased_by_purge") as i32,
+                    row.get::<i64, _>("erased_by_purge"),
                     row.get("effect_msgpack"),
                 )
             })
@@ -2643,7 +2645,7 @@ async fn load_decoded_effect_tx(
             r.map(|row| {
                 (
                     row.get("codec"),
-                    row.get("erased_by_purge"),
+                    i64::from(row.get::<i32, _>("erased_by_purge")),
                     row.get("effect_msgpack"),
                 )
             })
@@ -2663,7 +2665,7 @@ async fn load_decoded_effect_tx(
 fn decode_change_payload_row(
     scope: &HistoryScope,
     payload_id: &str,
-    raw: Option<(&str, i32, Option<&[u8]>)>,
+    raw: Option<(&str, i64, Option<&[u8]>)>,
     command_range: CommandSeqRange,
     command_kind: Option<&str>,
 ) -> Result<MutationEffect, PortError> {
@@ -2675,8 +2677,14 @@ fn decode_change_payload_row(
     };
 
     // Erased payload => mandatory `PurgeResync` with zero sequence holes in `change_log`!
-    if erased != 0 {
+    if erased == 1 {
         return Err(DomainError::validation(ValidationReason::PurgeResync).into());
+    }
+    if erased != 0 {
+        return Err(internal_not_committed(
+            "corrupt_change_payload",
+            format!("invalid change_payloads.erased_by_purge {erased}"),
+        ));
     }
     let Some(bytes) = bytes_opt else {
         return Err(DomainError::validation(ValidationReason::PurgeResync).into());

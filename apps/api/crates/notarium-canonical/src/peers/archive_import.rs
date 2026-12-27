@@ -46,6 +46,7 @@ const IMPORT_BATCH_LIMIT: usize = 200;
 const IMPORT_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ArchiveObjectKind {
     Source,
     ImportPlan,
@@ -53,15 +54,18 @@ pub enum ArchiveObjectKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArchiveSegment {
     pub digest: ContentDigest,
     pub bytes: u32,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub version: Option<String>,
 }
 
 /// No physical object key or path comes from a user or a restored database.
 /// Storage derives it from the trusted namespace and these typed identities.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArchiveObject {
     pub installation: InstallationId,
     pub namespace: ContentDigest,
@@ -74,6 +78,7 @@ pub struct ArchiveObject {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PinnedImportPlan {
     pub source: ArtifactId,
     pub source_digest: ContentDigest,

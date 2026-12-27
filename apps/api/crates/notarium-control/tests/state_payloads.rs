@@ -371,15 +371,54 @@ async fn payloads(pg: bool) {
             .await
             .unwrap();
         import.append(&prefix).await.unwrap();
-        if import.append(&[row]).await.is_ok() {
-            if import.finish().await.is_ok() {
-                accepted.push((i, label));
+        let append_res = import.append(&[row]).await;
+        match label {
+            "empty keeper_log_id" => {
+                let err = append_res.expect_err("empty keeper_log_id must fail in append");
+                assert!(
+                    matches!(
+                        err,
+                        notarium_core::error::PortError::Domain(
+                            notarium_core::DomainError::ValidationFailed { ref diagnostic }
+                        ) if diagnostic.reason == notarium_core::error::ValidationReason::InvalidId
+                    ),
+                    "expected ValidationReason::InvalidId for empty keeper_log_id, got {err:?}"
+                );
+                assert!(
+                    import.finish().await.is_err(),
+                    "a failed page cannot later commit"
+                );
             }
-        } else {
-            assert!(
-                import.finish().await.is_err(),
-                "a failed page cannot later commit"
-            );
+            "mismatched history_scope space_id" => {
+                append_res
+                    .expect("mismatched history_scope space_id is cross-table and fails in finish");
+                let err = import
+                    .finish()
+                    .await
+                    .expect_err("mismatched history_scope space_id must fail in finish");
+                assert!(
+                    matches!(
+                        err,
+                        notarium_core::error::PortError::Domain(
+                            notarium_core::DomainError::ValidationFailed { ref diagnostic }
+                        ) if diagnostic.reason
+                            == notarium_core::error::ValidationReason::InvalidState
+                    ),
+                    "expected ValidationReason::InvalidState for mismatched history_scope space_id, got {err:?}"
+                );
+            }
+            _ => {
+                if append_res.is_ok() {
+                    if import.finish().await.is_ok() {
+                        accepted.push((i, label));
+                    }
+                } else {
+                    assert!(
+                        import.finish().await.is_err(),
+                        "a failed page cannot later commit"
+                    );
+                }
+            }
         }
     }
     assert!(

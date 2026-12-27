@@ -2385,7 +2385,8 @@ impl<'a> ToolCallContext<'a> {
                 .values()
                 .filter(|entry| entry.live.is_some())
                 .count();
-            if any_async_reads || live_spaces > 1 {
+            let multi_space_live = cut.spaces.len() > 1 && live_spaces > 0;
+            if any_async_reads || multi_space_live {
                 for (space_id, entry) in &mut cut.spaces {
                     let Some(prev) = entry.live.take() else {
                         continue;
@@ -3125,8 +3126,19 @@ impl<'a> ToolCallContext<'a> {
             }
             let mut live_foreign =
                 std::collections::BTreeMap::<SpaceId, ForeignSpaceWitnessKind>::new();
+            let mut emitted_foreign =
+                std::collections::BTreeMap::<SpaceId, ForeignSpaceWitnessKind>::new();
             for (id, kind) in required_foreign {
-                merge_foreign_space(&mut live_foreign, id, kind);
+                merge_foreign_space(&mut live_foreign, id.clone(), kind);
+                if !overflowed
+                    && !is_keeper
+                    && self.auth.pinned_write_space() != Some(&id)
+                    && cut.foreign_allowed(self, &id, kind)
+                    && !drifted.contains(&id)
+                {
+                    self.witness_foreign_space_error(&id, kind)?;
+                    merge_foreign_space(&mut emitted_foreign, id, kind);
+                }
             }
             let mut collapse_indices = Vec::new();
             let mut cached_known_notes_ok = std::collections::HashMap::<usize, bool>::new();
@@ -3134,6 +3146,17 @@ impl<'a> ToolCallContext<'a> {
             let mut cached_shared_collision_ok = std::collections::HashMap::<usize, bool>::new();
             let mut merged_shared_collisions = std::collections::HashSet::<usize>::new();
             let mut rolled_back_shared_collisions = std::collections::HashSet::<usize>::new();
+            let mark_foreign_taint_on_merge_err =
+                |live: &std::collections::BTreeMap<SpaceId, ForeignSpaceWitnessKind>| {
+                    if !is_keeper
+                        && live.keys().any(|id| {
+                            self.auth.pinned_write_space() != Some(id)
+                                && !self.auth.is_instance_space(id)
+                        })
+                    {
+                        self.auth.taint().mark_external_read();
+                    }
+                };
             for RejectedProposalDelta {
                 index,
                 mut delta,
@@ -3228,9 +3251,6 @@ impl<'a> ToolCallContext<'a> {
                             let stripped =
                                 self.normalize_foreign_skill_delta(&cut, &mut shared_delta);
                             let s_spaces = shared_delta.spaces();
-                            if !shared_delta.is_empty() {
-                                self.merge_egress(shared_delta.clone())?;
-                            }
                             for (id, kind) in &*shared.foreign {
                                 if !delta_covers_foreign(&shared_delta, &s_spaces, id, *kind)
                                     && !is_keeper
@@ -3258,6 +3278,12 @@ impl<'a> ToolCallContext<'a> {
                                     );
                                 }
                             }
+                            if !shared_delta.is_empty()
+                                && let Err(err) = self.merge_egress(shared_delta.clone())
+                            {
+                                mark_foreign_taint_on_merge_err(&live_foreign);
+                                return Err(err);
+                            }
                         }
                     }
                     for id in self.normalize_foreign_skill_delta(&cut, &mut delta) {
@@ -3270,9 +3296,6 @@ impl<'a> ToolCallContext<'a> {
                             !delta_covers_foreign(&delta, &delta_spaces, id, *kind)
                         })
                         .collect();
-                    if !delta.is_empty() {
-                        self.merge_egress(delta)?;
-                    }
                     for (id, kind) in foreign_to_emit {
                         if !is_keeper
                             && self.auth.pinned_write_space() != Some(&id)
@@ -3281,6 +3304,12 @@ impl<'a> ToolCallContext<'a> {
                         {
                             merge_foreign_space(&mut live_foreign, id, kind);
                         }
+                    }
+                    if !delta.is_empty()
+                        && let Err(err) = self.merge_egress(delta)
+                    {
+                        mark_foreign_taint_on_merge_err(&live_foreign);
+                        return Err(err);
                     }
                 } else {
                     if let Some(shared) = shared_collision {
@@ -3323,7 +3352,9 @@ impl<'a> ToolCallContext<'a> {
             }
             if !overflowed {
                 for (id, kind) in &live_foreign {
-                    self.witness_foreign_space_error(id, *kind)?;
+                    if emitted_foreign.get(id) != Some(kind) {
+                        self.witness_foreign_space_error(id, *kind)?;
+                    }
                 }
             }
             Ok((collapse_indices, live_foreign))
@@ -3443,25 +3474,46 @@ impl<'a> ToolCallContext<'a> {
             {
                 all_known.push(RejectedKnownScope::SpaceOnly(source));
             }
+            let mut seen_fatal_known_notes = std::collections::HashSet::<usize>::new();
+            let mut seen_fatal_observed_histories = std::collections::HashSet::<usize>::new();
             for rejected in rejected_deltas {
-                for history in rejected
-                    .required_scopes
-                    .iter()
-                    .map(|(h, _, _)| h)
-                    .chain(
-                        rejected
-                            .known_notes
-                            .iter()
-                            .flat_map(|notes| notes.iter().map(|(h, _)| h)),
-                    )
-                    .chain(rejected.observed_histories.iter())
-                {
+                for (history, _, _) in &rejected.required_scopes {
                     if (check_required
                         || batch_delta_spaces.contains(&history.space_id)
                         || all_foreign.contains_key(&history.space_id))
                         && seen_fatal_histories.insert(history)
                     {
                         all_known.push(RejectedKnownScope::SpaceOnly(history));
+                    }
+                }
+                if let Some(notes) = &rejected.known_notes
+                    && seen_fatal_known_notes
+                        .insert(std::sync::Arc::as_ptr(notes) as *const () as usize)
+                {
+                    for (history, _) in notes.iter() {
+                        if (check_required
+                            || batch_delta_spaces.contains(&history.space_id)
+                            || all_foreign.contains_key(&history.space_id))
+                            && seen_fatal_histories.insert(history)
+                        {
+                            all_known.push(RejectedKnownScope::SpaceOnly(history));
+                        }
+                    }
+                }
+                if !rejected.observed_histories.is_empty()
+                    && seen_fatal_observed_histories.insert(std::sync::Arc::as_ptr(
+                        &rejected.observed_histories,
+                    ) as *const ()
+                        as usize)
+                {
+                    for history in rejected.observed_histories.iter() {
+                        if (check_required
+                            || batch_delta_spaces.contains(&history.space_id)
+                            || all_foreign.contains_key(&history.space_id))
+                            && seen_fatal_histories.insert(history)
+                        {
+                            all_known.push(RejectedKnownScope::SpaceOnly(history));
+                        }
                     }
                 }
             }
@@ -3609,6 +3661,33 @@ impl<'a> ToolCallContext<'a> {
             || self.auth.pinned_write_space() == Some(space_id)
             || matches!(self.auth.kind(), PrincipalKind::Keeper(_))
         {
+            return Ok(true);
+        }
+        if let Some(source) = &self.personal_source {
+            let mut known = vec![RejectedKnownScope::SpaceOnly(source)];
+            if let Some(expected) = expected_history
+                && expected != source
+            {
+                known.push(RejectedKnownScope::SpaceOnly(expected));
+            }
+            let foreign_checks = vec![space_id.clone()];
+            let cut = match Box::pin(self.verify_egress_batch_fresh(&[], &foreign_checks, &known))
+                .await
+            {
+                Ok(cut) => cut,
+                Err(err) if corpus::hidden(&err) || is_history_incarnation_mismatch(&err) => {
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            };
+            let source_ok = cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(source));
+            let expected_ok = expected_history.is_none_or(|expected| {
+                cut.known_scope_allowed(&RejectedKnownScope::SpaceOnly(expected))
+            });
+            if !source_ok || !expected_ok || !cut.foreign_allowed(self, space_id, kind) {
+                return Ok(false);
+            }
+            self.witness_foreign_space_error(space_id, kind)?;
             return Ok(true);
         }
         self.invalidate_provider_selection(space_id);

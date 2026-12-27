@@ -43,6 +43,7 @@ pub(crate) struct Snapshot {
     not_ready: AtomicBool,
     not_ready_on_doc_class: AtomicBool,
     vanished_on_doc_class: BTreeSet<NoteId>,
+    pub(crate) vanished_on_note_id: BTreeSet<NoteId>,
 }
 impl Snapshot {
     fn new(notes: impl IntoIterator<Item = NoteId>) -> Self {
@@ -66,6 +67,7 @@ impl Snapshot {
             not_ready: AtomicBool::new(false),
             not_ready_on_doc_class: AtomicBool::new(false),
             vanished_on_doc_class: BTreeSet::new(),
+            vanished_on_note_id: BTreeSet::new(),
         }
     }
 }
@@ -93,10 +95,15 @@ impl StructuralSnapshot for Snapshot {
         if self.not_ready.load(Ordering::Relaxed) {
             return Err(DomainError::validation(ValidationReason::NotReady));
         }
-        self.notes
+        let id = self
+            .notes
             .get(node.index(self.cut.generation)? as usize)
             .map(|(id, _)| id.clone())
-            .ok_or(DomainError::ResourceNotFound)
+            .ok_or(DomainError::ResourceNotFound)?;
+        if self.vanished_on_note_id.contains(&id) {
+            return Err(DomainError::ResourceNotFound);
+        }
+        Ok(id)
     }
     fn doc_class(&self, node: DenseNodeId) -> DomainResult<DocClass> {
         if self.not_ready.load(Ordering::Relaxed)
@@ -124,8 +131,11 @@ impl StructuralSnapshot for Snapshot {
     fn enclosing_project<'a>(&'a self, _: &'a FolderId) -> PortFuture<'a, Option<FolderId>> {
         Box::pin(async move { Ok(None) })
     }
-    fn validate_filter<'a>(&'a self, _: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            filter.validate_declared(&std::collections::BTreeMap::new())?;
+            Ok(())
+        })
     }
     fn filter_notes<'a>(
         &'a self,

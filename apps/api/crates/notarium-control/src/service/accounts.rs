@@ -27,7 +27,15 @@ impl ControlService {
         let (revision,saved,enqueued,replayed)=budget.run(async {
             let (actor,mut target)=self.manager(tx.inner_mut(),ctx.auth(),&request.input.account).await?;
             if actor.is_admin!=1 || actor.user_id==target.user_id {return Err(access_denied());}
-            if let Some((revision,saved))=command.replay::<AccountInfo>(tx.inner_mut()).await? {return Ok((revision,saved,Vec::new(),true));}
+            if let Some((revision,saved))=command.replay::<AccountInfo>(tx.inner_mut()).await? {
+                if saved.value.id != request.input.account
+                    || saved.value.disabled != request.input.disabled
+                    || saved.value.revision != revision
+                {
+                    return Err(crate::error::invalid(notarium_core::error::ValidationReason::InvalidState));
+                }
+                return Ok((revision,saved,Vec::new(),true));
+            }
             expect_revision(&target,command.identity.expected)?;
             let now=self.clock.now_ms()?;
             let mut events=super::outbox::pending(tx.inner_mut(),RevocationSelector::Principal(request.input.account.clone())).await?;

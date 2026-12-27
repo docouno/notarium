@@ -17,6 +17,7 @@ pub mod oauth;
 pub mod oidc;
 mod one_time;
 mod outbox;
+pub(crate) use outbox::validate_revocation_event_row;
 mod passwords;
 mod pats;
 pub mod provider;

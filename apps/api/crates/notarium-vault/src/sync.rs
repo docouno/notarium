@@ -416,12 +416,19 @@ impl<'a> Worker<'a> {
             Some(_) if !config.replace_binding => return Err(VaultError::BindingChanged),
             _ => None,
         };
-        Journal::validate_prior_generations(
+        let replaced_binding = existing.as_ref().filter(|_| reuse_generation.is_none());
+        let prior_displacements = Journal::load_and_clean_prior_displacements(
             roots.private_dir(),
             config.context.scope(),
             reuse_generation,
+            replaced_binding,
         )
         .map_err(VaultError::Journal)?;
+        ReservedMaterials::check_state_dir(roots.private_dir(), &config.context.scope().space_id)
+            .map_err(|error| match error {
+            MaterialError::Io(error) | MaterialError::Journal(error) => VaultError::Journal(error),
+            error => error.into(),
+        })?;
         let binding = match existing {
             Some(ref binding)
                 if binding.root_identity == root_identity
@@ -430,6 +437,7 @@ impl<'a> Worker<'a> {
                 binding.clone()
             }
             previous => {
+                roots.verify_current()?;
                 store
                     .bind_vault(
                         config.context.clone(),
@@ -480,9 +488,6 @@ impl<'a> Worker<'a> {
             reserved
         };
         let known = HashMap::new();
-        let prior_displacements = journal
-            .prior_displacements(roots.private_dir())
-            .map_err(VaultError::Journal)?;
         Ok(Self {
             roots,
             vault,

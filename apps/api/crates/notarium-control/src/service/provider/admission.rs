@@ -138,14 +138,26 @@ pub(super) async fn required_query_source_disclosure(
     })
 }
 
+type LoggedDisclosureTuple = (
+    u8,
+    i64,
+    i64,
+    Option<(String, i64, i64)>,
+    BTreeSet<DocClass>,
+    Option<FolderRef>,
+);
+
 fn parse_logged_disclosure(raw: &str) -> Option<(BTreeSet<DocClass>, Option<FolderRef>)> {
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let array = value.as_array()?;
-    if array.len() != 6 || array[0].as_u64()? != 2 {
+    let (version, res_consent, res_runtime, credential, classes, project_only): LoggedDisclosureTuple =
+        serde_json::from_str(raw).ok()?;
+    if version != 2 || res_consent < 0 || res_runtime < 0 {
         return None;
     }
-    let classes = serde_json::from_value(array[4].clone()).ok()?;
-    let project_only = serde_json::from_value(array[5].clone()).ok()?;
+    if let Some((cred_id, cred_consent, cred_runtime)) = credential
+        && (cred_id.is_empty() || cred_consent < 0 || cred_runtime < 0)
+    {
+        return None;
+    }
     Some((classes, project_only))
 }
 
@@ -884,14 +896,21 @@ mod disclosure_tests {
             space_id: SpaceId::from_bytes([0x11; 16]),
             folder_id: FolderId::from_bytes([0x22; 16]),
         };
-        let valid_unconfined = serde_json::json!([2, 1, 2, 3, ["user-doc"], null]).to_string();
+        let valid_unconfined = serde_json::json!([2, 1, 2, null, ["user-doc"], null]).to_string();
         let parsed = parse_logged_disclosure(&valid_unconfined)
             .expect("valid v2 6-element unconfined envelope must parse");
         assert_eq!(parsed.0, BTreeSet::from([DocClass::UserDoc]));
         assert_eq!(parsed.1, None);
 
-        let valid_confined =
-            serde_json::json!([2, 1, 2, 3, ["user-doc", "agent-memory"], project]).to_string();
+        let valid_confined = serde_json::json!([
+            2,
+            1,
+            2,
+            ["crd_01010101010101010101010101010101", 3, 4],
+            ["user-doc", "agent-memory"],
+            project
+        ])
+        .to_string();
         let parsed = parse_logged_disclosure(&valid_confined)
             .expect("valid v2 6-element confined envelope must parse");
         assert_eq!(
@@ -901,10 +920,12 @@ mod disclosure_tests {
         assert_eq!(parsed.1, Some(project.clone()));
 
         for malformed in [
-            serde_json::json!([2, 1, 2, 3, ["user-doc"]]).to_string(),
-            serde_json::json!([2, 1, 2, 3, ["user-doc"], null, "extra"]).to_string(),
-            serde_json::json!([1, 1, 2, 3, ["user-doc"], null]).to_string(),
-            serde_json::json!([3, 1, 2, 3, ["user-doc"], null]).to_string(),
+            serde_json::json!([2, 1, 2, null, ["user-doc"]]).to_string(),
+            serde_json::json!([2, 1, 2, null, ["user-doc"], null, "extra"]).to_string(),
+            serde_json::json!([2, 1, 2, 3, ["user-doc"], null]).to_string(),
+            serde_json::json!([2, -1, 2, null, ["user-doc"], null]).to_string(),
+            serde_json::json!([1, 1, 2, null, ["user-doc"], null]).to_string(),
+            serde_json::json!([3, 1, 2, null, ["user-doc"], null]).to_string(),
             serde_json::json!({"version": 2}).to_string(),
             "not-json".to_owned(),
         ] {

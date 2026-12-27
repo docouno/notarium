@@ -87,9 +87,15 @@ impl ControlService {
         // Space membership, credential expiry, provider consent, and revocation
         // selector versions come from the same commit point without duplicate
         // provider/attachment queries.
-        let reval_scope = if effect == CanonicalEffect::ChatClaim {
-            // `ChatClaim` initializes the active `AgentRun` context used for
-            // subsequent cross-Space reads, so it must revalidate all live Space grants.
+        let reval_scope = if effect == CanonicalEffect::ChatClaim
+            || effect == CanonicalEffect::ChatInput
+            || (effect == CanonicalEffect::AgentRuntimeWrite
+                && authority.in_app_provider().is_none())
+        {
+            // `ChatClaim`, `ChatInput`, and non-provider `AgentRuntimeWrite`
+            // (`AgentRunSupervisor::append`) may authorize cross-Space
+            // `referenced_notes` or `egress_delta` / bucket-collapse checks
+            // inside Canonical, so they must preserve all live Space grants.
             super::provider::selection::ProviderRevalidationScope::All
         } else {
             super::provider::selection::ProviderRevalidationScope::Spaces(&reval_spaces)

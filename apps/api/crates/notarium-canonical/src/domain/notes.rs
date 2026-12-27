@@ -101,7 +101,7 @@ pub(super) struct PreparedRoomCommand {
 }
 
 pub(super) async fn prepare_room_command_or_replay<
-    T: serde::de::DeserializeOwned + Send + 'static,
+    T: crate::writer::replay::VerifyReplayedOutcome + Send + 'static,
 >(
     store: &CanonicalStore,
     ctx: &mut SpaceContext,
@@ -1970,15 +1970,16 @@ pub(crate) async fn edit_note_impl(
                                                 ));
                                             }
                                         };
-                                    if decoded.value.note != nid_p1
-                                        || decoded.receipt.scope() != &scope_p1
-                                        || decoded.receipt.seq() != canonical_seq
+                                    if let Err(err) =
+                                        crate::writer::replay::VerifyReplayedOutcome::verify_replayed(
+                                            &decoded,
+                                            &scope_p1,
+                                            canonical_seq,
+                                            &idemp_p1,
+                                        )
                                     {
                                         pending_taint.discard();
-                                        return Err(internal_not_committed(
-                                            "corrupt_replayed_receipt",
-                                            "replayed edit_note receipt does not match target note, scope, or sequence",
-                                        ));
+                                        return Err(err);
                                     }
                                     return Ok(EditPhase1Read::Replayed(decoded, pending_taint));
                                 }
@@ -10077,7 +10078,7 @@ pub(super) fn preflight_or_replay_tx<'a, R, P, F>(
     preflight: F,
 ) -> crate::BoxFuture<'a, Result<PreflightOrReplay<R, P>, PortError>>
 where
-    R: serde::de::DeserializeOwned + Send + 'static,
+    R: crate::writer::replay::VerifyReplayedOutcome + Send + 'static,
     P: Send + 'static,
     F: for<'c> FnOnce(
             &'c mut BackendConn<'_>,
@@ -10091,7 +10092,7 @@ where
         let idemp_cl = idemp.clone();
         let inner = std::sync::Arc::clone(&store.inner);
         enum TxOutcome<P> {
-            Replayed(Vec<u8>, notarium_core::auth::PendingTaint),
+            Replayed(Vec<u8>, SpaceSeq, notarium_core::auth::PendingTaint),
             Proceed(P),
         }
         let outcome = store
@@ -10106,12 +10107,16 @@ where
                     {
                         let crate::writer::StoredReceiptRow {
                             status,
-                            canonical_seq: _,
+                            canonical_seq,
                             response_blob,
                             pending_taint,
                         } = existing;
                         if status == "completed" {
-                            return Ok(TxOutcome::Replayed(response_blob, pending_taint));
+                            return Ok(TxOutcome::Replayed(
+                                response_blob,
+                                canonical_seq,
+                                pending_taint,
+                            ));
                         }
                         pending_taint.discard();
                     }
@@ -10121,12 +10126,17 @@ where
             })
             .await?;
         match outcome {
-            TxOutcome::Replayed(bytes, pending_taint) => {
+            TxOutcome::Replayed(bytes, canonical_seq, pending_taint) => {
                 match crate::codec::decode_msgpack_bounded::<R>(
                     &bytes,
                     crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
                 ) {
                     Ok(decoded) => {
+                        if let Err(err) = decoded.verify_replayed(ctx.scope(), canonical_seq, idemp)
+                        {
+                            pending_taint.discard();
+                            return Err(err);
+                        }
                         if let Some(auth) = idemp.authority_auth() {
                             pending_taint.commit(auth);
                         } else {
@@ -10148,7 +10158,9 @@ where
     })
 }
 
-pub(crate) async fn try_replay_completed_receipt_staged<R: serde::de::DeserializeOwned>(
+pub(crate) async fn try_replay_completed_receipt_staged<
+    R: crate::writer::replay::VerifyReplayedOutcome,
+>(
     store: &CanonicalStore,
     scope: &notarium_core::model::HistoryScope,
     idemp: &crate::writer::CommandIdentitySpec,
@@ -10159,7 +10171,9 @@ pub(crate) async fn try_replay_completed_receipt_staged<R: serde::de::Deserializ
         .map(|(_, receipt)| receipt)
 }
 
-pub(crate) async fn try_replay_completed_receipt<R: serde::de::DeserializeOwned>(
+pub(crate) async fn try_replay_completed_receipt<
+    R: crate::writer::replay::VerifyReplayedOutcome,
+>(
     store: &CanonicalStore,
     scope: &notarium_core::model::HistoryScope,
     idemp: &crate::writer::CommandIdentitySpec,
@@ -10170,7 +10184,7 @@ pub(crate) async fn try_replay_completed_receipt<R: serde::de::DeserializeOwned>
         .map(|(_, receipt)| receipt)
 }
 
-pub(super) async fn replay_command<R: serde::de::DeserializeOwned>(
+pub(super) async fn replay_command<R: crate::writer::replay::VerifyReplayedOutcome>(
     store: &CanonicalStore,
     ctx: &SpaceContext,
     deadline: CommandDeadline,
@@ -10193,7 +10207,9 @@ pub(super) async fn replay_command<R: serde::de::DeserializeOwned>(
     }))
 }
 
-pub(crate) async fn read_space_and_receipt_staged<R: serde::de::DeserializeOwned>(
+pub(crate) async fn read_space_and_receipt_staged<
+    R: crate::writer::replay::VerifyReplayedOutcome,
+>(
     store: &CanonicalStore,
     scope: &notarium_core::model::HistoryScope,
     idemp: &crate::writer::CommandIdentitySpec,
@@ -10222,12 +10238,12 @@ pub(crate) async fn read_space_and_receipt_staged<R: serde::de::DeserializeOwned
                 };
                 let crate::writer::StoredReceiptRow {
                     status,
-                    canonical_seq: _,
+                    canonical_seq,
                     response_blob,
                     pending_taint,
                 } = existing;
                 if status == "completed" {
-                    Ok((srec, Some((response_blob, pending_taint))))
+                    Ok((srec, Some((response_blob, canonical_seq, pending_taint))))
                 } else {
                     pending_taint.discard();
                     Ok((srec, None))
@@ -10237,24 +10253,32 @@ pub(crate) async fn read_space_and_receipt_staged<R: serde::de::DeserializeOwned
         .await?;
 
     match blob_opt {
-        Some((bytes, pending_taint)) => match crate::codec::decode_msgpack_bounded(
-            &bytes,
-            crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
-        ) {
-            Ok(decoded) => Ok((space, Some((decoded, pending_taint)))),
-            Err(err) => {
-                pending_taint.discard();
-                Err(internal_not_committed(
-                    "decode_replayed_receipt",
-                    err.to_string(),
-                ))
+        Some((bytes, canonical_seq, pending_taint)) => {
+            match crate::codec::decode_msgpack_bounded::<R>(
+                &bytes,
+                crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+            ) {
+                Ok(decoded) => {
+                    if let Err(err) = decoded.verify_replayed(scope, canonical_seq, idemp) {
+                        pending_taint.discard();
+                        return Err(err);
+                    }
+                    Ok((space, Some((decoded, pending_taint))))
+                }
+                Err(err) => {
+                    pending_taint.discard();
+                    Err(internal_not_committed(
+                        "decode_replayed_receipt",
+                        err.to_string(),
+                    ))
+                }
             }
-        },
+        }
         None => Ok((space, None)),
     }
 }
 
-pub(crate) async fn read_space_and_receipt<R: serde::de::DeserializeOwned>(
+pub(crate) async fn read_space_and_receipt<R: crate::writer::replay::VerifyReplayedOutcome>(
     store: &CanonicalStore,
     scope: &notarium_core::model::HistoryScope,
     idemp: &crate::writer::CommandIdentitySpec,

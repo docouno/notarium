@@ -857,21 +857,13 @@ impl FolderEgressWitness {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct BranchEgressScope {
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub notes: BTreeSet<NoteEgressWitness>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub note_buckets: BTreeSet<NoteBucketEgressWitness>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub folders: BTreeSet<FolderEgressWitness>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub folder_buckets: BTreeSet<FolderBucketEgressWitness>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub space_metadata: BTreeSet<SpaceId>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub space_projects: BTreeSet<SpaceId>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub skill_spaces: BTreeSet<SpaceId>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub system_ability: bool,
 }
 impl BranchEgressScope {
@@ -1348,6 +1340,9 @@ impl BranchEgressScope {
             }
         }
         if self.witness_count() > max_witnesses
+            || self.space_metadata.len() > super::MAX_PROVIDER_SOURCE_SPACES
+            || self.space_projects.len() > super::MAX_PROVIDER_SOURCE_SPACES
+            || self.skill_spaces.len() > super::MAX_PROVIDER_SOURCE_SPACES
             || self.spaces().len() > super::MAX_PROVIDER_SOURCE_SPACES
         {
             return Err(DomainError::validation(ValidationReason::InvalidLimit));

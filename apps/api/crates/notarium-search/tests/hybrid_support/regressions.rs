@@ -1387,15 +1387,17 @@ async fn concurrent_trash_during_search_and_recall_skips_vanished_notes(
     assert!(unfiltered_ids.contains(&&survivor));
     assert!(!unfiltered_ids.contains(&&vanished));
 
-    // Gap 2: note vanishes before `note_id()` during folder-filtered vector
-    // candidate expansion (`vector_notes`) and 2-hop graph `recall` (`expand`).
+    // Gap 2: note vanishes before `note_id()` during folder-filtered blank
+    // browse (`lexical/collector.rs`) and 2-hop graph `recall` (`ranking::expand`).
+    // Disable `vanish_doc_class` so only `vanish_note_id` removes the vanished candidate.
+    vanish_doc_class.store(false, Ordering::SeqCst);
     vanish_note_id.store(true, Ordering::SeqCst);
-    let mut folder_req = query("sharedvanishterm");
+    let mut folder_req = query("");
     folder_req.folder = Some(folder);
     let filtered = engine
         .search(ctx.clone(), folder_req)
         .await
-        .expect("vanished note_id in vector_notes must be skipped, not fail with 404");
+        .expect("vanished note_id in folder browse must be skipped, not fail with 404");
     let filtered_ids: Vec<_> = filtered
         .hits
         .iter()
@@ -1404,7 +1406,18 @@ async fn concurrent_trash_during_search_and_recall_skips_vanished_notes(
     assert!(filtered_ids.contains(&&survivor));
     assert!(!filtered_ids.contains(&&vanished));
 
-    let recalled = engine
+    // Use a lexical-only engine for recall so `anchor` is the sole seed and
+    // both `survivor` and `vanished` are reached exclusively via `ranking::expand`
+    // (`snapshot.note_id()`), not via vector seed hits.
+    let lexical_root = DataRoot::new(root.root().join("lexical-only"));
+    std::fs::create_dir_all(lexical_root.root()).unwrap();
+    let lexical_engine = SearchEngine::start(
+        SearchConfig::new(lexical_root.clone(), VectorMode::Disabled),
+        SearchDependencies::new(store.clone(), projection.clone()),
+    );
+    lexical_engine.start_space(scope.clone()).unwrap();
+    acknowledged(&store, &lexical_root, &scope, seeded.last_seq).await;
+    let recalled = lexical_engine
         .recall(
             ctx.clone(),
             RecallQuery {
@@ -1416,6 +1429,7 @@ async fn concurrent_trash_during_search_and_recall_skips_vanished_notes(
         )
         .await
         .expect("vanished neighbor in ranking::expand must be skipped, not fail with 404");
+    lexical_engine.shutdown().await;
     let recall_ids: Vec<_> = recalled
         .hits
         .iter()
@@ -1424,9 +1438,9 @@ async fn concurrent_trash_during_search_and_recall_skips_vanished_notes(
     assert!(recall_ids.contains(&&anchor));
     assert!(recall_ids.contains(&&survivor));
     assert!(!recall_ids.contains(&&vanished));
-    // The alternate port deliberately uses the per-key default. In a blank
-    // filtered browse the anchor sorts first; revoke it while checking the next
-    // key in the final batch, after all note carriers are already hydrated.
+    // In a blank filtered browse the anchor sorts first; pause after the
+    // batched `filter_live_visible` snapshot captures live flags and trash the
+    // anchor before the search finalizes its page.
     vanish_note_id.store(false, Ordering::SeqCst);
     vanish_doc_class.store(false, Ordering::SeqCst);
     projection

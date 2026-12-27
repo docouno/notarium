@@ -11,12 +11,14 @@ use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BTreeMap};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FieldObservation<T> {
     Ok(T),
     Bad { diagnostic: Diagnostic },
     Absent,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FieldValue {
     Scalar(ScalarValue),
     List(Vec<ScalarValue>),
@@ -43,25 +45,31 @@ impl ScalarType {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FieldType {
     Scalar(ScalarType),
     List(ScalarType),
     Map,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FieldSchema {
     pub kind: FieldType,
     pub nullable: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Bound<T> {
     pub value: T,
     pub inclusive: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
 pub struct ValueRange<T> {
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub lower: Option<Bound<T>>,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub upper: Option<Bound<T>>,
 }
 impl<T: Ord> ValueRange<T> {

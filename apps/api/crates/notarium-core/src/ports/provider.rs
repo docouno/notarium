@@ -367,6 +367,7 @@ impl From<ProviderToolCallId> for String {
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderToolCall {
     pub id: ProviderToolCallId,
     pub name: String,
@@ -381,13 +382,16 @@ impl fmt::Debug for ProviderToolCall {
 }
 /// A closed schema subset: no remote refs, regex programs or executable values.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderToolSchema {
     String {
         choices: Vec<String>,
     },
     Number,
     Integer {
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         minimum: Option<i64>,
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         maximum: Option<i64>,
     },
     Boolean,
@@ -395,7 +399,7 @@ pub enum ProviderToolSchema {
     Null,
     Array {
         items: Box<ProviderToolSchema>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         minimum: Option<u32>,
         maximum: u32,
     },
@@ -405,15 +409,16 @@ pub enum ProviderToolSchema {
     },
     Map {
         values: Box<ProviderToolSchema>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         min_properties: Option<u32>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         max_properties: Option<u32>,
     },
     JsonValue,
     AnyOf(Vec<ProviderToolSchema>),
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderToolDefinition {
     pub name: String,
     pub description: String,

@@ -115,7 +115,9 @@ impl CommandDeadline {
         first
     }
 
-    pub(crate) async fn submit<T: Serialize + serde::de::DeserializeOwned + Send + 'static>(
+    pub(crate) async fn submit<
+        T: Serialize + crate::writer::replay::VerifyReplayedOutcome + Send + 'static,
+    >(
         &self,
         store: &crate::CanonicalStore,
         budget: &notarium_core::ports::CallBudget,
@@ -127,7 +129,7 @@ impl CommandDeadline {
     }
 
     pub(crate) async fn submit_with_replay<
-        T: Serialize + serde::de::DeserializeOwned + Send + 'static,
+        T: Serialize + crate::writer::replay::VerifyReplayedOutcome + Send + 'static,
     >(
         &self,
         store: &crate::CanonicalStore,
@@ -140,7 +142,7 @@ impl CommandDeadline {
     }
 
     pub(crate) async fn submit_with_effect<
-        T: Serialize + serde::de::DeserializeOwned + Send + 'static,
+        T: Serialize + crate::writer::replay::VerifyReplayedOutcome + Send + 'static,
     >(
         &self,
         store: &crate::CanonicalStore,
@@ -4330,6 +4332,149 @@ pub(crate) struct StoredExternalObsReceiptV1 {
     pub vault_binding: Option<(ContentDigest, ContentDigest)>,
     #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub originating_grant: Option<notarium_core::ids::GrantId>,
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedNoteRevV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_note_target(&self.value.note) {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed note receipt does not match target note",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedNotePlacementV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_note_target(&self.value.note) {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed note placement receipt does not match target note",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedFolderRefV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        _idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if self.value.space_id != scope.space_id {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed folder ref receipt space mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedFolderRevV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if self.value.folder.space_id != scope.space_id
+            || !idemp.matches_folder_target(&self.value.folder.folder_id)
+        {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed folder revision receipt does not match target folder",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedMintAndPurgeV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_note_target(&self.old_note) || self.new_note.note == self.old_note {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed mint_and_purge receipt does not match source note",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedBoardMoveV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_note_target(&self.revision.note) {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed board move receipt does not match target note",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedRollbackV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        _idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)
+    }
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedSchemaRevV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        _idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)
+    }
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredExternalObsReceiptV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
+        if !idemp.matches_note_target(&self.value.note) {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "replayed external observation receipt does not match target note",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

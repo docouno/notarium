@@ -876,6 +876,7 @@ impl StructuralSnapshot for ProjectionSnapshot {
 
     fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
         Box::pin(async move {
+            filter.validate_declared(&std::collections::BTreeMap::new())?;
             if !matches!(&filter.predicate, Predicate::All(items) if items.is_empty()) {
                 return Err(unavailable().into());
             }

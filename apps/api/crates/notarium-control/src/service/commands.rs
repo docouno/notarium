@@ -230,58 +230,102 @@ pub(crate) fn validate_command_operation_ref(
         return Ok(());
     }
     let Some((_, command)) = reference.binding()? else {
-        if reference.state != "committed" || reference.result_revision.is_none() {
+        let result_revision = reference.result_revision.ok_or_else(invalid_state)?;
+        if reference.state != "committed"
+            || row.expected < 0
+            || result_revision < 0
+            || row.request_hash.len() != 32
+        {
             return Err(invalid_state());
         }
+        let _ = PrincipalId::parse(&row.actor).map_err(|_| invalid_state())?;
+        let _ = CommandKey::parse(&row.command_key).map_err(|_| invalid_state())?;
         let result = reference.safe_result.ok_or_else(invalid_state)?;
+        let require_monotonic = || -> Result<(), PortError> {
+            if result_revision < row.expected {
+                return Err(invalid_state());
+            }
+            Ok(())
+        };
         match reference.target {
             "set-account-disabled" => {
-                let _ = closed_json::<SavedResult<AccountInfo>>(result)?;
+                let saved = closed_json::<SavedResult<AccountInfo>>(result)?;
+                if saved.value.id.as_str() != row.owner
+                    || saved.value.revision.get() as i64 != result_revision
+                    || (result_revision != row.expected && result_revision != next(row.expected)?)
+                {
+                    return Err(invalid_state());
+                }
             }
             "update-episode" => {
                 let _ = closed_json::<SavedResult<EpisodeId>>(result)?;
+                if row.owner != row.actor || result_revision < 1 {
+                    return Err(invalid_state());
+                }
             }
             "start-episode" => {
                 let _ = closed_json::<SavedResult<super::episodes::Started>>(result)?;
+                if row.owner != row.actor || result_revision < 1 {
+                    return Err(invalid_state());
+                }
             }
             "put-context-set" => {
+                require_monotonic()?;
                 let _ = closed_json::<SavedResult<super::context_state::sets::SavedContextSetMeta>>(
                     result,
                 )?;
             }
             "set-context-attachment" | "set-context-pin" | "set-context-order" => {
+                require_monotonic()?;
                 let _ = closed_json::<SavedResult<ContextScopeInfo>>(result)?;
             }
             "change-membership" => {
+                if result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
                 let _ = closed_json::<SavedResult<MembershipResult>>(result)?;
             }
             "telemetry-settings" => {
-                let _ = closed_json::<SavedResult<TelemetrySettings>>(result)?;
+                let saved = closed_json::<SavedResult<TelemetrySettings>>(result)?;
+                if row.owner != row.actor
+                    || result_revision != next(row.expected)?
+                    || saved.value.revision.get() as i64 != result_revision
+                {
+                    return Err(invalid_state());
+                }
             }
             "set-ability-mute" => {
+                require_monotonic()?;
                 let _ = closed_json::<SavedResult<SetAbilityMute>>(result)?;
             }
             "bind-oidc" | "link-oidc" => {
+                require_monotonic()?;
                 let _ = closed_json::<SavedResult<OidcIdentity>>(result)?;
             }
             "create-provider-credential" | "update-provider-credential" => {
+                require_monotonic()?;
                 let _ = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
             }
             "create-provider-resource" | "update-provider-resource" => {
+                require_monotonic()?;
                 let _ = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
             }
             "put-provider-model" => {
+                require_monotonic()?;
                 let _ = closed_json::<SavedResult<ProviderModelInfo>>(result)?;
             }
             "request-provider-attachment" | "approve-provider-attachment" => {
+                require_monotonic()?;
                 let _ = closed_json::<SavedResult<ProviderAttachmentInfo>>(result)?;
             }
             "revoke-provider-attachment" => {
+                require_monotonic()?;
                 let _ = closed_json::<
                     SavedResult<super::provider::attachments::RevokedAttachmentReplay>,
                 >(result)?;
             }
             "set-provider-preference" => {
+                require_monotonic()?;
                 let _ = closed_json::<SavedResult<SetProviderPreference>>(result)?;
             }
             "delete-context-set"
@@ -292,6 +336,7 @@ pub(crate) fn validate_command_operation_ref(
             | "delete-provider-credential"
             | "delete-provider-resource"
             | "delete-provider-model" => {
+                require_monotonic()?;
                 let _ = closed_json::<SavedResult<()>>(result)?;
             }
             _ => return Err(invalid_state()),

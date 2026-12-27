@@ -26,8 +26,8 @@ use super::{FIELDS_SCHEMA_PATH, no_access, schema_yaml};
 use crate::{
     filesystem::{
         CaptureCleanup, EntryFingerprint, FileStamp, GitBusy, Publication, PublishMode, StampMatch,
-        VaultDir, Withdrawal, is_internal_name, open_private_state_dir, path_error, random_digest,
-        sync_dir,
+        VaultDir, Withdrawal, is_internal_name, open_existing_private_state_dir,
+        open_private_state_dir, path_error, random_digest, sync_dir,
     },
     journal::{read_records, write_record},
     paths::{digest, file_identity, watcher_key},
@@ -295,6 +295,21 @@ pub struct ReservedMaterials {
 }
 
 impl ReservedMaterials {
+    /// Precheck the private `vault-materials-<space>` state directory before
+    /// replacing an active vault binding so bad permissions or symlink tampering
+    /// fail before `bind_vault`.
+    pub fn check_state_dir(
+        private_root: &Dir,
+        space_id: &notarium_core::ids::SpaceId,
+    ) -> Result<(), MaterialError> {
+        let name = format!("vault-materials-{space_id}");
+        match open_existing_private_state_dir(private_root, std::ffi::OsStr::new(&name)) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(MaterialError::Journal(error)),
+        }
+    }
+
     /// Use a generation-specific journal and reject mismatched history or roots.
     /// The vault worker holds the private worker lock for the journal lifetime.
     pub fn open(private_root: &Dir, binding: &VaultBinding) -> Result<Self, MaterialError> {

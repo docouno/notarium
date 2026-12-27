@@ -86,7 +86,7 @@ pub struct SourceLocation {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Error, Serialize, Deserialize)]
-#[serde(tag = "code", rename_all = "snake_case")]
+#[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DomainError {
     #[error("provider request rejected")]
     Provider {
@@ -114,6 +114,7 @@ pub enum DomainError {
     #[error("revision conflict")]
     RevisionConflict {
         current: RevisionId,
+        #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
         lineage: Option<LineageEpoch>,
     },
     #[error("path conflict")]

@@ -610,7 +610,7 @@ impl ControlService {
                         && !spaces.contains_key(inst)
                     {
                         let include_inst = !spaces.is_empty()
-                            || (space_filter.is_none_or(|filter| filter.contains(inst))
+                            || (space_filter.is_some_and(|filter| filter.contains(inst))
                                 && self
                                     .has_any_active_membership_in(tx, current_user, lock, &selected)
                                     .await?);

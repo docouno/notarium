@@ -383,13 +383,6 @@ pub(crate) fn decode_schema_descriptor(
     decoder.set_max_depth(4);
     let fields =
         BTreeMap::<String, FieldSchema>::deserialize(&mut decoder).map_err(|_| corrupt())?;
-    Ok((fields, fingerprint))
-}
-
-/// Check the exact writer encoding as well as decoding and the fingerprint.
-/// This rejects duplicate fields and trailing data in an untrusted snapshot.
-pub fn verify_schema_descriptor(bytes: &[u8], expected: &[u8]) -> Result<(), PortError> {
-    let (fields, _) = decode_schema_descriptor(bytes, expected)?;
     let (canonical, _) = encode_schema_descriptor(&fields)?;
     if canonical != bytes {
         return Err(internal_not_committed(
@@ -397,6 +390,13 @@ pub fn verify_schema_descriptor(bytes: &[u8], expected: &[u8]) -> Result<(), Por
             "noncanonical schema descriptor",
         ));
     }
+    Ok((fields, fingerprint))
+}
+
+/// Check the exact writer encoding as well as decoding and the fingerprint.
+/// This rejects duplicate fields and trailing data in an untrusted snapshot.
+pub fn verify_schema_descriptor(bytes: &[u8], expected: &[u8]) -> Result<(), PortError> {
+    let _ = decode_schema_descriptor(bytes, expected)?;
     Ok(())
 }
 

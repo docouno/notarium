@@ -759,12 +759,18 @@ fn check_static_foreign_ability_space_id(
     if matches!(call.target, EgressTarget::ExternalMcp) {
         return Ok(());
     }
-    if let Ok(space_id) = SpaceId::parse(explicit_space)
-        && let Some(grant) = call.auth.spaces().get(&space_id)
-        && is_foreign_non_instance(call, &space_id)
-        && (grant.project_root.is_some() || !grant.read_classes.contains(&DocClass::Skill))
-    {
-        return Err(DomainError::ResourceNotFound.into());
+    if let Ok(space_id) = SpaceId::parse(explicit_space) {
+        if let Some(grant) = call.auth.spaces().get(&space_id) {
+            if is_foreign_non_instance(call, &space_id)
+                && (grant.project_root.is_some() || !grant.read_classes.contains(&DocClass::Skill))
+            {
+                return Err(DomainError::ResourceNotFound.into());
+            }
+        } else if SpaceId::parse_v1(explicit_space).is_ok()
+            && is_foreign_non_instance(call, &space_id)
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
     }
     Ok(())
 }
@@ -928,13 +934,13 @@ async fn resolve_ability_target_scope(
         && let Some(handle) = explicit_project
     {
         let (space_slug, slug) = session::project_handle(handle)?;
+        let scope = match preloaded_project_space {
+            Some(scope) => scope,
+            None => session::space_by_slug(call, space_slug).await?,
+        };
+        let space_id = scope.scope().space_id.clone();
+        space_cache.insert(space_id.clone(), Some(scope.clone()));
         if !external {
-            let scope = match preloaded_project_space {
-                Some(scope) => scope,
-                None => session::space_by_slug(call, space_slug).await?,
-            };
-            let space_id = scope.scope().space_id.clone();
-            space_cache.insert(space_id.clone(), Some(scope));
             let scope = admit_and_witness_foreign_ability_target(
                 call,
                 &mut space_cache,
@@ -944,11 +950,8 @@ async fn resolve_ability_target_scope(
             )
             .await?;
             Some((scope, slug))
-        } else if let Some(scope) = preloaded_project_space {
-            space_cache.insert(scope.scope().space_id.clone(), Some(scope.clone()));
-            Some((scope, slug))
         } else {
-            None
+            Some((scope, slug))
         }
     } else {
         None
@@ -1611,18 +1614,34 @@ async fn list_with_project(
             has_project_target = true;
         } else if let Some(handle) = args.project.as_deref() {
             let (space_slug, _) = session::project_handle(handle)?;
-            let resolved_space = session::space_by_slug(call, space_slug).await?;
+            let resolved_space = if let Some(explicit) = preloaded_explicit_space.as_ref()
+                && args.space.as_deref().is_some_and(|sp| {
+                    notarium_syntax::unicode::lookup_key(sp)
+                        == notarium_syntax::unicode::lookup_key(space_slug)
+                }) {
+                explicit.clone()
+            } else {
+                session::space_by_slug(call, space_slug).await?
+            };
             let space_id = resolved_space.scope().space_id.clone();
             if cross_space_mismatch(&space_id) {
                 return Err(DomainError::ResourceNotFound.into());
             }
             if let Some(explicit) = preloaded_explicit_space.as_ref()
                 && explicit.scope().space_id == space_id
+                && let Err(err) = explicit.scope().check(resolved_space.scope())
             {
-                explicit
-                    .scope()
-                    .check(resolved_space.scope())
-                    .map_err(|err| call.collapse_hidden(err.into()))?;
+                if !external && is_foreign_non_instance(call, &space_id) {
+                    if !matches!(call.auth.kind(), PrincipalKind::Keeper(_))
+                        && call.auth.pinned_write_space() != Some(&space_id)
+                        && is_space_wide_skill_consent(call, &resolved_space).await
+                    {
+                        err_witnesses.skill_spaces.insert(space_id.clone());
+                        foreign_cursor_incarnation = true;
+                    }
+                    return Err(err.into());
+                }
+                return Err(call.collapse_hidden(err.into()));
             }
             preloaded_project_space = Some(resolved_space);
             has_project_target = true;
@@ -2311,6 +2330,8 @@ async fn resolve_ability(
 ) -> Result<ResolvedAbility, PortError> {
     let trimmed = selector.trim();
     let explicit_syntax = trimmed.starts_with("note:") || trimmed.starts_with("system:");
+    let mut preloaded_explicit_space = None;
+    let mut preloaded_project_space = None;
     if explicit_syntax {
         let identity = AbilityIdentity::parse_mute_key(trimmed)
             .map_err(|_| invalid(ValidationReason::InvalidId))?;
@@ -2325,20 +2346,29 @@ async fn resolve_ability(
             if let Some(sp) = explicit_space {
                 check_static_foreign_ability_space_id(call, sp)?;
             }
-            let history = session::space_history_by_slug(call, space).await?;
-            if call.auth.pinned_write_space() == Some(&history.space_id) {
+            let project_space = session::space_by_slug(call, space).await?;
+            let project_space_id = project_space.scope().space_id.clone();
+            if call.auth.pinned_write_space() == Some(&project_space_id) {
                 // Conflicting selectors still go through normal scope validation.
-                let same_space = match explicit_space {
-                    Some(sp) => {
-                        session::resolve_space_raw(call, sp).await?.scope().space_id
-                            == history.space_id
+                let explicit_resolved = match explicit_space {
+                    Some(sp)
+                        if notarium_syntax::unicode::lookup_key(sp)
+                            == notarium_syntax::unicode::lookup_key(space) =>
+                    {
+                        Some(project_space.clone())
                     }
-                    None => true,
+                    Some(sp) => Some(session::resolve_space_raw(call, sp).await?),
+                    None => None,
                 };
+                let same_space = explicit_resolved
+                    .as_ref()
+                    .is_none_or(|resolved| resolved.scope().space_id == project_space_id);
                 if same_space {
                     return Err(DomainError::ResourceNotFound.into());
                 }
+                preloaded_explicit_space = explicit_resolved;
             }
+            preloaded_project_space = Some(project_space);
         }
     }
     if !explicit_syntax && NoteId::parse_v1(trimmed).is_err() {
@@ -2361,6 +2391,8 @@ async fn resolve_ability(
         },
         PreloadedAbilityScope {
             episode: preloaded_episode,
+            explicit_space: preloaded_explicit_space,
+            project_space: preloaded_project_space,
             ..PreloadedAbilityScope::default()
         },
         err_witnesses,

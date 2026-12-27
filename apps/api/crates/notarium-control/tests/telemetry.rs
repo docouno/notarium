@@ -777,11 +777,14 @@ async fn cleanup_operational_tables(pg: bool) {
                 },
                 TargetRecord::RevocationEvents {
                     event_id: RequestId::from_bytes([63; 16]).to_string(),
-                    selector: serde_json::to_string(&RevocationSelector::ProviderCall(
-                        RequestId::from_bytes([63; 16]),
-                    ))
-                    .unwrap(),
-                    reason: serde_json::to_string(&RevocationReason::PermissionChanged).unwrap(),
+                    selector: format!(
+                        r#"{{"version":1,"selector":{}}}"#,
+                        serde_json::to_string(&RevocationSelector::ProviderCall(
+                            RequestId::from_bytes([63; 16]),
+                        ))
+                        .unwrap()
+                    ),
+                    reason: "permission_changed".into(),
                     authority_version: 1,
                     committed_at: now,
                     delivered_at: None,
@@ -789,11 +792,14 @@ async fn cleanup_operational_tables(pg: bool) {
                 },
                 TargetRecord::RevocationEvents {
                     event_id: RequestId::from_bytes([64; 16]).to_string(),
-                    selector: serde_json::to_string(&RevocationSelector::ProviderCall(
-                        RequestId::from_bytes([64; 16]),
-                    ))
-                    .unwrap(),
-                    reason: serde_json::to_string(&RevocationReason::PermissionChanged).unwrap(),
+                    selector: format!(
+                        r#"{{"version":1,"selector":{}}}"#,
+                        serde_json::to_string(&RevocationSelector::ProviderCall(
+                            RequestId::from_bytes([64; 16]),
+                        ))
+                        .unwrap()
+                    ),
+                    reason: "permission_changed".into(),
                     authority_version: 1,
                     committed_at: old,
                     delivered_at: Some(old),

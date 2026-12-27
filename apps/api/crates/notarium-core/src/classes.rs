@@ -936,13 +936,16 @@ pub enum ProviderMessage {
 }
 /// The class and nearest project at the time a note was read for disclosure.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteDisclosurePlacement {
     pub class: DocClass,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub project: Option<FolderId>,
 }
 
 /// A metadata-only identity for acquiring current canonical egress authority.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderOrigin {
     Note {
         reference: NoteRef,
@@ -955,6 +958,7 @@ pub enum ProviderOrigin {
         thread: ChatThreadId,
         entry: ThreadEntrySeq,
         digest: ContentDigest,
+        #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
         project: Option<crate::ids::FolderId>,
     },
     SystemAbility {

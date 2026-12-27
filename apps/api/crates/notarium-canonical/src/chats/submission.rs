@@ -54,6 +54,27 @@ impl StoredUserChatSubmissionV1 {
     }
 }
 
+impl crate::writer::replay::VerifyReplayedOutcome for StoredUserChatSubmissionV1 {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        match self {
+            Self::Appended(entry) => entry.verify_replayed(scope, canonical_seq, idemp),
+            Self::Queued(input) => {
+                if !idemp.is_chat_policy() || input.sender != idemp.actor {
+                    return Err(crate::writer::replay::corrupt_replayed_target(
+                        "replayed queued chat receipt does not match actor or chat policy",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(super) fn identity(
     ctx: &SpaceContext,
     request: &SubmitUserChatInput,

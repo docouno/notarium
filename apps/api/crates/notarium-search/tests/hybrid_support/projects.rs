@@ -401,8 +401,8 @@ pub async fn project_boundaries(store: Arc<CanonicalStore>, data: DataRoot) {
     bad_filter_req.filter = notarium_core::query::FieldFilterAstV1 {
         version: 1,
         predicate: notarium_core::query::Predicate::Eq {
-            key: "undeclared_field".to_owned(),
-            value: notarium_core::value::ScalarValue::String("open".to_owned()),
+            key: "status".to_owned(),
+            value: notarium_core::value::ScalarValue::Bool(true),
         },
     };
     let bad_filter_err = engine

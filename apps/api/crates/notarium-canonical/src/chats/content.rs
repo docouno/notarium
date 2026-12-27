@@ -205,12 +205,12 @@ pub(super) fn encode_egress_scope(scope: &BranchEgressScope) -> Result<String, P
     Ok(value)
 }
 
-pub(super) fn decode_egress_scope(raw: Option<&str>) -> Result<BranchEgressScope, PortError> {
-    match raw {
-        None => Ok(BranchEgressScope::default()),
-        Some(raw) => serde_json::from_str(raw)
-            .map_err(|error| internal_not_committed("decode_branch_egress", error.to_string())),
+pub(super) fn decode_egress_scope(raw: &str) -> Result<BranchEgressScope, PortError> {
+    if raw.len() > BranchEgressScope::MAX_BYTES {
+        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
     }
+    serde_json::from_str(raw)
+        .map_err(|error| internal_not_committed("decode_branch_egress", error.to_string()))
 }
 
 pub(super) fn check_egress_spaces(
@@ -228,10 +228,7 @@ pub(super) fn check_egress_spaces(
 /// Check a persisted anchor with the transcript decoder and storage limits.
 /// The referenced resources and grants may have changed since the append.
 pub fn verify_chat_egress_scope(space: &SpaceId, raw: &str) -> Result<(), PortError> {
-    if raw.len() > BranchEgressScope::MAX_BYTES {
-        return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
-    }
-    let scope = decode_egress_scope(Some(raw))?;
+    let scope = decode_egress_scope(raw)?;
     scope.validate(BranchEgressScope::MAX_WITNESSES)?;
     check_egress_spaces(space, &scope)
 }
@@ -419,7 +416,13 @@ async fn load_egress_anchors_by_seq_tx(
             }
         }
         for (seq, raw) in part {
-            decoded.insert(seq, Arc::new(decode_egress_scope(raw.as_deref())?));
+            let Some(raw) = raw else {
+                return Err(internal_not_committed(
+                    "corrupt_egress_anchor",
+                    format!("branch egress anchor {seq} has null branch_egress_json"),
+                ));
+            };
+            decoded.insert(seq, Arc::new(decode_egress_scope(&raw)?));
         }
     }
     Ok(decoded)
@@ -499,10 +502,16 @@ async fn load_egress_anchors_for_space_tx(
             let thread_id = ChatThreadId::parse(&thread_raw).map_err(|_| {
                 internal_not_committed("corrupt_anchor_thread_id", "invalid ChatThreadId")
             })?;
-            decoded.insert(
-                (thread_id, seq),
-                Arc::new(decode_egress_scope(raw.as_deref())?),
-            );
+            let Some(raw) = raw else {
+                return Err(internal_not_committed(
+                    "corrupt_egress_anchor",
+                    format!(
+                        "branch egress anchor ({}, {seq}) has null branch_egress_json",
+                        thread_id.as_str()
+                    ),
+                ));
+            };
+            decoded.insert((thread_id, seq), Arc::new(decode_egress_scope(&raw)?));
         }
     }
     Ok(decoded)
@@ -1943,12 +1952,29 @@ mod format_tests {
         }
         verify_chat_body(0, "redacted", None).unwrap();
         assert!(verify_chat_body(1, "redacted", None).is_err());
-        assert!(verify_chat_body(1, "model", Some(r#"{"text":"missing calls"}"#)).is_err());
+        assert!(
+            verify_chat_body(
+                1,
+                "model",
+                Some(r#"{"text":"missing calls","interruption":null}"#)
+            )
+            .is_err()
+        );
         assert!(
             verify_chat_body(
                 1,
                 "model",
                 Some(r#"{"text":"missing interruption","tool_calls":[]}"#)
+            )
+            .is_err()
+        );
+        assert!(
+            verify_chat_body(
+                1,
+                "model",
+                Some(
+                    r#"{"text":"extra call field","interruption":null,"tool_calls":[{"id":"call","name":"read","arguments":{},"extra":1}]}"#
+                )
             )
             .is_err()
         );

@@ -108,6 +108,33 @@ pub(super) async fn enqueue_at(
     Ok(id)
 }
 
+pub(crate) fn validate_revocation_event_row(event: &RevocationEventsRow) -> Result<(), PortError> {
+    let _ = RequestId::parse(&event.event_id)?;
+    let envelope: SelectorEnvelope = serde_json::from_str(&event.selector)
+        .map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if envelope.version != 1 {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let canonical =
+        serde_json::to_string(&envelope).map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if event.selector != canonical {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    let _reason: RevocationReason =
+        serde_json::from_value(serde_json::Value::String(event.reason.clone()))
+            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+    let _authority_version = AuthorityVersion::try_from(event.authority_version)
+        .map_err(|_| invalid(ValidationReason::InvalidState))?;
+    if event.attempts < 0
+        || event
+            .delivered_at
+            .is_some_and(|delivered| delivered < event.committed_at)
+    {
+        return Err(invalid(ValidationReason::InvalidState));
+    }
+    Ok(())
+}
+
 fn decode_event(
     event: RevocationEventsRow,
 ) -> Result<
@@ -120,12 +147,10 @@ fn decode_event(
     ),
     PortError,
 > {
+    validate_revocation_event_row(&event)?;
     let request = RequestId::parse(&event.event_id)?;
     let envelope: SelectorEnvelope = serde_json::from_str(&event.selector)
         .map_err(|_| invalid(ValidationReason::InvalidState))?;
-    if envelope.version != 1 {
-        return Err(invalid(ValidationReason::InvalidState));
-    }
     let reason: RevocationReason = serde_json::from_value(serde_json::Value::String(event.reason))
         .map_err(|_| invalid(ValidationReason::InvalidState))?;
     let authority_version = AuthorityVersion::try_from(event.authority_version)

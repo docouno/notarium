@@ -241,7 +241,7 @@ impl View {
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>> {
         self.filter_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            filter.validate(&Self::status_schema())?;
+            filter.validate_declared(&Self::status_schema())?;
             let skip_services = exclude_space_service || self.pin.is_some();
             if !skip_services
                 && matches!(&filter.predicate, Predicate::All(items) if items.is_empty())
@@ -366,7 +366,7 @@ impl StructuralSnapshot for View {
     fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
         self.validate_filter_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            filter.validate(&Self::status_schema())?;
+            filter.validate_declared(&Self::status_schema())?;
             Ok(())
         })
     }

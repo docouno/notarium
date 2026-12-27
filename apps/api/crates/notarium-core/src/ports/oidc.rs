@@ -49,12 +49,14 @@ pub enum OidcOutcome {
     IdentityUnbound(UnboundOidcIdentity),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BindOidcIdentity {
     pub account: PrincipalId,
     pub issuer: String,
     pub subject: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnlinkOidcIdentity {
     pub account: PrincipalId,
     pub issuer: String,

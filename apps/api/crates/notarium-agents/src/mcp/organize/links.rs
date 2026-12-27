@@ -806,7 +806,7 @@ async fn authorize_target(
     mut observed_targets: Option<&mut BTreeSet<(Option<FolderId>, DocClass)>>,
     deferred_trashed_target: Option<&mut Option<DeferredTrashedTarget>>,
     reconfinement: corpus::ReadOnlyReconfinement,
-) -> Result<Option<(Option<FolderId>, DocClass)>, PortError> {
+) -> Result<Vec<(Option<FolderId>, DocClass)>, PortError> {
     if let Target::Stable {
         note,
         project,
@@ -890,7 +890,7 @@ async fn authorize_target(
                 corpus::admit_note_metadata_write(call, scope, &live.metadata).await?;
                 let live_project = live.metadata.current_project().map(|p| p.folder_id);
                 let live_class = live.metadata.current_class();
-                if let Some(targets) = observed_targets {
+                if let Some(targets) = observed_targets.as_deref_mut() {
                     targets.insert((live_project.clone(), live_class));
                 }
                 if call.is_in_app() {
@@ -914,6 +914,7 @@ async fn authorize_target(
             }
             Err(error) => return Err(error),
         };
+        let mut live_scopes = vec![live_scope];
         if let Some(alias) = alias {
             let current = match hydrated_alias {
                 Some(found) => found,
@@ -937,6 +938,10 @@ async fn authorize_target(
             }
             let alias_project = current.metadata.current_project().map(|p| p.folder_id);
             let alias_class = current.metadata.current_class();
+            if let Some(targets) = observed_targets.as_deref_mut() {
+                targets.insert((alias_project.clone(), alias_class));
+            }
+            live_scopes.push((alias_project.clone(), alias_class));
             if target_trashed {
                 current.metadata.listing(scope.auth())?;
                 corpus::admit_note_metadata_write(call, scope, &current.metadata).await?;
@@ -952,19 +957,28 @@ async fn authorize_target(
                     corpus::witness_folder_project_change(call, scope)?;
                 }
             }
-        } else if !target_trashed && call.is_in_app() {
-            let origin_project = corpus::record_note_origin_by_id(call, scope, note).await?;
-            if origin_project != *project {
+        } else if !target_trashed
+            && call.is_in_app()
+            && let Some((origin_project, origin_class)) =
+                corpus::record_note_origin_scope_by_id(call, scope, note).await?
+        {
+            if let Some(targets) = observed_targets {
+                targets.insert((origin_project.clone(), origin_class));
+            }
+            live_scopes.push((origin_project.clone(), origin_class));
+            if origin_project != *project || origin_class != *class {
                 if allow_trashed_replay {
-                    corpus::witness_folder_project_change(call, scope)?;
+                    if origin_project != *project {
+                        corpus::witness_folder_project_change(call, scope)?;
+                    }
                 } else {
-                    witness_scope_mismatch(true).await?;
+                    witness_scope_mismatch(origin_project != *project).await?;
                 }
             }
         }
-        return Ok(Some(live_scope));
+        return Ok(live_scopes);
     }
-    Ok(None)
+    Ok(Vec::new())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1092,7 +1106,7 @@ async fn hydrate_journaled(
         target,
     };
     let mut deferred_trashed_target = None;
-    if let Some((live_target_project, live_target_class)) = authorize_target(
+    let live_target_scopes = authorize_target(
         call,
         scope,
         &plan.source,
@@ -1104,11 +1118,8 @@ async fn hydrate_journaled(
         defer_trashed_target_witness.then_some(&mut deferred_trashed_target),
         reconfinement,
     )
-    .await?
-    {
-        plan.extra_scopes
-            .insert((live_target_project, live_target_class));
-    }
+    .await?;
+    plan.extra_scopes.extend(live_target_scopes);
     Ok((plan, proof, deferred_trashed_target))
 }
 

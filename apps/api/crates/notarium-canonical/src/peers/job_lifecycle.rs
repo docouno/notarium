@@ -380,6 +380,19 @@ struct StoredClaimedJobV1 {
     payload_erased_by_purge: bool,
 }
 
+impl crate::writer::replay::VerifyReplayedOutcome for StoredClaimedJobV1 {
+    fn verify_replayed(
+        &self,
+        _scope: &HistoryScope,
+        _canonical_seq: SpaceSeq,
+        _idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        Err(crate::writer::replay::corrupt_replayed_target(
+            "non-idempotent job claim cannot replay a stored receipt",
+        ))
+    }
+}
+
 pub(crate) async fn job_clock_ms(tx: &mut BackendConn<'_>) -> Result<i64, PortError> {
     match tx {
         BackendConn::Sqlite(_) => now_unix_ms(),

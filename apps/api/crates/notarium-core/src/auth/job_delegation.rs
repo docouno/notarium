@@ -5,6 +5,7 @@ use crate::model::HistoryScope;
 /// facts confers no authority. Execution requires a matching, freshly attested
 /// credential from the authentication owner.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobDelegation {
     scope: HistoryScope,
     principal: PrincipalId,
@@ -16,7 +17,7 @@ pub struct JobDelegation {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum CredentialReference {
     Session { id: AuthSessionId },
     TrustedNone,

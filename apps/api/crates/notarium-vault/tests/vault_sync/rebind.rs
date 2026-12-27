@@ -663,9 +663,9 @@ async fn corrupt_prior_intent_fails_before_replacing_active_binding() {
                 "desired": {
                     "note": NoteId::from_bytes([0x42; 16]),
                     "revision": notarium_core::ids::RevisionId::from_bytes([0x43; 16]),
-                    "digest": ContentDigest::from_bytes([0x44; 32]),
-                    "folder": FolderId::from_bytes([0x45; 16]),
                     "ancestors": [],
+                    "carrier_digest": ContentDigest::from_bytes([0x44; 32]),
+                    "disk_digest": ContentDigest::from_bytes([0x45; 32]),
                     "conversion_path": null
                 },
                 "purpose": "Note",
@@ -701,8 +701,9 @@ async fn corrupt_prior_intent_fails_before_replacing_active_binding() {
             err,
             notarium_vault::sync::VaultError::Journal(ref io)
                 if io.kind() == std::io::ErrorKind::InvalidData
+                    && io.to_string().contains("vault ancestor depth mismatch")
         ),
-        "expected VaultError::Journal(InvalidData), got {err:?}"
+        "expected VaultError::Journal(InvalidData: vault ancestor depth mismatch), got {err:?}"
     );
 
     let after_binding = fixture
@@ -721,6 +722,20 @@ async fn corrupt_prior_intent_fails_before_replacing_active_binding() {
 }
 
 #[cfg(unix)]
+#[test]
+fn non_utf8_vault_root_path_rejected_by_selection_json() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+
+    let path = PathBuf::from(OsStr::from_bytes(b"vault-non-utf8-\xff"));
+    assert!(
+        serde_json::to_vec(&path).is_err(),
+        "serde_json must reject non-UTF-8 vault paths before bind_vault"
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_utf8_vault_path_fails_before_replacing_active_binding() {
     use std::ffi::OsStr;
@@ -758,8 +773,9 @@ async fn non_utf8_vault_path_fails_before_replacing_active_binding() {
             err,
             notarium_vault::sync::VaultError::Journal(ref io)
                 if io.kind() == std::io::ErrorKind::InvalidData
+                    && io.to_string().contains("UTF-8")
         ),
-        "expected VaultError::Journal(InvalidData), got {err:?}"
+        "expected VaultError::Journal(InvalidData: UTF-8), got {err:?}"
     );
 
     let after_binding = fixture

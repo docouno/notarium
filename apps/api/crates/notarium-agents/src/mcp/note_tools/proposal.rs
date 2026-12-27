@@ -1726,7 +1726,7 @@ pub(super) async fn resolve_destination(
         // Re-read a complete FolderSnapshot so revision, path, depth, and
         // ancestor revisions remain consistent with the moved project.
         anchor = folder_base(owner, anchor_scope, &anchor.reference.folder_id).await?;
-        if let Some(scopes) = observed_scopes {
+        if let Some(scopes) = observed_scopes.as_deref_mut() {
             scopes.insert((anchor.project.clone(), class));
         }
         if usize::from(anchor.depth) + usize::from(tail_segments) > MAX_FOLDER_DEPTH {
@@ -1763,10 +1763,21 @@ pub(super) async fn resolve_destination(
         )
         .await?;
         if rechecked.project != anchor.project {
+            let latest = folder_base(owner, anchor_scope, &anchor.reference.folder_id).await?;
+            if let Some(scopes) = observed_scopes {
+                scopes.insert((latest.project.clone(), class));
+            }
+            corpus::record_folder_origin_checking_drift(
+                provider,
+                &confined_provider,
+                &latest.reference,
+                latest.project.as_ref(),
+            )
+            .await?;
             corpus::witness_folder_project_change(provider, &confined_provider)
                 .map_err(|err| provider.collapse_hidden(err))?;
             return Err(DomainError::RevisionConflict {
-                current: anchor.revision,
+                current: latest.revision,
                 lineage: None,
             }
             .into());

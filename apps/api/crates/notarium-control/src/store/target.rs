@@ -1468,6 +1468,7 @@ target_tables! {
             event_id: String,
         ]
         indexes(|r| {
+            crate::service::validate_revocation_event_row(&r)?;
             validate_index(r.event_id.len())?;
             validate_index(8 + 8 + r.event_id.len())?;
             if r.delivered_at.is_none() {

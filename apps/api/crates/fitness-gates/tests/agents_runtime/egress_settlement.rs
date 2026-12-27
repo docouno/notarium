@@ -10881,8 +10881,8 @@ async fn batch_link_and_confinement_regressions(
         .expect("revoked foreign deferred_collision in link_many proposal must fail closed");
     assert_eq!(
         dup_ctrl.select_calls.load(Ordering::SeqCst),
-        4,
-        "deferred collision must reuse cached selection in plan_links and re-check at settlement"
+        5,
+        "deferred collision must reuse cached selection in plan_links and re-check at settlement with multi-Space post-pass"
     );
     assert_eq!(dup_err, PortError::Domain(DomainError::ResourceNotFound));
     assert!(
@@ -13378,6 +13378,7 @@ struct DelegatingControl {
     fail_next_bootstrap_auth: Arc<std::sync::atomic::AtomicBool>,
     strip_skill_on: Option<Arc<std::sync::atomic::AtomicBool>>,
     override_select_scope: Option<notarium_core::model::HistoryScope>,
+    swapped_select_calls: Arc<AtomicUsize>,
     list_spaces_calls: Arc<AtomicUsize>,
     select_calls: Arc<AtomicUsize>,
     get_episode_calls: Arc<AtomicUsize>,
@@ -13396,6 +13397,7 @@ impl DelegatingControl {
             fail_next_bootstrap_auth: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strip_skill_on: None,
             override_select_scope: None,
+            swapped_select_calls: Arc::new(AtomicUsize::new(0)),
             list_spaces_calls: Arc::new(AtomicUsize::new(0)),
             select_calls: Arc::new(AtomicUsize::new(0)),
             get_episode_calls: Arc::new(AtomicUsize::new(0)),
@@ -13503,6 +13505,9 @@ impl ControlPort for DelegatingControl {
         self.select_calls.fetch_add(1, Ordering::SeqCst);
         let ctx = match &self.override_select_scope {
             Some(scope) if scope.space_id == ctx.scope().space_id => {
+                if ctx.scope() != scope {
+                    self.swapped_select_calls.fetch_add(1, Ordering::SeqCst);
+                }
                 SpaceContext::new(ctx.auth().clone(), scope.clone(), ctx.budget.clone()).unwrap()
             }
             _ => ctx,
@@ -17428,9 +17433,13 @@ async fn multi_scope_drift_and_proposal_regressions(
         ),
     );
     let (ri_arr, ri_rel) = reads.pause_note_metadata_for(ready_personal.clone());
+    // Pre-taint the caller so `needs_proposal` produces empty `trigger_histories`
+    // and ONLY `ready_scopes_ok` rejects the stale `plan.scope` at settlement.
+    let ri_auth = case.run(PROPOSAL);
+    ri_auth.taint().mark_external_read();
     let mut ri_pending = Box::pin(ready_inc_reg.call_personal_tool_with_egress_for_test(
         McpInvocationContext {
-            account: AccountContext::new(case.run(PROPOSAL), budget()),
+            account: AccountContext::new(ri_auth, budget()),
             target: EgressTarget::InAppProvider {
                 provider: foreign_prov.resource.id.clone(),
                 model: foreign_prov.model.clone(),
@@ -18912,7 +18921,9 @@ async fn incarnation_destination_and_ability_regressions(
         let inc_del =
             DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
         let inc_selects = inc_del.select_calls.clone();
-        let inc_skip = Arc::new(AtomicUsize::new(0));
+        // Skip the first `catalog.space(binding.source)` check inside `needs_proposal`
+        // so the swap triggers during direct-write space resolution (`check_personal_source`).
+        let inc_skip = Arc::new(AtomicUsize::new(1));
         let inc_reg = make_settlement_reg(
             fixture,
             Arc::new(inc_del),
@@ -18954,10 +18965,78 @@ async fn incarnation_destination_and_ability_regressions(
             ),
             "expected HistoryIncarnationMismatch on stale personal direct write, got {dir_err:?}"
         );
+        assert_eq!(inc_skip.load(Ordering::SeqCst), 0);
         assert_eq!(
             inc_selects.load(Ordering::SeqCst),
             0,
             "check_personal_source must reject stale binding.source before calling control.select_provider"
+        );
+
+        // Separate read-only personal `get_ability` targeting an explicit Instance ref
+        // with primary Space incarnation swapped: exercises `check_personal_source`
+        // inside `confined_space` without going through `needs_proposal`.
+        let inst_space_id = case
+            .scope
+            .auth()
+            .instance_space()
+            .expect("fixture must have an instance space")
+            .clone();
+        let inst_del =
+            DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+        let inst_selects = inst_del.select_calls.clone();
+        let inst_skip = Arc::new(AtomicUsize::new(0));
+        let inst_reg = make_settlement_reg(
+            fixture,
+            Arc::new(inst_del),
+            super::boundary_invariants::settlement_catalog(
+                fixture,
+                SettlementFault::SwapSpaceIncarnationAfterN {
+                    space: space_id.clone(),
+                    skip: inst_skip.clone(),
+                },
+            ),
+        );
+        let inst_ref = AbilityIdentity::Note {
+            note: notarium_core::model::NoteRef {
+                space_id: inst_space_id,
+                note_id: scoped_note(15, 4),
+            },
+        }
+        .mute_key();
+        let (inst_err, inst_egress) = *inst_reg
+            .call_personal_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 4),
+                },
+                binding.clone(),
+                "get_ability",
+                json!({"ref": inst_ref}),
+            )
+            .await
+            .err()
+            .expect("personal get_ability on explicit Instance ref with swapped primary incarnation must fail");
+        assert!(
+            matches!(
+                inst_err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+            ),
+            "expected HistoryIncarnationMismatch on personal get_ability Instance ref, got {inst_err:?}"
+        );
+        assert!(
+            inst_egress.is_empty(),
+            "stale primary personal get_ability on Instance ref must emit empty egress: {inst_egress:?}"
+        );
+        assert_eq!(
+            inst_selects.load(Ordering::SeqCst),
+            0,
+            "personal get_ability on Instance ref must reject stale primary before select_provider"
         );
 
         // Positive control: without incarnation swap, the same foreign create_notes
@@ -18995,6 +19074,7 @@ async fn incarnation_destination_and_ability_regressions(
         let mut prop_del =
             DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
         let prop_selects = prop_del.select_calls.clone();
+        let prop_swapped_selects = prop_del.swapped_select_calls.clone();
         prop_del.override_select_scope = Some(case.scope.scope().clone());
         // Skip the two upfront `catalog.space(binding.source)` checks in `needs_proposal` and
         // `personal_source` so the incarnation swap fires specifically at `verify_egress_batch_fresh`
@@ -19038,6 +19118,11 @@ async fn incarnation_destination_and_ability_regressions(
             "stale binding.source proposal cut must roll back egress: {prop_egress:?}"
         );
         assert_eq!(prop_skip.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            prop_swapped_selects.load(Ordering::SeqCst),
+            0,
+            "verify_egress_batch_fresh must reject swapped primary incarnation before select_provider"
+        );
         assert!(
             prop_selects.load(Ordering::SeqCst) >= 2,
             "incarnation swap must fire during proposal settlement after needs_proposal and personal_source"
@@ -19313,7 +19398,12 @@ async fn incarnation_destination_and_ability_regressions(
                     request_key: scoped_key(15, 30),
                 },
                 "list_abilities",
-                json!({"space": shared_slug, "session": unavail_ep, "limit": 1}),
+                json!({
+                    "space": shared_slug,
+                    "session": unavail_ep,
+                    "q": "cross-pag-skill-",
+                    "limit": 1
+                }),
             )
             .await
             .expect("page 1 for explicit Space B with unavailable session project in Space A must succeed");
@@ -19333,6 +19423,7 @@ async fn incarnation_destination_and_ability_regressions(
                 json!({
                     "space": shared_slug,
                     "session": unavail_ep,
+                    "q": "cross-pag-skill-",
                     "limit": 1,
                     "cursor": cursor
                 }),
@@ -19356,27 +19447,30 @@ async fn incarnation_destination_and_ability_regressions(
             );
             seen_names.insert(item["name"].as_str().expect("ability name").to_owned());
         }
-        assert!(
-            seen_names.len() == 2
-                && seen_names
-                    .iter()
-                    .all(|n| n.starts_with("cross-pag-skill-") || !n.is_empty()),
-            "page 1 and page 2 must return distinct abilities in Space B, got {seen_names:?}"
+        assert_eq!(
+            seen_names,
+            BTreeSet::from([
+                "cross-pag-skill-0".to_owned(),
+                "cross-pag-skill-1".to_owned(),
+            ]),
+            "page 1 and page 2 must return exact cross-pag-skill-0 and cross-pag-skill-1 in Space B"
         );
     }
 
-    // 4. `resolve_ability` must reject a statically unconsented foreign SpaceId before
-    //    probing `control.list_spaces` (via `space_history_by_slug`) or `catalog.space(shared)`.
-    {
+    // 4. `resolve_ability` must reject a statically unconsented (or missing-grant)
+    //    foreign SpaceId before probing `control.list_spaces` or `catalog.space(shared)`.
+    for (remove_grant, key_tag) in [(false, 40u8), (true, 42u8)] {
         let mut restricted_spaces = case.run(TAG_RUN).spaces().clone();
-        if let Some(grant) = restricted_spaces.get_mut(&shared_space_id) {
+        if remove_grant {
+            restricted_spaces.remove(&shared_space_id);
+        } else if let Some(grant) = restricted_spaces.get_mut(&shared_space_id) {
             grant.read_classes = BTreeSet::from([DocClass::UserDoc]);
         }
         let restricted_auth = case
             .scope
             .auth()
             .for_agent_run(
-                scoped_run(15, 40),
+                scoped_run(15, key_tag),
                 space_id.clone(),
                 ChatAudience::Personal,
                 restricted_spaces,
@@ -19414,7 +19508,7 @@ async fn incarnation_destination_and_ability_regressions(
                         model: foreign_prov.model.clone(),
                         primary_project: None,
                     },
-                    request_key: scoped_key(15, 40),
+                    request_key: scoped_key(15, key_tag),
                 },
                 "get_ability",
                 json!({
@@ -19425,18 +19519,20 @@ async fn incarnation_destination_and_ability_regressions(
             )
             .await
             .err()
-            .expect("get_ability with unconsented foreign SpaceId must fail closed");
+            .expect(
+                "get_ability with unconsented or missing-grant foreign SpaceId must fail closed",
+            );
         assert_eq!(err, PortError::Domain(DomainError::ResourceNotFound));
         assert!(egress.is_empty());
         assert_eq!(
             static_list_spaces.load(Ordering::SeqCst),
             0,
-            "static foreign SpaceId check in resolve_ability must reject before control.list_spaces"
+            "static foreign SpaceId check in resolve_ability must reject before control.list_spaces (remove_grant={remove_grant})"
         );
         assert_eq!(
             shared_calls.load(Ordering::SeqCst),
             0,
-            "static foreign SpaceId check in resolve_ability must reject before catalog.space(shared)"
+            "static foreign SpaceId check in resolve_ability must reject before catalog.space(shared) (remove_grant={remove_grant})"
         );
         assert!(!shared_fired.load(Ordering::SeqCst));
     }

@@ -809,8 +809,6 @@ struct StoredCollabSessionV1 {
     lineage_epoch: LineageEpoch,
     carrier_rev_id: RevisionId,
     #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-    yrs_snapshot_blob: Option<Vec<u8>>,
-    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     yrs_snapshot_digest: Option<ContentDigest>,
     room_state: String,
     #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
@@ -828,7 +826,6 @@ impl From<&CollabSessionRecord> for StoredCollabSessionV1 {
             lease_epoch: r.lease_epoch,
             lineage_epoch: r.lineage_epoch,
             carrier_rev_id: r.carrier_rev_id.clone(),
-            yrs_snapshot_blob: r.yrs_snapshot_blob.clone(),
             yrs_snapshot_digest: r.yrs_snapshot_digest,
             room_state: r.room_state.as_db().to_owned(),
             owner_id: r.owner_id.clone(),
@@ -839,22 +836,38 @@ impl From<&CollabSessionRecord> for StoredCollabSessionV1 {
     }
 }
 
-impl TryFrom<StoredCollabSessionV1> for CollabSessionRecord {
-    type Error = PortError;
-    fn try_from(w: StoredCollabSessionV1) -> Result<Self, Self::Error> {
-        Ok(Self {
-            note: w.note,
-            lease_epoch: w.lease_epoch,
-            lineage_epoch: w.lineage_epoch,
-            carrier_rev_id: w.carrier_rev_id,
-            yrs_snapshot_blob: w.yrs_snapshot_blob,
-            yrs_snapshot_digest: w.yrs_snapshot_digest,
-            room_state: CollabRoomState::from_db(&w.room_state)?,
-            owner_id: w.owner_id,
-            updated_seq: w.updated_seq,
-            snapshot_coverage: w.snapshot_coverage,
-            carrier_dirty: w.carrier_dirty,
+impl StoredCollabSessionV1 {
+    fn into_record(
+        self,
+        yrs_snapshot_blob: Option<Vec<u8>>,
+    ) -> Result<CollabSessionRecord, PortError> {
+        Ok(CollabSessionRecord {
+            note: self.note,
+            lease_epoch: self.lease_epoch,
+            lineage_epoch: self.lineage_epoch,
+            carrier_rev_id: self.carrier_rev_id,
+            yrs_snapshot_blob,
+            yrs_snapshot_digest: self.yrs_snapshot_digest,
+            room_state: CollabRoomState::from_db(&self.room_state)?,
+            owner_id: self.owner_id,
+            updated_seq: self.updated_seq,
+            snapshot_coverage: self.snapshot_coverage,
+            carrier_dirty: self.carrier_dirty,
         })
+    }
+}
+
+impl crate::writer::replay::VerifyReplayedOutcome for StoredCollabSessionV1 {
+    fn verify_replayed(
+        &self,
+        _scope: &HistoryScope,
+        _canonical_seq: SpaceSeq,
+        _idemp: &crate::writer::CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        Err(internal_not_committed(
+            "unexpected_replayed_receipt",
+            "non-idempotent collab settlement cannot replay a stored receipt",
+        ))
     }
 }
 
@@ -1677,6 +1690,9 @@ async fn settle_and_update_collab_session(
     let staged_bytes = ticket.compressed_size;
     let room_store = store.clone();
     let scope_cl = space_rec.scope.clone();
+    let snapshot_slot: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let snapshot_slot_tx = std::sync::Arc::clone(&snapshot_slot);
 
     let intent = PreparedWriteIntent {
         scope: space_rec.scope.clone(),
@@ -1884,6 +1900,7 @@ async fn settle_and_update_collab_session(
                     .await?;
                 let stored_wire = StoredCollabSessionV1::from(&out_rec);
                 let resp_bytes = CanonicalStore::encode_command_outcome(&stored_wire)?;
+                *snapshot_slot_tx.lock().expect("collab snapshot slot") = out_rec.yrs_snapshot_blob;
 
                 let cmd_id = new_prefixed_hex_id("cmd_")?;
                 let payload_id = format!("eff:{cmd_id}");
@@ -1929,7 +1946,8 @@ async fn settle_and_update_collab_session(
     };
 
     let stored: StoredCollabSessionV1 = deadline.submit(store, budget, intent).await?;
-    stored.try_into()
+    let snapshot = snapshot_slot.lock().expect("collab snapshot slot").take();
+    stored.into_record(snapshot)
 }
 
 /// Updates the collaborative state in the transaction that owns the carrier revision.

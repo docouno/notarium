@@ -4,10 +4,83 @@ use notarium_core::{
     auth::{EngineAuthContext, ResourceFacts, Space},
     classes::DocClass,
     error::PortError,
-    ids::{AgentRunId, ChatThreadId, ContentDigest, FolderId, JobId, NoteId},
+    ids::{AgentRunId, ChatThreadId, ContentDigest, FolderId, JobId, NoteId, RevisionId, SpaceSeq},
     model::{FolderRef, HistoryScope, NoteRef},
     ports::{AbilityScope, AuthorityGuard, LinkTarget, ResolvedMemoryTarget},
+    receipt::MutationReceiptToken,
 };
+
+pub(crate) trait VerifyReplayedOutcome: serde::de::DeserializeOwned {
+    fn verify_replayed(
+        &self,
+        scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &CommandIdentitySpec,
+    ) -> Result<(), PortError>;
+}
+
+pub(crate) fn verify_receipt_token(
+    receipt: &MutationReceiptToken,
+    scope: &HistoryScope,
+    canonical_seq: SpaceSeq,
+) -> Result<(), PortError> {
+    if receipt.scope() != scope || receipt.seq() != canonical_seq {
+        return Err(crate::codec::internal_not_committed(
+            "corrupt_replayed_receipt",
+            "replayed receipt scope or sequence does not match command_receipts row",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn corrupt_replayed_target(detail: &'static str) -> PortError {
+    crate::codec::internal_not_committed("corrupt_replayed_receipt", detail)
+}
+
+macro_rules! impl_non_idempotent_outcome {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl VerifyReplayedOutcome for $ty {
+                fn verify_replayed(
+                    &self,
+                    _scope: &HistoryScope,
+                    _canonical_seq: SpaceSeq,
+                    _idemp: &CommandIdentitySpec,
+                ) -> Result<(), PortError> {
+                    Err(corrupt_replayed_target(
+                        "non-idempotent command cannot replay a stored receipt",
+                    ))
+                }
+            }
+        )+
+    };
+}
+
+impl_non_idempotent_outcome!(
+    u8,
+    (u64, String),
+    (u64, u64, Vec<(String, String)>),
+    FolderRef,
+    FolderId,
+    (FolderRef, RevisionId, SpaceSeq),
+    (RevisionId, SpaceSeq),
+);
+
+impl VerifyReplayedOutcome for u64 {
+    fn verify_replayed(
+        &self,
+        _scope: &HistoryScope,
+        canonical_seq: SpaceSeq,
+        idemp: &CommandIdentitySpec,
+    ) -> Result<(), PortError> {
+        if idemp.authority.is_some() || *self != canonical_seq.get() {
+            return Err(corrupt_replayed_target(
+                "replayed sequence outcome mismatch or unexpected authority",
+            ));
+        }
+        Ok(())
+    }
+}
 
 use super::CommandIdentitySpec;
 use crate::{
@@ -251,6 +324,77 @@ impl UnboundCommand {
 }
 
 impl CommandIdentitySpec {
+    pub(crate) fn matches_note_target(&self, note: &NoteId) -> bool {
+        let Some(authority) = self.authority.as_deref() else {
+            return true;
+        };
+        match &authority.policy {
+            ReplayPolicy::Documents(targets) | ReplayPolicy::Vault(targets, _) => {
+                let mut primary = targets.iter().filter_map(|t| match t {
+                    ReplayResource::Write(n)
+                    | ReplayResource::WriteUnpurged(n)
+                    | ReplayResource::WriteUnpurgedClass(n, _)
+                    | ReplayResource::Create(n, ..)
+                    | ReplayResource::CreateAt(n, _)
+                    | ReplayResource::Move(n, ..)
+                    | ReplayResource::MoveAt(n)
+                    | ReplayResource::View(n) => Some(n),
+                    _ => None,
+                });
+                primary.next().is_none_or(|expected| expected == note)
+            }
+            ReplayPolicy::Memory { target, .. } => &target.note.note_id == note,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn matches_folder_target(&self, folder: &FolderId) -> bool {
+        let Some(authority) = self.authority.as_deref() else {
+            return true;
+        };
+        match &authority.policy {
+            ReplayPolicy::ManageProject(expected) => expected == folder,
+            ReplayPolicy::Documents(targets) => targets
+                .iter()
+                .find_map(|t| match t {
+                    ReplayResource::WriteFolderSubtree(expected, _) => Some(expected),
+                    _ => None,
+                })
+                .is_none_or(|expected| expected == folder),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn matches_chat_thread(&self, thread: &ChatThreadId) -> bool {
+        let Some(authority) = self.authority.as_deref() else {
+            return true;
+        };
+        matches!(
+            &authority.policy,
+            ReplayPolicy::Chat {
+                thread: expected,
+                ..
+            } if expected == thread
+        )
+    }
+
+    pub(crate) fn matches_job_target(&self, job: &JobId) -> bool {
+        let Some(authority) = self.authority.as_deref() else {
+            return true;
+        };
+        matches!(
+            &authority.policy,
+            ReplayPolicy::Job(expected, ..) if expected.as_ref().is_none_or(|id| id == job)
+        )
+    }
+
+    pub(crate) fn is_chat_policy(&self) -> bool {
+        let Some(authority) = self.authority.as_deref() else {
+            return true;
+        };
+        matches!(&authority.policy, ReplayPolicy::Chat { .. })
+    }
+
     pub(crate) fn ability_scope(&self) -> Option<&AbilityScope> {
         self.authority.as_ref()?.ability_scope.as_ref()
     }

@@ -360,11 +360,13 @@ pub enum BoardGroupFieldKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "placement", rename_all = "snake_case")]
+#[serde(tag = "placement", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SemanticPlacement {
     InGroup {
         group: GroupKey,
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         predecessor: Option<NoteId>,
+        #[serde(deserialize_with = "super::control::deserialize_required_option")]
         successor: Option<NoteId>,
     },
     OutsideView,
@@ -744,7 +746,12 @@ pub trait EventBusPort: Send + Sync {
     ) -> PortFuture<'_, Box<dyn PortStream<SpaceEvent>>>;
 }
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", content = "target", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "target",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum RevocationSelector {
     Principal(PrincipalId),
     Session(AuthSessionId),
@@ -771,6 +778,7 @@ pub enum RevocationSelector {
 pub type AuthorityVersion = u64;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VersionedSelector {
     pub selector: RevocationSelector,
     pub observed_version: AuthorityVersion,

@@ -957,8 +957,12 @@ async fn prepare_links_journaled(
     let mut link_target_scopes = BTreeSet::new();
     let mut link_target_notes = LinkTargetNotes::new();
     let mut created_meta_verified = false;
-    let mut refreshed_after_active_miss = false;
-    let mut trashed_replay_targets: Vec<(NoteId, Option<FolderId>)> = Vec::new();
+    let mut visited_ids = BTreeSet::new();
+    let mut trashed_replay_targets: Vec<(
+        NoteId,
+        Option<FolderId>,
+        notarium_core::classes::ClassifiedMetadata,
+    )> = Vec::new();
     let mut loop_err: Option<PortError> = None;
     for (link_idx, link) in draft.draft.links.iter().enumerate() {
         let scope = call.refresh_space(&placement.read_scope)?;
@@ -1004,22 +1008,26 @@ async fn prepare_links_journaled(
                                         if let Some(live_class) = live_class {
                                             link_target_scopes.insert((live_project, live_class));
                                         }
+                                        visited_ids.insert(note.clone());
                                         return Ok(target);
                                     }
                                     Err(PortError::Domain(DomainError::ResourceNotFound)) => {
-                                        let ids_to_refresh: Vec<NoteId> =
-                                            if !refreshed_after_active_miss {
-                                                refreshed_after_active_miss = true;
-                                                let mut seen = BTreeSet::new();
-                                                draft.draft.links[link_idx..]
-                                                    .iter()
-                                                    .filter_map(|l| l.to.as_deref())
-                                                    .filter_map(|id| NoteId::parse(id).ok())
-                                                    .filter(|id| seen.insert(id.clone()))
-                                                    .collect()
-                                            } else {
-                                                vec![note.clone()]
-                                            };
+                                        let mut seen = BTreeSet::new();
+                                        let mut ids_to_refresh: Vec<NoteId> = Vec::new();
+                                        if seen.insert(note.clone()) {
+                                            ids_to_refresh.push(note.clone());
+                                        }
+                                        for later in &draft.draft.links[link_idx + 1..] {
+                                            if let Some(id) = later
+                                                .to
+                                                .as_deref()
+                                                .and_then(|raw_id| NoteId::parse(raw_id).ok())
+                                                && !visited_ids.contains(&id)
+                                                && seen.insert(id.clone())
+                                            {
+                                                ids_to_refresh.push(id);
+                                            }
+                                        }
                                         let mut refreshed = call
                                             .fetch_live_note_metadata_chunked(
                                                 &scope,
@@ -1058,6 +1066,12 @@ async fn prepare_links_journaled(
                             .insert(observed_project.clone());
                         link_target_scopes.insert((observed_project, observed.current_class()));
                         corpus::admit_note_metadata_write(call, &scope, &observed).await?;
+                        trashed_replay_targets.push((
+                            note.clone(),
+                            planned_project,
+                            observed.clone(),
+                        ));
+                        visited_ids.insert(note.clone());
                         if !created_meta_verified {
                             let write_scope = if call.is_in_app() {
                                 call.refresh_space(&placement.write_scope)?
@@ -1092,7 +1106,6 @@ async fn prepare_links_journaled(
                             .await?;
                             created_meta_verified = true;
                         }
-                        trashed_replay_targets.push((note.clone(), planned_project));
                         Ok(LinkTarget::Note(note))
                     } else {
                         Ok(LinkTarget::Note(note))
@@ -1144,8 +1157,8 @@ async fn prepare_links_journaled(
             let mut preload_ids = BTreeSet::new();
             let preload_metas: Vec<_> = trashed_replay_targets
                 .iter()
-                .filter(|(note, _)| preload_ids.insert(note))
-                .filter_map(|(note, _)| batch_metas.get(note).cloned())
+                .filter(|(note, _, _)| preload_ids.insert(note))
+                .map(|(_, _, observed)| observed.clone())
                 .collect();
             if trashed_target_snap.is_none() {
                 let live_space =
@@ -1154,8 +1167,7 @@ async fn prepare_links_journaled(
             }
             super::preload_hidden_note_containers(call, &scope, &preload_metas).await?;
             let mut scope = call.reconfine_post_write_keeping_caches(scope).await?;
-            for (note, planned_project) in &trashed_replay_targets {
-                let observed = batch_metas.get(note).ok_or(DomainError::ResourceNotFound)?;
+            for (_, planned_project, observed) in &trashed_replay_targets {
                 let observed_project = observed.current_project().map(|p| p.folder_id);
                 let (container_project, next_scope) =
                     super::witness_hidden_note_container(call, &scope, observed, reconfinement)

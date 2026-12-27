@@ -2470,6 +2470,8 @@ mod tests {
         use PostgresSpoolValue::{Int, Null, Text};
         // Link a new entry to an old branch whose last entry has already
         // fallen out of the window. Only one extra pass is needed.
+        let empty_scope =
+            serde_json::to_string(&notarium_core::ports::BranchEgressScope::default()).unwrap();
         for (target, anchor, valid) in [(1, Some(16), true), (2, Some(16), false), (1, None, false)]
         {
             let mut passes = 0;
@@ -2509,7 +2511,7 @@ mod tests {
                     };
                     keys.chat_branch(&row)?;
                     if keys.replay == ReplayMode::None {
-                        let scope = (seq == 16).then_some("{}");
+                        let scope = (seq == 16).then_some(empty_scope.as_str());
                         keys.branches
                             .check_scope("legacySpace1", scope, false, true)?;
                     }
