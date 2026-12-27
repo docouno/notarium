@@ -123,30 +123,30 @@ mod tests {
             );
             assert_eq!(local.is_ok(), valid, "SQLite {change}: {local:?}");
 
-            // Every row must pass on its own. Replay the logical records through
-            // the PostgreSQL relational checks with a forced partition split.
+            // Replay logical records through both single-row and PostgreSQL
+            // relational checks with a forced partition split.
             let mut rows = Vec::new();
-            for &table in TargetTable::ALL {
-                table
-                    .visit_sqlite_snapshot(db, |record| {
-                        checks.check_control(&record, None)?;
-                        rows.push(serde_json::to_vec(&record).unwrap());
-                        Ok(())
-                    })
-                    .unwrap();
-            }
-            let cloud = relations.verify(&cancellation, |keys| {
-                if keys.bits == 0 {
-                    keys.full = true;
-                    return Ok(());
-                }
-                for bytes in &rows {
-                    let row = serde_json::from_slice(bytes).unwrap();
-                    checks.check_control(&row, Some(keys))?;
-                    keys.control(&row)?;
-                    keys.control_links(row, &[], &mut SpaceIdentities::default())?;
-                }
-                Ok(())
+            let row_check = TargetTable::ALL.iter().try_for_each(|&table| {
+                table.visit_sqlite_snapshot(db, |record| {
+                    checks.check_control(&record, None)?;
+                    rows.push(serde_json::to_vec(&record).unwrap());
+                    Ok(())
+                })
+            });
+            let cloud = row_check.and_then(|()| {
+                relations.verify(&cancellation, |keys| {
+                    if keys.bits == 0 {
+                        keys.full = true;
+                        return Ok(());
+                    }
+                    for bytes in &rows {
+                        let row = serde_json::from_slice(bytes).unwrap();
+                        checks.check_control(&row, Some(keys))?;
+                        keys.control(&row)?;
+                        keys.control_links(row, &[], &mut SpaceIdentities::default())?;
+                    }
+                    Ok(())
+                })
             });
             assert_eq!(cloud.is_ok(), valid, "PostgreSQL {change}");
             db.execute_batch("ROLLBACK TO change; RELEASE change")
@@ -257,7 +257,7 @@ mod tests {
                 ("UPDATE agent_schedules SET next_slot_utc_ms=NULL", true),
                 (
                     "UPDATE agent_schedule_runs SET keeper_log_id=NULL,keeper_project_folder_id=NULL",
-                    true,
+                    false,
                 ),
                 (
                     "UPDATE agent_schedules SET title='',init_prompt='',deleted_at=updated_at,revision=config_revision",

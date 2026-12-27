@@ -1,7 +1,7 @@
 mod proposal;
 
 pub(in super::super) use proposal::{
-    ProposalLink, apply_links, describe_links, is_valid_link_item, plan_links,
+    LinkProposalContext, ProposalLink, apply_links, describe_links, is_valid_link_item, plan_links,
     validate_link_proposal_input,
 };
 
@@ -938,9 +938,18 @@ async fn authorize_target(
                 corpus::admit_note_metadata_write(call, scope, &current.metadata).await?;
             } else {
                 corpus::note_metadata(call, scope, &current.metadata).await?;
+                if allow_trashed_replay
+                    && call.is_in_app()
+                    && current.metadata.current_project().map(|p| p.folder_id) != *project
+                {
+                    corpus::witness_folder_project_change(call, scope)?;
+                }
             }
         } else if !target_trashed {
-            corpus::record_note_origin_by_id(call, scope, note).await?;
+            let origin_project = corpus::record_note_origin_by_id(call, scope, note).await?;
+            if allow_trashed_replay && call.is_in_app() && origin_project != *project {
+                corpus::witness_folder_project_change(call, scope)?;
+            }
         }
         return Ok(Some(live_scope));
     }
@@ -2318,7 +2327,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }));
             if call.is_in_app() && !hidden {
                 out.accepted_failed
-                    .push((index, prepared.plan, BranchEgressScope::default()));
+                    .push((index, prepared.plan, prepared.egress));
                 *out.any_failed_mid_loop_async = true;
             }
         }

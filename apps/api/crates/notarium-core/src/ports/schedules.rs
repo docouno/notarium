@@ -84,6 +84,7 @@ pub struct UpdateSchedule {
     pub approved_skills: Option<Vec<AbilityRef>>,
     /// An overdue slot may be retained for catch-up. A replacement due must
     /// match the calendar, be unissued and be at or after the control clock.
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub next_slot: Option<Timestamp>,
     pub paused: bool,
 }
@@ -173,7 +174,8 @@ pub struct ScheduleRunReceipt {
     pub lease: LeaseEpoch,
     pub slot: Timestamp,
     pub reserved_next_slot: Option<Timestamp>,
-    /// Absent for historical runs predating schedule-scoped logs.
+    /// Redacted to `None` when the caller is not authorized to observe the
+    /// schedule's Keeper log thread.
     pub keeper_log: Option<ChatThreadId>,
     pub claimed_revision: ControlRevision,
     pub status: ScheduleRunStatus,

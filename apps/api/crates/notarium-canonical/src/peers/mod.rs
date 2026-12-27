@@ -272,6 +272,7 @@ impl From<StoredContentJobV1> for ContentJob {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCommittedJobV1 {
     value: StoredContentJobV1,
     receipt: MutationReceiptToken,

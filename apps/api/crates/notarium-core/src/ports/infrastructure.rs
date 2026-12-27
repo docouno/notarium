@@ -110,26 +110,6 @@ pub trait StructuralReadPort: Send + Sync {
         ctx: SpaceContext,
         causal: CausalBasis,
     ) -> PortFuture<'_, Box<dyn StructuralSnapshot>>;
-    /// Current canonical fence, including class changes; never the pinned snapshot bit.
-    fn is_live_visible<'a>(
-        &'a self,
-        ctx: &'a SpaceContext,
-        note: &'a NoteId,
-    ) -> PortFuture<'a, bool> {
-        Box::pin(async move {
-            let flags = self
-                .filter_live_visible(
-                    ctx,
-                    std::slice::from_ref(note),
-                    NotePlacementFilter::default(),
-                )
-                .await?;
-            match flags.as_slice() {
-                [flag] => Ok(*flag),
-                _ => Err(DomainError::validation(ValidationReason::InvalidState).into()),
-            }
-        })
-    }
     /// Return current visibility and placement in request order at one live head.
     /// A hidden filter folder matches no notes, even in an authorized child project.
     fn filter_live_visible<'a>(

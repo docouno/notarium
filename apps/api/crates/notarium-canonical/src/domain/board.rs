@@ -1849,6 +1849,7 @@ impl CanonicalStore {
                         group: input.group,
                         rank: placement.target_rank,
                         receipt: receipt_token,
+                        originating_grant: None,
                     };
                     let resp_bytes = encode_msgpack(&wire)?;
                     let sanitized = encode_msgpack(&wire.receipt)?;
@@ -1864,7 +1865,10 @@ impl CanonicalStore {
                                 visibility_seq,
                             )
                             .await?;
-                        super::notes::room_receipt_detail(Some(auth.grant()), &wire)?
+                        Some(encode_msgpack(&StoredCommittedBoardMoveV1 {
+                            originating_grant: Some(auth.grant().clone()),
+                            ..wire
+                        })?)
                     } else {
                         Some(resp_bytes.clone())
                     };

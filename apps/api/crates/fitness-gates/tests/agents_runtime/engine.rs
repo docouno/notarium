@@ -98,6 +98,7 @@ pub struct ProjectionFixtures {
     before_note_metadata: Mutex<Option<MutationPause>>,
     before_note_metadata_for: Mutex<Option<(NoteId, MutationPause)>>,
     before_note_metadata_batch: Mutex<Option<MutationPause>>,
+    before_note_metadata_batch_exact: Mutex<Option<MutationPause>>,
     before_note_delete: Mutex<Option<MutationPause>>,
     before_note_move: Mutex<Option<MutationPause>>,
     before_note_write: Mutex<Option<MutationPause>>,
@@ -236,6 +237,12 @@ impl ProjectionFixtures {
         &self,
     ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
         MutationPause::install(&self.before_note_metadata_batch)
+    }
+
+    pub fn pause_note_metadata_batch_exact(
+        &self,
+    ) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
+        MutationPause::install(&self.before_note_metadata_batch_exact)
     }
 
     pub fn pause_note_read(&self) -> (oneshot::Receiver<Cancellation>, oneshot::Sender<()>) {
@@ -1328,6 +1335,16 @@ impl NoteReadPort for TestEngine {
                 ctx.budget.cancellation.clone(),
             )
             .await;
+            if requests
+                .iter()
+                .any(|req| matches!(req.causal, CausalBasis::Exact(_)))
+            {
+                MutationPause::enter(
+                    &self.1.before_note_metadata_batch_exact,
+                    ctx.budget.cancellation.clone(),
+                )
+                .await;
+            }
             self.1
                 .note_metadata_batch_calls
                 .fetch_add(1, Ordering::Relaxed);

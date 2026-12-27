@@ -151,7 +151,10 @@ async fn payloads(pg: bool) {
                 expires_at: 300_000,
                 claimed_schedule_revision: 0,
                 approved_skills: "[]".into(),
-                keeper_log_id: None,
+                keeper_log_id: Some(
+                    notarium_control::service::schedule_log_id(&schedule_id, &owner, &space, None)
+                        .to_string(),
+                ),
                 keeper_project_folder_id: None,
                 reserved_next_slot: Some(reserved_next_slot),
                 status: "claimed".into(),
@@ -320,6 +323,20 @@ async fn payloads(pg: bool) {
             ),
         ));
     }
+    let mut missing_keeper_log = make_run(
+        AgentRunId::from_bytes([36; 16]).to_string(),
+        1_700_000_012_000,
+        1_700_000_013_000,
+        base_history.clone(),
+    );
+    if let TargetRecord::AgentScheduleRuns {
+        ref mut keeper_log_id,
+        ..
+    } = missing_keeper_log
+    {
+        *keeper_log_id = None;
+    }
+    cases.push(("missing keeper_log_id", vec![], missing_keeper_log));
     let mut accepted = vec![];
     for (i, (label, mut prefix, row)) in cases.into_iter().enumerate() {
         prefix.push(TargetRecord::Favorites {

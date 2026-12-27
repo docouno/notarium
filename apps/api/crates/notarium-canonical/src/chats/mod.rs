@@ -112,6 +112,7 @@ impl From<StoredChatThreadV1> for ChatThread {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCommittedChatThreadV1 {
     value: StoredChatThreadV1,
     receipt: MutationReceiptToken,
@@ -252,6 +253,7 @@ impl From<StoredChatEntryV1> for ChatEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCommittedChatEntryV1 {
     value: StoredChatEntryV1,
     receipt: MutationReceiptToken,
@@ -301,6 +303,7 @@ enum StoredConsumedPendingV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCommittedConsumedPendingV1 {
     value: StoredConsumedPendingV1,
     receipt: MutationReceiptToken,
@@ -359,6 +362,7 @@ struct StoredRedactedChatV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCommittedRedactedChatV1 {
     value: StoredRedactedChatV1,
     receipt: MutationReceiptToken,
@@ -2579,8 +2583,7 @@ async fn compute_entry_egress_tx(
     merged.merge_from(delta);
     content::check_egress_spaces(space_id, &merged)?;
     let preserve_exact_skills = matches!(auth.kind(), PrincipalKind::Keeper(_));
-    let (collapse_notes, collapse_folders) =
-        merged.plan_bucket_collapse_with_options(preserve_exact_skills);
+    let (collapse_notes, collapse_folders) = merged.plan_bucket_collapse(preserve_exact_skills);
     let mut collapse_taint = notarium_core::auth::PendingTaint::CLEAN;
     if !collapse_notes.is_empty() || !collapse_folders.is_empty() {
         let verified = crate::catalog::egress::verify_witnesses_for_collapse_tx(
@@ -2593,7 +2596,7 @@ async fn compute_entry_egress_tx(
             boundary,
         )
         .await?;
-        merged.collapse_oversized_buckets_with_watermarks_and_options(
+        merged.collapse_oversized_buckets_with_watermarks(
             &verified.watermarks,
             &verified.note_bucket_services,
             preserve_exact_skills,

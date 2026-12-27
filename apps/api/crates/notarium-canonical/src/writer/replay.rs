@@ -773,13 +773,17 @@ impl CommandIdentitySpec {
         }) = self.authority.as_deref()
             && matches!(check.as_ref(), VaultReplayCheck::ObservationOutcome)
         {
-            use crate::{domain::common::StoredExternalObsOutcomeV1, vault};
+            use crate::{
+                domain::common::{StoredExternalObsOutcomeV1, StoredExternalObsReceiptV1},
+                vault,
+            };
 
-            let outcome = crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
+            let receipt: StoredExternalObsReceiptV1 =
+                crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
             let StoredExternalObsOutcomeV1::Committed {
                 vault_binding: Some((generation, root_identity)),
                 ..
-            } = outcome
+            } = receipt.result
             else {
                 return Err(vault::observation_changed());
             };

@@ -477,6 +477,7 @@ pub fn chat_thread_kind_from_db(value: &str) -> Result<ChatThreadKind, PortError
 /// Historical point reads, causal overlays, and cold seeds decode this snapshot at
 /// `visibility_seq <= cutoff` rather than reading mutable head rows.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RevisionMetadataEnvelope {
     pub version: u8,
     pub payload: RevisionMetadataPayload,
@@ -523,7 +524,12 @@ impl RevisionMetadataEnvelope {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum RevisionMetadataPayload {
     Note(NoteRevisionMetadata),
     Folder(FolderRevisionMetadata),
@@ -533,8 +539,8 @@ pub enum RevisionMetadataPayload {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteRevisionMetadata {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folder_page: bool,
     pub note_id: NoteId,
     pub parent_folder_id: FolderId,
@@ -543,39 +549,47 @@ pub struct NoteRevisionMetadata {
     pub slug_fold: String,
     pub title: String,
     pub doc_class: DocClass,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub memory_slot: Option<MemorySlotBinding>,
     pub lifecycle: Lifecycle,
     pub visibility_mask: i32,
     pub byte_size: u64,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub content_digest: Option<ContentDigest>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub schema_revision: Option<RevisionId>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub raw_fields: Option<BTreeMap<String, YamlValue>>,
     pub evaluated_fields: BTreeMap<String, FieldObservation<FieldValue>>,
     pub diagnostics: Vec<Diagnostic>,
     /// Preserves the restored pre-run note `updated_at` on rollback restoration
     /// revisions while keeping wall-clock `revisions.created_at_{sec,nsec}`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub logical_updated_at: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FolderRevisionMetadata {
     /// Only folder creations inside one confirmed proposal share this witness.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub confirmation: Option<ContentDigest>,
     pub folder_id: FolderId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub parent_folder_id: Option<FolderId>,
     pub is_root: bool,
     pub slug: String,
     pub slug_fold: String,
     pub display_name: String,
     pub is_project: bool,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub project_slug: Option<String>,
     pub project_archived: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub root_project_display_name: Option<String>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub description: Option<String>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub cover_note_id: Option<NoteId>,
     pub write_locked: bool,
     pub lifecycle: Lifecycle,
@@ -587,6 +601,7 @@ pub struct ThreadRevisionMetadata {
     pub thread_id: ChatThreadId,
     pub kind: ChatThreadKind,
     pub owner_id: PrincipalId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub project_folder_id: Option<FolderId>,
     pub title: String,
     pub head_leaf_seq: ThreadEntrySeq,
@@ -608,6 +623,7 @@ impl ThreadRevisionMetadata {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RankRevisionMetadata {
     pub view_note_id: NoteId,
     pub view_key: ViewKey,
@@ -616,12 +632,14 @@ pub struct RankRevisionMetadata {
     pub sort_rank_lexo: String,
     pub placement_revision: RevisionId,
     pub placement_actor_id: PrincipalId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub placement_run_id: Option<AgentRunId>,
     pub is_pma_normalization: bool,
     pub removed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentRunRevisionMetadata {
     pub run_id: AgentRunId,
     pub last_seq: SpaceSeq,
@@ -832,6 +850,34 @@ mod tests {
         assert_eq!(decode(&map).unwrap(), current);
         map["payload"]["data"]["tainted"] = true.into();
         assert!(matches!(decode(&map), Err(PortError::Internal(_))));
+    }
+
+    #[test]
+    fn revision_metadata_rejects_missing_nullable_and_unknown_envelope_fields() {
+        let current = thread_envelope("Strict".into());
+        let decode = |map: &serde_json::Value| {
+            let bytes = encode_msgpack(map).unwrap();
+            RevisionMetadataEnvelope::decode(&bytes)
+        };
+        let mut missing_nullable = serde_json::to_value(&current).unwrap();
+        missing_nullable["payload"]["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("project_folder_id");
+        assert!(matches!(
+            decode(&missing_nullable),
+            Err(PortError::Internal(_))
+        ));
+
+        let mut unknown_envelope = serde_json::to_value(&current).unwrap();
+        unknown_envelope
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".into(), 1.into());
+        assert!(matches!(
+            decode(&unknown_envelope),
+            Err(PortError::Internal(_))
+        ));
     }
 
     fn thread_revision(size: usize) -> RevisionMetadataEnvelope {

@@ -46,10 +46,12 @@ pub struct RegisterOAuthClient {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OAuthClientInfo {
     pub client_id: String,
     pub client_name: String,
     pub redirect_uris: Vec<String>,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub expires_at_ms: Option<i64>,
 }
 

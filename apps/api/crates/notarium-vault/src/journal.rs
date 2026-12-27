@@ -413,6 +413,7 @@ impl Journal {
                     "vault conflict copy name mismatch",
                 ));
             }
+            validate_desired_ancestors(&path, &desired)?;
             journal.copies.insert(key, (path, desired));
         }
         Ok(journal)
@@ -748,6 +749,7 @@ impl Journal {
     }
 
     pub fn record_conflict_copy(&mut self, path: &Path, desired: &DesiredFile) -> io::Result<()> {
+        validate_desired_ancestors(path, desired)?;
         let key = watcher_key(path);
         self.write(
             &entry_name(key.to_string_lossy().as_ref(), "copy"),
@@ -1217,31 +1219,7 @@ impl Journal {
             ));
         }
         if let Action::Publish(action) = &intent.action {
-            let depth = intent.target.parent().map_or(0, |p| p.components().count());
-            if depth > notarium_core::model::MAX_FOLDER_DEPTH {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "vault intent ancestor depth exceeds limit",
-                ));
-            }
-            if action.desired.ancestors.len() != depth {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "vault intent ancestor depth mismatch",
-                ));
-            }
-            let mut seen = std::collections::HashSet::with_capacity(action.desired.ancestors.len());
-            if !action
-                .desired
-                .ancestors
-                .iter()
-                .all(|folder| seen.insert(folder))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "vault intent duplicate ancestor folder",
-                ));
-            }
+            validate_desired_ancestors(&intent.target, &action.desired)?;
         }
         Ok(())
     }
@@ -1249,6 +1227,30 @@ impl Journal {
     fn write<T: Serialize>(&self, name: &str, record: &T) -> io::Result<()> {
         write_record(&self.dir, name, record, MAX_ENTRY_BYTES)
     }
+}
+
+fn validate_desired_ancestors(target: &Path, desired: &DesiredFile) -> io::Result<()> {
+    let depth = target.parent().map_or(0, |p| p.components().count());
+    if depth > notarium_core::model::MAX_FOLDER_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vault ancestor depth exceeds limit",
+        ));
+    }
+    if desired.ancestors.len() != depth {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vault ancestor depth mismatch",
+        ));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(desired.ancestors.len());
+    if !desired.ancestors.iter().all(|folder| seen.insert(folder)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vault duplicate ancestor folder",
+        ));
+    }
+    Ok(())
 }
 
 fn minimal_watcher_prefixes(paths: &std::collections::HashSet<PathBuf>) -> Vec<PathBuf> {
@@ -1745,7 +1747,7 @@ mod tests {
         let desired = |tag: u8| DesiredFile {
             note: NoteId::from_bytes([1; 16]),
             revision: RevisionId::from_bytes([tag; 16]),
-            ancestors: vec![],
+            ancestors: vec![FolderId::from_bytes([tag; 16])],
             carrier_digest: ContentDigest::from_bytes([tag; 32]),
             disk_digest: ContentDigest::from_bytes([tag + 1; 32]),
             conversion_path: None,
@@ -1783,6 +1785,39 @@ mod tests {
             .clear_conflict_copy(Path::new("Notes/Doc.conflict-01.md"))
             .unwrap();
         assert!(copy_files().is_empty());
+
+        // Malformed `.copy` records (ancestor depth mismatch or duplicate) must fail on write & reopen.
+        let mut bad_depth = desired(4);
+        bad_depth.ancestors.clear();
+        assert_eq!(
+            reopened
+                .record_conflict_copy(Path::new("Notes/Bad.conflict-01.md"), &bad_depth)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let bad_name = entry_name(
+            watcher_key(Path::new("Notes/Bad.conflict-01.md"))
+                .to_string_lossy()
+                .as_ref(),
+            "copy",
+        );
+        reopened
+            .dir
+            .write(
+                &bad_name,
+                serde_json::to_vec(&(PathBuf::from("Notes/Bad.conflict-01.md"), bad_depth))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            Journal::open(&private, &binding)
+                .err()
+                .expect("malformed .copy must fail Journal::open")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        reopened.dir.remove_file(&bad_name).unwrap();
     }
 
     #[cfg(unix)]

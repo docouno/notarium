@@ -315,16 +315,24 @@ async fn admit_proposal_targets(
                 .confined_space(scope.scope().clone())
                 .await?
                 .restrict_to_project(&project.folder)?;
-            corpus::authorize_folder_direct_write_with_witness(
+            let live_folder = corpus::authorize_folder_direct_write_with_witness(
                 planning,
                 &writer,
                 Some((call, &scope)),
-                &project.folder,
-                class,
-                required_read,
-                corpus::ReadOnlyReconfinement::Immediate,
+                corpus::FolderWriteCheck {
+                    target: &project.folder,
+                    expected_project: Some(Some(&project.folder.folder_id)),
+                    class,
+                    required_read,
+                    reconfinement: corpus::ReadOnlyReconfinement::Immediate,
+                },
             )
             .await?;
+            if live_folder.project.as_ref() != Some(&project.folder.folder_id) {
+                corpus::witness_folder_project_change(call, &scope)
+                    .map_err(|err| call.collapse_hidden(err))?;
+                return Err(DomainError::ResourceNotFound.into());
+            }
             // Carry the exact FolderRef and provider-visible prefix into the
             // plan. A concurrent rename must not redirect a second lookup.
             return Ok(AdmittedProposalTarget::Project(
@@ -488,14 +496,18 @@ pub(super) async fn prepare(
     let draft_res: Result<Draft, PortError> = super::box_future(|| async {
         let action = match call.tool {
             ToolName::Link | ToolName::LinkMany => {
+                let link_ctx = organize::LinkProposalContext {
+                    binding_source: &binding.source,
+                    trigger_foreign_spaces: &trigger_foreign_spaces,
+                    trigger_histories: &trigger_histories,
+                };
                 let (links, observed_spaces) = super::box_future(|| {
                     organize::plan_links(
                         &planning,
                         call,
                         args,
                         note_scope,
-                        &trigger_foreign_spaces,
-                        &trigger_histories,
+                        link_ctx,
                         &mut plan_observed_histories,
                     )
                 })
@@ -513,7 +525,15 @@ pub(super) async fn prepare(
                 .map(ProposedAction::Memory)?
             }
             _ => super::box_future(|| {
-                note_tools::plan_proposal(&planning, call, call.tool, args, project, note_scope)
+                note_tools::plan_proposal(
+                    &planning,
+                    call,
+                    call.tool,
+                    args,
+                    project,
+                    note_scope,
+                    &binding.source,
+                )
             })
             .await
             .map(ProposedAction::Notes)?,
@@ -1261,8 +1281,9 @@ pub(super) async fn needs_proposal(
                 "ref"
             };
             let note = reference(args, arg)?;
-            match corpus::locate_note_preflight(call, &note).await {
-                Ok((scope, located)) => {
+            match corpus::locate_note_preflight_deferred(call, &note).await {
+                Ok(corpus::PreflightNoteLocation::Single(found)) => {
+                    let (scope, located) = *found;
                     if external(&scope.scope().space_id) {
                         trigger_histories.insert(scope.scope().clone());
                         if scope.auth().can_access_space_wide(&scope.scope().space_id) {
@@ -1277,6 +1298,33 @@ pub(super) async fn needs_proposal(
                     } else {
                         false
                     }
+                }
+                Ok(corpus::PreflightNoteLocation::Collision(collision)) => {
+                    let mut known_scopes: Vec<super::RejectedKnownScope<'_>> = collision
+                        .known_notes
+                        .iter()
+                        .map(|(history, facts)| super::RejectedKnownScope::NoteFacts {
+                            history,
+                            facts,
+                        })
+                        .collect();
+                    if !collision
+                        .known_notes
+                        .iter()
+                        .any(|(history, _)| history == &binding.source)
+                    {
+                        known_scopes.push(super::RejectedKnownScope::SpaceOnly(&binding.source));
+                    }
+                    let settled = call
+                        .settle_rejected_error_egress(
+                            pre_needs_checkpoint.clone(),
+                            pre_needs_checkpoint,
+                            &known_scopes,
+                            collision.foreign,
+                            collision.error,
+                        )
+                        .await?;
+                    return Err(settled);
                 }
                 Err(error) if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) => {
                     let replayed_res = if call.tool == ToolName::Link {
@@ -1416,7 +1464,7 @@ pub(super) async fn needs_proposal(
                     if !collision
                         .known_notes
                         .iter()
-                        .any(|(history, _)| history.space_id == binding.source.space_id)
+                        .any(|(history, _)| history == &binding.source)
                     {
                         known_scopes.push(super::RejectedKnownScope::SpaceOnly(&binding.source));
                     }

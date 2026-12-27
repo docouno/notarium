@@ -606,7 +606,9 @@ fn can_view_graph_query(
             .can_view_folder(&facts.space, facts.project.as_ref())?;
     }
     if let GraphTier::Neighborhood { note, .. } = tier {
-        let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, note, true)? else {
+        let LiveNoteStatus::ActiveVisible(facts) =
+            permit.classify(ctx, note, true, Default::default())?
+        else {
             return Err(DomainError::ResourceNotFound.into());
         };
         ctx.auth().can_view_resource(&facts)?;
@@ -699,7 +701,9 @@ fn authorize_plain_note(
     ctx: &SpaceContext,
     note: &NoteId,
 ) -> Result<(), PortError> {
-    let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, note, true)? else {
+    let LiveNoteStatus::ActiveVisible(facts) =
+        permit.classify(ctx, note, true, Default::default())?
+    else {
         return Err(DomainError::ResourceNotFound.into());
     };
     ctx.auth().check_read(&facts)?.commit(ctx.auth());

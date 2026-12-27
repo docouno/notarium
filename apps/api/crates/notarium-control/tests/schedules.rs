@@ -396,6 +396,7 @@ async fn exercise(pg: bool) {
         .await
         .unwrap();
     assert_eq!(runs2.items[0].run, run2);
+    let space_reads_before_live = fixture.catalog.space_reads.load(Ordering::SeqCst);
     assert_eq!(
         service
             .episode_project_hint(
@@ -405,6 +406,49 @@ async fn exercise(pg: bool) {
             .await,
         Err(PortError::Domain(DomainError::ResourceNotFound)),
         "live Keeper calling episode_project_hint must get ResourceNotFound"
+    );
+    assert_eq!(
+        fixture.catalog.space_reads.load(Ordering::SeqCst),
+        space_reads_before_live,
+        "live Keeper episode_project_hint must perform zero Canonical space reads"
+    );
+    // Live Keeper whose attached in-app provider consent is missing/expired must fail
+    // closed with AuthenticationFailed (never leaking Provider::Unavailable) with 0 Canonical reads.
+    let keeper2_space = keeper2.scope().space_id.clone();
+    let keeper2_iap = keeper2
+        .auth()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0xE1; 16]),
+                model: ModelProfileId::from_bytes([0xE2; 16]),
+                primary_space: keeper2_space.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([(
+                keeper2_space,
+                ProviderSpaceGrant {
+                    read_classes: BTreeSet::from([DocClass::UserDoc]),
+                    project_root: None,
+                },
+            )]),
+        )
+        .unwrap();
+    let space_reads_before_iap = fixture.catalog.space_reads.load(Ordering::SeqCst);
+    assert_eq!(
+        service
+            .episode_project_hint(
+                AccountContext::new(keeper2_iap, budget()),
+                notarium_core::ids::EpisodeId::from_bytes([99; 16]),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AuthenticationFailed)),
+        "Keeper with unavailable/expired in-app provider consent must fail closed with AuthenticationFailed"
+    );
+    assert_eq!(
+        fixture.catalog.space_reads.load(Ordering::SeqCst),
+        space_reads_before_iap,
+        "Keeper provider-revalidation failure in episode_project_hint must perform zero Canonical reads"
     );
     let update = AccountMutation {
         identity: identity(&service, &ctx, 2).await,
@@ -450,6 +494,7 @@ async fn exercise(pg: bool) {
             .await
             .is_err()
     );
+    let space_reads_before_paused = fixture.catalog.space_reads.load(Ordering::SeqCst);
     assert_eq!(
         service
             .episode_project_hint(
@@ -459,6 +504,11 @@ async fn exercise(pg: bool) {
             .await,
         Err(PortError::Domain(DomainError::AuthenticationFailed)),
         "paused Keeper calling episode_project_hint must fail closed with AuthenticationFailed"
+    );
+    assert_eq!(
+        fixture.catalog.space_reads.load(Ordering::SeqCst),
+        space_reads_before_paused,
+        "paused Keeper episode_project_hint must perform zero Canonical space reads"
     );
     service.update_schedule(ctx.clone(), update).await.unwrap();
     let resumed = service

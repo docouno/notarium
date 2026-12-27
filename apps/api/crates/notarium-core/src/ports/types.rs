@@ -234,8 +234,10 @@ pub enum NoteDestination {
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateNote {
     pub note: NoteId,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub parent: Option<FolderId>,
     pub slug: String,
     pub class: DocClass,
@@ -243,6 +245,7 @@ pub struct CreateNote {
     pub folder_page: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateNoteAt {
     pub note: NoteId,
     pub destination: NoteDestination,
@@ -329,6 +332,7 @@ pub struct MoveNote {
     pub slug: String,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoveNoteTo {
     pub note: NoteId,
     pub destination: NoteDestination,
@@ -370,11 +374,13 @@ pub struct RenameProject {
     pub display_name: Option<String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteRevision {
     pub note: NoteId,
     pub revision: RevisionId,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NotePlacement {
     pub note: NoteId,
     pub revision: RevisionId,
@@ -389,6 +395,7 @@ impl NotePlacement {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FolderRevision {
     pub folder: FolderRef,
     pub revision: RevisionId,
@@ -1072,16 +1079,10 @@ impl BranchEgressScope {
     }
 
     /// Return exact witnesses in `self` that will be absorbed into existing
-    /// buckets or collapsed into newly oversized buckets.
-    pub fn plan_bucket_collapse(&self) -> (Vec<NoteEgressWitness>, Vec<FolderEgressWitness>) {
-        self.plan_bucket_collapse_with_options(false)
-    }
-
-    /// Return exact witnesses in `self` that will be absorbed into existing
     /// buckets or collapsed into newly oversized buckets. When
     /// `preserve_exact_skills` is true (Keeper runs), `DocClass::Skill` note
     /// witnesses are kept exact so Keepers never fail bucket-level class checks.
-    pub fn plan_bucket_collapse_with_options(
+    pub fn plan_bucket_collapse(
         &self,
         preserve_exact_skills: bool,
     ) -> (Vec<NoteEgressWitness>, Vec<FolderEgressWitness>) {
@@ -1162,20 +1163,9 @@ impl BranchEgressScope {
     /// with the verified canonical `(HistoryIncarnation, SpaceSeq)` watermark
     /// of its Space (keeping the minimum watermark when merging into an
     /// existing bucket of the same incarnation, and failing closed on
-    /// incarnation drift).
+    /// incarnation drift). When `preserve_exact_skills` is true (Keeper runs),
+    /// `DocClass::Skill` note witnesses remain exact.
     pub fn collapse_oversized_buckets_with_watermarks(
-        &mut self,
-        watermarks: &BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>,
-        note_bucket_services: &BTreeMap<NoteBucketKey, bool>,
-    ) -> DomainResult<()> {
-        self.collapse_oversized_buckets_with_watermarks_and_options(
-            watermarks,
-            note_bucket_services,
-            false,
-        )
-    }
-
-    pub fn collapse_oversized_buckets_with_watermarks_and_options(
         &mut self,
         watermarks: &BTreeMap<SpaceId, (HistoryIncarnation, SpaceSeq)>,
         note_bucket_services: &BTreeMap<NoteBucketKey, bool>,
@@ -1982,9 +1972,11 @@ pub enum JobState {
 }
 /// A preflight rejection visible to the original import caller on a job detail read.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportDiagnostic {
     pub reason: ValidationReason,
     /// A portable relative archive path, omitted when the entry name itself is unsafe.
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub path: Option<String>,
 }
 

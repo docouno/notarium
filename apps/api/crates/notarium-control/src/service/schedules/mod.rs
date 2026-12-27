@@ -181,7 +181,7 @@ fn scoped_receipt(
     Ok(value)
 }
 
-pub(crate) fn schedule_log_id(
+pub fn schedule_log_id(
     schedule: &ScheduleId,
     owner: &str,
     space: &SpaceId,

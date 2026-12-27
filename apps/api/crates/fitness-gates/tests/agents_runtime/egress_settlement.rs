@@ -1013,6 +1013,16 @@ async fn exercise(pg: bool) {
         )
     })
     .await;
+    boxed_step(|| {
+        incarnation_destination_and_ability_regressions(
+            &case,
+            &shared,
+            &foreign_local,
+            &peer,
+            &binding,
+        )
+    })
+    .await;
     boxed_step(|| replay_and_egress_consistency_regressions(&case, &project, &peer)).await;
     boxed_step(|| trashed_project_links(&case, &project)).await;
     boxed_step(|| rejected_title_links(&case, &project)).await;
@@ -8445,7 +8455,7 @@ async fn writer_fence_and_proposal_settlement_regressions(
 
     // 17. `note_tools::rename`: non-`Move` project drift witnessed `space_metadata` in
     // `route_inner`; if the note moves back to `work` and consent narrows to `project_only = Some(work)`
-    // before `receipt_result`, `rename_note` must propagate `space_metadata_probed` and fail closed
+    // before `receipt_result`, `rename_note` must propagate `SpaceWitness::ProjectDrift` and fail closed
     // instead of returning `Ok` with unconsented `space_metadata`.
     let ren_drift_id = scoped_note(6, 34);
     case.note(work, ren_drift_id.clone(), "ren-drift", DocClass::UserDoc)
@@ -11677,7 +11687,7 @@ async fn batch_link_and_confinement_regressions(
         )),
         fixture.control.clone(),
     );
-    let (cm_cl_arr, cm_cl_rel) = reads.pause_note_metadata_batch();
+    let (cm_cl_arr, cm_cl_rel) = reads.pause_note_metadata_batch_exact();
     let mut cm_cl_replay = Box::pin(cm_cl_reg.call_tool_with_egress_for_test(
         McpInvocationContext {
             account: AccountContext::new(cm_cl_auth(), budget()),
@@ -12978,8 +12988,8 @@ async fn batch_link_and_confinement_regressions(
     );
     assert_eq!(
         os_ctrl.select_calls.load(Ordering::SeqCst),
-        5,
-        "4-item link_many in one Space must select provider O(S) times (5, not O(N)=8)"
+        7,
+        "4-item link_many in one foreign Space must select provider O(S) times (7 across foreign + primary binding.source, not O(N)=10)"
     );
 
     // 27(b). `organize/links/proposal.rs`: rejected item with non-empty AgentMemory-only
@@ -13073,8 +13083,8 @@ async fn batch_link_and_confinement_regressions(
     );
     assert_eq!(
         lp_req_ctrl.select_calls.load(Ordering::SeqCst),
-        5,
-        "UserDoc strip must fire exactly at settle_batch_proposal_egress (call 4 of 5)"
+        7,
+        "UserDoc strip must fire at settle_batch_proposal_egress (total 7 selects across foreign + primary binding.source)"
     );
     assert_eq!(
         lp_req_out.structured_content["outcome"],
@@ -16690,10 +16700,20 @@ async fn multi_scope_drift_and_proposal_regressions(
     let fh_del = DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
     let fh_hint_calls = fh_del.episode_project_hint_calls.clone();
     let fh_get_ep_calls = fh_del.get_episode_calls.clone();
+    let fh_shared_calls = Arc::new(AtomicUsize::new(0));
+    let fh_shared_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fh_reg = make_settlement_reg(
         fixture,
         Arc::new(fh_del),
-        default_settlement_catalog(fixture),
+        super::boundary_invariants::settlement_catalog(
+            fixture,
+            SettlementFault::SpaceBudgetOnCall {
+                space: shared.scope().space_id.clone(),
+                target_call: 0,
+                calls: fh_shared_calls.clone(),
+                fired: fh_shared_fired.clone(),
+            },
+        ),
     );
     let (fh_err, fh_egress) = *fh_reg
         .call_personal_tool_with_egress_for_test(
@@ -16728,6 +16748,12 @@ async fn multi_scope_drift_and_proposal_regressions(
         0,
         "InAppProvider use_skill must never call get_episode"
     );
+    assert_eq!(
+        fh_shared_calls.load(Ordering::SeqCst),
+        0,
+        "UserDoc-only foreign episode project_hint must fail before catalog.space(shared)"
+    );
+    assert!(!fh_shared_fired.load(Ordering::SeqCst));
     assert!(
         fh_egress.is_empty(),
         "unconsented foreign episode project_hint must emit zero egress: {fh_egress:?}"
@@ -17111,7 +17137,7 @@ async fn multi_scope_drift_and_proposal_regressions(
             );
             assert_eq!(
                 post_pause_selects, 4,
-                "control primary A->A must run record_known_or_id_note_witness (1) + reconfine_note_readonly_witness (1) + verify_egress_batch_fresh (2) = 4 selects (removing reconfine_note_readonly_witness drops this to 3)"
+                "control primary A->A must run confine_post_write_scope (1) + reconfine_note_readonly_witness (1) + verify_egress_batch_fresh (2) = 4 selects (removing reconfine_note_readonly_witness drops this to 3)"
             );
             assert!(
                 km_egress
@@ -18410,16 +18436,15 @@ async fn replay_and_egress_consistency_regressions(
     );
     assert!(pf_cs_pin_egress.is_empty());
 
-    // `ability_tools.rs` records `(resolved, None, Some(hint.folder_id))` BEFORE
-    // `project_for_folder(call, hint)`: inject a one-shot `BudgetExceeded` on `catalog.space`
-    // call #1 inside `project_for_folder` (call #0 is `resolve_space_raw`, BEFORE
-    // `settle_project_lookup_error` runs!) and narrow consent to `peer` on the settlement
+    // `ability_tools.rs` records `(space_ctx, None, Some(hint.folder_id))` BEFORE
+    // `project_for_folder_in(call, &space_ctx, &hint)`: inject `BudgetExceeded` directly on
+    // `catalog.project(work)` inside `project_for_folder_in` (BEFORE `resolve_ability_target_scope`
+    // records any post-lookup scope) and narrow consent to `peer` on the settlement
     // `select_provider` call (`flip_after_selects = Some(1)`, after `resolve_space_raw`'s
     // `confined_space` select #0): wide run returns `BudgetExceeded`, narrowed run collapses
-    // to `ResourceNotFound` solely because `ability_tools.rs` registered
-    // `(resolved, None, Some(hint.folder_id))`.
+    // to `ResourceNotFound` solely because `load_episode_for_ability` registered
+    // `(space_ctx, None, Some(hint.folder_id))`.
     for (narrow, tag) in [(false, 6u8), (true, 7u8)] {
-        let sb_calls = Arc::new(AtomicUsize::new(0));
         let sb_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pb_ctrl = make_settlement_ctrl(
             &case.local,
@@ -18433,10 +18458,8 @@ async fn replay_and_egress_consistency_regressions(
             pb_ctrl,
             super::boundary_invariants::settlement_catalog(
                 fixture,
-                SettlementFault::SpaceBudgetOnCall {
-                    space: space_id.clone(),
-                    target_call: 1,
-                    calls: sb_calls.clone(),
+                SettlementFault::ProjectBudget {
+                    project: work.clone(),
                     fired: sb_fired.clone(),
                 },
             ),
@@ -18468,10 +18491,10 @@ async fn replay_and_egress_consistency_regressions(
             )
             .await
             .err()
-            .expect("list_abilities SpaceBudgetOnCall before project_for_folder must fail");
+            .expect("list_abilities ProjectBudget inside project_for_folder_in must fail");
         assert!(
             sb_fired.load(Ordering::SeqCst),
-            "SpaceBudgetOnCall must fire during project_for_folder readable_space"
+            "ProjectBudget must fire during load_episode_for_ability project_for_folder_in"
         );
         if narrow {
             assert_eq!(pb_err, PortError::Domain(DomainError::ResourceNotFound));
@@ -18845,6 +18868,486 @@ async fn replay_and_egress_consistency_regressions(
         "HistoryIncarnationMismatch during verify_egress_batch_fresh must fail closed to ResourceNotFound, not leak incarnation mismatch"
     );
     assert!(inc_egress.is_empty());
+}
+
+#[allow(clippy::too_many_lines)]
+async fn incarnation_destination_and_ability_regressions(
+    case: &Case<'_>,
+    shared: &SpaceContext,
+    foreign_prov: &LoopbackProvider,
+    peer: &FolderRef,
+    binding: &PersonalToolInvocation,
+) {
+    let fixture = case.fixture;
+    let space_id = case.scope.scope().space_id.clone();
+    let shared_space_id = shared.scope().space_id.clone();
+    let shared_slug = fixture
+        .canonical
+        .read_space(&shared_space_id)
+        .await
+        .unwrap()
+        .slug;
+    let work_handle = format!("{}/work", case.slug);
+    let shared_work_handle = format!("{shared_slug}/cp-work");
+    const TAG_RUN: u8 = 238;
+
+    // 1. Personal chat `binding.source` incarnation drift on direct write and
+    //    foreign-Space `create_notes` proposal settlement.
+    {
+        let inc_reg = make_settlement_reg(
+            fixture,
+            Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+            super::boundary_invariants::settlement_catalog(
+                fixture,
+                SettlementFault::SwapSpaceIncarnationAfterN {
+                    space: space_id.clone(),
+                    skip: Arc::new(AtomicUsize::new(1)),
+                },
+            ),
+        );
+        let (dir_err, _) = *inc_reg
+            .call_personal_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(TAG_RUN), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 1),
+                },
+                binding.clone(),
+                "create_note",
+                json!({
+                    "project": work_handle,
+                    "title": "Stale Source Direct",
+                    "body": "Body"
+                }),
+            )
+            .await
+            .err()
+            .expect("personal direct write after binding.source incarnation swap must fail");
+        assert!(
+            matches!(
+                dir_err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+            ),
+            "expected HistoryIncarnationMismatch on stale personal direct write, got {dir_err:?}"
+        );
+
+        let mut prop_del =
+            DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+        prop_del.override_select_scope = Some(case.scope.scope().clone());
+        let prop_reg = make_settlement_reg(
+            fixture,
+            Arc::new(prop_del),
+            super::boundary_invariants::settlement_catalog(
+                fixture,
+                SettlementFault::SwapSpaceIncarnationAfterN {
+                    space: space_id.clone(),
+                    skip: Arc::new(AtomicUsize::new(2)),
+                },
+            ),
+        );
+        let (prop_err, prop_egress) = *prop_reg
+            .call_personal_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(TAG_RUN), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 2),
+                },
+                binding.clone(),
+                "create_notes",
+                json!({
+                    "project": shared_work_handle,
+                    "notes": [{"title": "Foreign Batch Stale Primary", "body": "Body"}]
+                }),
+            )
+            .await
+            .err()
+            .expect("foreign create_notes proposal after binding.source incarnation swap must fail closed");
+        assert_eq!(prop_err, PortError::Domain(DomainError::ResourceNotFound));
+        assert!(
+            prop_egress.is_empty(),
+            "stale binding.source proposal cut must roll back egress: {prop_egress:?}"
+        );
+    }
+
+    // 2. `[trashed, purged]` and `[trashed, BudgetExceeded]` replay on `create_note`
+    //    and `create_notes`: earlier admitted trashed targets must still record their
+    //    container witness before returning a later link's error.
+    for (tool, tag) in [("create_note", 10u8), ("create_notes", 15u8)] {
+        let trashed_t = scoped_note(15, tag);
+        let purged_t = scoped_note(15, tag + 1);
+        let active_t = scoped_note(15, tag + 2);
+        case.note(
+            peer,
+            trashed_t.clone(),
+            &format!("tp-tr-{tag}"),
+            DocClass::UserDoc,
+        )
+        .await;
+        case.note(
+            peer,
+            purged_t.clone(),
+            &format!("tp-pg-{tag}"),
+            DocClass::UserDoc,
+        )
+        .await;
+        case.note(
+            peer,
+            active_t.clone(),
+            &format!("tp-ac-{tag}"),
+            DocClass::UserDoc,
+        )
+        .await;
+        let payload = |second: &NoteId| {
+            let draft = json!({
+                "title": format!("Trashed Purged {tag} {}", second.as_str()),
+                "body": "Body",
+                "links": [
+                    {"relation": "references", "to": trashed_t},
+                    {"relation": "references", "to": second}
+                ]
+            });
+            if tool == "create_note" {
+                json!({
+                    "project": work_handle,
+                    "title": draft["title"],
+                    "body": draft["body"],
+                    "links": draft["links"]
+                })
+            } else {
+                json!({"project": work_handle, "notes": [draft]})
+            }
+        };
+        let args_tp = payload(&purged_t);
+        let args_tb = payload(&active_t);
+        case.local
+            .registry
+            .call_tool_with_egress_for_test(
+                make_settlement_ctx(case, 15, tag, &case.local),
+                tool,
+                args_tp.clone(),
+            )
+            .await
+            .unwrap();
+        case.local
+            .registry
+            .call_tool_with_egress_for_test(
+                make_settlement_ctx(case, 15, tag + 3, &case.local),
+                tool,
+                args_tb.clone(),
+            )
+            .await
+            .unwrap();
+        for (nid, disp, k) in [
+            (&trashed_t, DeleteDisposition::Trash, tag + 50),
+            (&purged_t, DeleteDisposition::Trash, tag + 51),
+            (&purged_t, DeleteDisposition::Purge, tag + 52),
+        ] {
+            let mut del = mutation(
+                &case.scope,
+                DeleteNote {
+                    note: nid.clone(),
+                    disposition: disp,
+                },
+            );
+            del.identity.key = scoped_key(15, k);
+            fixture
+                .canonical
+                .delete_note(case.scope.clone(), del)
+                .await
+                .unwrap();
+        }
+        // `[trashed, purged]` replay -> ResourceNotFound while preserving the earlier
+        // admitted trashed link's `peer` container witness (`docs/agents.md`).
+        let tp_res = case
+            .local
+            .registry
+            .call_tool_with_egress_for_test(
+                make_settlement_ctx(case, 15, tag, &case.local),
+                tool,
+                args_tp,
+            )
+            .await;
+        let tp_egress = if tool == "create_note" {
+            let (err, egress) = *tp_res
+                .err()
+                .expect("create_note [trashed, purged] replay must fail ResourceNotFound");
+            assert_eq!(err, PortError::Domain(DomainError::ResourceNotFound));
+            egress
+        } else {
+            let out =
+                tp_res.expect("create_notes [trashed, purged] replay returns per-item result");
+            assert_eq!(out.structured_content["results"][0]["ok"], json!(false));
+            assert_eq!(
+                out.structured_content["results"][0]["error"],
+                json!("resource_not_found")
+            );
+            out.egress
+        };
+        assert!(
+            tp_egress
+                .folders
+                .iter()
+                .any(|w| w.reference == *peer && w.project.as_ref() == Some(&peer.folder_id)),
+            "{tool}: [trashed, purged] replay must preserve earlier admitted peer container witness: {tp_egress:?}"
+        );
+        // `[trashed, BudgetExceeded]` replay -> must witness `peer` container before returning BudgetExceeded.
+        let tb_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tb_reg = make_settlement_reg(
+            fixture,
+            Arc::new(ControlPlane::new(case.local.provider.clone())),
+            super::boundary_invariants::settlement_catalog(
+                fixture,
+                SettlementFault::NoteBudgetAfterN {
+                    note: active_t.clone(),
+                    skip: Arc::new(AtomicUsize::new(0)),
+                    fired: tb_fired.clone(),
+                },
+            ),
+        );
+        let tb_res = tb_reg
+            .call_tool_with_egress_for_test(
+                make_settlement_ctx(case, 15, tag + 3, &case.local),
+                tool,
+                args_tb,
+            )
+            .await;
+        assert!(
+            tb_fired.load(Ordering::SeqCst),
+            "{tool}: NoteBudgetAfterN must fire on second link"
+        );
+        let tb_egress = if tool == "create_note" {
+            let (err, egress) = *tb_res
+                .err()
+                .expect("create_note [trashed, BudgetExceeded] replay must fail");
+            assert_eq!(
+                err,
+                PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))
+            );
+            egress
+        } else {
+            let out = tb_res.expect("create_notes [trashed, BudgetExceeded] returns item failure");
+            assert_eq!(out.structured_content["results"][0]["ok"], json!(false));
+            assert_eq!(
+                out.structured_content["results"][0]["error"],
+                json!("validation_failed")
+            );
+            out.egress
+        };
+        assert!(
+            tb_egress
+                .folders
+                .iter()
+                .any(|w| w.reference == *peer && w.project.as_ref() == Some(&peer.folder_id)),
+            "{tool}: earlier admitted trashed link must retain peer container witness before returning second link's error: {tb_egress:?}"
+        );
+    }
+
+    // 3. `ExternalMcp` cross-Space `list_abilities` pagination when session points to an
+    //    unavailable project in Space A while caller explicitly paginates Space B.
+    {
+        let tmp_proj = FolderRef {
+            space_id: space_id.clone(),
+            folder_id: scoped_folder(15, 30),
+        };
+        fixture
+            .canonical
+            .create_folder(notarium_canonical::CreateFolderSpec {
+                scope: case.scope.scope().clone(),
+                active_epoch: fixture
+                    .canonical
+                    .read_space(&space_id)
+                    .await
+                    .unwrap()
+                    .active_epoch,
+                folder_id: tmp_proj.folder_id.clone(),
+                parent: None,
+                slug: "tmp-unavail-pag".into(),
+                display_name: "tmp-unavail-pag".into(),
+                is_project: true,
+                project_slug: Some("tmp-unavail-pag".into()),
+                actor: fixture.human.auth().principal().clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+        let ep_started = call(
+            fixture,
+            &fixture.human,
+            190,
+            "start_session",
+            json!({"project": format!("{}/tmp-unavail-pag", case.slug)}),
+        )
+        .await
+        .unwrap();
+        let unavail_ep = ep_started.structured_content["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let tmp_rev = fixture
+            .canonical
+            .read_entity_revision_at_cutoff(
+                case.scope.scope(),
+                "folder",
+                tmp_proj.folder_id.as_str(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .revision_id;
+        fixture
+            .canonical
+            .set_folder_lifecycle(
+                case.scope.scope(),
+                fixture
+                    .canonical
+                    .read_space(&space_id)
+                    .await
+                    .unwrap()
+                    .active_epoch,
+                &tmp_proj.folder_id,
+                &tmp_rev,
+                Lifecycle::Trashed,
+                fixture.human.auth().principal(),
+                None,
+            )
+            .await
+            .unwrap();
+        for (i, k) in [(0, 191u8), (1, 192u8)] {
+            call(
+                fixture,
+                &fixture.human,
+                k,
+                "create_ability",
+                json!({
+                    "kind": "skill",
+                    "scope": {"kind": "space", "space": shared_slug},
+                    "name": format!("cross-pag-skill-{i}"),
+                    "instructions": format!("Cross-Space pagination skill {i}")
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let page1 = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: fixture.human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: scoped_key(15, 30),
+                },
+                "list_abilities",
+                json!({"space": shared_slug, "session": unavail_ep, "limit": 1}),
+            )
+            .await
+            .expect("page 1 for explicit Space B with unavailable session project in Space A must succeed");
+        let cursor = page1.structured_content["nextCursor"]
+            .as_str()
+            .expect("page 1 must return nextCursor")
+            .to_owned();
+        let page2 = fixture
+            .registry
+            .call_tool(
+                McpInvocationContext {
+                    account: fixture.human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: scoped_key(15, 31),
+                },
+                "list_abilities",
+                json!({
+                    "space": shared_slug,
+                    "session": unavail_ep,
+                    "limit": 1,
+                    "cursor": cursor
+                }),
+            )
+            .await
+            .expect("page 2 for explicit Space B must NOT fail on unrelated unavailable session project in Space A");
+        assert!(
+            page2.structured_content["items"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty()),
+            "page 2 must return remaining abilities in Space B"
+        );
+    }
+
+    // 4. `resolve_ability` must reject a statically unconsented foreign SpaceId before
+    //    probing `catalog.space(shared)`.
+    {
+        let mut restricted_spaces = case.run(TAG_RUN).spaces().clone();
+        if let Some(grant) = restricted_spaces.get_mut(&shared_space_id) {
+            grant.read_classes = BTreeSet::from([DocClass::UserDoc]);
+        }
+        let restricted_auth = case
+            .scope
+            .auth()
+            .for_agent_run(
+                scoped_run(15, 40),
+                space_id.clone(),
+                ChatAudience::Personal,
+                restricted_spaces,
+            )
+            .unwrap();
+        let shared_calls = Arc::new(AtomicUsize::new(0));
+        let shared_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let static_reg = make_settlement_reg(
+            fixture,
+            Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+            super::boundary_invariants::settlement_catalog(
+                fixture,
+                SettlementFault::SpaceBudgetOnCall {
+                    space: shared_space_id.clone(),
+                    target_call: 0,
+                    calls: shared_calls.clone(),
+                    fired: shared_fired.clone(),
+                },
+            ),
+        );
+        let dummy_note = notarium_core::model::NoteRef {
+            space_id: shared_space_id.clone(),
+            note_id: scoped_note(15, 41),
+        };
+        let selector = AbilityIdentity::Note { note: dummy_note }.mute_key();
+        let (err, egress) = *static_reg
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(restricted_auth, budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 40),
+                },
+                "get_ability",
+                json!({
+                    "ref": selector,
+                    "project": work_handle,
+                    "space": shared_space_id.as_str()
+                }),
+            )
+            .await
+            .err()
+            .expect("get_ability with unconsented foreign SpaceId must fail closed");
+        assert_eq!(err, PortError::Domain(DomainError::ResourceNotFound));
+        assert!(egress.is_empty());
+        assert_eq!(
+            shared_calls.load(Ordering::SeqCst),
+            0,
+            "static foreign SpaceId check in resolve_ability must reject before catalog.space(shared)"
+        );
+        assert!(!shared_fired.load(Ordering::SeqCst));
+    }
 }
 
 async fn revoked_readonly_witnesses(case: &Case<'_>, listener: &TcpListener) {

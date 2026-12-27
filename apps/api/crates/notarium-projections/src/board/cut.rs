@@ -894,7 +894,9 @@ impl BoardCut {
                           taint: &mut notarium_core::auth::TaintScope<'_>|
          -> Result<(), PortError> {
             deadline.check()?;
-            let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, id, true)? else {
+            let LiveNoteStatus::ActiveVisible(facts) =
+                permit.classify(ctx, id, true, Default::default())?
+            else {
                 return Err(DomainError::ResourceNotFound.into());
             };
             taint.stage(ctx.auth().check_read(&facts)?);

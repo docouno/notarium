@@ -218,7 +218,7 @@ async fn resolve_target_scope(
         }
     };
     let base = project_id(&scope).cloned();
-    corpus::authorize_nearest_folder_write(
+    let _ = corpus::authorize_nearest_folder_write(
         call,
         &ctx,
         &ctx,

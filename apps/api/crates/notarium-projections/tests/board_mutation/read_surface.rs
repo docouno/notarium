@@ -270,11 +270,16 @@ pub(super) async fn exercise(store: &CanonicalStore, runtime: &ProjectorRuntime)
         snapshot.doc_class(focal),
         Err(DomainError::ResourceNotFound)
     );
-    assert!(
-        !engine
-            .is_live_visible(&owner, &gamma.note)
+    assert_eq!(
+        engine
+            .filter_live_visible(
+                &owner,
+                std::slice::from_ref(&gamma.note),
+                Default::default()
+            )
             .await
-            .expect("consult the owner fence")
+            .expect("consult the owner fence"),
+        vec![false]
     );
     assert!(
         retained_edges.next().is_none(),
@@ -775,11 +780,16 @@ impl StaleLinks {
     pub(super) async fn exercise(self, store: &CanonicalStore, stopped: &ProjectionEngine) {
         let visible = scoped_reader(&self.owner, &self.project);
         let limit = PageLimit::new(20).unwrap();
-        assert!(
-            !stopped
-                .is_live_visible(&visible, &self.outside.note)
+        assert_eq!(
+            stopped
+                .filter_live_visible(
+                    &visible,
+                    std::slice::from_ref(&self.outside.note),
+                    Default::default(),
+                )
                 .await
-                .unwrap()
+                .unwrap(),
+            vec![false]
         );
 
         // Remove the authored link while the note is still outside the project.
@@ -815,11 +825,16 @@ impl StaleLinks {
             .move_note(self.owner.clone(), move_note)
             .await
             .unwrap();
-        assert!(
+        assert_eq!(
             stopped
-                .is_live_visible(&visible, &self.outside.note)
+                .filter_live_visible(
+                    &visible,
+                    std::slice::from_ref(&self.outside.note),
+                    Default::default(),
+                )
                 .await
-                .unwrap()
+                .unwrap(),
+            vec![true]
         );
 
         let owner_incoming = stopped

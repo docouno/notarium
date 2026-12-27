@@ -760,14 +760,11 @@ fn check_static_foreign_ability_space_id(
         return Ok(());
     }
     if let Ok(space_id) = SpaceId::parse(explicit_space)
+        && let Some(grant) = call.auth.spaces().get(&space_id)
         && is_foreign_non_instance(call, &space_id)
+        && (grant.project_root.is_some() || !grant.read_classes.contains(&DocClass::Skill))
     {
-        let Some(grant) = call.auth.spaces().get(&space_id) else {
-            return Err(DomainError::ResourceNotFound.into());
-        };
-        if grant.project_root.is_some() || !grant.read_classes.contains(&DocClass::Skill) {
-            return Err(DomainError::ResourceNotFound.into());
-        }
+        return Err(DomainError::ResourceNotFound.into());
     }
     Ok(())
 }
@@ -877,23 +874,51 @@ struct AbilityTargetScope {
     space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct PreloadedAbilityScope<'a> {
+    episode: Option<&'a notarium_core::ports::AgentEpisode>,
+    hint: Option<Option<FolderRef>>,
+    default: Option<Option<(SpaceId, Option<FolderId>)>>,
+    explicit_space: Option<SpaceContext>,
+    project_space: Option<SpaceContext>,
+}
+
+struct AbilityTargetQuery<'a> {
+    explicit_space: Option<&'a str>,
+    explicit_project: Option<&'a str>,
+    project_ref: Option<&'a FolderRef>,
+    episode: Option<&'a EpisodeId>,
+    include_all_projects: bool,
+}
+
 async fn resolve_ability_target_scope(
     call: &ToolCallContext<'_>,
-    explicit_space: Option<&str>,
-    explicit_project: Option<&str>,
-    project_ref: Option<&FolderRef>,
-    episode: Option<&EpisodeId>,
-    preloaded_episode: Option<&notarium_core::ports::AgentEpisode>,
-    preloaded_hint: Option<Option<FolderRef>>,
-    preloaded_default: Option<Option<(SpaceId, Option<FolderId>)>>,
-    include_all_projects: bool,
+    query: AbilityTargetQuery<'_>,
+    preloaded: PreloadedAbilityScope<'_>,
     err_witnesses: &mut AbilityErrorWitnesses,
 ) -> Result<AbilityTargetScope, PortError> {
+    let AbilityTargetQuery {
+        explicit_space,
+        explicit_project,
+        project_ref,
+        episode,
+        include_all_projects,
+    } = query;
+    let PreloadedAbilityScope {
+        episode: preloaded_episode,
+        hint: preloaded_hint,
+        default: preloaded_default,
+        explicit_space: preloaded_explicit_space,
+        project_space: preloaded_project_space,
+    } = preloaded;
     let external = matches!(call.target, EgressTarget::ExternalMcp);
     let mut space_cache: std::collections::HashMap<SpaceId, Option<SpaceContext>> =
         std::collections::HashMap::new();
     let explicit_project_constraint = project_ref.is_some() || explicit_project.is_some();
+
+    if let Some(sp) = explicit_space {
+        check_static_foreign_ability_space_id(call, sp)?;
+    }
 
     // Before resolving a foreign slug, require Skill consent and witness
     // the Space. Keep that admitted context for the actual project lookup.
@@ -902,7 +927,10 @@ async fn resolve_ability_target_scope(
         && let Some(handle) = explicit_project
     {
         let (space_slug, slug) = session::project_handle(handle)?;
-        let scope = session::space_by_slug(call, space_slug).await?;
+        let scope = match preloaded_project_space {
+            Some(scope) => scope,
+            None => session::space_by_slug(call, space_slug).await?,
+        };
         let space_id = scope.scope().space_id.clone();
         space_cache.insert(space_id.clone(), Some(scope));
         let scope = admit_and_witness_foreign_ability_target(
@@ -918,8 +946,10 @@ async fn resolve_ability_target_scope(
         None
     };
     if !explicit_project_constraint && let Some(sp) = explicit_space {
-        check_static_foreign_ability_space_id(call, sp)?;
-        let resolved = session::resolve_space_raw(call, sp).await?;
+        let resolved = match preloaded_explicit_space {
+            Some(resolved) => resolved,
+            None => session::resolve_space_raw(call, sp).await?,
+        };
         let space_id = resolved.scope().space_id.clone();
         space_cache.insert(space_id.clone(), Some(resolved.clone()));
         let foreign_non_instance = !external && is_foreign_non_instance(call, &space_id);
@@ -999,7 +1029,11 @@ async fn resolve_ability_target_scope(
                         None,
                         Some(&hint.folder_id),
                     );
-                    Some(session::project_for_folder(call, hint).await?.folder)
+                    Some(
+                        session::project_for_folder_in(call, &resolved, hint)
+                            .await?
+                            .folder,
+                    )
                 }
             } else {
                 in_app_primary.or(grant_root)
@@ -1129,8 +1163,16 @@ async fn resolve_ability_target_scope(
     }
     let explicit_space_id = match explicit_space {
         Some(sp) => {
-            check_static_foreign_ability_space_id(call, sp)?;
-            let resolved = session::resolve_space_for_project(call, sp, project.as_ref()).await?;
+            let resolved = match preloaded_explicit_space {
+                Some(resolved) => {
+                    let matching_project = project
+                        .as_ref()
+                        .filter(|proj| proj.space_id == resolved.scope().space_id);
+                    session::admit_in_app_address(call, &resolved, matching_project).await?;
+                    resolved
+                }
+                None => session::resolve_space_for_project(call, sp, project.as_ref()).await?,
+            };
             let space_id = resolved.scope().space_id.clone();
             err_witnesses.record_observed_scope(
                 call,
@@ -1467,6 +1509,8 @@ async fn list_with_project(
     let mut preloaded_episode_owned: Option<notarium_core::ports::AgentEpisode> = None;
     let mut preloaded_hint: Option<Option<FolderRef>> = None;
     let mut preloaded_default: Option<Option<(SpaceId, Option<FolderId>)>> = None;
+    let mut preloaded_explicit_space: Option<SpaceContext> = None;
+    let mut preloaded_project_space: Option<SpaceContext> = None;
     if let Some(saved) = &continuation {
         if saved.static_fingerprint != static_fingerprint {
             return Err(invalid(ValidationReason::CursorScopeMismatch));
@@ -1499,6 +1543,7 @@ async fn list_with_project(
             if cross_space_mismatch(&space_id) {
                 return Err(DomainError::ResourceNotFound.into());
             }
+            preloaded_explicit_space = Some(resolved_space);
             Some(space_id)
         } else {
             None
@@ -1516,6 +1561,8 @@ async fn list_with_project(
                     .diagnostics
                     .contains(&EpisodeDiagnostic::ProjectUnavailable)
                     && !ignore_session_project_hint
+                    && (resolved_explicit_space.is_none()
+                        || resolved_explicit_space == ep.unavailable_project_space)
                 {
                     if ep
                         .unavailable_project_space
@@ -1524,10 +1571,7 @@ async fn list_with_project(
                     {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    if resolved_explicit_space == saved.explicit_space_id
-                        && (resolved_explicit_space.is_none()
-                            || resolved_explicit_space == ep.unavailable_project_space)
-                    {
+                    if resolved_explicit_space == saved.explicit_space_id {
                         return Err(DomainError::ResourceNotFound.into());
                     }
                 }
@@ -1559,6 +1603,7 @@ async fn list_with_project(
             if cross_space_mismatch(&space_id) {
                 return Err(DomainError::ResourceNotFound.into());
             }
+            preloaded_project_space = Some(resolved_space);
             has_project_target = true;
         } else if let Some(space_id) = resolved_explicit_space.as_ref() {
             let grant_root = call
@@ -1636,14 +1681,20 @@ async fn list_with_project(
 
     let target_scope = resolve_ability_target_scope(
         call,
-        args.space.as_deref(),
-        args.project.as_deref(),
-        project_ref,
-        args.session.as_ref(),
-        preloaded_episode_owned.as_ref(),
-        preloaded_hint,
-        preloaded_default,
-        ignore_session_project_hint,
+        AbilityTargetQuery {
+            explicit_space: args.space.as_deref(),
+            explicit_project: args.project.as_deref(),
+            project_ref,
+            episode: args.session.as_ref(),
+            include_all_projects: ignore_session_project_hint,
+        },
+        PreloadedAbilityScope {
+            episode: preloaded_episode_owned.as_ref(),
+            hint: preloaded_hint,
+            default: preloaded_default,
+            explicit_space: preloaded_explicit_space,
+            project_space: preloaded_project_space,
+        },
         &mut err_witnesses,
     )
     .await?;
@@ -2255,6 +2306,7 @@ async fn resolve_ability(
                 // Conflicting selectors still go through normal scope validation.
                 let same_space = match explicit_space {
                     Some(sp) => {
+                        check_static_foreign_ability_space_id(call, sp)?;
                         session::resolve_space_raw(call, sp).await?.scope().space_id
                             == history.space_id
                     }
@@ -2277,14 +2329,17 @@ async fn resolve_ability(
         .await?;
     let mut target_scope = resolve_ability_target_scope(
         call,
-        explicit_space,
-        explicit_project,
-        project_ref,
-        episode,
-        preloaded_episode,
-        None,
-        None,
-        false,
+        AbilityTargetQuery {
+            explicit_space,
+            explicit_project,
+            project_ref,
+            episode,
+            include_all_projects: false,
+        },
+        PreloadedAbilityScope {
+            episode: preloaded_episode,
+            ..PreloadedAbilityScope::default()
+        },
         err_witnesses,
     )
     .await?;

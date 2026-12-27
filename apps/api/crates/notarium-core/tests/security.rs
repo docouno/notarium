@@ -1954,7 +1954,7 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD + 5,
         "client-side inserts must not silently discard exact witnesses before server verification"
     );
-    let (to_verify_notes, to_verify_folders) = scope.plan_bucket_collapse();
+    let (to_verify_notes, to_verify_folders) = scope.plan_bucket_collapse(false);
     assert_eq!(
         to_verify_notes.len(),
         BranchEgressScope::BUCKET_COLLAPSE_THRESHOLD + 5
@@ -1962,7 +1962,7 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
     assert!(to_verify_folders.is_empty());
     // Missing watermark fails closed.
     assert_eq!(
-        scope.collapse_oversized_buckets_with_watermarks(&BTreeMap::new(), &BTreeMap::new()),
+        scope.collapse_oversized_buckets_with_watermarks(&BTreeMap::new(), &BTreeMap::new(), false),
         Err(DomainError::validation(ValidationReason::SourceMismatch))
     );
     let inc1 = HistoryIncarnation::from_bytes([0x11; 16]);
@@ -1973,7 +1973,7 @@ fn branch_egress_scope_collapses_dense_buckets_without_losing_security_bounds() 
         .map(|note| (note.bucket_key(), false))
         .collect();
     scope
-        .collapse_oversized_buckets_with_watermarks(&watermarks, &services)
+        .collapse_oversized_buckets_with_watermarks(&watermarks, &services, false)
         .unwrap();
     assert!(
         scope.notes.is_empty(),

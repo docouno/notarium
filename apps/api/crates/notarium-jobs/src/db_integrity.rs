@@ -2804,11 +2804,13 @@ mod tests {
         let digest = notarium_core::ids::ContentDigest::from_bytes([42; 32]);
         let mut stored = serde_json::json!({
             "version": 1, "payload": { "kind": "note", "data": {
+                "folder_page": false,
                 "note_id": owner, "parent_folder_id": "legacyRoot01", "is_root_child": true,
                 "slug": "history", "slug_fold": "history", "title": "History",
-                "doc_class": "user-doc", "lifecycle": "Trashed",
+                "doc_class": "user-doc", "memory_slot": null, "lifecycle": "Trashed",
                 "visibility_mask": 0, "byte_size": 23, "content_digest": digest,
-                "schema_revision": null, "raw_fields": null, "evaluated_fields": {}, "diagnostics": []
+                "schema_revision": null, "raw_fields": null, "evaluated_fields": {},
+                "diagnostics": [], "logical_updated_at": null
             }}
         });
         assert_eq!(

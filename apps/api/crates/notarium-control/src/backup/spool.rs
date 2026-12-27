@@ -544,19 +544,24 @@ mod tests {
             "sparse wire frame ({sparse_len}) must exercise the omitted-Option path"
         );
 
-        for row_frame in [full_frame, sparse_frame] {
+        // Stripping `null` Option fields from the wire frame is rejected outright
+        // by strict `TargetRecord` deserialization (`InvalidState`), while a
+        // complete frame exceeding `EXPORT_PAGE_BYTES` fails with `InvalidLimit`.
+        for (row_frame, expected_reason) in [
+            (full_frame, ValidationReason::InvalidLimit),
+            (sparse_frame, ValidationReason::InvalidState),
+        ] {
             let bytes = build_stream(row_frame);
             let mut reader = SpoolReader::open(bytes.as_slice()).unwrap();
-            // Skip the fixture user row, then observe InvalidLimit on the oversized row.
             assert!(reader.next_record().unwrap().is_some());
             let err = reader.next_record().unwrap_err();
             assert!(
                 matches!(
                     &err,
                     PortError::Domain(DomainError::ValidationFailed { diagnostic })
-                        if diagnostic.reason == ValidationReason::InvalidLimit
+                        if diagnostic.reason == expected_reason
                 ),
-                "expected InvalidLimit, got {err:?}"
+                "expected {expected_reason:?}, got {err:?}"
             );
         }
     }

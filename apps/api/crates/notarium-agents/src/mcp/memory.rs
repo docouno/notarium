@@ -157,6 +157,7 @@ impl MemoryArgs {
         if let Some(history) = expected.or_else(|| boundary_scope.as_ref().map(|s| s.scope())) {
             history.check(&snapshot.scope)?;
         }
+        call.check_personal_source(&snapshot.scope)?;
         if call.is_in_app() && matches!(target, MemoryTarget::User { .. }) {
             corpus::admit_space_root_boundary(
                 call,

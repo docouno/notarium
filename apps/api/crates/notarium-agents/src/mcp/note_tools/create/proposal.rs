@@ -208,6 +208,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
     tool: ToolName,
     args: Value,
     project: ProjectRoute,
+    binding_source: &HistoryScope,
 ) -> Result<ProposedCreates, PortError> {
     let (drafts, batch, folder_page) = match tool {
         ToolName::CreateNote => {
@@ -230,6 +231,12 @@ pub(in crate::mcp::note_tools) async fn prepare(
         Some(DocClass::UserDoc),
         Some(required_project),
     );
+    let source_known: Vec<crate::mcp::RejectedKnownScope<'_>> = if &project.scope == binding_source
+    {
+        Vec::new()
+    } else {
+        vec![crate::mcp::RejectedKnownScope::SpaceOnly(binding_source)]
+    };
     let batch_checkpoint = provider.egress_checkpoint();
     let provider_scope = provider
         .confined_space(project.scope.clone())
@@ -249,7 +256,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 .settle_proposal_fatal_error(
                     batch_checkpoint,
                     Some(required_scope),
-                    &[],
+                    &source_known,
                     &[],
                     std::collections::BTreeMap::new(),
                     error,
@@ -371,18 +378,22 @@ pub(in crate::mcp::note_tools) async fn prepare(
                 }
             }
             Err(error) => {
-                let extra_known: Vec<crate::mcp::RejectedKnownScope<'_>> = item_required_scopes
-                    .iter()
-                    .map(
-                        |(history, class, project)| crate::mcp::RejectedKnownScope::Boundary {
-                            history,
-                            class: Some(*class),
-                            project: Some(crate::mcp::RequiredProjectScope::from_option(
-                                project.as_ref(),
-                            )),
-                        },
-                    )
-                    .collect();
+                let mut extra_known: Vec<crate::mcp::RejectedKnownScope<'_>> =
+                    Vec::with_capacity(item_required_scopes.len() + source_known.len());
+                extra_known.extend(source_known.iter().copied());
+                extra_known.extend(
+                    item_required_scopes
+                        .iter()
+                        .map(|(history, class, project)| {
+                            crate::mcp::RejectedKnownScope::Boundary {
+                                history,
+                                class: Some(*class),
+                                project: Some(crate::mcp::RequiredProjectScope::from_option(
+                                    project.as_ref(),
+                                )),
+                            }
+                        }),
+                );
                 let settled = provider
                     .settle_proposal_fatal_error(
                         batch_checkpoint,
@@ -402,15 +413,13 @@ pub(in crate::mcp::note_tools) async fn prepare(
         .any(|step| matches!(step, CreateStep::Ready(_)));
     let folder_witnesses: Result<(), PortError> = async {
         let project_id = &place.project.reference.folder_id;
-        if let Some(origin) =
-            corpus::record_folder_origin_info(provider, &provider_scope, &place.project.reference)
-                .await
-                .map_err(|err| provider.collapse_hidden(err))?
-            && origin.project.as_ref() != Some(project_id)
-        {
-            corpus::witness_folder_project_change(provider, &provider_scope)
-                .map_err(|err| provider.collapse_hidden(err))?;
-        }
+        corpus::record_folder_origin_checking_drift(
+            provider,
+            &provider_scope,
+            &place.project.reference,
+            Some(project_id),
+        )
+        .await?;
         if has_ready && provider.is_in_app() {
             let mut witnessed_anchors =
                 std::collections::BTreeSet::from([place.project.reference.clone()]);
@@ -463,7 +472,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
             .settle_proposal_fatal_error(
                 batch_checkpoint,
                 Some(required_scope),
-                &[],
+                &source_known,
                 &invalid_deltas,
                 std::collections::BTreeMap::new(),
                 error,
@@ -475,7 +484,7 @@ pub(in crate::mcp::note_tools) async fn prepare(
         .settle_batch_proposal_egress(
             batch_checkpoint,
             Some(required_scope),
-            &[],
+            &source_known,
             invalid_deltas,
             std::collections::BTreeMap::new(),
             std::collections::BTreeMap::new(),

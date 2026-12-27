@@ -190,9 +190,9 @@ impl Inbox {
             return false;
         }
         !paths.iter().any(|path| {
-            path.ancestors().any(|name| {
-                !name.as_os_str().is_empty() && state.window.dirty_keys.contains(&watcher_key(name))
-            })
+            let key = watcher_key(path);
+            key.ancestors()
+                .any(|name| !name.as_os_str().is_empty() && state.window.dirty_keys.contains(name))
         })
     }
 

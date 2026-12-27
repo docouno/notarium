@@ -72,8 +72,7 @@ impl ScheduleRunGuard {
             return Err(invalid(ValidationReason::InvalidState));
         }
         let Some(log) = keeper_log_id else {
-            // Historical runs without logs have no project binding.
-            return Ok(());
+            return Err(invalid(ValidationReason::InvalidState));
         };
         let project = keeper_project_folder_id.map(FolderId::parse).transpose()?;
         let expected = schedule_log_id(
@@ -698,6 +697,13 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             reserved_next_slot.map(schedule_timestamp).transpose()?;
             skill_pins(approved_skills)?;
             let _: HistoryScope = parse(history_scope)?;
+            let Some(keeper_log_id) = keeper_log_id.as_deref() else {
+                return Err(invalid(ValidationReason::InvalidState));
+            };
+            ChatThreadId::parse(keeper_log_id)?;
+            if let Some(project_id) = keeper_project_folder_id.as_deref() {
+                FolderId::parse(project_id)?;
+            }
             if history_scope.len() > 2048
                 || claim_request_hash.len() != 32
                 || *expires_at <= *started_at
@@ -707,7 +713,6 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                 || *config_revision < 0
                 || *admission_epoch < 0
                 || reserved_next_slot.is_some_and(|slot| slot <= *slot_utc_ms)
-                || (keeper_log_id.is_none() && keeper_project_folder_id.is_some())
                 || matches!(status.as_str(), "succeeded" | "failed" | "unknown")
                     != finished_at.is_some()
             {

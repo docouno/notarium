@@ -366,7 +366,14 @@ impl ControlService {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
+            .await;
+        let hit = match hit {
+            Ok(hit) => hit,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
         if mutated {
             budget.commit_tx(tx).await?;
         } else {

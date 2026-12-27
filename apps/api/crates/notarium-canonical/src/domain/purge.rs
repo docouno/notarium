@@ -548,6 +548,7 @@ async fn purge_note_inner(
                         revision: tombstone_rev.clone(),
                     },
                     receipt,
+                    originating_grant: None,
                 };
                 let sanitized_bytes = CanonicalStore::encode_command_outcome(&stored_resp)?;
 

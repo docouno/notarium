@@ -1579,6 +1579,30 @@ pub(super) enum ReadOnlyReconfinement {
     DeferredToBatchCut,
 }
 
+pub(super) struct FolderWriteCheck<'a> {
+    pub target: &'a FolderRef,
+    pub expected_project: Option<Option<&'a FolderId>>,
+    pub class: DocClass,
+    pub required_read: Option<DocClass>,
+    pub reconfinement: ReadOnlyReconfinement,
+}
+
+pub(super) async fn record_folder_origin_checking_drift(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    folder: &FolderRef,
+    expected_project: Option<&FolderId>,
+) -> Result<(), PortError> {
+    if let Some(origin) = record_folder_origin_info(call, scope, folder)
+        .await
+        .map_err(|err| call.collapse_hidden(err))?
+        && origin.project.as_ref() != expected_project
+    {
+        witness_folder_project_change(call, scope).map_err(|err| call.collapse_hidden(err))?;
+    }
+    Ok(())
+}
+
 pub(super) async fn reconfine_folder_readonly_witness(
     witness_call: &ToolCallContext<'_>,
     witness_scope: &SpaceContext,
@@ -1623,21 +1647,26 @@ pub(super) async fn authorize_folder_direct_write(
         call,
         scope,
         None,
-        target,
-        class,
-        Some(class),
-        ReadOnlyReconfinement::Immediate,
+        FolderWriteCheck {
+            target,
+            expected_project: None,
+            class,
+            required_read: Some(class),
+            reconfinement: ReadOnlyReconfinement::Immediate,
+        },
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn witness_folder_readonly_in_writable_space(
     witness_call: &ToolCallContext<'_>,
     witness_scope: &SpaceContext,
     write_scope: &SpaceContext,
     space: &notarium_core::auth::Space,
     target: &FolderRef,
-    expected_project: Option<&FolderId>,
+    folder_project: Option<&FolderId>,
+    expected_project: Option<Option<&FolderId>>,
     class: DocClass,
 ) -> Result<(), PortError> {
     if witness_call.is_in_app()
@@ -1649,10 +1678,15 @@ pub(super) async fn witness_folder_readonly_in_writable_space(
         let origin = record_folder_origin_info(witness_call, witness_scope, target)
             .await
             .map_err(|err| witness_call.collapse_hidden(err))?;
-        if origin
+        let project_changed = expected_project.is_some_and(|expected| {
+            folder_project != expected
+                || origin
+                    .as_ref()
+                    .is_some_and(|info| info.project.as_ref() != expected)
+        }) || origin
             .as_ref()
-            .is_some_and(|info| info.project.as_ref() != expected_project)
-        {
+            .is_some_and(|info| info.project.as_ref() != folder_project);
+        if project_changed {
             witness_folder_project_change(witness_call, witness_scope)
                 .map_err(|err| witness_call.collapse_hidden(err))?;
         }
@@ -1790,12 +1824,14 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
         .auth()
         .can_access_space_wide(&post_scope.scope().space_id);
     // Only an uncommitted command can still be resolved by its requested path.
-    let (anchor, _) = resolve_nearest_live_folder(call, post_scope, base.clone(), suffix)
+    let (anchor_snap, _) = resolve_nearest_live_folder(call, post_scope, base.clone(), suffix)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    let anchor = load_active_folder(call, post_scope, &anchor.reference)
+    let anchor = load_active_folder(call, post_scope, &anchor_snap.reference)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
+    let mut drifted = anchor_snap.project.as_ref() != expected_project
+        || anchor.project.as_ref() != expected_project;
     let mut locked = anchor.write_locked.then_some(anchor.reference.clone());
     if locked.is_none()
         && !suffix.is_empty()
@@ -1807,18 +1843,16 @@ pub(super) async fn witness_destination_readonly_on_writable_space(
         let alias = load_active_folder(call, post_scope, &aliased.reference)
             .await
             .map_err(|err| call.collapse_hidden(err))?;
+        drifted |= aliased.project.as_ref() != expected_project
+            || alias.project.as_ref() != expected_project;
         locked = alias.write_locked.then_some(alias.reference);
     }
     if let Some(folder) = locked {
         let origin = record_folder_origin_info(call, post_scope, &folder)
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
-        if origin.project.as_ref() != expected_project {
-            if can_wide {
-                witness_folder_project_change(call, post_scope)?;
-            } else if executed_wide {
-                return Err(DomainError::ResourceNotFound.into());
-            }
+        if drifted || origin.project.as_ref() != expected_project {
+            witness_folder_project_change(call, post_scope)?;
         }
         return Ok(());
     }
@@ -1937,15 +1971,13 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
     write_call: &ToolCallContext<'_>,
     write_scope: &SpaceContext,
     provider_ctx: Option<(&ToolCallContext<'_>, &SpaceContext)>,
-    target: &FolderRef,
-    class: DocClass,
-    required_read: Option<DocClass>,
-    reconfinement: ReadOnlyReconfinement,
+    check: FolderWriteCheck<'_>,
 ) -> Result<CatalogFolder, PortError> {
     let (witness_call, witness_scope) = provider_ctx.unwrap_or((write_call, write_scope));
     let ro_cp = witness_call.egress_checkpoint();
     let (folder, facts) =
-        load_active_folder_direct_write_facts(write_call, write_scope, target, class).await?;
+        load_active_folder_direct_write_facts(write_call, write_scope, check.target, check.class)
+            .await?;
     if let Err(error) = write_scope.auth().authorize_direct_write(&facts, &facts) {
         if matches!(error, DomainError::SpaceReadOnly) {
             if let Err(err) = witness_folder_readonly_in_writable_space(
@@ -1953,22 +1985,23 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
                 witness_scope,
                 write_scope,
                 &folder.space,
-                target,
+                check.target,
                 folder.project.as_ref(),
-                class,
+                check.expected_project,
+                check.class,
             )
             .await
             {
                 witness_call.rollback_egress(ro_cp);
                 return Err(err);
             }
-            if reconfinement == ReadOnlyReconfinement::Immediate {
+            if check.reconfinement == ReadOnlyReconfinement::Immediate {
                 reconfine_folder_readonly_witness(
                     witness_call,
                     witness_scope,
-                    target,
+                    check.target,
                     folder.project.as_ref(),
-                    required_read,
+                    check.required_read,
                     &ro_cp,
                 )
                 .await?;
@@ -2088,9 +2121,9 @@ pub(super) async fn authorize_nearest_folder_write(
     path: &str,
     class: DocClass,
     reconfinement: ReadOnlyReconfinement,
-) -> Result<(FolderSnapshot, String), PortError> {
+) -> Result<(FolderSnapshot, String, bool), PortError> {
     let confined_write = call.confine_scope(write_scope.clone()).await?;
-    let (anchor, tail) = resolve_nearest_live_folder(call, &confined_write, base, path).await?;
+    let (mut anchor, tail) = resolve_nearest_live_folder(call, &confined_write, base, path).await?;
     admit_folder_write(
         call,
         read_scope,
@@ -2099,17 +2132,34 @@ pub(super) async fn authorize_nearest_folder_write(
         class,
     )
     .await?;
-    authorize_folder_direct_write_with_witness(
+    let live_folder = authorize_folder_direct_write_with_witness(
         call,
         &confined_write,
         Some((call, read_scope)),
-        &anchor.reference,
-        class,
-        Some(class),
-        reconfinement,
+        FolderWriteCheck {
+            target: &anchor.reference,
+            expected_project: Some(anchor.project.as_ref()),
+            class,
+            required_read: Some(class),
+            reconfinement,
+        },
     )
     .await?;
-    Ok((anchor, tail))
+    let project_drifted = live_folder.project != anchor.project;
+    if project_drifted {
+        witness_folder_project_change(call, read_scope)?;
+        admit_folder_write(
+            call,
+            read_scope,
+            &anchor.reference,
+            live_folder.project.as_ref(),
+            class,
+        )
+        .await?;
+        anchor.project = live_folder.project;
+        anchor.ancestor_folders = live_folder.ancestor_folders;
+    }
+    Ok((anchor, tail, project_drifted))
 }
 
 #[cfg(test)]

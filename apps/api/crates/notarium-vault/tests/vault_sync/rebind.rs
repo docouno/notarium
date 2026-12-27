@@ -555,3 +555,79 @@ async fn replay_after_rebind(publish: bool) {
     worker.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_saved_vault_json_fails_before_replacing_active_binding() {
+    let fixture = Fixture::open().await;
+    let worker = fixture.start().await;
+    worker.shutdown().await.unwrap();
+
+    let original_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("initial vault binding must exist");
+
+    // Corrupt `vault-selection.json` with an unknown field rejected by strict serde.
+    let selection_path = fixture
+        .roots
+        .data_root()
+        .root()
+        .join("vault-selection.json");
+    let mut selection_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&selection_path).unwrap()).unwrap();
+    selection_json
+        .as_object_mut()
+        .unwrap()
+        .insert("unexpected".into(), serde_json::json!(true));
+    let saved_bad = serde_json::to_string(&selection_json).unwrap();
+    fs::write(&selection_path, saved_bad).unwrap();
+
+    // Attempt to rebind to a second vault directory with `replace_binding: true`.
+    let other = fixture.base.join("other-malformed");
+    fs::create_dir(&other).unwrap();
+    let other_roots = ValidatedRoots::open(fixture.roots.data_root(), Some(&other)).unwrap();
+    let err = VaultSupervisor::start(
+        Arc::new(other_roots),
+        fixture.store.clone(),
+        VaultConfig {
+            context: context(&fixture.scope),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: true,
+        },
+    )
+    .await
+    .err()
+    .expect("malformed vault-selection.json must fail startup before bind_vault");
+    assert!(
+        matches!(
+            err,
+            notarium_vault::sync::VaultError::Filesystem(ref io)
+                if io.kind() == std::io::ErrorKind::InvalidData
+        ),
+        "expected VaultError::Filesystem(InvalidData), got {err:?}"
+    );
+
+    // Active SQL binding generation must remain untouched so original vault A can still start
+    // once the malformed selection file is repaired.
+    let after_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("original vault binding must remain active");
+    assert_eq!(after_binding.generation, original_binding.generation);
+    assert_eq!(after_binding.root_identity, original_binding.root_identity);
+
+    selection_json.as_object_mut().unwrap().remove("unexpected");
+    fs::write(
+        &selection_path,
+        serde_json::to_string(&selection_json).unwrap(),
+    )
+    .unwrap();
+    let restarted = fixture.start().await;
+    restarted.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

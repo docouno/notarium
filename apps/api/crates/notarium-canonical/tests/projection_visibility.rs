@@ -181,7 +181,8 @@ async fn verify_folder_lifecycle(
     {
         let view = held.try_read().unwrap();
         assert!(matches!(
-            view.classify(&ctx, &note, true).unwrap(),
+            view.classify(&ctx, &note, true, Default::default())
+                .unwrap(),
             LiveNoteStatus::ActiveVisible(_)
         ));
         assert_eq!(view.memory_usage().dense_slots, 1);
@@ -256,11 +257,13 @@ async fn verify_folder_lifecycle(
         let view = held.read(&projection.budget).await.unwrap();
         assert_eq!(view.head(), trashed_cut);
         assert_eq!(
-            view.classify(&ctx, &note, true).unwrap(),
+            view.classify(&ctx, &note, true, Default::default())
+                .unwrap(),
             LiveNoteStatus::PurgedOrAbsent
         );
         assert!(matches!(
-            view.classify(&ctx, &note, false).unwrap(),
+            view.classify(&ctx, &note, false, Default::default())
+                .unwrap(),
             LiveNoteStatus::TrashedVisible(_)
         ));
     }
@@ -279,7 +282,7 @@ async fn verify_folder_lifecycle(
     assert!(matches!(
         held.try_read()
             .unwrap()
-            .classify(&ctx, &note, true)
+            .classify(&ctx, &note, true, Default::default())
             .unwrap(),
         LiveNoteStatus::ActiveVisible(_)
     ));
@@ -316,7 +319,7 @@ async fn sqlite_fence_remains_current_and_releases_old_handles() {
         reopened
             .try_read()
             .unwrap()
-            .classify(&owner_ctx(&space), &note, true)
+            .classify(&owner_ctx(&space), &note, true, Default::default())
             .unwrap(),
         LiveNoteStatus::PurgedOrAbsent,
     );
@@ -422,7 +425,9 @@ async fn purge_advances_required_erasure_seq_even_when_space_is_suspended() {
     let permit = fresh.try_read().unwrap();
     assert_eq!(permit.required_erasure_seq(), purge_seq);
     assert_eq!(
-        permit.classify(&owner_ctx(&space), &note, true).unwrap(),
+        permit
+            .classify(&owner_ctx(&space), &note, true, Default::default())
+            .unwrap(),
         LiveNoteStatus::PurgedOrAbsent,
     );
     drop(permit);
@@ -764,7 +769,9 @@ async fn suspend_revokes_queued_writer_gate_and_re_admission_observes_post_write
     let fresh_permit = fresh.try_read().unwrap();
     assert!(fresh_permit.head() >= purged.receipt.seq());
     assert!(matches!(
-        fresh_permit.classify(&owner, &note, false).unwrap(),
+        fresh_permit
+            .classify(&owner, &note, false, Default::default())
+            .unwrap(),
         LiveNoteStatus::PurgedOrAbsent
     ));
     drop(fresh_permit);
@@ -1706,7 +1713,9 @@ async fn invalidated_dense_lookup_state_never_resurrects_readable_on_subsequent_
     {
         let permit = admitted.try_read().unwrap();
         assert!(matches!(
-            permit.classify(&ctx, &note_1, false).unwrap(),
+            permit
+                .classify(&ctx, &note_1, false, Default::default())
+                .unwrap(),
             LiveNoteStatus::ActiveVisible(_)
         ));
     }
@@ -1784,11 +1793,15 @@ async fn invalidated_dense_lookup_state_never_resurrects_readable_on_subsequent_
     {
         let permit = re_admitted.try_read().unwrap();
         assert!(matches!(
-            permit.classify(&ctx, &note_1, false).unwrap(),
+            permit
+                .classify(&ctx, &note_1, false, Default::default())
+                .unwrap(),
             LiveNoteStatus::ActiveVisible(_)
         ));
         assert!(matches!(
-            permit.classify(&ctx, &note_2, false).unwrap(),
+            permit
+                .classify(&ctx, &note_2, false, Default::default())
+                .unwrap(),
             LiveNoteStatus::ActiveVisible(_)
         ));
     }

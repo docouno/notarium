@@ -22,9 +22,18 @@ use notarium_core::{
 };
 use serde::{Deserialize, Serialize};
 
+fn deserialize_required<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer)
+}
+
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
 pub(super) struct SavedResult<T> {
+    #[serde(deserialize_with = "deserialize_required")]
     pub value: T,
     pub events: Vec<RequestId>,
 }

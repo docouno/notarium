@@ -224,7 +224,17 @@ async fn sqlite_promotes_lookup_before_reclaiming_the_old_checkpoint() {
         .unwrap();
     assert_eq!(current.cut().generation, next);
     assert!(current.lookup(&created.note).unwrap().is_some());
-    assert!(engine.is_live_visible(&owner, &created.note).await.unwrap());
+    assert_eq!(
+        engine
+            .filter_live_visible(
+                &owner,
+                std::slice::from_ref(&created.note),
+                Default::default()
+            )
+            .await
+            .unwrap(),
+        vec![true]
+    );
     drop(current);
     runtime.shutdown().await.unwrap();
     canonical.shutdown().await.unwrap();

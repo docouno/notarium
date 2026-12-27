@@ -101,6 +101,7 @@ impl ControlService {
                             false,
                             false,
                             true,
+                            None,
                         )
                         .await?;
                     // Minted bearers resolve against live `DocClass::all()` grants

@@ -390,6 +390,7 @@ impl<'a> Worker<'a> {
         let watcher = VaultWatch::open(vault.path_for_watcher())?;
         roots.verify_current()?;
         let root_identity = file_identity(&vault.root_identity());
+        let existing_saved = saved_vault(roots)?;
         let existing = store.vault_binding(&config.context).await?;
         let binding = match existing {
             Some(ref binding)
@@ -427,7 +428,7 @@ impl<'a> Worker<'a> {
             root: vault.path_for_watcher().to_owned(),
             root_identity,
         };
-        if saved_vault(roots)?.as_ref() != Some(&selection) {
+        if existing_saved.as_ref() != Some(&selection) {
             write_record(roots.private_dir(), SELECTION, &selection, MAX_ENTRY_BYTES)
                 .map_err(VaultError::Journal)?;
         }

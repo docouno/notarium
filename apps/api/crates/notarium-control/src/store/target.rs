@@ -206,6 +206,14 @@ impl<T: AsTargetValue> AsTargetValue for Option<T> {
     }
 }
 
+fn deserialize_required_target_col<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer)
+}
+
 macro_rules! target_tables {
     ($(
         $variant:ident ($row_ty:ident, $table_str:literal) {
@@ -303,7 +311,11 @@ macro_rules! target_tables {
         pub enum TargetRecord {
             $(
                 $variant {
-                    $( $(#[$col_meta])* $col: $col_ty, )+
+                    $(
+                        #[serde(deserialize_with = "deserialize_required_target_col")]
+                        $(#[$col_meta])*
+                        $col: $col_ty,
+                    )+
                 },
             )+
         }
@@ -317,7 +329,12 @@ macro_rules! target_tables {
         }
 
         #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-        #[serde(tag = "table", content = "key", rename_all = "snake_case")]
+        #[serde(
+            tag = "table",
+            content = "key",
+            rename_all = "snake_case",
+            deny_unknown_fields
+        )]
         pub enum TargetPosition {
             $(
                 $variant {

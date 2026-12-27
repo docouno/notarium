@@ -1017,7 +1017,7 @@ impl ProjectionEngine {
             );
             let permit = cut.live.try_read()?;
             let live = matches!(
-                permit.classify(ctx, &row.note.note_id, true)?,
+                permit.classify(ctx, &row.note.note_id, true, Default::default())?,
                 LiveNoteStatus::ActiveVisible(_)
             );
             candidates.remove(*id);
@@ -1735,7 +1735,7 @@ impl ProjectionEngine {
                         return Ok(None);
                     };
                     let LiveNoteStatus::ActiveVisible(facts) =
-                        permit.classify(ctx, &card.note_id, true)?
+                        permit.classify(ctx, &card.note_id, true, Default::default())?
                     else {
                         return Ok(None);
                     };
@@ -1953,7 +1953,12 @@ fn current_facts(
     mask: LifecycleMask,
     plain: bool,
 ) -> Result<Option<(ResourceFacts, Lifecycle)>, PortError> {
-    let result = match permit.classify(ctx, note, matches!(mask, LifecycleMask::Active))? {
+    let result = match permit.classify(
+        ctx,
+        note,
+        matches!(mask, LifecycleMask::Active),
+        Default::default(),
+    )? {
         LiveNoteStatus::ActiveVisible(facts) => Some((facts, Lifecycle::Active)),
         LiveNoteStatus::TrashedVisible(facts) => Some((facts, Lifecycle::Trashed)),
         LiveNoteStatus::EncryptedVisible {
@@ -2073,7 +2078,7 @@ fn authorize_query(
     Ok(entry)
 }
 
-/// Untainted entry-folder visibility check for probes (`is_live_visible`,
+/// Untainted entry-folder visibility check for probes (`filter_live_visible`,
 /// `filter_live_visible`) that must not taint cross-space callers before a
 /// live note is confirmed visible.
 fn can_view_query_entry(
@@ -2200,7 +2205,9 @@ pub(super) fn can_view_active(
     ctx: &SpaceContext,
     note: &NoteId,
 ) -> Result<(), PortError> {
-    let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, note, true)? else {
+    let LiveNoteStatus::ActiveVisible(facts) =
+        permit.classify(ctx, note, true, Default::default())?
+    else {
         return Err(DomainError::ResourceNotFound.into());
     };
     ctx.auth().can_view_resource(&facts)?;
@@ -2212,7 +2219,9 @@ pub(super) fn ensure_active(
     ctx: &SpaceContext,
     note: &NoteId,
 ) -> Result<(), PortError> {
-    let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, note, true)? else {
+    let LiveNoteStatus::ActiveVisible(facts) =
+        permit.classify(ctx, note, true, Default::default())?
+    else {
         return Err(DomainError::ResourceNotFound.into());
     };
     ctx.auth().check_read(&facts)?.commit(ctx.auth());

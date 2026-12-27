@@ -249,6 +249,21 @@ impl ControlService {
             user_read(tx, auth.principal().as_str()).await?
         };
         let credential = auth.credential().cloned().ok_or_else(denied)?;
+        let space_filter: Option<Vec<SpaceId>> = if !matches!(
+            provider_scope,
+            super::provider::selection::ProviderRevalidationScope::All
+        ) && !auth.spaces().is_empty()
+        {
+            let mut ids: Vec<SpaceId> = auth.spaces().keys().cloned().collect();
+            if let Some(primary) = auth.in_app_provider().map(|iap| &iap.primary_space)
+                && !ids.contains(primary)
+            {
+                ids.push(primary.clone());
+            }
+            Some(ids)
+        } else {
+            None
+        };
         let current = self
             .credential_context(
                 tx,
@@ -259,6 +274,7 @@ impl ControlService {
                 lock,
                 keeper,
                 allow_search_indexing,
+                space_filter.as_deref(),
             )
             .await?;
         let intersected = auth.intersect_current(&current)?;
@@ -443,7 +459,7 @@ impl ControlService {
                     else {
                         return Err(denied());
                     };
-                    let grants = self.active_space_grants(tx, &user, false).await?;
+                    let grants = self.active_space_grants(tx, &user, false, None).await?;
                     let live = VerifiedHuman::attest(
                         PrincipalId::parse(&user.user_id)?,
                         source,
@@ -467,6 +483,7 @@ impl ControlService {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn credential_context(
         &self,
         tx: &mut Transaction,
@@ -477,6 +494,7 @@ impl ControlService {
         lock: bool,
         keeper: Option<&super::schedules::PrecheckedKeeper>,
         allow_search_indexing: bool,
+        space_filter: Option<&[SpaceId]>,
     ) -> Result<EngineAuthContext, PortError> {
         if let AuthenticatedCredential::SearchIndexing { space, provider } = &credential {
             if !allow_search_indexing {
@@ -543,6 +561,7 @@ impl ControlService {
                     human_management,
                     ability_write,
                     lock,
+                    space_filter,
                 )
                 .await
             }
@@ -553,7 +572,14 @@ impl ControlService {
                 ability_write,
                 selected_spaces,
             } => {
-                let grants = self.active_space_grants(tx, current_user, lock).await?;
+                let effective_filter = if selected_spaces.is_none() {
+                    space_filter
+                } else {
+                    None
+                };
+                let grants = self
+                    .active_space_grants(tx, current_user, lock, effective_filter)
+                    .await?;
                 let mut spaces = grants.spaces;
                 let instance_space = grants.instance_space;
                 let narrowed = selected_spaces.is_some();
@@ -749,6 +775,7 @@ impl ControlService {
                         false,
                         None,
                         true,
+                        None,
                     )
                     .await
                 },
@@ -795,7 +822,7 @@ impl ControlService {
         }
 
         let mut tx = self.store.write(budget.clone()).await?;
-        let (auth, wrote) = budget
+        let resolved = budget
             .run(
                 self.resolve_evidence_write(
                     tx.inner_mut(),
@@ -807,7 +834,14 @@ impl ControlService {
                 ),
                 CommitEffect::NotCommitted,
             )
-            .await?;
+            .await;
+        let (auth, wrote) = match resolved {
+            Ok(ok) => ok,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
         if wrote {
             budget.commit_tx(tx).await?;
         } else {
@@ -845,6 +879,7 @@ impl ControlService {
                         false,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let needs_touch = current.last_used_at <= now.saturating_sub(TOUCH_WINDOW_MS);
@@ -865,6 +900,7 @@ impl ControlService {
                         false,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let needs_touch = current
@@ -897,6 +933,7 @@ impl ControlService {
                         false,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let needs_touch = current
@@ -937,6 +974,7 @@ impl ControlService {
                         true,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let now = self.clock.now_ms()?;
@@ -972,6 +1010,7 @@ impl ControlService {
                         true,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let now = self.clock.now_ms()?;
@@ -1012,6 +1051,7 @@ impl ControlService {
                         true,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 let now = self.clock.now_ms()?;
@@ -1052,6 +1092,7 @@ impl ControlService {
                         false,
                         None,
                         false,
+                        None,
                     )
                     .await
                 },

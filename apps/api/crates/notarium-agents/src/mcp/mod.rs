@@ -614,6 +614,7 @@ impl ToolRegistry {
             check_writes: std::sync::atomic::AtomicBool::new(check_writes),
             check_ability_writes: std::sync::atomic::AtomicBool::new(tool.ability_write()),
             confirmed_proposal: false,
+            personal_source: personal.as_ref().map(|binding| binding.source.clone()),
         };
         let has_episode = episode.is_some();
         self.telemetry
@@ -1153,9 +1154,21 @@ struct ToolCallContext<'a> {
     check_writes: std::sync::atomic::AtomicBool,
     check_ability_writes: std::sync::atomic::AtomicBool,
     confirmed_proposal: bool,
+    personal_source: Option<HistoryScope>,
 }
 
 impl<'a> ToolCallContext<'a> {
+    pub(super) fn check_personal_source(&self, scope: &HistoryScope) -> Result<(), PortError> {
+        if let Some(source) = &self.personal_source
+            && source.space_id == scope.space_id
+        {
+            source
+                .check(scope)
+                .map_err(|err| self.collapse_hidden(err.into()))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn is_in_app(&self) -> bool {
         matches!(self.target, EgressTarget::InAppProvider { .. })
     }
@@ -1223,6 +1236,7 @@ impl<'a> ToolCallContext<'a> {
         &self,
         scope: HistoryScope,
     ) -> Result<Option<NarrowedSpace>, PortError> {
+        self.check_personal_source(&scope)?;
         let ctx = match self.raw_space(scope) {
             Ok(ctx) => ctx,
             Err(error) if self.is_in_app() && corpus::hidden(&error) => return Ok(None),
@@ -1253,6 +1267,7 @@ impl<'a> ToolCallContext<'a> {
         &self,
         scope: HistoryScope,
     ) -> Result<SpaceContext, PortError> {
+        self.check_personal_source(&scope)?;
         let ctx = self
             .raw_space(scope)
             .map_err(|err| self.collapse_hidden(err))?;
@@ -1263,6 +1278,7 @@ impl<'a> ToolCallContext<'a> {
         &self,
         scope: HistoryScope,
     ) -> Result<SpaceContext, PortError> {
+        self.check_personal_source(&scope)?;
         let ctx = self
             .raw_compact_space(scope)
             .map_err(|err| self.collapse_hidden(err))?;
@@ -1431,6 +1447,7 @@ impl<'a> ToolCallContext<'a> {
                     .load(std::sync::atomic::Ordering::Acquire),
             ),
             confirmed_proposal: false,
+            personal_source: None,
         }
     }
 
@@ -1467,6 +1484,7 @@ impl<'a> ToolCallContext<'a> {
             ),
             check_ability_writes: std::sync::atomic::AtomicBool::new(tool.ability_write()),
             confirmed_proposal: true,
+            personal_source: None,
         })
     }
 
@@ -1523,6 +1541,7 @@ impl<'a> ToolCallContext<'a> {
     }
 
     async fn corpus_writer(&self, mut scope: SpaceContext) -> Result<SpaceContext, PortError> {
+        self.check_personal_source(scope.scope())?;
         scope.budget = self.budget();
         if self.is_in_app() {
             scope = self.confine_scope(scope).await?;

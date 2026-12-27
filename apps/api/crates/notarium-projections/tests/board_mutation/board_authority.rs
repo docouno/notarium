@@ -634,11 +634,16 @@ async fn stale_board_aggregate(
     );
     request.preconditions.revision = Some(card.revision);
     let moved = store.move_note(owner.clone(), request).await.unwrap();
-    assert!(
-        !engine
-            .is_live_visible(&subscriber, &card.note)
+    assert_eq!(
+        engine
+            .filter_live_visible(
+                &subscriber,
+                std::slice::from_ref(&card.note),
+                Default::default()
+            )
             .await
-            .unwrap()
+            .unwrap(),
+        vec![false]
     );
     {
         let held = tokio::time::timeout(Duration::from_secs(5), pause.reached())
@@ -760,17 +765,16 @@ async fn hidden_stale_board_aggregate(store: &CanonicalStore, runtime: &Projecto
     let engine = runtime.engine();
     let bus = engine.event_bus();
     let subscriber = project_pat(&owner, &project);
-    assert!(
-        !engine
-            .is_live_visible(&subscriber, &hidden_view.note)
-            .await
-            .unwrap()
-    );
-    assert!(
+    assert_eq!(
         engine
-            .is_live_visible(&subscriber, &cross_project.note)
+            .filter_live_visible(
+                &subscriber,
+                &[hidden_view.note.clone(), cross_project.note.clone()],
+                Default::default(),
+            )
             .await
-            .unwrap()
+            .unwrap(),
+        vec![false, true]
     );
     assert!(
         query(&engine, subscriber.clone(), retargeted.clone())
@@ -1833,11 +1837,16 @@ async fn mixed_provider_ceiling_board_hides_unranked_cards(
     let ab_ctx = SpaceContext::new(ab_agent_auth.clone(), ab_scope.clone(), budget()).unwrap();
     // Strict project confinement: even while skill_proj is active, space-level
     // `.abilities/space-skill.md` MUST be hidden from projections AND canonical.
-    assert!(
-        !engine
-            .is_live_visible(&ab_ctx, &space_skill_id)
+    assert_eq!(
+        engine
+            .filter_live_visible(
+                &ab_ctx,
+                std::slice::from_ref(&space_skill_id),
+                Default::default()
+            )
             .await
             .unwrap(),
+        vec![false],
         "space-level .abilities Skill must stay hidden from project-confined provider"
     );
     assert!(
@@ -3221,7 +3230,13 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
     };
     let moved = relocate(private, created.value.revision).await.unwrap();
     sync(&store, &runtime, &scope).await;
-    assert!(!engine.is_live_visible(&keeper, &skill).await.unwrap());
+    assert_eq!(
+        engine
+            .filter_live_visible(&keeper, std::slice::from_ref(&skill), Default::default())
+            .await
+            .unwrap(),
+        vec![false]
+    );
     assert!(initial.lookup(&skill).unwrap().is_none());
     let current = snapshot().await.unwrap();
     assert_eq!(current.cut().projected_seq, moved.receipt.seq());
@@ -3233,7 +3248,13 @@ async fn keeper_pin_tracks_project_moves_at_current_and_lagging_cuts() {
         let _hold = engine.pause_before_projection_for_test(&scope, 1).unwrap();
         let returned = relocate(shared, moved.value.revision).await.unwrap();
         returned_revision = returned.value.revision;
-        assert!(engine.is_live_visible(&keeper, &skill).await.unwrap());
+        assert_eq!(
+            engine
+                .filter_live_visible(&keeper, std::slice::from_ref(&skill), Default::default())
+                .await
+                .unwrap(),
+            vec![true]
+        );
         let lagging = snapshot().await.unwrap();
         assert_eq!(lagging.cut().canonical_seq, returned.receipt.seq());
         assert_eq!(lagging.cut().projected_seq, moved.receipt.seq());

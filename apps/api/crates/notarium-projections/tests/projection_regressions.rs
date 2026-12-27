@@ -416,22 +416,10 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
         SpaceContext::new(auth, scope_b.clone(), budget()).unwrap()
     };
 
-    // 1. StructuralReadPort::is_live_visible and filter_live_visible enforce
-    // Space-boundary taint on any admitted foreign Active Space (even on false
-    // results, eliminating 1-bit note existence oracles).
-    let ctx_miss = cross_ctx();
+    // 1. StructuralReadPort::filter_live_visible enforces Space-boundary taint
+    // on any admitted foreign Active Space (even on all-false results,
+    // eliminating 1-bit note existence oracles).
     let absent_note = NoteId::from_bytes(rand16());
-    assert!(!ctx_miss.auth().taint().is_tainted());
-    assert!(
-        !engine
-            .is_live_visible(&ctx_miss, &absent_note)
-            .await
-            .unwrap()
-    );
-    assert!(
-        ctx_miss.auth().taint().is_tainted(),
-        "is_live_visible on foreign Space must commit boundary taint even on Ok(false)"
-    );
     let ctx_filter_miss = cross_ctx();
     assert!(!ctx_filter_miss.auth().taint().is_tainted());
     assert_eq!(
@@ -452,10 +440,20 @@ async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_au
 
     let ctx1 = cross_ctx();
     assert!(!ctx1.auth().taint().is_tainted());
-    assert!(engine.is_live_visible(&ctx1, &note_b.note).await.unwrap());
+    assert_eq!(
+        engine
+            .filter_live_visible(
+                &ctx1,
+                std::slice::from_ref(&note_b.note),
+                Default::default()
+            )
+            .await
+            .unwrap(),
+        vec![true]
+    );
     assert!(
         ctx1.auth().taint().is_tainted(),
-        "is_live_visible must taint cross-space branches"
+        "filter_live_visible must taint cross-space branches"
     );
 
     // 2. StructuralReadPort::hydrate must enforce entry auth and taint even on empty input.
@@ -3308,7 +3306,13 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
             "{phase}: visible repeats must exceed the card budget"
         );
     };
-    assert!(!engine.is_live_visible(&reader, &note).await.unwrap());
+    assert_eq!(
+        engine
+            .filter_live_visible(&reader, std::slice::from_ref(&note), Default::default())
+            .await
+            .unwrap(),
+        vec![false]
+    );
     check_cut("current").await;
 
     // The move grants live access but cannot grant access at the original cut.
@@ -3327,7 +3331,13 @@ async fn structural_card_budget_counts_visible_repeats_at_current_lagging_and_re
         .unwrap()
         .unwrap();
     assert_eq!(held.last_seq, moved.receipt.seq());
-    assert!(engine.is_live_visible(&reader, &note).await.unwrap());
+    assert_eq!(
+        engine
+            .filter_live_visible(&reader, std::slice::from_ref(&note), Default::default())
+            .await
+            .unwrap(),
+        vec![true]
+    );
     check_cut("lagging").await;
 
     pause.resume_for_test().await.unwrap();
@@ -3525,14 +3535,16 @@ async fn hydrate_older_snapshot_checks_recorded_facts_and_schema_move_updates_fe
         )
         .await
         .unwrap();
-    assert!(
-        !StructuralReadPort::is_live_visible(
+    assert_eq!(
+        StructuralReadPort::filter_live_visible(
             engine.as_ref(),
             &public_ctx,
-            &public_schema_note.note,
+            std::slice::from_ref(&public_schema_note.note),
+            Default::default(),
         )
         .await
         .unwrap(),
+        vec![false],
         "update_space_schema moving an existing note out of project_root must update live fence"
     );
 

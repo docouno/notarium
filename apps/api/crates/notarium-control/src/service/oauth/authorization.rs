@@ -69,6 +69,7 @@ impl OAuthService {
                 false,
                 false,
                 lock,
+                None,
             )
             .await?;
         let all_classes = notarium_core::classes::DocClass::all();

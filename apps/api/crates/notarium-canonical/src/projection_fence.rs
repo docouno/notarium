@@ -1261,20 +1261,6 @@ impl LiveReadPermit {
         ctx: &SpaceContext,
         note: &NoteId,
         active_ancestors_only: bool,
-    ) -> Result<LiveNoteStatus, PortError> {
-        self.classify_placement(
-            ctx,
-            note,
-            active_ancestors_only,
-            NotePlacementFilter::default(),
-        )
-    }
-
-    pub fn classify_placement(
-        &self,
-        ctx: &SpaceContext,
-        note: &NoteId,
-        active_ancestors_only: bool,
         placement: NotePlacementFilter<'_>,
     ) -> Result<LiveNoteStatus, PortError> {
         let Some(verified) =

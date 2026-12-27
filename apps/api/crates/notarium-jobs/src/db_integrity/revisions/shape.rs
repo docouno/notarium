@@ -225,10 +225,24 @@ mod tests {
 
     #[test]
     fn ignored_contents_are_bounded_before_tagged_deserialization() {
+        let valid = encode_msgpack(&serde_json::json!({
+            "version": 1, "payload": {
+                "data": {"run_id": "legacyRun001", "last_seq": 1},
+                "kind": "agent_run"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            metadata("agent_run", "legacyRun001", &valid),
+            Ok(RevisionMetadataPayload::AgentRun(_))
+        ));
+
         let decode = |extra: &[u8]| metadata("agent_run", "legacyRun001", &data_before_kind(extra));
+        // Small unknown fields pass the shape pre-scanner and are rejected by
+        // strict `deny_unknown_fields` deserialization (distinct from budget exhaustion).
         assert!(matches!(
             decode(&[0x91, 0xc0]),
-            Ok(RevisionMetadataPayload::AgentRun(_))
+            Err(err) if err != exhausted()
         ));
 
         let mut wide = vec![0xdd, 0, 0x30, 0, 0];

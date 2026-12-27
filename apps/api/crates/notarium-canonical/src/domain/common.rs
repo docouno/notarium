@@ -4133,9 +4133,12 @@ pub(crate) async fn insert_folder_alias_tx(
 // ============================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedNoteRevV1 {
     pub value: NoteRevision,
     pub receipt: MutationReceiptToken,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
+    pub originating_grant: Option<notarium_core::ids::GrantId>,
 }
 
 impl StoredCommittedNoteRevV1 {
@@ -4149,6 +4152,7 @@ impl StoredCommittedNoteRevV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedNotePlacementV1 {
     pub value: notarium_core::ports::NotePlacement,
     pub receipt: MutationReceiptToken,
@@ -4165,12 +4169,14 @@ impl StoredCommittedNotePlacementV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedFolderRefV1 {
     pub value: FolderRef,
     pub receipt: MutationReceiptToken,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedFolderRevV1 {
     pub value: notarium_core::ports::FolderRevision,
     pub receipt: MutationReceiptToken,
@@ -4187,6 +4193,7 @@ impl StoredCommittedFolderRevV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedMintAndPurgeV1 {
     pub old_note: NoteId,
     pub new_note: NoteRevision,
@@ -4207,12 +4214,15 @@ impl StoredCommittedMintAndPurgeV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedBoardMoveV1 {
     pub revision: NoteRevision,
     pub rank_revision: RevisionId,
     pub group: GroupKey,
     pub rank: String,
     pub receipt: MutationReceiptToken,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
+    pub originating_grant: Option<notarium_core::ids::GrantId>,
 }
 
 impl StoredCommittedBoardMoveV1 {
@@ -4231,6 +4241,7 @@ impl StoredCommittedBoardMoveV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedRollbackV1 {
     pub restored: Vec<NoteRevision>,
     pub trashed: Vec<NoteRevision>,
@@ -4290,6 +4301,7 @@ impl StoredCommittedRollbackV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedSchemaRevV1 {
     pub value: SpaceSchemaRevision,
     pub receipt: MutationReceiptToken,
@@ -4306,16 +4318,28 @@ impl StoredCommittedSchemaRevV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "outcome", content = "data", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredExternalObsReceiptV1 {
+    pub result: StoredExternalObsOutcomeV1,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
+    pub originating_grant: Option<notarium_core::ids::GrantId>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "outcome",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub(crate) enum StoredExternalObsOutcomeV1 {
     Committed {
-        #[serde(flatten)]
-        result: StoredCommittedNoteRevV1,
-        // Omitted for direct carrier observations and sanitized receipts.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: NoteRevision,
+        receipt: MutationReceiptToken,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         verified_plan: Option<ContentDigest>,
         /// Generation and root identity of the binding that accepted the file.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         vault_binding: Option<(ContentDigest, ContentDigest)>,
     },
     NoChange {

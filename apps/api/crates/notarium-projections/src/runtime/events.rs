@@ -875,7 +875,7 @@ fn can_view_note(
     permit: &LiveReadPermit,
     note: &NoteId,
 ) -> Result<bool, PortError> {
-    match permit.classify(ctx, note, true)? {
+    match permit.classify(ctx, note, true, Default::default())? {
         LiveNoteStatus::ActiveVisible(facts) => Ok(ctx.auth().can_view_resource(&facts).is_ok()),
         LiveNoteStatus::EncryptedVisible {
             facts,
@@ -1843,7 +1843,9 @@ fn board_audience_now(
     permit: &LiveReadPermit,
     data: &BoardNoticeData,
 ) -> Result<Option<BoardAudience>, PortError> {
-    let LiveNoteStatus::ActiveVisible(facts) = permit.classify(ctx, &data.view.note, true)? else {
+    let LiveNoteStatus::ActiveVisible(facts) =
+        permit.classify(ctx, &data.view.note, true, Default::default())?
+    else {
         return Ok(None);
     };
     if ctx.auth().can_view_resource(&facts).is_err() {

@@ -250,11 +250,15 @@ async fn check_room(store: &CanonicalStore, hub: &CollabHub, owner: &SpaceContex
         }
         let permit = live.try_read().unwrap();
         assert!(matches!(
-            permit.classify(old, &note, true).unwrap(),
+            permit
+                .classify(old, &note, true, Default::default())
+                .unwrap(),
             LiveNoteStatus::HiddenByAuth { .. }
         ));
         assert!(matches!(
-            permit.classify(next, &note, true).unwrap(),
+            permit
+                .classify(next, &note, true, Default::default())
+                .unwrap(),
             LiveNoteStatus::ActiveVisible(_)
         ));
         drop(permit);

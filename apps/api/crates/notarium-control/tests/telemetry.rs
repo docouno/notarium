@@ -992,7 +992,15 @@ async fn cleanup_operational_tables(pg: bool) {
                 claim_request_hash: vec![75; 32],
                 claimed_schedule_revision: 0,
                 approved_skills: "[]".into(),
-                keeper_log_id: None,
+                keeper_log_id: Some(
+                    notarium_control::service::schedule_log_id(
+                        &ScheduleId::from_bytes([74; 16]),
+                        owner.as_str(),
+                        &personal_id,
+                        None,
+                    )
+                    .to_string(),
+                ),
                 keeper_project_folder_id: None,
                 reserved_next_slot: Some(old - (old % 60_000) + 60_000),
                 status: "succeeded".into(),

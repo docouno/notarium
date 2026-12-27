@@ -7865,6 +7865,10 @@ pub(super) enum SettlementFault {
     FolderDisclosureBudget(notarium_core::model::FolderRef),
     ProjectBySlugAuthFailed(SpaceId),
     ProjectAuthFailed(notarium_core::model::FolderRef),
+    ProjectBudget {
+        project: notarium_core::model::FolderRef,
+        fired: Arc<std::sync::atomic::AtomicBool>,
+    },
     ProjectCursorStale(notarium_core::model::FolderRef),
     ProjectBySlugCursorStale {
         space: SpaceId,
@@ -8114,6 +8118,14 @@ impl notarium_core::ports::ControlCatalogPort for HookedCatalog {
             && target == &folder
         {
             return Box::pin(async { Err(DomainError::AuthenticationFailed.into()) });
+        }
+        if let Some(SettlementFault::ProjectBudget { project, fired }) = &self.settlement
+            && project == &folder
+        {
+            fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Box::pin(async {
+                Err(DomainError::validation(ValidationReason::BudgetExceeded).into())
+            });
         }
         if let Some(SettlementFault::ProjectCursorStale(ref target)) = self.settlement
             && target == &folder

@@ -3254,7 +3254,8 @@ async fn rejected_batch_does_not_trigger_visibility_commit_or_refresh() {
         let view = live.try_read().unwrap();
         assert_eq!(view.head(), first.receipt.seq());
         assert!(matches!(
-            view.classify(&ctx, &first.value.note, true).unwrap(),
+            view.classify(&ctx, &first.value.note, true, Default::default())
+                .unwrap(),
             notarium_canonical::LiveNoteStatus::ActiveVisible(_)
         ));
     }

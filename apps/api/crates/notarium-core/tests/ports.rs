@@ -1175,7 +1175,17 @@ impl StructuralReadPort for StructuralFixture {
             let current = self.current.lock().unwrap().clone();
             let mut cards = Vec::new();
             for note in notes {
-                if !self.is_live_visible(&ctx, &note).await? || !current.notes.contains(&note) {
+                let visible = self
+                    .filter_live_visible(
+                        &ctx,
+                        std::slice::from_ref(&note),
+                        NotePlacementFilter::default(),
+                    )
+                    .await?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(false);
+                if !visible || !current.notes.contains(&note) {
                     cards.push(None);
                     continue;
                 }
@@ -1262,7 +1272,15 @@ fn pinned_graph_survives_a_swap_but_visibility_uses_the_current_fence() {
         ready(port.acquire_snapshot(context(), CausalBasis::Exact(ReceiptSet::default()))).unwrap();
     assert_eq!(old.note_id(neighbors.next().unwrap()).unwrap(), id);
     assert!(new.note_id(node).is_err());
-    assert!(!ready(port.is_live_visible(&context(), &id)).unwrap());
+    assert_eq!(
+        ready(port.filter_live_visible(
+            &context(),
+            std::slice::from_ref(&id),
+            NotePlacementFilter::default(),
+        ))
+        .unwrap(),
+        vec![false]
+    );
     assert_eq!(
         ready(port.hydrate(context(), old.cut().clone(), vec![id.clone(), id]))
             .unwrap()
@@ -2078,7 +2096,7 @@ fn branch_egress_scope_preserves_exact_skills_for_keepers() {
             });
         }
     }
-    let (plan_notes, _) = scope.plan_bucket_collapse_with_options(true);
+    let (plan_notes, _) = scope.plan_bucket_collapse(true);
     assert!(
         !plan_notes.iter().any(|n| n.class == DocClass::Skill),
         "Keeper bucket collapse must never plan collapsing DocClass::Skill witnesses"
@@ -2095,7 +2113,7 @@ fn branch_egress_scope_preserves_exact_skills_for_keepers() {
         .map(|note| (note.bucket_key(), false))
         .collect();
     scope
-        .collapse_oversized_buckets_with_watermarks_and_options(&watermarks, &services, true)
+        .collapse_oversized_buckets_with_watermarks(&watermarks, &services, true)
         .unwrap();
     assert!(
         !scope

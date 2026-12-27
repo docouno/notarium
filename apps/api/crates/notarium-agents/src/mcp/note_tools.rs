@@ -1165,34 +1165,35 @@ async fn route_inner(
                     } else {
                         destination.to_owned()
                     };
-                    let (anchor, tail) = match corpus::authorize_nearest_folder_write(
-                        call,
-                        &scope,
-                        &scope,
-                        base.clone(),
-                        &suffix,
-                        class,
-                        corpus::ReadOnlyReconfinement::Immediate,
-                    )
-                    .await
-                    {
-                        Ok(resolved) => resolved,
-                        Err(error) => {
-                            let witness_source = match &error {
-                                PortError::Domain(DomainError::SpaceReadOnly) => current
-                                    .metadata
-                                    .authorize_current_space_write(scope.auth())
-                                    .is_ok(),
-                                _ => crate::mcp::is_destination_validation_error(&error),
-                            };
-                            if witness_source {
-                                corpus::note_metadata(call, &scope, &current.metadata)
-                                    .await
-                                    .map_err(|err| call.collapse_hidden(err))?;
+                    let (anchor, tail, anchor_drifted) =
+                        match corpus::authorize_nearest_folder_write(
+                            call,
+                            &scope,
+                            &scope,
+                            base.clone(),
+                            &suffix,
+                            class,
+                            corpus::ReadOnlyReconfinement::Immediate,
+                        )
+                        .await
+                        {
+                            Ok(resolved) => resolved,
+                            Err(error) => {
+                                let witness_source = match &error {
+                                    PortError::Domain(DomainError::SpaceReadOnly) => current
+                                        .metadata
+                                        .authorize_current_space_write(scope.auth())
+                                        .is_ok(),
+                                    _ => crate::mcp::is_destination_validation_error(&error),
+                                };
+                                if witness_source {
+                                    corpus::note_metadata(call, &scope, &current.metadata)
+                                        .await
+                                        .map_err(|err| call.collapse_hidden(err))?;
+                                }
+                                return Err(error);
                             }
-                            return Err(error);
-                        }
-                    };
+                        };
                     let dest = note_destination_project(&scope, &anchor, &tail, class);
                     let dest_project = match dest {
                         Ok(project) => project,
@@ -1201,22 +1202,27 @@ async fn route_inner(
                                 corpus::note_metadata(call, &scope, &current.metadata)
                                     .await
                                     .map_err(|err| call.collapse_hidden(err))?;
-                                corpus::record_folder_origin(call, &scope, &anchor.reference)
-                                    .await
-                                    .map_err(|err| call.collapse_hidden(err))?;
+                                corpus::record_folder_origin_checking_drift(
+                                    call,
+                                    &scope,
+                                    &anchor.reference,
+                                    anchor.project.as_ref(),
+                                )
+                                .await?;
                             }
                             return Err(error);
                         }
                     };
-                    let space_metadata_probed = base.is_none()
-                        && (dest_project != route.project.as_ref()
-                            || dest_project.is_none()
-                            || notarium_core::classes::project_path_requires_space_wide(
-                                &route.scope.space_id,
-                                dest_project,
-                                &anchor.ancestor_folders,
-                                scope.auth(),
-                            ));
+                    let space_metadata_probed = anchor_drifted
+                        || (base.is_none()
+                            && (dest_project != route.project.as_ref()
+                                || dest_project.is_none()
+                                || notarium_core::classes::project_path_requires_space_wide(
+                                    &route.scope.space_id,
+                                    dest_project,
+                                    &anchor.ancestor_folders,
+                                    scope.auth(),
+                                )));
                     if space_metadata_probed && let Some(obs) = observed_slot.as_mut() {
                         obs.project = None;
                     }
@@ -1329,7 +1335,6 @@ async fn route_inner(
                 .await);
         }
     };
-    let mut saved = saved;
     if replayed {
         fresh_data = None;
     }
@@ -1488,13 +1493,6 @@ async fn route_inner(
             {
                 corpus::witness_folder_project_change(call, &scope)?;
                 space_witness = SpaceWitness::ProjectDrift;
-                if let DirectProof::Move {
-                    space_metadata_probed: move_probed,
-                    ..
-                } = &mut saved.proof
-                {
-                    *move_probed = true;
-                }
             }
         }
         if space_witness == SpaceWitness::Metadata {
@@ -1836,9 +1834,13 @@ async fn admit_destination_anchor(
         Ok(project) => project,
         Err(error) => {
             if crate::mcp::is_destination_validation_error(&error) {
-                corpus::record_folder_origin(call, scope, &anchor.reference)
-                    .await
-                    .map_err(|err| call.collapse_hidden(err))?;
+                corpus::record_folder_origin_checking_drift(
+                    call,
+                    scope,
+                    &anchor.reference,
+                    anchor.project.as_ref(),
+                )
+                .await?;
             }
             return Err(error);
         }

@@ -1885,8 +1885,9 @@ impl EngineAuthContext {
         self.visible_folder_path(&facts.space.id, &facts.ancestor_folders, path)
     }
 
-    /// Produce an `O(1)` single-Space view of this context for retained cuts
-    /// and collision metadata without cloning unrelated Space grants.
+    /// Produce an `O(1)` compacted view of this context retaining the target
+    /// Space plus the primary/write Space (at most 2 Spaces) for `InAppProvider`
+    /// and `Keeper` contexts without cloning unrelated Space grants.
     pub fn compact_for_space(&self, space: &SpaceId) -> DomainResult<Self> {
         let grant = self
             .spaces

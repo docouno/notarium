@@ -235,7 +235,7 @@ impl BoardNoticeData {
                 continue;
             }
             if let LiveNoteStatus::ActiveVisible(current) =
-                permit.classify(ctx, &card.note, true)?
+                permit.classify(ctx, &card.note, true, Default::default())?
                 && current_source.contains(ctx, &current)
                 && ctx.auth().can_view_resource(&current).is_ok()
             {

@@ -490,16 +490,24 @@ impl ControlService {
             ctx.auth().kind(),
             notarium_core::auth::PrincipalKind::Keeper(_)
         ) {
+            let map_keeper_err = |err: PortError| match err {
+                PortError::Domain(DomainError::Provider {
+                    error: ProviderErrorCode::Unavailable,
+                }) => denied(),
+                other => other,
+            };
             if matches!(
                 ctx.auth().credential(),
                 Some(notarium_core::auth::AuthenticatedCredential::ScheduledRun { .. })
             ) {
                 self.revalidate_keeper_control_only(ctx.auth(), &budget)
-                    .await?;
+                    .await
+                    .map_err(map_keeper_err)?;
             } else {
                 let (rtx, _) = self
                     .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
-                    .await?;
+                    .await
+                    .map_err(map_keeper_err)?;
                 budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
             }
             return Err(DomainError::ResourceNotFound.into());
