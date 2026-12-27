@@ -392,11 +392,12 @@ impl ControlService {
         }
         let budget = OperationBudget::new(ctx.budget);
         let mut tx = self.store.write(budget.clone()).await?;
-        budget
+        let deleted = match budget
             .run(
                 async {
+                    let mut deleted = 0u64;
                     for key in &keys {
-                        execute!(
+                        deleted += execute!(
                             tx.inner_mut(),
                             "DELETE FROM mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative' AND owner_call=$4",
                             "DELETE FROM v1_control.mcp_dedup WHERE owner=$1 AND actor=$2 AND request_key=$3 AND state='tentative' AND owner_call=$4";
@@ -406,12 +407,23 @@ impl ControlService {
                             owner_call.as_str()
                         )?;
                     }
-                    Ok::<_, PortError>(())
+                    Ok::<_, PortError>(deleted)
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
-        budget.commit_tx(tx).await?;
+            .await
+        {
+            Ok(deleted) => deleted,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
+        if deleted > 0 {
+            budget.commit_tx(tx).await?;
+        } else {
+            budget.rollback_tx(tx).await;
+        }
         Ok(())
     }
 }

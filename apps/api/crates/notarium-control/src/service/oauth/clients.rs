@@ -397,8 +397,19 @@ impl OAuthService {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
-        budget.commit_tx(tx).await?;
+            .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
+        if result.fetched {
+            budget.commit_tx(tx).await?;
+        } else {
+            budget.rollback_tx(tx).await;
+        }
         Ok(result)
     }
 }

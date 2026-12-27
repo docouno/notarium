@@ -465,13 +465,34 @@ fn can_write_note_class(
             .is_ok()
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::mcp) enum SpaceWitness {
+    #[default]
+    None,
+    Metadata,
+    ProjectDrift,
+}
+
+impl SpaceWitness {
+    pub(in crate::mcp) const fn from_metadata(probed: bool) -> Self {
+        if probed { Self::Metadata } else { Self::None }
+    }
+
+    pub(in crate::mcp) const fn requires_space_wide(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(in crate::mcp) const fn has_project_drift(self) -> bool {
+        matches!(self, Self::ProjectDrift)
+    }
+}
+
 pub(in crate::mcp) struct MoveDestination<'a> {
     base: &'a Option<FolderId>,
     suffix: &'a str,
     route: &'a NoteRoute,
     slug_digest: ContentDigest,
-    pub(super) space_metadata_probed: bool,
-    pub(super) project_drift_witnessed: bool,
+    pub(super) space_witness: SpaceWitness,
 }
 
 impl MoveDestination<'_> {
@@ -505,10 +526,7 @@ pub(in crate::mcp) fn requires_note_origin_only(error: &DomainError) -> bool {
 }
 
 pub(in crate::mcp) enum CommitErrorTarget<'a> {
-    Note {
-        space_metadata_probed: bool,
-        project_drift_witnessed: bool,
-    },
+    Note(SpaceWitness),
     Move(&'a MoveDestination<'a>),
 }
 
@@ -539,16 +557,9 @@ pub(in crate::mcp) async fn witness_commit_note_error(
     if !notarium_core::auth::PendingTaint::commits_on_error(error) {
         return Ok(());
     }
-    let (destination, space_metadata_probed, project_drift_witnessed) = match target {
-        CommitErrorTarget::Note {
-            space_metadata_probed,
-            project_drift_witnessed,
-        } => (None, space_metadata_probed, project_drift_witnessed),
-        CommitErrorTarget::Move(dest) => (
-            Some(dest),
-            dest.space_metadata_probed,
-            dest.project_drift_witnessed,
-        ),
+    let (destination, space_witness) = match target {
+        CommitErrorTarget::Note(space_witness) => (None, space_witness),
+        CommitErrorTarget::Move(dest) => (Some(dest), dest.space_witness),
     };
     Box::pin(async move {
         let confined = async || {
@@ -578,12 +589,16 @@ pub(in crate::mcp) async fn witness_commit_note_error(
             if !class_allowed || !project_allowed || !base_allowed {
                 return Err(DomainError::ResourceNotFound.into());
             }
-            if project_drift_witnessed {
-                corpus::witness_folder_project_change(call, &post_scope)
-                    .map_err(|err| call.collapse_hidden(err))?;
-            } else if space_metadata_probed {
-                corpus::witness_space_metadata(call, &post_scope)
-                    .map_err(|err| call.collapse_hidden(err))?;
+            match space_witness {
+                SpaceWitness::ProjectDrift => {
+                    corpus::witness_folder_project_change(call, &post_scope)
+                        .map_err(|err| call.collapse_hidden(err))?;
+                }
+                SpaceWitness::Metadata => {
+                    corpus::witness_space_metadata(call, &post_scope)
+                        .map_err(|err| call.collapse_hidden(err))?;
+                }
+                SpaceWitness::None => {}
             }
             Ok::<_, PortError>(post_scope)
         };
@@ -1043,8 +1058,7 @@ struct RoutedDirectNote {
     route_replayed: bool,
     trashed_replay: bool,
     fresh_data: Option<Box<FreshEditPrecheck>>,
-    space_metadata_probed: bool,
-    project_drift_witnessed: bool,
+    space_witness: SpaceWitness,
 }
 
 pub(super) struct RoutedEdit {
@@ -1052,8 +1066,7 @@ pub(super) struct RoutedEdit {
     pub(super) digest: ContentDigest,
     pub(super) trashed_replay: bool,
     pub(super) fresh_data: Option<Box<FreshEditPrecheck>>,
-    pub(super) space_metadata_probed: bool,
-    pub(super) project_drift_witnessed: bool,
+    pub(super) space_witness: SpaceWitness,
 }
 
 pub(super) async fn route_for_edit(
@@ -1064,8 +1077,7 @@ pub(super) async fn route_for_edit(
         saved,
         trashed_replay,
         fresh_data,
-        space_metadata_probed,
-        project_drift_witnessed,
+        space_witness,
         ..
     } = route_inner(
         call,
@@ -1082,8 +1094,7 @@ pub(super) async fn route_for_edit(
         digest,
         trashed_replay,
         fresh_data,
-        space_metadata_probed,
-        project_drift_witnessed,
+        space_witness,
     })
 }
 
@@ -1091,32 +1102,23 @@ async fn route_for_rename(
     call: &ToolCallContext<'_>,
     note: &NoteId,
     title: &str,
-) -> Result<(NoteRoute, bool, bool, bool), PortError> {
+) -> Result<(NoteRoute, bool, SpaceWitness), PortError> {
     let routed = route_inner(call, note, None, RoutePrecheck::Rename { title }).await?;
     let DirectProof::Rename { folder_page } = routed.saved.proof else {
         return Err(invalid(ValidationReason::SourceMismatch));
     };
-    Ok((
-        routed.saved.route,
-        folder_page,
-        routed.space_metadata_probed,
-        routed.project_drift_witnessed,
-    ))
+    Ok((routed.saved.route, folder_page, routed.space_witness))
 }
 
 async fn route_for_delete(
     call: &ToolCallContext<'_>,
     note: &NoteId,
-) -> Result<(NoteRoute, bool, bool), PortError> {
-    route_inner(call, note, None, RoutePrecheck::None)
-        .await
-        .map(|routed| {
-            (
-                routed.saved.route,
-                routed.space_metadata_probed,
-                routed.project_drift_witnessed,
-            )
-        })
+) -> Result<(NoteRoute, SpaceWitness), PortError> {
+    let routed = route_inner(call, note, None, RoutePrecheck::None).await?;
+    if !matches!(routed.saved.proof, DirectProof::None) {
+        return Err(invalid(ValidationReason::SourceMismatch));
+    }
+    Ok((routed.saved.route, routed.space_witness))
 }
 
 async fn route_inner(
@@ -1368,14 +1370,14 @@ async fn route_inner(
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        let mut space_metadata_probed = matches!(
+        let mut space_witness = SpaceWitness::from_metadata(matches!(
             saved.proof,
             DirectProof::Move {
                 space_metadata_probed: true,
                 ..
             }
-        );
-        if space_metadata_probed
+        ));
+        if space_witness.requires_space_wide()
             && !scope
                 .auth()
                 .can_access_space_wide(&saved.route.scope.space_id)
@@ -1383,7 +1385,6 @@ async fn route_inner(
             return Err(DomainError::ResourceNotFound.into());
         }
         let in_app = call.is_in_app();
-        let mut project_drift_witnessed = false;
         if in_app || replayed {
             let is_delete = matches!(saved.proof, DirectProof::None);
             let witness_rejected_probe = |live_project: Option<&FolderId>, error: PortError| {
@@ -1395,7 +1396,7 @@ async fn route_inner(
                 ) {
                     if live_project != saved.route.project.as_ref() {
                         corpus::witness_folder_project_change(call, &scope)?;
-                    } else if space_metadata_probed {
+                    } else if space_witness.requires_space_wide() {
                         corpus::witness_space_metadata(call, &scope)?;
                     }
                 }
@@ -1486,8 +1487,7 @@ async fn route_inner(
             if live_project != saved.route.project && (!is_delete || saved.route.project.is_some())
             {
                 corpus::witness_folder_project_change(call, &scope)?;
-                project_drift_witnessed = true;
-                space_metadata_probed = true;
+                space_witness = SpaceWitness::ProjectDrift;
                 if let DirectProof::Move {
                     space_metadata_probed: move_probed,
                     ..
@@ -1497,17 +1497,13 @@ async fn route_inner(
                 }
             }
         }
-        if space_metadata_probed && !project_drift_witnessed {
+        if space_witness == SpaceWitness::Metadata {
             corpus::witness_space_metadata(call, &scope)?;
         }
-        Ok::<_, PortError>((
-            trashed_replay,
-            space_metadata_probed,
-            project_drift_witnessed,
-        ))
+        Ok::<_, PortError>((trashed_replay, space_witness))
     }
     .await;
-    let (trashed_replay, space_metadata_probed, project_drift_witnessed) = match trashed_replay {
+    let (trashed_replay, space_witness) = match trashed_replay {
         Ok(ok) => ok,
         Err(err) => {
             if call.is_in_app() && corpus::provider_hidden(&err) {
@@ -1546,8 +1542,7 @@ async fn route_inner(
         route_replayed: replayed,
         trashed_replay,
         fresh_data,
-        space_metadata_probed,
-        project_drift_witnessed,
+        space_witness,
     })
 }
 
@@ -1664,9 +1659,8 @@ fn preconditions(route: &NoteRoute) -> Preconditions {
 
 async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
-    let (route, space_metadata_probed, project_drift_witnessed) =
-        route_for_delete(call, &input.note).await?;
-    let required_project = if space_metadata_probed {
+    let (route, space_witness) = route_for_delete(call, &input.note).await?;
+    let required_project = if space_witness.requires_space_wide() {
         super::RequiredProjectScope::SpaceWide
     } else {
         super::RequiredProjectScope::from_option(route.project.as_ref())
@@ -1707,10 +1701,7 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
                 call,
                 &post_scope,
                 &route,
-                CommitErrorTarget::Note {
-                    space_metadata_probed,
-                    project_drift_witnessed,
-                },
+                CommitErrorTarget::Note(space_witness),
                 pre_commit,
                 error,
             )
@@ -1724,8 +1715,7 @@ async fn delete(call: &mut ToolCallContext<'_>, input: NoteInput) -> Result<Valu
         &route,
         committed,
         "trashed",
-        space_metadata_probed,
-        project_drift_witnessed,
+        space_witness,
         &pre_commit,
     )
     .await
@@ -1917,7 +1907,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         saved,
         route_replayed,
         trashed_replay,
-        project_drift_witnessed,
+        space_witness,
         ..
     } = route_inner(
         call,
@@ -1935,13 +1925,13 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                 slug_digest,
                 base,
                 stripped_segments,
-                space_metadata_probed,
+                ..
             },
     } = saved
     else {
         return Err(invalid(ValidationReason::SourceMismatch));
     };
-    let move_required_project = if space_metadata_probed {
+    let move_required_project = if space_witness.requires_space_wide() {
         super::RequiredProjectScope::SpaceWide
     } else {
         super::RequiredProjectScope::from_option(route.project.as_ref())
@@ -2020,8 +2010,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         suffix: &suffix,
         route: &route,
         slug_digest,
-        space_metadata_probed,
-        project_drift_witnessed,
+        space_witness,
     };
     let destination = dest.destination();
     if changed_base || before.metadata.revision() != &route.revision {
@@ -2072,8 +2061,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
                 committed,
                 base.is_none(),
                 route_replayed,
-                space_metadata_probed,
-                project_drift_witnessed,
+                space_witness,
                 pre_commit,
             )
             .await;
@@ -2137,8 +2125,7 @@ async fn move_note(call: &mut ToolCallContext<'_>, input: MoveInput) -> Result<V
         committed,
         base.is_none(),
         route_replayed,
-        space_metadata_probed,
-        project_drift_witnessed,
+        space_witness,
         pre_commit,
     )
     .await
@@ -2152,8 +2139,7 @@ async fn move_receipt(
     committed: Committed<NoteRevision>,
     base_is_none: bool,
     route_replayed: bool,
-    space_metadata_probed: bool,
-    project_drift_witnessed: bool,
+    space_witness: SpaceWitness,
     pre_commit: notarium_core::ports::BranchEgressScope,
 ) -> Result<Value, PortError> {
     const LABEL: &str = "notarium.mcp.move-note.v1";
@@ -2172,8 +2158,7 @@ async fn move_receipt(
         route,
         &committed,
         "moved",
-        space_metadata_probed,
-        project_drift_witnessed,
+        space_witness,
         &pre_commit,
     )
     .await
@@ -2186,7 +2171,7 @@ async fn move_receipt(
             &committed,
             base_is_none,
             replayed || route_replayed,
-            space_metadata_probed,
+            space_witness.requires_space_wide(),
             &pre_commit,
         )
         .await
@@ -2425,9 +2410,9 @@ fn generated_slug(title: &str, note: &NoteId) -> String {
 async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
     let title = validated_title(&input.title)?;
-    let (route, folder_page, space_metadata_probed, project_drift_witnessed) =
+    let (route, folder_page, space_witness) =
         route_for_rename(call, &input.target.note, &title).await?;
-    let required_project = if space_metadata_probed {
+    let required_project = if space_witness.requires_space_wide() {
         super::RequiredProjectScope::SpaceWide
     } else {
         super::RequiredProjectScope::from_option(route.project.as_ref())
@@ -2484,10 +2469,7 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
                 call,
                 &post_scope,
                 &route,
-                CommitErrorTarget::Note {
-                    space_metadata_probed,
-                    project_drift_witnessed,
-                },
+                CommitErrorTarget::Note(space_witness),
                 pre_commit,
                 error,
             )
@@ -2501,8 +2483,7 @@ async fn rename(call: &mut ToolCallContext<'_>, input: RenameInput) -> Result<Va
         &route,
         committed,
         "renamed",
-        space_metadata_probed,
-        project_drift_witnessed,
+        space_witness,
         &pre_commit,
     )
     .await
@@ -2557,7 +2538,7 @@ pub(super) async fn witness_hidden_note_receipt(
     scope: &SpaceContext,
     note: &NoteId,
     committed: &Committed<NoteRevision>,
-) -> Result<(Option<FolderId>, SpaceContext), PortError> {
+) -> Result<(Option<FolderId>, Option<FolderId>, SpaceContext), PortError> {
     let scope = call
         .reconfine_post_write_keeping_caches(scope.clone())
         .await?;
@@ -2569,14 +2550,16 @@ pub(super) async fn witness_hidden_note_receipt(
         CausalBasis::Exact(ReceiptSet::new([committed.receipt.clone()])?),
     )
     .await?;
+    let meta_project = observed.metadata.current_project().map(|p| p.folder_id);
     let scope = call.reconfine_post_write_keeping_caches(scope).await?;
-    witness_hidden_note_container(
+    let (container_project, post_scope) = witness_hidden_note_container(
         call,
         &scope,
         &observed.metadata,
         corpus::ReadOnlyReconfinement::Immediate,
     )
-    .await
+    .await?;
+    Ok((meta_project, container_project, post_scope))
 }
 
 pub(super) async fn witness_cached_folder(
@@ -2884,15 +2867,13 @@ pub(in crate::mcp) fn finish_commit_receipt_error(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn receipt_result(
     call: &mut ToolCallContext<'_>,
     scope: SpaceContext,
     route: &NoteRoute,
     committed: Committed<NoteRevision>,
     outcome: &'static str,
-    witness_space_metadata: bool,
-    project_drift_witnessed: bool,
+    space_witness: SpaceWitness,
     pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<Value, PortError> {
     read_note_receipt(
@@ -2901,8 +2882,7 @@ async fn receipt_result(
         route,
         &committed,
         outcome,
-        witness_space_metadata,
-        project_drift_witnessed,
+        space_witness,
         pre_commit,
     )
     .await
@@ -2955,7 +2935,7 @@ pub(super) async fn read_confined_note_receipt(
     note: &NoteId,
     committed: &Committed<NoteRevision>,
     outcome: &'static str,
-) -> Result<(Value, Option<FolderId>, SpaceContext), PortError> {
+) -> Result<(Value, Option<FolderId>, Option<FolderId>, SpaceContext), PortError> {
     const LABEL: &str = "notarium.mcp.note-receipt.v1";
     check_note_receipt(
         LABEL,
@@ -2964,14 +2944,20 @@ pub(super) async fn read_confined_note_receipt(
         committed.receipt.scope(),
         &committed.value.note,
     )?;
-    let mut project = None;
+    let mut meta_project = None;
+    let mut container_project = None;
     let mut fresh_scope = confined.clone();
     if call.is_in_app() {
         let hidden = || async {
             let fallback = hidden_fallback.unwrap_or(confined);
-            let (project, fresh) =
+            let (meta_project, container_project, fresh) =
                 witness_hidden_note_receipt(call, fallback, note, committed).await?;
-            Ok((json!({ "outcome": outcome }), project, fresh))
+            Ok((
+                json!({ "outcome": outcome }),
+                meta_project,
+                container_project,
+                fresh,
+            ))
         };
         if outcome == "trashed" {
             return hidden().await;
@@ -2998,7 +2984,8 @@ pub(super) async fn read_confined_note_receipt(
         .await;
         match read {
             Ok((live_project, refreshed)) => {
-                project = live_project;
+                meta_project = live_project.clone();
+                container_project = live_project;
                 fresh_scope = refreshed;
             }
             Err(error) if corpus::hidden(&error) => return hidden().await,
@@ -3011,7 +2998,8 @@ pub(super) async fn read_confined_note_receipt(
             "versionToken": committed.value.revision,
             "outcome": outcome,
         }),
-        project,
+        meta_project,
+        container_project,
         fresh_scope,
     ))
 }
@@ -3030,15 +3018,13 @@ pub(super) fn route_allowed_in_scope(scope: &SpaceContext, route: &NoteRoute) ->
     class_allowed && project_allowed
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn read_note_receipt(
     call: &ToolCallContext<'_>,
     scope: &SpaceContext,
     route: &NoteRoute,
     committed: &Committed<NoteRevision>,
     outcome: &'static str,
-    witness_space_metadata: bool,
-    project_drift_witnessed: bool,
+    space_witness: SpaceWitness,
     pre_commit: &notarium_core::ports::BranchEgressScope,
 ) -> Result<(Value, SpaceContext), PortError> {
     const LABEL: &str = "notarium.mcp.note-receipt.v1";
@@ -3049,24 +3035,27 @@ async fn read_note_receipt(
         committed.receipt.scope(),
         &committed.value.note,
     )?;
-    let confined = confine_note_receipt(call, scope.clone(), witness_space_metadata).await?;
+    let confined =
+        confine_note_receipt(call, scope.clone(), space_witness.requires_space_wide()).await?;
     if call.is_in_app() && !route_allowed_in_scope(&confined, route) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let (value, project, confined) =
+    let (value, meta_project, container_project, confined) =
         read_confined_note_receipt(call, &confined, None, &route.note, committed, outcome).await?;
     if call.is_in_app() {
         if !route_allowed_in_scope(&confined, route)
-            || ((witness_space_metadata || project_drift_witnessed)
+            || (space_witness.requires_space_wide()
                 && !confined
                     .auth()
                     .can_access_space_wide(&confined.scope().space_id))
         {
             return Err(DomainError::ResourceNotFound.into());
         }
-        if project_drift_witnessed
-            || (project != route.project && (outcome != "trashed" || route.project.is_some()))
-        {
+        let project_drifted = (meta_project != route.project || container_project != route.project)
+            && (outcome != "trashed"
+                || route.project.is_some()
+                || meta_project != container_project);
+        if space_witness.has_project_drift() || project_drifted {
             corpus::witness_folder_project_change(call, &confined)?;
         }
         if !crate::mcp::egress_allowed_under_scope(&confined, &call.egress_delta_since(pre_commit))

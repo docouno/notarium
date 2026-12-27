@@ -33,6 +33,7 @@ struct Intent {
     redirect: String,
     resource: String,
     scope: OAuthScope,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     spaces: Option<Vec<SpaceId>>,
     challenge: String,
     expires: i64,

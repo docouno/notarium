@@ -41,6 +41,7 @@ impl RunLimits {
 #[serde(deny_unknown_fields)]
 pub struct ScheduleDefinition {
     pub space: SpaceId,
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub project: Option<FolderRef>,
     pub title: String,
     pub init_prompt: String,

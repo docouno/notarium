@@ -752,21 +752,17 @@ async fn load_saved_edit_source(
         Some(val) => val,
         None => parsed.description,
     };
-    let final_skills = if replayed_receipt {
-        parsed
+    let final_skills = match saved
+        .resolved_skills
+        .as_deref()
+        .filter(|_| !replayed_receipt)
+    {
+        Some(skills) => skills.iter().map(AbilityIdentity::mute_key).collect(),
+        None => parsed
             .skills
             .iter()
             .map(super::format_skill_link_json)
-            .collect()
-    } else {
-        match &saved.resolved_skills {
-            Some(skills) => skills.iter().map(AbilityIdentity::mute_key).collect(),
-            None => parsed
-                .skills
-                .iter()
-                .map(super::format_skill_link_json)
-                .collect(),
-        }
+            .collect(),
     };
     Ok((source, final_name, final_description, final_skills))
 }

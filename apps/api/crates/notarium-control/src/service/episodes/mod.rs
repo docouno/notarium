@@ -485,13 +485,25 @@ impl ControlService {
         ctx: AccountContext,
         id: EpisodeId,
     ) -> Result<Option<FolderRef>, PortError> {
+        let budget = OperationBudget::new(ctx.budget.clone());
         if matches!(
             ctx.auth().kind(),
             notarium_core::auth::PrincipalKind::Keeper(_)
         ) {
+            if matches!(
+                ctx.auth().credential(),
+                Some(notarium_core::auth::AuthenticatedCredential::ScheduledRun { .. })
+            ) {
+                self.revalidate_keeper_control_only(ctx.auth(), &budget)
+                    .await?;
+            } else {
+                let (rtx, _) = self
+                    .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
+                    .await?;
+                budget.run(rtx.finish(), CommitEffect::NotCommitted).await?;
+            }
             return Err(DomainError::ResourceNotFound.into());
         }
-        let budget = OperationBudget::new(ctx.budget.clone());
         let (mut rtx, auth) = self
             .open_revalidated_read(&budget, &ctx.budget.request, ctx.auth())
             .await?;

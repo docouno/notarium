@@ -736,7 +736,7 @@ pub struct NoteBucketKey {
 pub struct NoteBucketEgressWitness {
     pub space_id: SpaceId,
     pub class: DocClass,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub project: Option<FolderId>,
     /// True only when canonical placement verified every member as a Space
     /// service. Mixed groups retain ordinary structural invalidation.
@@ -764,7 +764,7 @@ impl NoteBucketEgressWitness {
 pub struct NoteEgressWitness {
     pub reference: NoteRef,
     pub class: DocClass,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub project: Option<FolderId>,
 }
 impl NoteEgressWitness {
@@ -797,7 +797,7 @@ pub struct FolderBucketKey {
 #[serde(deny_unknown_fields)]
 pub struct FolderBucketEgressWitness {
     pub space_id: SpaceId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub project: Option<FolderId>,
     pub verified_incarnation: HistoryIncarnation,
     pub verified_at_seq: SpaceSeq,
@@ -820,7 +820,7 @@ impl FolderBucketEgressWitness {
 #[serde(deny_unknown_fields)]
 pub struct FolderEgressWitness {
     pub reference: FolderRef,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub project: Option<FolderId>,
 }
 impl FolderEgressWitness {

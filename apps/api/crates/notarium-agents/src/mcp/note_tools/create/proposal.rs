@@ -591,8 +591,7 @@ async fn apply_one(
         &created_route,
         committed,
         "created",
-        false,
-        false,
+        super::super::SpaceWitness::None,
         &cp,
     )
     .await?;

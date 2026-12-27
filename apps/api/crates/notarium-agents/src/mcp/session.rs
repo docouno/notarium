@@ -4,10 +4,11 @@ mod address;
 use super::{EgressTarget, ToolCallContext, ToolName, ability_tools, corpus, decode, invalid};
 use address::visible_projects;
 pub(super) use address::{
-    DirectWriteKind, admit_in_app_address, project_for_folder, project_handle, readable_space,
-    readable_spaces, resolve_project, resolve_project_for_direct_write, resolve_project_in,
-    resolve_space, resolve_space_for_direct_write, resolve_space_for_project, resolve_space_raw,
-    space, space_by_slug, space_history_by_slug,
+    DirectWriteKind, admit_in_app_address, project_for_folder, project_for_folder_in,
+    project_handle, readable_space, readable_spaces, resolve_project,
+    resolve_project_for_direct_write, resolve_project_in, resolve_space,
+    resolve_space_for_direct_write, resolve_space_for_project, resolve_space_raw, space,
+    space_by_slug, space_history_by_slug,
 };
 
 use notarium_core::{
@@ -795,15 +796,18 @@ async fn settle_catalog_list_error(
             super::merge_foreign_space(&mut extra_foreign, space_id, failed_kind);
         }
     }
-    let known_scopes: Vec<_> = failed_scope
-        .as_ref()
-        .map(|(history, project)| super::RejectedKnownScope::Boundary {
+    let mut known_scopes: Vec<_> =
+        Vec::with_capacity(pending.len() + usize::from(failed_scope.is_some()));
+    if let Some((history, project)) = failed_scope.as_ref() {
+        known_scopes.push(super::RejectedKnownScope::Boundary {
             history,
             class: None,
             project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
-        })
-        .into_iter()
-        .collect();
+        });
+    }
+    for taint in &pending {
+        known_scopes.push(super::RejectedKnownScope::SpaceOnly(taint.scope.scope()));
+    }
     let settled = call
         .settle_rejected_error_egress(
             err_checkpoint.clone(),

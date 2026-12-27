@@ -15,9 +15,11 @@ struct SavedScheduleReceipt {
     id: ScheduleId,
     owner: PrincipalId,
     approved_skills: Vec<AbilityRef>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     paused_reason: Option<SchedulePauseReason>,
     revision: ControlRevision,
     config_revision: ControlRevision,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     next_slot: Option<Timestamp>,
 }
 

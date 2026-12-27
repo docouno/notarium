@@ -58,6 +58,7 @@ const SELECTION: &str = "vault-selection.json";
 /// Readable by the host after validating the private root, before reopening
 /// the selected vault. Opening it still revalidates both root capabilities.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SavedVault {
     pub scope: HistoryScope,
     pub root: PathBuf,

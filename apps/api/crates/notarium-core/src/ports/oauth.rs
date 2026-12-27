@@ -16,10 +16,10 @@ pub enum OAuthErrorCode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OAuthScope {
     pub access: BearerScope,
     pub offline_access: bool,
-    #[serde(default)]
     pub ability_write: bool,
 }
 

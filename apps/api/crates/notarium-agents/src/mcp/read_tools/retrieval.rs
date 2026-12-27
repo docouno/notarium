@@ -305,7 +305,11 @@ pub(super) async fn retrieve(
                                 && !call
                                     .egress_delta_live_allowed_fresh(
                                         &call.egress_delta_since(&err_checkpoint),
-                                        None,
+                                        Some((
+                                            scope.scope(),
+                                            None,
+                                            Some(super::super::RequiredProjectScope::SpaceWide),
+                                        )),
                                     )
                                     .await?
                             {

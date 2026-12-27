@@ -944,9 +944,12 @@ impl ControlService {
                     let expiry = now
                         .checked_add(30 * 24 * 60 * 60 * 1000)
                         .ok_or_else(|| invalid(ValidationReason::InvalidTimestamp))?;
-                    execute!(tx,
+                    let updated = execute!(tx,
                         "UPDATE sessions SET last_used_at=$1,expires_at=$2 WHERE session_id=$3 AND revoked_at IS NULL AND expires_at>$1",
                         "UPDATE v1_control.sessions SET last_used_at=$1,expires_at=$2 WHERE session_id=$3 AND revoked_at IS NULL AND expires_at>$1"; now, expiry, &current.session_id)?;
+                    if updated != 1 {
+                        return Err(denied());
+                    }
                     true
                 } else {
                     false

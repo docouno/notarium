@@ -32,6 +32,7 @@ const STAGED_STAMP_HEADROOM: u64 = 512;
 /// A paired rename awaiting admission. The current binding, source absence
 /// and target file identity must all be checked again before moving the note.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PendingMove {
     pub note: NoteId,
     pub source: PathBuf,
@@ -1217,6 +1218,12 @@ impl Journal {
         }
         if let Action::Publish(action) = &intent.action {
             let depth = intent.target.parent().map_or(0, |p| p.components().count());
+            if depth > notarium_core::model::MAX_FOLDER_DEPTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vault intent ancestor depth exceeds limit",
+                ));
+            }
             if action.desired.ancestors.len() != depth {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1363,9 +1370,11 @@ fn entry_name(key: &str, extension: &str) -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct DiskConflict {
     pub path: String,
     pub reason: ConflictReason,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub preserved_path: Option<PathBuf>,
 }
 
@@ -1861,7 +1870,7 @@ mod tests {
             .plan_intent(
                 PathBuf::from("notes/oldname.md"),
                 Action::Withdraw {
-                    expected: stamp,
+                    expected: stamp.clone(),
                     owner: CaptureOwner::Note(NoteId::from_bytes([24; 16])),
                 },
             )
@@ -1955,32 +1964,50 @@ mod tests {
         );
 
         // Strict intent deserialization and ancestor validation on reopen.
+        let mut two_level_desired = base_desired.clone();
+        two_level_desired.ancestors = vec![
+            FolderId::from_bytes([27; 16]),
+            FolderId::from_bytes([28; 16]),
+        ];
         let strict_intent = journal
             .plan_intent(
-                PathBuf::from("notes/strict.md"),
+                PathBuf::from("alpha/beta/strict.md"),
                 Action::Publish(Box::new(PublishAction {
                     purpose: PublishPurpose::Note,
-                    desired: base_desired.clone(),
-                    expected: None,
+                    desired: two_level_desired,
+                    expected: Some(stamp.clone()),
                     staged: None,
                     retire: None,
                     abandoned: false,
                 })),
             )
             .unwrap();
+        // Valid 2-level intent with two distinct ancestors must reopen cleanly.
+        assert!(Journal::open(&private, &binding).is_ok());
+
         let intent_path = format!("{}.intent", strict_intent.id.to_hex());
         let valid_json: serde_json::Value =
             serde_json::from_str(&journal.dir.read_to_string(&intent_path).unwrap()).unwrap();
         serde_json::from_value::<Intent>(valid_json.clone())
             .expect("valid persisted intent must round-trip");
 
-        // Unknown field on Intent must be rejected.
+        // Unknown field on Intent and nested FileStamp/FileIdentity must be rejected.
         let mut with_extra = valid_json.clone();
         with_extra
             .as_object_mut()
             .unwrap()
             .insert("unexpected".into(), serde_json::json!(true));
         assert!(serde_json::from_value::<Intent>(with_extra).is_err());
+
+        let mut with_nested_extra = valid_json.clone();
+        with_nested_extra["action"]["Publish"]["expected"]["identity"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".into(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<Intent>(with_nested_extra).is_err(),
+            "nested FileIdentity inside FileStamp must reject unknown fields"
+        );
 
         // Missing nullable `conversion_path` in `DesiredFile` must be rejected.
         let mut missing_conv = valid_json.clone();
@@ -1990,16 +2017,62 @@ mod tests {
             .remove("conversion_path");
         assert!(serde_json::from_value::<Intent>(missing_conv).is_err());
 
-        // Duplicate FolderId cycle in `ancestors` must fail `Journal::open`.
+        // Depth mismatch (1 ancestor for a 2-level path) must fail with depth error.
         let dup_folder = FolderId::from_bytes([27; 16]);
-        let mut cyclic = valid_json;
+        let mut shallow = valid_json.clone();
+        shallow["action"]["Publish"]["desired"]["ancestors"] = serde_json::json!([dup_folder]);
+        journal
+            .dir
+            .write(&intent_path, serde_json::to_vec(&shallow).unwrap())
+            .unwrap();
+        let shallow_err = Journal::open(&private, &binding)
+            .err()
+            .expect("depth mismatch must fail Journal::open");
+        assert!(
+            shallow_err.to_string().contains("depth mismatch"),
+            "unexpected depth mismatch error: {shallow_err}"
+        );
+
+        // Duplicate FolderId cycle at valid depth 2 must fail specifically on duplicate check.
+        let mut cyclic = valid_json.clone();
         cyclic["action"]["Publish"]["desired"]["ancestors"] =
             serde_json::json!([dup_folder, dup_folder]);
-        let cyclic_bytes = serde_json::to_vec(&cyclic).unwrap();
-        journal.dir.write(&intent_path, &cyclic_bytes).unwrap();
+        journal
+            .dir
+            .write(&intent_path, serde_json::to_vec(&cyclic).unwrap())
+            .unwrap();
+        let cyclic_err = Journal::open(&private, &binding).err().expect(
+            "Journal::open must reject persisted intents with duplicate ancestor FolderIds",
+        );
         assert!(
-            Journal::open(&private, &binding).is_err(),
-            "Journal::open must reject persisted intents with duplicate ancestor FolderIds"
+            cyclic_err.to_string().contains("duplicate ancestor"),
+            "unexpected cyclic ancestor error: {cyclic_err}"
+        );
+
+        // Over-deep path (> MAX_FOLDER_DEPTH) with matching unique ancestors must also fail.
+        let over_depth = notarium_core::model::MAX_FOLDER_DEPTH + 1;
+        let deep_target = format!("{}deep.md", "d/".repeat(over_depth));
+        let unique_ancestors: Vec<FolderId> = (0..over_depth)
+            .map(|i| {
+                let mut bytes = [0u8; 16];
+                bytes[..2].copy_from_slice(&(i as u16).to_be_bytes());
+                bytes[15] = 0x99;
+                FolderId::from_bytes(bytes)
+            })
+            .collect();
+        let mut too_deep = valid_json;
+        too_deep["target"] = serde_json::json!(deep_target);
+        too_deep["action"]["Publish"]["desired"]["ancestors"] = serde_json::json!(unique_ancestors);
+        journal
+            .dir
+            .write(&intent_path, serde_json::to_vec(&too_deep).unwrap())
+            .unwrap();
+        let deep_err = Journal::open(&private, &binding)
+            .err()
+            .expect("Journal::open must reject persisted intents exceeding MAX_FOLDER_DEPTH");
+        assert!(
+            deep_err.to_string().contains("depth exceeds limit"),
+            "unexpected max depth error: {deep_err}"
         );
     }
 }

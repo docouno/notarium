@@ -18,6 +18,7 @@ pub enum CarrierEditOrigin {
     Body,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BodySplice {
     pub bytes: BodyByteSpan,
     pub utf16: BodyUtf16Span,

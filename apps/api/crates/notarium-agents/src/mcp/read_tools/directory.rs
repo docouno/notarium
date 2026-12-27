@@ -931,10 +931,14 @@ pub(super) async fn list(call: &mut ToolCallContext<'_>, args: Value) -> Result<
                     {
                         return Err(DomainError::ResourceNotFound.into());
                     }
+                    let current_project = current.current_project().map(|p| p.folder_id);
+                    let cover_project = cover.current_project().map(|p| p.folder_id);
                     if cover.path_requires_space_wide(scope.auth())
                         || cover.path_requires_space_wide(live_scope.auth())
                         || current.path_requires_space_wide(live_scope.auth())
-                        || live_project != cover.current_project().map(|p| p.folder_id)
+                        || current_project != cover_project
+                        || current_project != folder.project
+                        || live_project != cover_project
                         || live_project != folder.project
                     {
                         admit_space_root_witness(call, &live_scope, false).await?;

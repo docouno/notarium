@@ -13,7 +13,7 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
-        budget.run(async{
+        let wrote = match budget.run(async{
             let provider_scope = if request.episode.is_some() {
                 super::super::provider::selection::ProviderRevalidationScope::All
             } else {
@@ -22,7 +22,7 @@ impl ControlService {
             let auth=self.revalidate_with_keeper_scope(tx.inner_mut(),ctx.auth(),keeper.as_ref(),provider_scope).await?;
             let existing=rows!(tx.inner_mut(),AgentCallsRow,fetch_optional,"SELECT * FROM agent_calls WHERE call_id=$1","SELECT * FROM v1_control.agent_calls WHERE call_id=$1 FOR UPDATE";request.call.as_str())?;
             if let Some(existing)=existing {
-                if existing.owner_id!=auth.principal().as_str() || existing.fingerprint!=fingerprint.as_bytes(){return Err(DomainError::IdempotencyKeyReused.into());}return Ok(());
+                if existing.owner_id!=auth.principal().as_str() || existing.fingerprint!=fingerprint.as_bytes(){return Err(DomainError::IdempotencyKeyReused.into());}return Ok(false);
             }
             if let Some(id) = &request.episode {
                 let owner_row = user_read(tx.inner_mut(), auth.principal().as_str()).await?;
@@ -109,16 +109,28 @@ impl ControlService {
                 {
                     return Err(DomainError::IdempotencyKeyReused.into());
                 }
+                return Ok(false);
             }
+            Ok(true)
+        },CommitEffect::NotCommitted).await {
+            Ok(wrote) => wrote,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
+        if wrote {
+            budget.commit_tx(tx).await
+        } else {
+            budget.rollback_tx(tx).await;
             Ok(())
-        },CommitEffect::NotCommitted).await?;
-        budget.commit_tx(tx).await
+        }
     }
     async fn finish_agent_call_tx(
         &self,
         tx: &mut Transaction,
         request: &FinishAgentCall,
-    ) -> Result<(), PortError> {
+    ) -> Result<bool, PortError> {
         signed(request.output_bytes)?;
         if request.outcome == AgentOutcome::Succeeded && request.failure.is_some() {
             return Err(invalid(ValidationReason::InvalidState));
@@ -139,7 +151,7 @@ impl ControlService {
             if parse::<Option<ContentDigest>>(&row.summaries)? != Some(fingerprint) {
                 return Err(DomainError::IdempotencyKeyReused.into());
             }
-            return Ok(());
+            return Ok(false);
         }
         let raw_now = self.clock.now_ms()?;
         let finished_at = raw_now.max(row.started_at);
@@ -174,7 +186,7 @@ impl ControlService {
             record.validate()?;
             record.insert(tx).await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn insert_agent_retrieval_tx(
@@ -183,7 +195,7 @@ impl ControlService {
         auth: &notarium_core::auth::EngineAuthContext,
         request: &AgentRetrieval,
         fingerprint: ContentDigest,
-    ) -> Result<(), PortError> {
+    ) -> Result<bool, PortError> {
         if let Some(row) = rows!(
             tx,
             AgentRetrievalsRow,
@@ -197,7 +209,7 @@ impl ControlService {
             {
                 return Err(DomainError::IdempotencyKeyReused.into());
             }
-            return Ok(());
+            return Ok(false);
         }
         if let Some(call) = &request.call {
             let owner = rows!(
@@ -264,8 +276,9 @@ impl ControlService {
             {
                 return Err(DomainError::IdempotencyKeyReused.into());
             }
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub async fn finish_agent_call(
@@ -280,17 +293,25 @@ impl ControlService {
         }
         let budget = OperationBudget::new(ctx.budget);
         let mut tx = self.store.write(budget.clone()).await?;
-        let res = budget
+        let wrote = match budget
             .run(
                 self.finish_agent_call_tx(tx.inner_mut(), &request),
                 CommitEffect::NotCommitted,
             )
-            .await;
-        if let Err(err) = res {
+            .await
+        {
+            Ok(wrote) => wrote,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
+        if wrote {
+            budget.commit_tx(tx).await
+        } else {
             budget.rollback_tx(tx).await;
-            return Err(err);
+            Ok(())
         }
-        budget.commit_tx(tx).await
     }
 
     pub async fn finish_external_agent_call(
@@ -362,42 +383,53 @@ impl ControlService {
                 };
                 match reval {
                     Ok(fresh) => {
+                        let mut wrote = false;
                         if let (Some(retrieval), Some(fp)) =
                             (&request.retrieval, retrieval_fingerprint)
-                            && let Err(err) = self
+                        {
+                            match self
                                 .insert_agent_retrieval_tx(tx.inner_mut(), &fresh, retrieval, fp)
                                 .await
-                        {
-                            if let PortError::Domain(domain) = &err {
-                                let failure = if matches!(
-                                    domain,
-                                    DomainError::IdempotencyKeyReused
-                                        | DomainError::RevisionConflict { .. }
-                                        | DomainError::ControlRevisionConflict { .. }
-                                        | DomainError::PathConflict { .. }
-                                ) {
-                                    AgentFailure::Conflict
-                                } else if matches!(domain, DomainError::ValidationFailed { .. }) {
-                                    AgentFailure::InvalidRequest
-                                } else {
-                                    AgentFailure::Denied
-                                };
-                                let failed_finish = FinishAgentCall {
-                                    call: request.finish.call.clone(),
-                                    outcome: AgentOutcome::Failed,
-                                    failure: Some(failure),
-                                    output_bytes: 0,
-                                    detail: None,
-                                };
-                                self.finish_agent_call_tx(tx.inner_mut(), &failed_finish)
-                                    .await?;
-                                return Ok(Err(err));
+                            {
+                                Ok(inserted) => wrote |= inserted,
+                                Err(err) => {
+                                    if let PortError::Domain(domain) = &err {
+                                        let failure = if matches!(
+                                            domain,
+                                            DomainError::IdempotencyKeyReused
+                                                | DomainError::RevisionConflict { .. }
+                                                | DomainError::ControlRevisionConflict { .. }
+                                                | DomainError::PathConflict { .. }
+                                        ) {
+                                            AgentFailure::Conflict
+                                        } else if matches!(
+                                            domain,
+                                            DomainError::ValidationFailed { .. }
+                                        ) {
+                                            AgentFailure::InvalidRequest
+                                        } else {
+                                            AgentFailure::Denied
+                                        };
+                                        let failed_finish = FinishAgentCall {
+                                            call: request.finish.call.clone(),
+                                            outcome: AgentOutcome::Failed,
+                                            failure: Some(failure),
+                                            output_bytes: 0,
+                                            detail: None,
+                                        };
+                                        wrote |= self
+                                            .finish_agent_call_tx(tx.inner_mut(), &failed_finish)
+                                            .await?;
+                                        return Ok((Err(err), wrote));
+                                    }
+                                    return Err(err);
+                                }
                             }
-                            return Err(err);
                         }
-                        self.finish_agent_call_tx(tx.inner_mut(), &request.finish)
+                        wrote |= self
+                            .finish_agent_call_tx(tx.inner_mut(), &request.finish)
                             .await?;
-                        Ok(Ok(()))
+                        Ok((Ok(()), wrote))
                     }
                     Err(rev_err @ PortError::Domain(_)) => {
                         let rejected_finish = FinishAgentCall {
@@ -407,9 +439,10 @@ impl ControlService {
                             output_bytes: 0,
                             detail: None,
                         };
-                        self.finish_agent_call_tx(tx.inner_mut(), &rejected_finish)
+                        let wrote = self
+                            .finish_agent_call_tx(tx.inner_mut(), &rejected_finish)
                             .await?;
-                        Ok(Err(rev_err))
+                        Ok((Err(rev_err), wrote))
                     }
                     Err(op_err) => Err(op_err),
                 }
@@ -417,7 +450,7 @@ impl ControlService {
             CommitEffect::NotCommitted,
         );
         match delivery.run(prepare, CommitEffect::NotCommitted).await {
-            Ok(outcome) => {
+            Ok((outcome, wrote)) => {
                 // This is the delivery decision. No caller cancellation after this
                 // point can separate a committed retrieval from its success audit.
                 if outcome.is_ok()
@@ -426,7 +459,11 @@ impl ControlService {
                     budget.rollback_tx(tx).await;
                     return Err(error);
                 }
-                budget.commit_tx(tx).await?;
+                if wrote {
+                    budget.commit_tx(tx).await?;
+                } else {
+                    budget.rollback_tx(tx).await;
+                }
                 Ok(outcome)
             }
             Err(err) => {
@@ -453,7 +490,7 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
-        let write_res = budget
+        let wrote = match budget
             .run(
                 async {
                     let auth = self
@@ -472,11 +509,19 @@ impl ControlService {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await;
-        if let Err(err) = write_res {
+            .await
+        {
+            Ok(wrote) => wrote,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
+        if wrote {
+            budget.commit_tx(tx).await
+        } else {
             budget.rollback_tx(tx).await;
-            return Err(err);
+            Ok(())
         }
-        budget.commit_tx(tx).await
     }
 }

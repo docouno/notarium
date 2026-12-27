@@ -16551,11 +16551,143 @@ async fn multi_scope_drift_and_proposal_regressions(
         .unwrap()
         .to_owned();
     let fh_ep_parsed = notarium_core::ids::EpisodeId::parse(&foreign_ep_id).unwrap();
+    // Positive control: with `[UserDoc, Skill, AgentMemory]` consent on `shared`,
+    // `use_skill("col-sh-skill")` resolves the bound foreign episode via
+    // `episode_project_hint` (never `get_episode`) and succeeds.
+    let fh_ok_auth = case.run(PROPOSAL).with_chat_episode(fh_ep_parsed.clone());
+    assert!(!fh_ok_auth.taint().has_external_read());
+    let fh_ok_del =
+        DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+    let fh_ok_hint_calls = fh_ok_del.episode_project_hint_calls.clone();
+    let fh_ok_get_ep_calls = fh_ok_del.get_episode_calls.clone();
+    let fh_ok_reg = make_settlement_reg(
+        fixture,
+        Arc::new(fh_ok_del),
+        default_settlement_catalog(fixture),
+    );
+    let fh_ok_res = fh_ok_reg
+        .call_personal_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(fh_ok_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: foreign_prov.resource.id.clone(),
+                    model: foreign_prov.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(13, 130),
+            },
+            binding.clone(),
+            "use_skill",
+            json!({"skill": "col-sh-skill", "session": foreign_ep_id}),
+        )
+        .await
+        .expect(
+            "positive control use_skill(col-sh-skill) with consented foreign episode must succeed",
+        );
+    assert_eq!(fh_ok_res.structured_content["name"], "col-sh-skill");
+    assert!(
+        fh_ok_hint_calls.load(Ordering::SeqCst) >= 1,
+        "positive control InAppProvider use_skill must resolve bound episode via episode_project_hint"
+    );
+    assert_eq!(
+        fh_ok_get_ep_calls.load(Ordering::SeqCst),
+        0,
+        "positive control InAppProvider use_skill must never call get_episode"
+    );
+    assert!(
+        fh_ok_res
+            .egress
+            .skill_spaces
+            .contains(&shared.scope().space_id),
+        "positive control must witness shared skill_spaces: {:?}",
+        fh_ok_res.egress
+    );
+    assert!(
+        fh_ok_auth.taint().has_external_read(),
+        "positive control must mark external-read taint"
+    );
+
+    // Narrow ONLY `shared` in-place to real `UserDoc`-only disclosure (no `Skill`, no `AgentMemory`)
+    // and verify the exact same `use_skill("col-sh-skill")` fails closed via
+    // `episode_project_hint` with zero `get_episode` calls, zero egress, and zero taint.
+    let set_shared_classes = |base_tag: u8, classes: BTreeSet<DocClass>| async move {
+        let existing = foreign_prov
+            .provider
+            .list_attachments(
+                fixture.human.clone(),
+                foreign_prov.resource.id.clone(),
+                ControlPageRequest::new(50, None).unwrap(),
+            )
+            .await
+            .unwrap()
+            .items;
+        let targets = [
+            ProviderAttachmentTarget::Space(shared.scope().space_id.clone()),
+            ProviderAttachmentTarget::Personal {
+                owner: fixture.human.auth().principal().clone(),
+                space: shared.scope().space_id.clone(),
+            },
+        ];
+        for (idx, target) in targets.into_iter().enumerate() {
+            let att = existing
+                .iter()
+                .find(|att| att.target == target && att.state == ProviderAttachmentState::Approved)
+                .expect("approved shared attachment")
+                .clone();
+            let req_tag = base_tag + (idx as u8) * 2;
+            let consent = ProviderDisclosureConsent::attest_checked(ProviderDisclosure {
+                classes: classes.clone(),
+            });
+            let mut req_id = identity(fixture, &fixture.human, 0).await;
+            req_id.key = scoped_key(13, req_tag);
+            let updated = foreign_prov
+                .provider
+                .request_attachment(
+                    fixture.human.clone(),
+                    AccountMutation {
+                        identity: req_id,
+                        input: RequestProviderAttachment {
+                            id: att.id,
+                            expected: Some(att.revision),
+                            resource: foreign_prov.resource.id.clone(),
+                            resource_consent_epoch: foreign_prov.resource.consent_epoch,
+                            credential_consent_epoch: None,
+                            target,
+                            consent: consent.clone(),
+                            expires_at_ms: None,
+                        },
+                    },
+                )
+                .await
+                .unwrap()
+                .value;
+            if updated.state != ProviderAttachmentState::Approved {
+                let mut app_id = identity(fixture, &fixture.human, 0).await;
+                app_id.key = scoped_key(13, req_tag + 1);
+                foreign_prov
+                    .provider
+                    .approve_attachment(
+                        fixture.human.clone(),
+                        AccountMutation {
+                            identity: app_id,
+                            input: ApproveProviderAttachment {
+                                id: updated.id,
+                                expected: updated.revision,
+                                resource_consent_epoch: updated.resource_consent_epoch,
+                                credential_consent_epoch: updated.credential_consent_epoch,
+                                consent,
+                            },
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    set_shared_classes(140, BTreeSet::from([DocClass::UserDoc])).await;
     let fh_auth = case.run(PROPOSAL).with_chat_episode(fh_ep_parsed);
     assert!(!fh_auth.taint().has_external_read());
-    let mut fh_del =
-        DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
-    fh_del.strip_skill_on = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    let fh_del = DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
     let fh_hint_calls = fh_del.episode_project_hint_calls.clone();
     let fh_get_ep_calls = fh_del.get_episode_calls.clone();
     let fh_reg = make_settlement_reg(
@@ -16576,11 +16708,16 @@ async fn multi_scope_drift_and_proposal_regressions(
             },
             binding.clone(),
             "use_skill",
-            json!({"skill": "nonexistent-skill", "session": foreign_ep_id}),
+            json!({"skill": "col-sh-skill", "session": foreign_ep_id}),
         )
         .await
         .err()
-        .expect("use_skill with unconsented foreign episode project_hint must fail closed");
+        .expect("use_skill with UserDoc-only foreign episode project_hint must fail closed");
+    set_shared_classes(
+        144,
+        BTreeSet::from([DocClass::UserDoc, DocClass::Skill, DocClass::AgentMemory]),
+    )
+    .await;
     assert_eq!(fh_err, PortError::Domain(DomainError::ResourceNotFound));
     assert!(
         fh_hint_calls.load(Ordering::SeqCst) >= 1,
@@ -16972,9 +17109,9 @@ async fn multi_scope_drift_and_proposal_regressions(
                 PortError::Domain(DomainError::SpaceReadOnly),
                 "control primary A->A under narrowed work consent must still reach SpaceReadOnly (proving confine_scope did not mask the drift check)"
             );
-            assert!(
-                post_pause_selects >= 2,
-                "control primary A->A must proceed into reconfine_note_readonly_witness (select_calls={post_pause_selects})"
+            assert_eq!(
+                post_pause_selects, 4,
+                "control primary A->A must run record_known_or_id_note_witness (1) + reconfine_note_readonly_witness (1) + verify_egress_batch_fresh (2) = 4 selects (removing reconfine_note_readonly_witness drops this to 3)"
             );
             assert!(
                 km_egress

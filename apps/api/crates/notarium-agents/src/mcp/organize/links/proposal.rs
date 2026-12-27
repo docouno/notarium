@@ -117,7 +117,6 @@ async fn authorize_confirmed_link(
 pub(in crate::mcp) async fn plan_links(
     call: &ToolCallContext<'_>,
     provider: &ToolCallContext<'_>,
-    name: ToolName,
     args: Value,
     note_scope: Option<notarium_core::model::HistoryScope>,
     trigger_foreign_spaces: &std::collections::BTreeMap<
@@ -125,6 +124,7 @@ pub(in crate::mcp) async fn plan_links(
         super::super::super::ForeignSpaceWitnessKind,
     >,
     trigger_histories: &std::collections::BTreeSet<HistoryScope>,
+    observed_histories_out: &mut std::collections::BTreeSet<HistoryScope>,
 ) -> Result<
     (
         Vec<ProposalLink>,
@@ -133,6 +133,7 @@ pub(in crate::mcp) async fn plan_links(
     PortError,
 > {
     human(call)?;
+    let name = provider.tool;
     let links = match name {
         ToolName::Link => vec![decode(args)?],
         ToolName::LinkMany => decode::<LinkManyInput>(args)?.links,
@@ -186,6 +187,7 @@ pub(in crate::mcp) async fn plan_links(
                 let target_scope = note_scope
                     .as_ref()
                     .ok_or_else(|| invalid(ValidationReason::InvalidState))?;
+                observed_histories_out.insert(target_scope.clone());
                 item_observed_histories = std::sync::Arc::from([target_scope.clone()]);
                 let provider_scope = provider.confined_space(target_scope.clone()).await?;
                 let provider_note =
@@ -212,6 +214,7 @@ pub(in crate::mcp) async fn plan_links(
                 };
                 match cached.map(std::sync::Arc::as_ref) {
                     Some(corpus::PreflightNoteLocation::Single(found)) => {
+                        observed_histories_out.insert(found.0.scope().clone());
                         item_observed_histories = std::sync::Arc::from([found.0.scope().clone()]);
                         (found.0.clone(), found.1.clone())
                     }
@@ -223,6 +226,7 @@ pub(in crate::mcp) async fn plan_links(
                                 *kind,
                             );
                         }
+                        observed_histories_out.extend(collision.observed_histories.iter().cloned());
                         item_observed_histories =
                             std::sync::Arc::clone(&collision.observed_histories);
                         item_known_notes = Some(std::sync::Arc::clone(&collision.known_notes));
@@ -372,13 +376,18 @@ pub(in crate::mcp) async fn plan_links(
                 } else {
                     item_known_notes.filter(|notes| !notes.is_empty())
                 };
+                let observed_histories = if known_notes.is_some() {
+                    std::sync::Arc::from([])
+                } else {
+                    item_observed_histories
+                };
                 let index = planned.len();
                 if provider.is_in_app()
                     && (!delta.is_empty()
                         || !foreign.is_empty()
                         || !required_scopes.is_empty()
                         || known_notes.is_some()
-                        || !item_observed_histories.is_empty())
+                        || !observed_histories.is_empty())
                 {
                     rejected_deltas.push(crate::mcp::RejectedProposalDelta {
                         index,
@@ -386,7 +395,7 @@ pub(in crate::mcp) async fn plan_links(
                         foreign,
                         required_scopes,
                         known_notes,
-                        observed_histories: item_observed_histories,
+                        observed_histories,
                     });
                 }
                 let code = provider.batch_domain_error_code(&error);

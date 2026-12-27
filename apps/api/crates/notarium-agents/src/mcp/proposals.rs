@@ -134,16 +134,16 @@ fn build_proposal_known_scopes<'a>(
                 class: *class,
                 project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
             });
-            history.space_id == source.space_id
+            history == source
         }
         Some(ObservedProposalScope::NoteFacts { history, facts }) => {
             scopes.push(super::RejectedKnownScope::NoteFacts { history, facts });
-            history.space_id == source.space_id
+            history == source
         }
         None => false,
     };
     for history in trigger_histories {
-        if history.space_id == source.space_id {
+        if history == source {
             covers_source = true;
         }
         scopes.push(super::RejectedKnownScope::SpaceOnly(history));
@@ -157,6 +157,7 @@ fn build_proposal_known_scopes<'a>(
 async fn admit_proposal_targets(
     call: &ToolCallContext<'_>,
     planning: &ToolCallContext<'_>,
+    binding_source: &HistoryScope,
     args: &Value,
     touched_foreign: &mut std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
     observed_scope: &mut Option<ObservedProposalScope>,
@@ -341,6 +342,9 @@ async fn admit_proposal_targets(
                 )
             })
             .await?;
+            binding_source
+                .check(user_scope.scope())
+                .map_err(|err| call.collapse_hidden(err.into()))?;
             *observed_scope = Some(ObservedProposalScope::Boundary {
                 history: user_scope.scope().clone(),
                 class: parsed.has_version_token().then_some(DocClass::AgentMemory),
@@ -443,6 +447,7 @@ pub(super) async fn prepare(
         admit_proposal_targets(
             call,
             &planning,
+            &binding.source,
             &args,
             &mut touched_foreign,
             &mut observed_scope,
@@ -479,6 +484,7 @@ pub(super) async fn prepare(
         SpaceId,
         super::ForeignSpaceWitnessKind,
     > = std::collections::BTreeMap::new();
+    let mut plan_observed_histories = std::collections::BTreeSet::<HistoryScope>::new();
     let draft_res: Result<Draft, PortError> = super::box_future(|| async {
         let action = match call.tool {
             ToolName::Link | ToolName::LinkMany => {
@@ -486,11 +492,11 @@ pub(super) async fn prepare(
                     organize::plan_links(
                         &planning,
                         call,
-                        call.tool,
                         args,
                         note_scope,
                         &trigger_foreign_spaces,
                         &trigger_histories,
+                        &mut plan_observed_histories,
                     )
                 })
                 .await?;
@@ -608,6 +614,7 @@ pub(super) async fn prepare(
                     note_tools::PreparedNoteAction::Delete { .. }
                         | note_tools::PreparedNoteAction::Move { .. }
                         | note_tools::PreparedNoteAction::Rename { .. }
+                        | note_tools::PreparedNoteAction::Edit { .. }
                 ) | ProposedAction::Memory(_)
             );
         if call.is_in_app() && needs_post_plan_cut {
@@ -637,42 +644,44 @@ pub(super) async fn prepare(
                 )),
                 _ => None,
             };
-            if !delta.is_empty() || required_scope.is_some() || !trigger_histories.is_empty() {
-                let deltas: Vec<&notarium_core::ports::BranchEgressScope> = if delta.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![&delta]
+            let deltas: Vec<&notarium_core::ports::BranchEgressScope> = if delta.is_empty() {
+                Vec::new()
+            } else {
+                vec![&delta]
+            };
+            let mut known_scopes: Vec<super::RejectedKnownScope<'_>> = Vec::with_capacity(
+                1 + trigger_histories.len() + usize::from(required_scope.is_some()),
+            );
+            let mut covers_source = false;
+            if let Some((history, class, project)) = required_scope {
+                covers_source |= history == &binding.source;
+                known_scopes.push(super::RejectedKnownScope::Boundary {
+                    history,
+                    class,
+                    project,
+                });
+            }
+            for history in &trigger_histories {
+                covers_source |= history == &binding.source;
+                known_scopes.push(super::RejectedKnownScope::SpaceOnly(history));
+            }
+            if !covers_source {
+                known_scopes.push(super::RejectedKnownScope::SpaceOnly(&binding.source));
+            }
+            let cut =
+                match Box::pin(call.verify_egress_batch_fresh(&deltas, &[], &known_scopes)).await {
+                    Ok(cut) => cut,
+                    Err(err) => {
+                        call.rollback_egress(checkpoint.clone());
+                        plan_checkpoint = checkpoint.clone();
+                        return Err(err);
+                    }
                 };
-                let mut known_scopes: Vec<super::RejectedKnownScope<'_>> = Vec::with_capacity(
-                    trigger_histories.len() + usize::from(required_scope.is_some()),
-                );
-                if let Some((history, class, project)) = required_scope {
-                    known_scopes.push(super::RejectedKnownScope::Boundary {
-                        history,
-                        class,
-                        project,
-                    });
-                }
-                for history in &trigger_histories {
-                    known_scopes.push(super::RejectedKnownScope::SpaceOnly(history));
-                }
-                let cut =
-                    match Box::pin(call.verify_egress_batch_fresh(&deltas, &[], &known_scopes))
-                        .await
-                    {
-                        Ok(cut) => cut,
-                        Err(err) => {
-                            call.rollback_egress(checkpoint.clone());
-                            plan_checkpoint = checkpoint.clone();
-                            return Err(err);
-                        }
-                    };
-                let known_ok = known_scopes.iter().all(|s| cut.known_scope_allowed(s));
-                if !known_ok || !cut.delta_allowed(call, &delta, required_scope) {
-                    call.rollback_egress(checkpoint.clone());
-                    plan_checkpoint = checkpoint.clone();
-                    return Err(DomainError::ResourceNotFound.into());
-                }
+            let known_ok = known_scopes.iter().all(|s| cut.known_scope_allowed(s));
+            if !known_ok || !cut.delta_allowed(call, &delta, required_scope) {
+                call.rollback_egress(checkpoint.clone());
+                plan_checkpoint = checkpoint.clone();
+                return Err(DomainError::ResourceNotFound.into());
             }
         }
         // Charge the 34-byte difference between `null` (4B) and `"rev_<32>"`
@@ -720,10 +729,12 @@ pub(super) async fn prepare(
             for (space, kind) in extra_foreign_spaces {
                 super::merge_foreign_space(&mut touched_foreign, space, kind);
             }
+            let mut all_histories = trigger_histories;
+            all_histories.extend(plan_observed_histories);
             let known_scopes = build_proposal_known_scopes(
                 &binding.source,
                 observed_scope.as_ref(),
-                &trigger_histories,
+                &all_histories,
             );
             let settled = call
                 .settle_rejected_error_egress(
@@ -1216,15 +1227,6 @@ pub(super) async fn needs_proposal(
     let mut trigger_foreign_spaces =
         std::collections::BTreeMap::<SpaceId, super::ForeignSpaceWitnessKind>::new();
     let mut trigger_histories = std::collections::BTreeSet::<HistoryScope>::new();
-    let harvest_and_rollback =
-        |base: &std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>| {
-            let mut spaces = call.observed_foreign_error_spaces_since(&pre_needs_checkpoint);
-            for (id, kind) in base {
-                super::merge_foreign_space(&mut spaces, id.clone(), *kind);
-            }
-            call.rollback_egress(pre_needs_checkpoint.clone());
-            spaces
-        };
     let result = match call.tool {
         ToolName::CreateNote | ToolName::CreateNotes | ToolName::RememberAboutProject => {
             let project = args["project"]
@@ -1436,7 +1438,11 @@ pub(super) async fn needs_proposal(
         _ => false,
     };
     if result || call.auth.taint().is_tainted() {
-        let spaces = harvest_and_rollback(&trigger_foreign_spaces);
+        let mut spaces = call.observed_foreign_error_spaces_since(&pre_needs_checkpoint);
+        for (id, kind) in trigger_foreign_spaces {
+            super::merge_foreign_space(&mut spaces, id, kind);
+        }
+        call.rollback_egress(pre_needs_checkpoint);
         Ok(ProposalDecision::Proposal(ProposalTrigger {
             prebound_exceeded,
             foreign_spaces: spaces,

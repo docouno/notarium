@@ -193,12 +193,14 @@ impl SiblingInventory {
 macro_rules! publication_types {
     ($visibility:vis) => {
         #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+        #[serde(deny_unknown_fields)]
         $visibility struct FileIdentity {
             $visibility volume: u64,
             $visibility file: u128,
         }
 
         #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+        #[serde(deny_unknown_fields)]
         $visibility struct FileStamp {
             $visibility identity: FileIdentity,
             $visibility size: u64,

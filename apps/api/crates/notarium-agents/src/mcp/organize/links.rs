@@ -858,6 +858,10 @@ async fn authorize_target(
                     }
                     return Err(invalid(ValidationReason::ScopeMismatch));
                 }
+                if allow_trashed_replay && call.is_in_app() && target_note.facts.project != *project
+                {
+                    corpus::witness_folder_project_change(call, scope)?;
+                }
                 (target_note.facts.project, target_note.facts.class)
             }
             Err(PortError::Domain(DomainError::ResourceNotFound)) if allow_trashed_replay => {
@@ -1273,6 +1277,7 @@ async fn render(
                         .await
                         .map_err(receipt_error)?;
                     for (target_id, current) in hidden_targets {
+                        let meta_project = current.current_project().map(|p| p.folder_id);
                         let (live_project, next_confined) = witness_hidden_note_container(
                             call,
                             &confined,
@@ -1282,10 +1287,11 @@ async fn render(
                         .await
                         .map_err(receipt_error)?;
                         confined = next_confined;
-                        if planned_projects
-                            .get(&target_id)
-                            .is_some_and(|planned| planned.iter().any(|p| p != &live_project))
-                        {
+                        if planned_projects.get(&target_id).is_some_and(|planned| {
+                            planned
+                                .iter()
+                                .any(|p| p != &live_project || p != &meta_project)
+                        }) {
                             target_drifted = true;
                         }
                     }
@@ -1332,7 +1338,7 @@ async fn render(
         let (final_confined, source_drifted, hidden_source) = match admit {
             Ok((post_confined, source_drifted)) => (post_confined, source_drifted, false),
             Err(error) if corpus::hidden(&error) => {
-                let (live_project, fresh_confined) =
+                let (meta_project, container_project, fresh_confined) =
                     super::super::note_tools::witness_hidden_note_receipt(
                         call,
                         &confined,
@@ -1344,7 +1350,11 @@ async fn render(
                 if !plan_allowed_post_write(&fresh_confined, plan) {
                     return Err(receipt_error(DomainError::ResourceNotFound.into()));
                 }
-                (fresh_confined, live_project != plan.source_project, true)
+                (
+                    fresh_confined,
+                    meta_project != plan.source_project || container_project != plan.source_project,
+                    true,
+                )
             }
             Err(error) => return Err(receipt_error(error)),
         };
@@ -1620,6 +1630,7 @@ async fn render_batch(
                 .await
                 .map_err(receipt_error)?;
             for (target_id, current) in hidden_targets {
+                let meta_project = current.current_project().map(|p| p.folder_id);
                 let (live_project, next_confined) = witness_hidden_note_container(
                     call,
                     &confined,
@@ -1631,12 +1642,17 @@ async fn render_batch(
                 confined = next_confined;
                 if planned_target_projects
                     .get(&target_id)
-                    .is_some_and(|planned| planned.iter().any(|p| p != &live_project))
+                    .is_some_and(|planned| {
+                        planned
+                            .iter()
+                            .any(|p| p != &live_project || p != &meta_project)
+                    })
                 {
                     target_drifted = true;
                 }
             }
             for (source_project, current) in hidden_sources {
+                let meta_project = current.current_project().map(|p| p.folder_id);
                 let (live_project, next_confined) = witness_hidden_note_container(
                     call,
                     &confined,
@@ -1646,7 +1662,7 @@ async fn render_batch(
                 .await
                 .map_err(receipt_error)?;
                 confined = next_confined;
-                if live_project != source_project {
+                if meta_project != source_project || live_project != source_project {
                     source_drifted = true;
                 }
             }
@@ -1865,10 +1881,11 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                     plan.source_class,
                     plan.source_project.as_ref(),
                     &error,
-                    super::super::note_tools::CommitErrorTarget::Note {
-                        space_metadata_probed: false,
-                        project_drift_witnessed: plan.source_drifted,
-                    },
+                    super::super::note_tools::CommitErrorTarget::Note(if plan.source_drifted {
+                        super::super::note_tools::SpaceWitness::ProjectDrift
+                    } else {
+                        super::super::note_tools::SpaceWitness::None
+                    }),
                 )
                 .await?;
                 if call.is_in_app() && PendingTaint::commits_on_error(&error) {
@@ -2002,6 +2019,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                                         && (live.lifecycle() == Lifecycle::Trashed
                                             || live.current_lifecycle() == Lifecycle::Trashed) =>
                                 {
+                                    let meta_project = live.current_project().map(|p| p.folder_id);
                                     let (live_project, next_reconfined) =
                                         witness_hidden_note_container(
                                             call,
@@ -2015,7 +2033,7 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                                     if !plan_allowed_post_write(&reconfined, &plan) {
                                         return Err(DomainError::ResourceNotFound.into());
                                     }
-                                    if live_project != *project {
+                                    if meta_project != *project || live_project != *project {
                                         corpus::witness_folder_project_change(call, &reconfined)
                                             .map_err(|err| call.collapse_hidden(err))?;
                                     }
@@ -2268,7 +2286,53 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     let mut any_mixed_committed_and_failed = false;
     let mut all_committed_plans: Vec<LinkPlan> = Vec::new();
     let mut all_accepted_failed: Vec<(usize, LinkPlan, BranchEgressScope)> = Vec::new();
+    struct LinksManyRejectOut<'a> {
+        results: &'a mut [Option<Value>],
+        accepted_failed: &'a mut Vec<(usize, LinkPlan, BranchEgressScope)>,
+        any_failed_confined_none: &'a mut bool,
+        any_failed_mid_loop_async: &'a mut bool,
+    }
+    async fn reject_links_many_items(
+        call: &ToolCallContext<'_>,
+        items: impl IntoIterator<Item = Prepared>,
+        domain: &DomainError,
+        space_level_hidden: bool,
+        out: &mut LinksManyRejectOut<'_>,
+    ) {
+        let port_error = PortError::Domain(domain.clone());
+        let should_abort = super::super::should_abort_tentative_plans(&port_error);
+        let hidden = call.is_in_app() && corpus::provider_hidden(&port_error);
+        let code = call.batch_domain_error_code(domain);
+        for prepared in items {
+            if should_abort {
+                call.abort_tentative_key(
+                    call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
+                )
+                .await;
+            }
+            let index = usize::from(prepared.ordinal);
+            out.results[index] = Some(json!({
+                "index": index,
+                "ok": false,
+                "error": code,
+            }));
+            if call.is_in_app() && !hidden {
+                out.accepted_failed
+                    .push((index, prepared.plan, BranchEgressScope::default()));
+                *out.any_failed_mid_loop_async = true;
+            }
+        }
+        if hidden && space_level_hidden {
+            *out.any_failed_confined_none = true;
+        }
+    }
     while let Some((_, mut batch)) = batches.pop_first() {
+        let mut reject_out = LinksManyRejectOut {
+            results: &mut results,
+            accepted_failed: &mut all_accepted_failed,
+            any_failed_confined_none: &mut any_failed_confined_none,
+            any_failed_mid_loop_async: &mut any_failed_mid_loop_async,
+        };
         let (mut scope, mut post_scope) =
             match call.confined_space(batch[0].plan.scope.clone()).await {
                 Ok(scope) => {
@@ -2276,24 +2340,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     (scope, post_scope)
                 }
                 Err(PortError::Domain(error)) if item_error(&error) => {
-                    let hidden = call.is_in_app()
-                        && corpus::provider_hidden(&PortError::Domain(error.clone()));
-                    for prepared in batch {
-                        call.abort_tentative_key(
-                            call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
-                        )
-                        .await;
-                        let index = usize::from(prepared.ordinal);
-                        let code = call.batch_domain_error_code(&error);
-                        results[index] = Some(json!({
-                            "index": index,
-                            "ok": false,
-                            "error": code,
-                        }));
-                    }
-                    if hidden {
-                        any_failed_confined_none = true;
-                    }
+                    reject_links_many_items(call, batch, &error, true, &mut reject_out).await;
                     continue;
                 }
                 Err(error) => {
@@ -2310,79 +2357,76 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         if call.is_in_app() && batch.iter().any(|p| p.trashed_target.is_some()) {
             let mut preload_metas = Vec::new();
             let mut surviving = Vec::with_capacity(batch.len());
-            for prepared in batch {
+            let mut iter = batch.into_iter();
+            while let Some(prepared) = iter.next() {
                 if let Some((_, meta)) = &prepared.trashed_target {
-                    if meta.can_view(scope.auth()).is_err()
-                        || corpus::admit_note_metadata_write(call, &scope, meta)
-                            .await
-                            .is_err()
-                    {
-                        call.abort_tentative_key(
-                            call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
+                    if meta.can_view(scope.auth()).is_err() {
+                        reject_links_many_items(
+                            call,
+                            [prepared],
+                            &DomainError::ResourceNotFound,
+                            false,
+                            &mut reject_out,
                         )
                         .await;
-                        let index = usize::from(prepared.ordinal);
-                        results[index] = Some(json!({
-                            "index": index,
-                            "ok": false,
-                            "error": DomainError::ResourceNotFound.code(),
-                        }));
                         continue;
                     }
-                    preload_metas.push(meta.clone());
+                    match corpus::admit_note_metadata_write(call, &scope, meta).await {
+                        Ok(()) => preload_metas.push(meta.clone()),
+                        Err(PortError::Domain(domain)) if item_error(&domain) => {
+                            reject_links_many_items(
+                                call,
+                                [prepared],
+                                &domain,
+                                false,
+                                &mut reject_out,
+                            )
+                            .await;
+                            continue;
+                        }
+                        Err(err) => {
+                            surviving.push(prepared);
+                            surviving.extend(iter);
+                            return Err(abort_links_many_batch(
+                                call,
+                                &plan_checkpoint,
+                                &surviving,
+                                &batches,
+                                err,
+                            )
+                            .await);
+                        }
+                    }
                 }
                 surviving.push(prepared);
             }
             batch = surviving;
+            if batch.is_empty() {
+                continue;
+            }
             if !preload_metas.is_empty() {
+                let mut preload_ok = true;
                 if let Err(err) = preload_hidden_note_containers(call, &scope, &preload_metas).await
                 {
                     if let PortError::Domain(domain) = &err
                         && item_error(domain)
                     {
-                        for prepared in batch {
-                            call.abort_tentative_key(
-                                call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
-                            )
-                            .await;
-                            let index = usize::from(prepared.ordinal);
-                            let code = call.batch_domain_error_code(domain);
-                            results[index] = Some(json!({
-                                "index": index,
-                                "ok": false,
-                                "error": code,
-                            }));
+                        let (trashed_items, live_items): (Vec<_>, Vec<_>) =
+                            batch.into_iter().partition(|p| p.trashed_target.is_some());
+                        reject_links_many_items(
+                            call,
+                            trashed_items,
+                            domain,
+                            live_items.is_empty(),
+                            &mut reject_out,
+                        )
+                        .await;
+                        batch = live_items;
+                        if batch.is_empty() {
+                            continue;
                         }
-                        continue;
-                    }
-                    return Err(abort_links_many_batch(
-                        call,
-                        &plan_checkpoint,
-                        &batch,
-                        &batches,
-                        err,
-                    )
-                    .await);
-                }
-                scope = match call.reconfine_post_write_keeping_caches(scope).await {
-                    Ok(reconfined) => reconfined,
-                    Err(PortError::Domain(domain)) if item_error(&domain) => {
-                        for prepared in batch {
-                            call.abort_tentative_key(
-                                call.command_key(&format!("link-route-{}", prepared.ordinal), 0),
-                            )
-                            .await;
-                            let index = usize::from(prepared.ordinal);
-                            let code = call.batch_domain_error_code(&domain);
-                            results[index] = Some(json!({
-                                "index": index,
-                                "ok": false,
-                                "error": code,
-                            }));
-                        }
-                        continue;
-                    }
-                    Err(err) => {
+                        preload_ok = false;
+                    } else {
                         return Err(abort_links_many_batch(
                             call,
                             &plan_checkpoint,
@@ -2392,72 +2436,89 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         )
                         .await);
                     }
-                };
-                post_scope = scope.clone();
-                let mut witnessed_batch = Vec::with_capacity(batch.len());
-                for mut prepared in batch {
-                    if let Some((planned_project, meta)) = prepared.trashed_target.take() {
-                        let item_cp = call.egress_checkpoint();
-                        let witnessed: Result<(), PortError> = async {
-                            let live_project = meta.current_project().map(|p| p.folder_id);
-                            let (container_project, next_scope) = witness_hidden_note_container(
-                                call,
-                                &scope,
-                                &meta,
-                                corpus::ReadOnlyReconfinement::DeferredToBatchCut,
-                            )
-                            .await?;
-                            if live_project != planned_project
-                                || container_project != planned_project
-                            {
-                                corpus::witness_folder_project_change(call, &next_scope)?;
-                            }
-                            Ok(())
-                        }
-                        .await;
-                        match witnessed {
-                            Ok(()) => {
-                                let delta = call.take_egress_since(item_cp);
-                                prepared.egress.merge_from(&delta);
-                                witnessed_batch.push(prepared);
-                            }
-                            Err(PortError::Domain(domain)) if item_error(&domain) => {
-                                call.restore_egress(item_cp);
-                                call.abort_tentative_key(
-                                    call.command_key(
-                                        &format!("link-route-{}", prepared.ordinal),
-                                        0,
-                                    ),
-                                )
-                                .await;
-                                let index = usize::from(prepared.ordinal);
-                                let code = call.batch_domain_error_code(&domain);
-                                results[index] = Some(json!({
-                                    "index": index,
-                                    "ok": false,
-                                    "error": code,
-                                }));
-                            }
-                            Err(err) => {
-                                call.restore_egress(item_cp);
-                                witnessed_batch.push(prepared);
-                                return Err(abort_links_many_batch(
-                                    call,
-                                    &plan_checkpoint,
-                                    &witnessed_batch,
-                                    &batches,
-                                    err,
-                                )
-                                .await);
-                            }
-                        }
-                    } else {
-                        witnessed_batch.push(prepared);
-                    }
                 }
-                batch = witnessed_batch;
-                if batch.is_empty() {
-                    continue;
+                if preload_ok {
+                    scope = match call.reconfine_post_write_keeping_caches(scope).await {
+                        Ok(reconfined) => reconfined,
+                        Err(PortError::Domain(domain)) if item_error(&domain) => {
+                            reject_links_many_items(call, batch, &domain, true, &mut reject_out)
+                                .await;
+                            continue;
+                        }
+                        Err(err) => {
+                            return Err(abort_links_many_batch(
+                                call,
+                                &plan_checkpoint,
+                                &batch,
+                                &batches,
+                                err,
+                            )
+                            .await);
+                        }
+                    };
+                    post_scope = scope.clone();
+                    let mut witnessed_batch = Vec::with_capacity(batch.len());
+                    let mut iter = batch.into_iter();
+                    while let Some(mut prepared) = iter.next() {
+                        if let Some((planned_project, meta)) = prepared.trashed_target.take() {
+                            let item_cp = call.egress_checkpoint();
+                            let witnessed: Result<(), PortError> = async {
+                                let live_project = meta.current_project().map(|p| p.folder_id);
+                                let (container_project, next_scope) =
+                                    witness_hidden_note_container(
+                                        call,
+                                        &scope,
+                                        &meta,
+                                        corpus::ReadOnlyReconfinement::DeferredToBatchCut,
+                                    )
+                                    .await?;
+                                if live_project != planned_project
+                                    || container_project != planned_project
+                                {
+                                    corpus::witness_folder_project_change(call, &next_scope)?;
+                                }
+                                Ok(())
+                            }
+                            .await;
+                            match witnessed {
+                                Ok(()) => {
+                                    let delta = call.take_egress_since(item_cp);
+                                    prepared.egress.merge_from(&delta);
+                                    witnessed_batch.push(prepared);
+                                }
+                                Err(PortError::Domain(domain)) if item_error(&domain) => {
+                                    call.restore_egress(item_cp);
+                                    reject_links_many_items(
+                                        call,
+                                        [prepared],
+                                        &domain,
+                                        false,
+                                        &mut reject_out,
+                                    )
+                                    .await;
+                                }
+                                Err(err) => {
+                                    call.restore_egress(item_cp);
+                                    witnessed_batch.push(prepared);
+                                    witnessed_batch.extend(iter);
+                                    return Err(abort_links_many_batch(
+                                        call,
+                                        &plan_checkpoint,
+                                        &witnessed_batch,
+                                        &batches,
+                                        err,
+                                    )
+                                    .await);
+                                }
+                            }
+                        } else {
+                            witnessed_batch.push(prepared);
+                        }
+                    }
+                    batch = witnessed_batch;
+                    if batch.is_empty() {
+                        continue;
+                    }
                 }
             }
         }
@@ -3003,6 +3064,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     let mut admitted = plan_allowed_post_write(&post_confined, &prepared.plan)
                         && folders_fresh
                         && other_notes_fresh;
+                    let mut source_container_drifted = false;
                     if admitted {
                         if origin_only(&error) {
                             admitted = match failed_metas.get(&prepared.plan.source) {
@@ -3078,9 +3140,11 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                 )
                                                 .await
                                                 {
-                                                    Ok((_, next_confined)) => {
+                                                    Ok((container_project, next_confined)) => {
                                                         any_mid_loop_async = true;
                                                         post_confined = next_confined;
+                                                        source_container_drifted = container_project
+                                                            != prepared.plan.source_project;
                                                         plan_allowed_post_write(
                                                             &post_confined,
                                                             &prepared.plan,
@@ -3105,11 +3169,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         }
                     }
                     if admitted
-                        && (origin_only(&error) || matches!(error, DomainError::SpaceReadOnly))
-                        && failed_metas.get(&prepared.plan.source).is_some_and(|meta| {
-                            meta.current_project().map(|p| p.folder_id)
-                                != prepared.plan.source_project
-                        })
+                        && (prepared.plan.source_drifted
+                            || source_container_drifted
+                            || ((origin_only(&error)
+                                || matches!(error, DomainError::SpaceReadOnly))
+                                && failed_metas.get(&prepared.plan.source).is_some_and(|meta| {
+                                    meta.current_project().map(|p| p.folder_id)
+                                        != prepared.plan.source_project
+                                })))
                     {
                         match corpus::witness_folder_project_change(call, &post_confined) {
                             Ok(()) => {}
@@ -3254,7 +3321,9 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                                     &prepared.plan,
                                                 ) {
                                                     false
-                                                } else if container_project != *project {
+                                                } else if live_project != *project
+                                                    || container_project != *project
+                                                {
                                                     match corpus::witness_folder_project_change(
                                                         call,
                                                         &post_confined,

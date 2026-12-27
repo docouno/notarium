@@ -60,6 +60,7 @@ impl Dirty {
 #[derive(Default)]
 struct Window {
     dirty: Dirty,
+    dirty_keys: HashSet<PathBuf>,
     split: HashMap<usize, SplitRename>,
     untracked: HashSet<PathBuf>,
     completed: HashSet<usize>,
@@ -135,7 +136,9 @@ impl Inbox {
                 } else {
                     window.dirty.removed_files.remove(path);
                 }
-                window.dirty.paths.insert(path.clone());
+                if window.dirty.paths.insert(path.clone()) {
+                    window.dirty_keys.insert(watcher_key(path));
+                }
             }
             if window.dirty.paths.len() > MAX_PATHS {
                 Self::lose(&mut state, now);
@@ -158,6 +161,7 @@ impl Inbox {
         let window = &mut state.window;
         window.dirty.rescan = true;
         window.dirty.paths.clear();
+        window.dirty_keys.clear();
         window.dirty.removed_files.clear();
         window.dirty.renames.clear();
         window.split.clear();
@@ -185,16 +189,10 @@ impl Inbox {
         if state.window.dirty.paths.contains(Path::new(GIT_LOCK)) {
             return false;
         }
-        let dirty_keys: HashSet<PathBuf> = state
-            .window
-            .dirty
-            .paths
-            .iter()
-            .map(|path| watcher_key(path))
-            .collect();
         !paths.iter().any(|path| {
-            path.ancestors()
-                .any(|name| !name.as_os_str().is_empty() && dirty_keys.contains(&watcher_key(name)))
+            path.ancestors().any(|name| {
+                !name.as_os_str().is_empty() && state.window.dirty_keys.contains(&watcher_key(name))
+            })
         })
     }
 
@@ -1045,8 +1043,8 @@ mod tests {
         let _ = watch.take();
         let loss = watch.loss();
         let fenced = vec![
-            PathBuf::from("team/docs/guide.md"),
             PathBuf::from("Team/docs/guide.md"),
+            PathBuf::from("TeAm/docs/guide.md"),
         ];
         assert!(watch.paths_quiet_since(loss, &fenced));
 
@@ -1057,7 +1055,7 @@ mod tests {
         ));
         assert!(
             !watch.paths_quiet_since(loss, &fenced),
-            "third casing TEAM event must invalidate paths_quiet_since for team/Team paths"
+            "third casing TEAM event must invalidate paths_quiet_since for Team/TeAm paths"
         );
         let _ = watch.take();
         assert!(watch.paths_quiet_since(loss, &fenced));

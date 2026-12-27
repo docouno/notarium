@@ -63,14 +63,16 @@ pub enum ReservedConflictKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReservedConflict {
     pub path: PathBuf,
     pub kind: ReservedConflictKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub preserved_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Target {
     Schema,
     Ability(NoteId, PathBuf),
@@ -126,24 +128,28 @@ fn ability_path(folders: &[String], slug: &str) -> Result<PathBuf, DomainError> 
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Version {
     Schema(ContentDigest),
     Ability(RevisionId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Published {
     version: Version,
     stamp: FileStamp,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Pending {
     Staging {
         slot: PathBuf,
     },
     Ready {
         slot: PathBuf,
+        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
         next: Option<Published>,
     },
     Cleanup {
@@ -154,13 +160,17 @@ enum Pending {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Record {
     scope: HistoryScope,
     generation: ContentDigest,
     root_identity: ContentDigest,
     target: Target,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     current: Option<Published>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pending: Option<Pending>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     conflict: Option<ReservedConflict>,
 }
 
@@ -222,6 +232,7 @@ impl Record {
 // parked. Each location has its own durable entry. Resolve absolute
 // locations again under the verified roots before reporting them.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SlotRecord {
     scope: HistoryScope,
     generation: ContentDigest,

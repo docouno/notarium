@@ -494,8 +494,7 @@ pub(super) async fn handle(
                     .await?;
                     *observed_slot = Some(ObservedMemoryScope::SpaceOnly(scope.scope().clone()));
                     let project = session::resolve_project_in(call, &scope, project_slug).await?;
-                    let mut scope = call.confine_scope(scope).await?;
-                    scope.budget = call.budget();
+                    let scope = call.confine_scope(scope).await?;
                     *observed_slot = Some(ObservedMemoryScope::Target(
                         scope.scope().clone(),
                         Some(project.folder.folder_id.clone()),

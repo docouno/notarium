@@ -1893,22 +1893,20 @@ impl EngineAuthContext {
             .get(space)
             .ok_or(DomainError::ResourceNotFound)?;
         let mut spaces = BTreeMap::from([(space.clone(), grant.clone())]);
-        if self.is_instance_space(space) {
-            if let Some(primary) = self
-                .in_app_provider
-                .as_deref()
-                .map(|iap| &iap.primary_space)
-                && primary != space
-                && let Some(primary_grant) = self.spaces.get(primary)
-            {
-                spaces.insert(primary.clone(), primary_grant.clone());
-            } else if matches!(self.kind, PrincipalKind::Keeper(_))
-                && let Some(ws) = self.write_space.as_ref()
-                && ws != space
-                && let Some(ws_grant) = self.spaces.get(ws)
-            {
-                spaces.insert(ws.clone(), ws_grant.clone());
-            }
+        if let Some(primary) = self
+            .in_app_provider
+            .as_deref()
+            .map(|iap| &iap.primary_space)
+            && primary != space
+            && let Some(primary_grant) = self.spaces.get(primary)
+        {
+            spaces.insert(primary.clone(), primary_grant.clone());
+        } else if matches!(self.kind, PrincipalKind::Keeper(_))
+            && let Some(ws) = self.write_space.as_ref()
+            && ws != space
+            && let Some(ws_grant) = self.spaces.get(ws)
+        {
+            spaces.insert(ws.clone(), ws_grant.clone());
         }
         let mut version_spaces = BTreeMap::new();
         for id in spaces.keys() {
@@ -4023,5 +4021,80 @@ mod keeper_narrowing_tests {
                 .unwrap_err(),
             DomainError::validation(ValidationReason::ProviderConsentRequired)
         );
+    }
+
+    #[test]
+    fn compact_for_space_retains_target_and_primary_for_in_app_provider() {
+        let owner = PrincipalId::from_bytes([0x70; 16]);
+        let primary_space = SpaceId::from_bytes([0x71; 16]);
+        let secondary_space = SpaceId::from_bytes([0x72; 16]);
+        let unrelated_space = SpaceId::from_bytes([0x73; 16]);
+        let grant = SpaceGrant {
+            role: SpaceRole::Owner,
+            read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+            write_classes: BTreeSet::from([DocClass::UserDoc]),
+            project_root: None,
+        };
+        let spaces = BTreeMap::from([
+            (primary_space.clone(), grant.clone()),
+            (secondary_space.clone(), grant.clone()),
+            (unrelated_space.clone(), grant),
+        ]);
+        let iap_full = EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner,
+            GrantId::from_bytes([0x74; 16]),
+            spaces.clone(),
+            false,
+        ))
+        .for_agent_run(
+            AgentRunId::from_bytes([0x75; 16]),
+            primary_space.clone(),
+            ChatAudience::Personal,
+            spaces,
+        )
+        .unwrap()
+        .for_in_app_provider(
+            InAppProviderScope {
+                provider: ProviderResourceId::from_bytes([0x76; 16]),
+                model: ModelProfileId::from_bytes([0x77; 16]),
+                primary_space: primary_space.clone(),
+                primary_project: None,
+                primary_classes: BTreeSet::from([DocClass::UserDoc]),
+            },
+            BTreeMap::from([
+                (
+                    primary_space.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    secondary_space.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc, DocClass::Skill]),
+                        project_root: None,
+                    },
+                ),
+                (
+                    unrelated_space.clone(),
+                    ProviderSpaceGrant {
+                        read_classes: BTreeSet::from([DocClass::UserDoc]),
+                        project_root: None,
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let compacted = iap_full.compact_for_space(&secondary_space).unwrap();
+        assert_eq!(compacted.spaces().len(), 2);
+        assert!(compacted.spaces().contains_key(&secondary_space));
+        assert!(compacted.spaces().contains_key(&primary_space));
+        assert!(!compacted.spaces().contains_key(&unrelated_space));
+
+        let compacted_primary = iap_full.compact_for_space(&primary_space).unwrap();
+        assert_eq!(compacted_primary.spaces().len(), 1);
+        assert!(compacted_primary.spaces().contains_key(&primary_space));
     }
 }

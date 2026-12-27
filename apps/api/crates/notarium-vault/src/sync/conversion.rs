@@ -23,6 +23,7 @@ use crate::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PendingMint {
     pub key: CommandKey,
     scope: HistoryScope,
@@ -32,9 +33,13 @@ pub(crate) struct PendingMint {
     old: NoteId,
     new: NoteId,
     base: RevisionId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     requested_slug: Option<String>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     revision: Option<RevisionId>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     lease: Option<LeaseEpoch>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     lineage: Option<LineageEpoch>,
     target: PathBuf,
     old_file: FileStamp,

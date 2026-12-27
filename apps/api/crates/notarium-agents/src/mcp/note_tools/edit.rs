@@ -723,10 +723,9 @@ pub(super) async fn edit_note(
         digest,
         trashed_replay,
         fresh_data: fresh_edit,
-        space_metadata_probed,
-        project_drift_witnessed,
+        space_witness,
     } = route_for_edit(call, &input).await?;
-    let required_project = if space_metadata_probed || project_drift_witnessed {
+    let required_project = if space_witness.requires_space_wide() {
         crate::mcp::RequiredProjectScope::SpaceWide
     } else {
         crate::mcp::RequiredProjectScope::from_option(route.project.as_ref())
@@ -793,8 +792,7 @@ pub(super) async fn edit_note(
                     &post_scope,
                     &route,
                     pre_commit,
-                    space_metadata_probed,
-                    project_drift_witnessed,
+                    space_witness,
                     had_body_read,
                     error,
                 )
@@ -810,8 +808,7 @@ pub(super) async fn edit_note(
                 &route,
                 committed,
                 "edited",
-                space_metadata_probed,
-                project_drift_witnessed,
+                space_witness,
                 &pre_commit,
             )
             .await
@@ -968,8 +965,7 @@ pub(super) async fn edit_note(
                 &post_scope,
                 &route,
                 pre_commit,
-                space_metadata_probed,
-                project_drift_witnessed,
+                space_witness,
                 had_body_read,
                 error,
             )
@@ -984,8 +980,7 @@ pub(super) async fn edit_note(
         &route,
         committed,
         "edited",
-        space_metadata_probed,
-        project_drift_witnessed,
+        space_witness,
         &pre_commit,
     )
     .await
@@ -996,14 +991,12 @@ pub(super) async fn edit_note(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn settle_edit_commit_error(
     call: &ToolCallContext<'_>,
     post_scope: &SpaceContext,
     route: &NoteRoute,
     pre_commit: notarium_core::ports::BranchEgressScope,
-    space_metadata_probed: bool,
-    project_drift_witnessed: bool,
+    space_witness: super::SpaceWitness,
     had_body_read: bool,
     error: PortError,
 ) -> PortError {
@@ -1021,10 +1014,7 @@ async fn settle_edit_commit_error(
         route.class,
         route.project.as_ref(),
         &error,
-        super::CommitErrorTarget::Note {
-            space_metadata_probed,
-            project_drift_witnessed,
-        },
+        super::CommitErrorTarget::Note(space_witness),
     )
     .await
     {
@@ -1042,8 +1032,7 @@ async fn settle_edit_commit_error(
                 post_scope,
                 route,
                 &pre_commit,
-                space_metadata_probed,
-                project_drift_witnessed,
+                space_witness,
             ))
             .await
         {
@@ -1065,12 +1054,11 @@ async fn preserve_edit_body_witness_on_error(
     post_scope: &SpaceContext,
     route: &NoteRoute,
     pre_commit: &notarium_core::ports::BranchEgressScope,
-    space_metadata_probed: bool,
-    project_drift_witnessed: bool,
+    space_witness: super::SpaceWitness,
 ) -> Result<(), PortError> {
     let scope_allowed = |confined: &SpaceContext| {
         super::route_allowed_in_scope(confined, route)
-            && (!(space_metadata_probed || project_drift_witnessed)
+            && (!space_witness.requires_space_wide()
                 || confined
                     .auth()
                     .can_access_space_wide(&confined.scope().space_id))
@@ -1101,11 +1089,12 @@ async fn preserve_edit_body_witness_on_error(
     if super::is_note_metadata_hidden(&observed.metadata, true) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let live_project = match corpus::note_metadata(call, &confined, &observed.metadata).await {
-        Ok(()) => observed
-            .metadata
-            .current_project()
-            .map(|project| project.folder_id),
+    let meta_project = observed
+        .metadata
+        .current_project()
+        .map(|project| project.folder_id);
+    let container_project = match corpus::note_metadata(call, &confined, &observed.metadata).await {
+        Ok(()) => meta_project.clone(),
         Err(err)
             if corpus::hidden(&err)
                 && (observed.metadata.lifecycle() == notarium_core::model::Lifecycle::Trashed
@@ -1142,7 +1131,10 @@ async fn preserve_edit_body_witness_on_error(
         }
         Err(err) => return Err(call.collapse_hidden(err)),
     };
-    if project_drift_witnessed || live_project != route.project {
+    if space_witness.has_project_drift()
+        || meta_project != route.project
+        || container_project != route.project
+    {
         corpus::witness_folder_project_change(call, &confined)
             .map_err(|err| call.collapse_hidden(err))?;
     }

@@ -417,15 +417,17 @@ pub(in super::super) async fn resolve_project_in(
     Ok(project)
 }
 
-pub(in super::super) async fn project_for_folder(
+pub(in super::super) async fn project_for_folder_in(
     call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
     project: &FolderRef,
 ) -> Result<ProjectInfo, PortError> {
-    if call.auth.is_instance_space(&project.space_id) {
+    if scope.auth().is_instance_space(&project.space_id)
+        || scope.scope().space_id != project.space_id
+    {
         return Err(DomainError::ResourceNotFound.into());
     }
-    let live_space = readable_space(call, &project.space_id).await?;
-    let scope = call.confined_space(live_space.history).await?;
+    let scope = call.confine_scope(call.refresh_space(scope)?).await?;
     let foreign_in_app = matches!(
         call.target,
         super::super::EgressTarget::InAppProvider { .. }
@@ -466,6 +468,18 @@ pub(in super::super) async fn project_for_folder(
         return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(item)
+}
+
+pub(in super::super) async fn project_for_folder(
+    call: &ToolCallContext<'_>,
+    project: &FolderRef,
+) -> Result<ProjectInfo, PortError> {
+    if call.auth.is_instance_space(&project.space_id) {
+        return Err(DomainError::ResourceNotFound.into());
+    }
+    let live_space = readable_space(call, &project.space_id).await?;
+    let scope = call.confined_space(live_space.history).await?;
+    project_for_folder_in(call, &scope, project).await
 }
 
 /// A bare Space slug selects its explicitly marked root. An absent project

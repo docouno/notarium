@@ -396,6 +396,16 @@ async fn exercise(pg: bool) {
         .await
         .unwrap();
     assert_eq!(runs2.items[0].run, run2);
+    assert_eq!(
+        service
+            .episode_project_hint(
+                AccountContext::new(keeper2.auth().clone(), budget()),
+                notarium_core::ids::EpisodeId::from_bytes([99; 16]),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::ResourceNotFound)),
+        "live Keeper calling episode_project_hint must get ResourceNotFound"
+    );
     let update = AccountMutation {
         identity: identity(&service, &ctx, 2).await,
         input: UpdateSchedule {
@@ -439,6 +449,16 @@ async fn exercise(pg: bool) {
             .whoami(AccountContext::new(keeper2.auth().clone(), budget()))
             .await
             .is_err()
+    );
+    assert_eq!(
+        service
+            .episode_project_hint(
+                AccountContext::new(keeper2.auth().clone(), budget()),
+                notarium_core::ids::EpisodeId::from_bytes([99; 16]),
+            )
+            .await,
+        Err(PortError::Domain(DomainError::AuthenticationFailed)),
+        "paused Keeper calling episode_project_hint must fail closed with AuthenticationFailed"
     );
     service.update_schedule(ctx.clone(), update).await.unwrap();
     let resumed = service

@@ -2424,7 +2424,7 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
         "pre-commit watch_fence rollback must not advance Space sequence"
     );
 
-    // Also verify `put_vault_observation_fenced` enforces its pre-commit watch_fence
+    // Also verify `put_vault_observation` enforces its pre-commit watch_fence
     // and leaves `vault_observations` untouched on CursorStale rollback.
     let existing_obs = fixture
         .store
@@ -2457,7 +2457,7 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
     assert_eq!(
         obs_fence_calls.load(std::sync::atomic::Ordering::SeqCst),
         3,
-        "put_vault_observation_fenced must reach pre-commit watch_fence (upfront + tx-start + before_commit)"
+        "put_vault_observation must reach pre-commit watch_fence (upfront + tx-start + before_commit)"
     );
     assert!(
         matches!(
@@ -2466,7 +2466,7 @@ async fn stale_move_spelling_refuses_to_rename_replaced_project_at_same_path() {
                 notarium_core::DomainError::ValidationFailed { ref diagnostic }
             ) if diagnostic.reason == notarium_core::error::ValidationReason::CursorStale
         ),
-        "put_vault_observation_fenced must fail closed on pre-commit watch_fence invalidation: {obs_fence_err:?}"
+        "put_vault_observation must fail closed on pre-commit watch_fence invalidation: {obs_fence_err:?}"
     );
     let obs_after_fence = fixture
         .store

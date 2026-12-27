@@ -1259,6 +1259,16 @@ impl<'a> ToolCallContext<'a> {
         self.confine_scope(ctx).await
     }
 
+    pub(super) async fn confined_compact_space(
+        &self,
+        scope: HistoryScope,
+    ) -> Result<SpaceContext, PortError> {
+        let ctx = self
+            .raw_compact_space(scope)
+            .map_err(|err| self.collapse_hidden(err))?;
+        self.confine_scope(ctx).await
+    }
+
     pub(super) fn set_pending_retrieval(&self, retrieval: notarium_core::ports::AgentRetrieval) {
         *self
             .pending_retrieval
@@ -1972,10 +1982,10 @@ impl<'a> ToolCallContext<'a> {
             cached.ok_or(DomainError::ResourceNotFound)?
         } else {
             // Query live provider consent with the tool call's authoritative
-            // session `self.auth` (matching `self.target.primary_project`), not
-            // a locally `restrict_to_project`-filtered `SpaceContext`.
-            let selection_ctx =
-                SpaceContext::new(self.auth.clone(), source.scope().clone(), self.budget())?;
+            // session `self.auth` compacted to the target and primary Spaces
+            // (`O(1)` clone), not a locally `restrict_to_project`-filtered
+            // `SpaceContext`.
+            let selection_ctx = self.raw_compact_space(source.scope().clone())?;
             let fetched = match self
                 .registry
                 .control
@@ -3208,7 +3218,6 @@ impl<'a> ToolCallContext<'a> {
                 };
             }
             let mut all_known: Vec<RejectedKnownScope<'_>> = Vec::new();
-            let mut hidden_hint_scopes: Vec<RejectedKnownScope<'_>> = Vec::new();
             if let Some((history, class, project)) = required_scope {
                 all_known.push(RejectedKnownScope::Boundary {
                     history,
@@ -3227,9 +3236,7 @@ impl<'a> ToolCallContext<'a> {
                             || all_foreign.contains_key(&history.space_id)
                     })
                 {
-                    let hint = RejectedKnownScope::SpaceOnly(history);
-                    all_known.push(hint);
-                    hidden_hint_scopes.push(hint);
+                    all_known.push(RejectedKnownScope::SpaceOnly(history));
                 }
             }
             let mut seen_fatal_histories = std::collections::BTreeSet::<&HistoryScope>::new();
@@ -3251,11 +3258,7 @@ impl<'a> ToolCallContext<'a> {
                         || all_foreign.contains_key(&history.space_id))
                         && seen_fatal_histories.insert(history)
                     {
-                        let hint = RejectedKnownScope::SpaceOnly(history);
-                        all_known.push(hint);
-                        if !check_required {
-                            hidden_hint_scopes.push(hint);
-                        }
+                        all_known.push(RejectedKnownScope::SpaceOnly(history));
                     }
                 }
             }
@@ -3278,13 +3281,7 @@ impl<'a> ToolCallContext<'a> {
             } else {
                 cut.delta_allowed(self, &batch_delta, required_scope)
             };
-            let extra_scopes_ok = if check_required {
-                all_known.iter().all(|s| cut.known_scope_allowed(s))
-            } else {
-                hidden_hint_scopes
-                    .iter()
-                    .all(|s| cut.known_scope_allowed(s))
-            };
+            let extra_scopes_ok = all_known.iter().all(|s| cut.known_scope_allowed(s));
             let required_foreign_ok = preserved_foreign.iter().all(|(id, kind)| {
                 if drifted.contains(id) {
                     return false;

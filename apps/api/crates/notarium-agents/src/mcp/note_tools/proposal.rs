@@ -1570,9 +1570,8 @@ pub(super) async fn resolve_destination(
         corpus::resolve_nearest_live_folder(provider, &preflight_provider, base, path)
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
-    if usize::from(visible_anchor.depth) + usize::from(super::segment_count(&tail)?)
-        > MAX_FOLDER_DEPTH
-    {
+    let tail_segments = super::segment_count(&tail)?;
+    if usize::from(visible_anchor.depth) + usize::from(tail_segments) > MAX_FOLDER_DEPTH {
         corpus::record_folder_origin(provider, &confined_provider, &visible_anchor.reference)
             .await?;
         return Err(invalid(ValidationReason::InvalidPathComponent));
@@ -1604,7 +1603,7 @@ pub(super) async fn resolve_destination(
     )
     .await
     .map_err(|err| provider.collapse_hidden(err))?;
-    let space_wide_dest = project.is_none();
+    let mut space_wide_dest = project.is_none();
     if !tail.is_empty() && project != visible_anchor.project.as_ref() {
         // A missing suffix cannot introduce a new project boundary after approval.
         corpus::record_folder_origin(provider, &confined_provider, &visible_anchor.reference)
@@ -1617,9 +1616,56 @@ pub(super) async fn resolve_destination(
     super::authorize_proposal_note_class(class)?;
     // Load the full Space-relative ancestor chain strictly for the already
     // provider-visible anchor ID without ever descending `tail` under `owner`,
-    // then authorize direct write against the caller's target write scope so
-    // project-boundary checks precede write-lock checks.
+    // then re-check depth and project drift before authorizing direct write
+    // against the caller's target write scope.
     let anchor = folder_base(owner, anchor_scope, &visible_anchor.reference.folder_id).await?;
+    let project_drifted = anchor.project != visible_anchor.project;
+    if usize::from(anchor.depth) + usize::from(tail_segments) > MAX_FOLDER_DEPTH {
+        corpus::record_folder_origin(provider, &confined_provider, &anchor.reference)
+            .await
+            .map_err(|err| provider.collapse_hidden(err))?;
+        if project_drifted {
+            corpus::witness_folder_project_change(provider, &confined_provider)
+                .map_err(|err| provider.collapse_hidden(err))?;
+        }
+        return Err(invalid(ValidationReason::InvalidPathComponent));
+    }
+    if project_drifted {
+        corpus::witness_folder_project_change(provider, &confined_provider)
+            .map_err(|err| provider.collapse_hidden(err))?;
+        let anchor_project =
+            match super::note_destination_project(&confined_provider, &anchor, &tail, class) {
+                Ok(project) => project,
+                Err(error) => {
+                    if crate::mcp::is_destination_validation_error(&error) {
+                        corpus::record_folder_origin(
+                            provider,
+                            &confined_provider,
+                            &anchor.reference,
+                        )
+                        .await
+                        .map_err(|err| provider.collapse_hidden(err))?;
+                    }
+                    return Err(error);
+                }
+            };
+        corpus::admit_folder_write(
+            provider,
+            &confined_provider,
+            &anchor.reference,
+            anchor_project,
+            class,
+        )
+        .await
+        .map_err(|err| provider.collapse_hidden(err))?;
+        space_wide_dest |= anchor_project.is_none();
+        if !tail.is_empty() && anchor_project != anchor.project.as_ref() {
+            corpus::record_folder_origin(provider, &confined_provider, &anchor.reference)
+                .await
+                .map_err(|err| provider.collapse_hidden(err))?;
+            return Err(invalid(ValidationReason::InvalidAuthority));
+        }
+    }
     let before = provider.egress_checkpoint();
     let reconfinement = if provider.tool == ToolName::CreateNotes {
         corpus::ReadOnlyReconfinement::DeferredToBatchCut
@@ -1637,7 +1683,7 @@ pub(super) async fn resolve_destination(
     )
     .await
     {
-        if space_wide_dest
+        if (space_wide_dest || project_drifted)
             && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
             && !provider.egress_checkpoint().difference(&before).is_empty()
         {
@@ -1646,8 +1692,13 @@ pub(super) async fn resolve_destination(
                     .confine_scope(confined_provider.clone())
                     .await
                     .map_err(|e| provider.collapse_hidden(e))?;
-                corpus::witness_space_metadata(provider, &fresh_dest)
-                    .map_err(|e| provider.collapse_hidden(e))
+                if project_drifted {
+                    corpus::witness_folder_project_change(provider, &fresh_dest)
+                        .map_err(|e| provider.collapse_hidden(e))
+                } else {
+                    corpus::witness_space_metadata(provider, &fresh_dest)
+                        .map_err(|e| provider.collapse_hidden(e))
+                }
             }
             .await;
             if let Err(err) = res {
@@ -1657,7 +1708,10 @@ pub(super) async fn resolve_destination(
         }
         return Err(error);
     }
-    if space_wide_dest {
+    if project_drifted {
+        corpus::witness_folder_project_change(provider, &confined_provider)
+            .map_err(|err| provider.collapse_hidden(err))?;
+    } else if space_wide_dest {
         corpus::witness_space_metadata(provider, &confined_provider)?;
     }
     Ok((anchor, tail))
@@ -2263,7 +2317,13 @@ pub(in crate::mcp) async fn apply_proposal(
                     })?;
                     let cp = owner.egress_checkpoint();
                     return receipt_result(
-                        owner, post_scope, &route, committed, "edited", false, false, &cp,
+                        owner,
+                        post_scope,
+                        &route,
+                        committed,
+                        "edited",
+                        super::SpaceWitness::None,
+                        &cp,
                     )
                     .await;
                 }
@@ -2330,7 +2390,13 @@ pub(in crate::mcp) async fn apply_proposal(
             owner.mark_write_outcome(result.replayed);
             let cp = owner.egress_checkpoint();
             receipt_result(
-                owner, post_scope, &route, result, "edited", false, false, &cp,
+                owner,
+                post_scope,
+                &route,
+                result,
+                "edited",
+                super::SpaceWitness::None,
+                &cp,
             )
             .await
         }
@@ -2368,7 +2434,13 @@ pub(in crate::mcp) async fn apply_proposal(
             owner.mark_write_outcome(result.replayed);
             let cp = owner.egress_checkpoint();
             receipt_result(
-                owner, post_scope, &route, result, "trashed", false, false, &cp,
+                owner,
+                post_scope,
+                &route,
+                result,
+                "trashed",
+                super::SpaceWitness::None,
+                &cp,
             )
             .await
         }
@@ -2414,7 +2486,13 @@ pub(in crate::mcp) async fn apply_proposal(
             };
             let cp = owner.egress_checkpoint();
             receipt_result(
-                owner, post_scope, &route, result, "moved", false, false, &cp,
+                owner,
+                post_scope,
+                &route,
+                result,
+                "moved",
+                super::SpaceWitness::None,
+                &cp,
             )
             .await
         }
@@ -2454,7 +2532,13 @@ pub(in crate::mcp) async fn apply_proposal(
             owner.mark_write_outcome(result.replayed);
             let cp = owner.egress_checkpoint();
             receipt_result(
-                owner, post_scope, &route, result, "renamed", false, false, &cp,
+                owner,
+                post_scope,
+                &route,
+                result,
+                "renamed",
+                super::SpaceWitness::None,
+                &cp,
             )
             .await
         }

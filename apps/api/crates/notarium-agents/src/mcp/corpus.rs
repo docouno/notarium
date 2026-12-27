@@ -138,7 +138,12 @@ pub(super) async fn locate_note_preflight_deferred(
         if call.auth.can_view_resource(&note.facts).is_err() {
             continue;
         }
-        let scope = match session::space(call, &note.reference.space_id).await {
+        let live_space = match session::readable_space(call, &note.reference.space_id).await {
+            Ok(live_space) => live_space,
+            Err(err) if call.is_in_app() && hidden(&err) => continue,
+            Err(err) => return Err(err),
+        };
+        let scope = match call.confined_compact_space(live_space.history).await {
             Ok(scope) => scope,
             Err(err) if call.is_in_app() && hidden(&err) => continue,
             Err(err) => return Err(err),
@@ -1671,7 +1676,14 @@ pub(super) async fn record_nearest_live_folder_origin(
     let (anchor, _) = resolve_nearest_live_folder(call, scope, base, suffix)
         .await
         .map_err(|err| call.collapse_hidden(err))?;
-    record_folder_origin_info(call, scope, &anchor.reference).await
+    let origin = record_folder_origin_info(call, scope, &anchor.reference).await?;
+    if origin
+        .as_ref()
+        .is_some_and(|info| info.project != anchor.project)
+    {
+        witness_folder_project_change(call, scope).map_err(|err| call.collapse_hidden(err))?;
+    }
+    Ok(origin)
 }
 
 pub(super) fn witness_folder_project_change(
