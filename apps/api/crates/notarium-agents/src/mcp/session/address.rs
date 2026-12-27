@@ -172,7 +172,7 @@ async fn resolve_space_raw(
     }
 }
 
-pub(in super::super) async fn resolve_space_for_project(
+async fn resolve_space_for_project(
     call: &ToolCallContext<'_>,
     value: &str,
     project: Option<&FolderRef>,

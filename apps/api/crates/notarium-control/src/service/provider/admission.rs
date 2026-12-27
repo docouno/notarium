@@ -177,7 +177,11 @@ fn parse_logged_disclosure_row(
         return None;
     }
     let spaces: Vec<SpaceId> = serde_json::from_str(raw_spaces).ok()?;
-    if spaces.is_empty() {
+    if spaces.is_empty() || spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
+        return None;
+    }
+    let mut seen_spaces = BTreeSet::new();
+    if !spaces.iter().all(|id| seen_spaces.insert(id)) {
         return None;
     }
     if let Some(folder) = &project_only
@@ -980,10 +984,24 @@ mod disclosure_tests {
 
         // Cross-column contradictions must fail closed:
         // - multi-space participating_spaces with single-project project_only
+        // - single-space mismatch ([space_b]) for project in space_a
+        // - duplicate spaces ([space_a, space_a])
+        // - participating_spaces exceeding MAX_PROVIDER_SOURCE_SPACES (65 distinct spaces)
         // - empty participating_spaces
         // - credential_id column disagreeing with policy_epochs
+        let spaces_b = serde_json::json!([space_b]).to_string();
+        let spaces_dup = serde_json::json!([space_a, space_a]).to_string();
+        let spaces_too_many = serde_json::json!(
+            (0..=MAX_PROVIDER_SOURCE_SPACES)
+                .map(|i| SpaceId::from_bytes([u8::try_from(i + 1).unwrap(); 16]))
+                .collect::<Vec<_>>()
+        )
+        .to_string();
         for (epochs, spaces, cred_col) in [
             (valid_confined.clone(), spaces_ab.clone(), Some(cred_v1)),
+            (valid_confined.clone(), spaces_b, Some(cred_v1)),
+            (valid_unconfined.clone(), spaces_dup, None),
+            (valid_unconfined.clone(), spaces_too_many, None),
             (valid_unconfined.clone(), "[]".to_owned(), None),
             (valid_confined.clone(), spaces_a.clone(), None),
             (valid_unconfined.clone(), spaces_a.clone(), Some(cred_v1)),

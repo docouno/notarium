@@ -231,10 +231,13 @@ fn data_root_never_branches_on_delivery_profile_and_rejects_traversal_inputs() {
     assert_eq!(root.manifest().to_str(), Some("/data/v1-epoch.json"));
     let space = SpaceId::parse("LegacySpace1").unwrap();
     let generation = ProjectionGeneration::new(2).unwrap();
+    let nonce = "0123456789abcdef0123456789abcdef";
     assert_eq!(
-        root.space_fast_index(generation, &space, SpaceSeq::new(19).unwrap())
+        root.space_fast_index_with_nonce(generation, &space, SpaceSeq::new(19).unwrap(), nonce)
             .to_str(),
-        Some("/data/v1/derived_gen_2/spaces/LegacySpace1/fast_index_19.mmap")
+        Some(
+            "/data/v1/derived_gen_2/spaces/LegacySpace1/fast_index_19_0123456789abcdef0123456789abcdef.mmap"
+        )
     );
     assert_eq!(
         root.active_projection_generation().to_str(),

@@ -502,7 +502,12 @@ pub struct LinkBatch {
     pub items: Vec<Mutation<Link>>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "state", content = "revision", rename_all = "snake_case")]
+#[serde(
+    tag = "state",
+    content = "revision",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum RankExpectation {
     Absent,
     Existing(RevisionId),

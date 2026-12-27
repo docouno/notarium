@@ -10,7 +10,7 @@ use crate::{
         CommandDeadline, DeferredOrigin, FolderAncestryCache, HistoricalFolderCache,
         RevisionAccess, SearchHead, extract_note_preview, live_search_batch,
     },
-    projection_read::{map_notes_at_batch, notes_at_batch},
+    projection_read::map_notes_at_batch,
     runtime::{
         CanonicalStore, SpaceRecord, load_space_record, pg_read_error, validate_snapshot_cutoff_tx,
     },
@@ -192,14 +192,16 @@ impl CanonicalStore {
         .await
     }
 
+    pub const MAX_OVERLAY_HYDRATE_BYTES: u64 = 16 * 1024 * 1024;
+
     pub async fn read_note_revisions_for_overlay(
         &self,
         authority: &ServiceAuthority,
         ctx: SpaceContext,
         filter_cut: SpaceSeq,
         targets: Vec<(NoteId, RevisionId)>,
+        max_batch_bytes: u64,
     ) -> Result<Vec<(NoteId, Option<SearchOverlayNote>)>, PortError> {
-        const MAX_OVERLAY_HYDRATE_BYTES: u64 = 16 * 1024 * 1024;
         authority.require(ServicePurpose::Search)?;
         if targets.len() > 8 {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
@@ -220,7 +222,9 @@ impl CanonicalStore {
             targets,
             auth,
             Some(filter_cut),
-            SearchBatchByteBudget::StrictReject(MAX_OVERLAY_HYDRATE_BYTES),
+            SearchBatchByteBudget::StrictReject(
+                max_batch_bytes.min(Self::MAX_OVERLAY_HYDRATE_BYTES),
+            ),
         )
         .await?
         .into_iter()
@@ -761,7 +765,19 @@ impl CanonicalStore {
                     let mut folders = FolderAncestryCache::default();
                     let live = live_search_batch(tx, &space, &keys, &mut folders).await?;
                     let visible = live.keys().cloned().collect::<Vec<_>>();
-                    let revisions = notes_at_batch(tx, &scope_for_tx, cutoff, &visible).await?;
+                    let revisions = crate::projection_read::map_notes_at_batch(
+                        tx,
+                        &scope_for_tx,
+                        cutoff,
+                        &visible,
+                        |mut rev| {
+                            rev.metadata.raw_fields = None;
+                            rev.metadata.evaluated_fields.clear();
+                            rev.metadata.diagnostics.clear();
+                            rev
+                        },
+                    )
+                    .await?;
                     let mut pending = Vec::with_capacity(revisions.len());
                     let mut origins = HistoricalFolderCache::default();
                     let hist_parents: Vec<FolderId> = revisions
@@ -851,19 +867,17 @@ impl CanonicalStore {
         let mut acc_bytes = 0u64;
         let mut truncated_at: Option<NoteId> = None;
         for key in &keys {
-            let sz = if included_pending.contains(key) {
-                0
-            } else {
-                pending_by_id.get(key).map_or(0, |p| p.meta.byte_size)
-            };
+            // Count every materialized output copy toward the memory budget
+            // while still deduplicating CAS blob fetches via `included_pending`.
+            let sz = pending_by_id.get(key).map_or(0, |p| p.meta.byte_size);
             if !bounded_keys.is_empty() && acc_bytes.saturating_add(sz) > MAX_INDEX_BATCH_BYTES {
                 truncated_at = bounded_keys.last().cloned();
                 break;
             }
+            acc_bytes = acc_bytes.saturating_add(sz);
             if let Some(p) = pending_by_id.get(key)
                 && included_pending.insert(key.clone())
             {
-                acc_bytes = acc_bytes.saturating_add(p.meta.byte_size);
                 bounded_pending.push(p.clone());
             }
             bounded_keys.push(key.clone());
@@ -956,14 +970,24 @@ impl CanonicalStore {
         budget: &CallBudget,
         pending: PendingNote,
     ) -> Result<Option<SearchIndexedNote>, PortError> {
+        let expected_size = pending.meta.byte_size;
         let bytes = match self
-            .read_verified_blob_with_budget(scope, pending.digest, Some(budget))
+            .read_verified_blob_bounded(scope, pending.digest, Some(budget), expected_size)
             .await
         {
             Ok(bytes) => bytes,
             Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
             Err(error) => return Err(error),
         };
+        if bytes.len() as u64 != expected_size {
+            return Err(internal_not_committed(
+                "search_note_byte_size",
+                format!(
+                    "note carrier byte size mismatch (expected {expected_size}, got {})",
+                    bytes.len()
+                ),
+            ));
+        }
         let text = String::from_utf8(bytes)
             .map_err(|_| internal_not_committed("search_note_utf8", "note carrier is not UTF-8"))?;
         let enclosing_project = pending.facts.project.clone();

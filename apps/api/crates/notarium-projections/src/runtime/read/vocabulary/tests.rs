@@ -224,7 +224,12 @@ async fn exercise(bucketed: bool) {
         })
         .await
         .unwrap();
-    let path = layout.space_fast_index(generation, &space.id, seq);
+    let path = layout.space_fast_index_with_nonce(
+        generation,
+        &space.id,
+        seq,
+        "00000000000000000000000000000002",
+    );
     let (handle, _) = builder
         .publish(
             &path,

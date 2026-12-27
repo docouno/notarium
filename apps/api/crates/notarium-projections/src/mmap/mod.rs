@@ -727,27 +727,24 @@ impl BaseIndexHandle {
     }
 }
 
-/// Parses either `fast_index_<seq>.mmap` or `fast_index_<seq>_<nonce>.mmap`.
+/// Parses `fast_index_<seq>_<nonce>.mmap` with a required 32-char lowercase-hex nonce.
 pub(crate) fn parse_checkpoint_seq(file_name: &str) -> Option<SpaceSeq> {
     let body = file_name
         .strip_prefix("fast_index_")?
         .strip_suffix(".mmap")?;
-    let seq_str = match body.split_once('_') {
-        Some((seq_part, nonce)) if is_lower_hex(nonce, 32) => seq_part,
-        Some(_) => return None,
-        None => body,
-    };
-    let raw = seq_str.parse::<u64>().ok()?;
+    let (seq_part, nonce) = body.split_once('_')?;
+    if !is_lower_hex(nonce, 32) {
+        return None;
+    }
+    let raw = seq_part.parse::<u64>().ok()?;
     SpaceSeq::new(raw).ok()
 }
 
 fn has_publication_nonce(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("fast_index_"))
-        .and_then(|name| name.strip_suffix(".mmap"))
-        .and_then(|body| body.split_once('_'))
-        .is_some_and(|(seq, nonce)| seq.parse::<u64>().is_ok() && is_lower_hex(nonce, 32))
+        .and_then(parse_checkpoint_seq)
+        .is_some()
 }
 
 fn is_lower_hex(value: &str, len: usize) -> bool {

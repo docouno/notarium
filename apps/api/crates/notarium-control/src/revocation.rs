@@ -929,7 +929,7 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                             Ok(Some(notification)) => {
                                 match serde_json::from_str::<PgRevocationNotify>(notification.payload()) {
                                     Ok(payload) => {
-                                        let Ok(request) = RequestId::parse(&payload.event_id) else {
+                                        let Ok(request) = RequestId::parse_v1(&payload.event_id) else {
                                             registry.record_listener_failure();
                                             registry.mark_authority_lost();
                                             break;
@@ -1173,10 +1173,6 @@ async fn poll_pg_events(
             }
             page_ms = committed_at;
             page_event_id = event_id.clone();
-            if seen_events.contains(&event_id) {
-                max_delivered_ms = max_delivered_ms.max(committed_at);
-                continue;
-            }
             let Ok(envelope) = serde_json::from_str::<SelectorEnvelope>(&selector_json) else {
                 registry.record_listener_failure();
                 return Err(());
@@ -1199,10 +1195,14 @@ async fn poll_pg_events(
                 registry.record_listener_failure();
                 return Err(());
             }
-            let Ok(request) = RequestId::parse(&event_id) else {
+            let Ok(request) = RequestId::parse_v1(&event_id) else {
                 registry.record_listener_failure();
                 return Err(());
             };
+            if seen_events.contains(&event_id) {
+                max_delivered_ms = max_delivered_ms.max(committed_at);
+                continue;
+            }
             let revoke_outcome = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return Err(()),

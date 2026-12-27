@@ -418,10 +418,14 @@ pub(super) async fn run_embed_batch(
         }
     }
 
-    let (was_full_sweep, mut next_sweep_after, items) = match &mode {
+    let (was_full_sweep, mut next_sweep_after, fetched_dirty_len, items) = match &mode {
         EmbedBatchMode::DirtyNotes(ids) => {
             let rows = build::selected_notes(&services, new_budget(&cancel), &cutoff, ids).await?;
-            (false, None, rows)
+            let fetched_len = rows.len();
+            if fetched_len > ids.len() {
+                return Err(IndexError::Inconsistent);
+            }
+            (false, None, fetched_len, rows)
         }
         EmbedBatchMode::FullSweep { after } => {
             let page = build::note_page_raw(
@@ -437,7 +441,7 @@ pub(super) async fn run_embed_batch(
                 .into_iter()
                 .map(|note| (note.note_id.clone(), Some(note)))
                 .collect();
-            (true, page.next_after, rows)
+            (true, page.next_after, 0, rows)
         }
     };
 
@@ -615,7 +619,10 @@ pub(super) async fn run_embed_batch(
         was_full_sweep,
         last_attempted: last_processed,
         selected: match mode {
-            EmbedBatchMode::DirtyNotes(ids) => ids,
+            EmbedBatchMode::DirtyNotes(mut ids) => {
+                ids.truncate(fetched_dirty_len);
+                ids
+            }
             EmbedBatchMode::FullSweep { .. } => Vec::new(),
         },
         retry_notes,

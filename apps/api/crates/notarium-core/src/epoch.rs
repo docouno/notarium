@@ -64,15 +64,6 @@ impl DataRoot {
             .with_file_name("spaces")
             .join(space.as_str())
     }
-    pub fn space_fast_index(
-        &self,
-        generation: ProjectionGeneration,
-        space: &SpaceId,
-        seq: SpaceSeq,
-    ) -> PathBuf {
-        self.space_fast_index_dir(generation, space)
-            .join(format!("fast_index_{}.mmap", seq.get()))
-    }
     pub fn space_fast_index_with_nonce(
         &self,
         generation: ProjectionGeneration,

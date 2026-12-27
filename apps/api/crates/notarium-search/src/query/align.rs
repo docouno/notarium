@@ -178,6 +178,7 @@ impl SearchEngine {
             .collect();
         let mut remaining = targets.as_slice();
         let mut limit = 8;
+        let mut remaining_bytes = notarium_canonical::CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES;
         while !remaining.is_empty() {
             let (batch, rest) = remaining.split_at(remaining.len().min(limit));
             let mut context = ctx.clone();
@@ -191,6 +192,7 @@ impl SearchEngine {
                     context,
                     base,
                     batch.to_vec(),
+                    remaining_bytes,
                 )
                 .await
             {
@@ -200,7 +202,20 @@ impl SearchEngine {
                     limit = 1;
                     continue;
                 }
-                rows => overlay.extend(rows?),
+                rows => {
+                    let rows = rows?;
+                    for (_, row) in &rows {
+                        if let Some(note) = row {
+                            let sz = note.document.content_bytes() as u64;
+                            remaining_bytes = remaining_bytes.checked_sub(sz).ok_or_else(|| {
+                                notarium_core::error::DomainError::validation(
+                                    notarium_core::error::ValidationReason::BudgetExceeded,
+                                )
+                            })?;
+                        }
+                    }
+                    overlay.extend(rows);
+                }
             }
             remaining = rest;
         }

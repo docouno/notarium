@@ -461,18 +461,24 @@ impl StructuralReadPort for Projection {
         notes: Vec<NoteId>,
     ) -> PortFuture<'_, Vec<Option<NoteCard>>> {
         Box::pin(async move {
-            let carriers = SearchCarrierReadPort::read_note_documents_at_cutoff(
-                &*self.store,
-                ServiceAuthority::admit(ServicePurpose::Search),
-                ctx.budget.clone(),
-                cut.scope,
-                cut.projected_seq,
-                notes,
-            )
-            .await?;
-            Ok(carriers
-                .into_iter()
-                .map(|(_, row)| {
+            let mut out = Vec::with_capacity(notes.len());
+            let mut offset = 0usize;
+            while offset < notes.len() {
+                let chunk = SearchCarrierReadPort::read_note_documents_at_cutoff(
+                    &*self.store,
+                    ServiceAuthority::admit(ServicePurpose::Search),
+                    ctx.budget.clone(),
+                    cut.scope.clone(),
+                    cut.projected_seq,
+                    notes[offset..].to_vec(),
+                )
+                .await?;
+                assert!(
+                    !chunk.is_empty(),
+                    "read_note_documents_at_cutoff must make forward progress"
+                );
+                offset += chunk.len();
+                out.extend(chunk.into_iter().map(|(_, row)| {
                     let row = row?;
                     let document =
                         ClassEgressFence::search_metadata(row.document.metadata(), ctx.auth())
@@ -483,8 +489,9 @@ impl StructuralReadPort for Projection {
                         path: String::new(),
                         preview: String::new(),
                     })
-                })
-                .collect())
+                }));
+            }
+            Ok(out)
         })
     }
 }
@@ -679,6 +686,7 @@ impl SearchCarrierReadPort for ControlledCarriers {
         ctx: SpaceContext,
         filter_cut: SpaceSeq,
         targets: Vec<(NoteId, RevisionId)>,
+        max_batch_bytes: u64,
     ) -> PortFuture<'_, Vec<(NoteId, Option<SearchOverlayNote>)>> {
         if targets.len() > 1 && self.reject_overlay_batch.swap(false, Ordering::SeqCst) {
             return Box::pin(async {
@@ -694,6 +702,7 @@ impl SearchCarrierReadPort for ControlledCarriers {
             ctx,
             filter_cut,
             targets,
+            max_batch_bytes,
         )
     }
 

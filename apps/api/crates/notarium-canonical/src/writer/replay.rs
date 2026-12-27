@@ -483,6 +483,30 @@ impl CommandIdentitySpec {
         )
     }
 
+    pub(crate) fn matches_chat_appended_meta(
+        &self,
+        parent: Option<notarium_core::ids::ThreadEntrySeq>,
+    ) -> bool {
+        let Some(authority) = self.authority.as_deref() else {
+            return true;
+        };
+        match &authority.policy {
+            ReplayPolicy::Chat {
+                expected_leaf: Some(expected_leaf),
+                ..
+            } => {
+                let normalized = (*expected_leaf != notarium_core::ids::ThreadEntrySeq::ZERO)
+                    .then_some(*expected_leaf);
+                parent == normalized
+            }
+            ReplayPolicy::Chat {
+                expected_leaf: None,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn matches_chat_queued_meta(
         &self,
         queued_base_leaf: notarium_core::ids::ThreadEntrySeq,
@@ -1234,63 +1258,85 @@ impl CommandIdentitySpec {
                 }
                 _ => continue,
             };
-            // Verify that `stored.value.parent` matches the historical revision
-            // committed at `canonical_seq` so tampered EnsureSuffix receipts
-            // cannot substitute another accessible folder.
-            let rev_metadata: Option<(Vec<u8>,)> = match tx {
-                BackendConn::Sqlite(conn) => sqlx::query_as(
-                    "SELECT metadata_msgpack FROM revisions
-                     WHERE space_id = ? AND entity_type = 'note'
-                       AND entity_key = ? AND visibility_seq = ?
-                     LIMIT 1",
-                )
-                .bind(srec.space.id.as_str())
-                .bind(note.as_str())
-                .bind(canonical_seq.get() as i64)
-                .fetch_optional(&mut **conn)
-                .await
-                .map_err(|err| {
-                    crate::codec::internal_not_committed(
-                        "sqlite_verify_placement_replay_rev",
-                        err.to_string(),
-                    )
-                })?,
-                BackendConn::Postgres(conn) => sqlx::query_as(
-                    "SELECT metadata_msgpack FROM revisions
-                     WHERE space_id = $1 AND entity_type = 'note'
-                       AND entity_key = $2 AND visibility_seq = $3
-                     LIMIT 1",
-                )
-                .bind(srec.space.id.as_str())
-                .bind(note.as_str())
-                .bind(canonical_seq.get() as i64)
-                .fetch_optional(&mut **conn)
-                .await
-                .map_err(|err| {
-                    crate::runtime::pg_read_error("pg_verify_placement_replay_rev", err)
-                })?,
-            };
-            let Some((raw_meta,)) = rev_metadata else {
-                return Err(corrupt_replayed_target(
-                    "replayed placement receipt missing historical note revision",
-                ));
-            };
-            let env = crate::codec::RevisionMetadataEnvelope::decode(&raw_meta).map_err(|err| {
-                crate::codec::internal_not_committed("decode_placement_replay_rev", err.to_string())
-            })?;
-            match env.payload {
-                crate::codec::RevisionMetadataPayload::Note(rev_note)
-                    if rev_note.parent_folder_id == *parent => {}
-                _ => {
-                    return Err(corrupt_replayed_target(
-                        "replayed placement receipt parent does not match historical revision",
-                    ));
-                }
-            }
+            verify_placement_replay_revision_tx(
+                tx,
+                &srec.scope,
+                note,
+                &stored.value.revision,
+                canonical_seq,
+                parent,
+            )
+            .await?;
             authorize_destination_tx(tx, &srec, auth, Some(parent), class, slot.as_ref(), false)
                 .await?;
         }
         Ok(())
+    }
+}
+
+async fn verify_placement_replay_revision_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    note: &NoteId,
+    revision: &notarium_core::ids::RevisionId,
+    canonical_seq: SpaceSeq,
+    parent: &FolderId,
+) -> Result<(), PortError> {
+    // Verify that `stored.value.parent` and `stored.value.revision` match the
+    // historical revision committed at `canonical_seq` so tampered EnsureSuffix
+    // receipts cannot substitute another accessible folder or revision token.
+    let rev_metadata: Option<(Vec<u8>,)> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(
+            "SELECT metadata_msgpack FROM revisions
+             WHERE space_id = ? AND history_incarnation = ? AND rev_id = ?
+               AND entity_type = 'note' AND entity_key = ? AND visibility_seq = ?
+             LIMIT 1",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(scope.incarnation.as_bytes().as_slice())
+        .bind(revision.as_str())
+        .bind(note.as_str())
+        .bind(canonical_seq.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| {
+            crate::codec::internal_not_committed(
+                "sqlite_verify_placement_replay_rev",
+                err.to_string(),
+            )
+        })?,
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "SELECT metadata_msgpack FROM revisions
+             WHERE space_id = $1 AND history_incarnation = $2 AND rev_id = $3
+               AND entity_type = 'note' AND entity_key = $4 AND visibility_seq = $5
+             LIMIT 1",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(scope.incarnation.as_bytes().as_slice())
+        .bind(revision.as_str())
+        .bind(note.as_str())
+        .bind(canonical_seq.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_verify_placement_replay_rev", err))?,
+    };
+    let Some((raw_meta,)) = rev_metadata else {
+        return Err(corrupt_replayed_target(
+            "replayed placement receipt missing matching historical note revision",
+        ));
+    };
+    let env = crate::codec::RevisionMetadataEnvelope::decode(&raw_meta).map_err(|err| {
+        crate::codec::internal_not_committed("decode_placement_replay_rev", err.to_string())
+    })?;
+    match env.payload {
+        crate::codec::RevisionMetadataPayload::Note(rev_note)
+            if rev_note.note_id == *note && rev_note.parent_folder_id == *parent =>
+        {
+            Ok(())
+        }
+        _ => Err(corrupt_replayed_target(
+            "replayed placement receipt parent does not match historical revision",
+        )),
     }
 }
 
@@ -1378,6 +1424,15 @@ pub(crate) async fn replay_note_placement_parent_tx(
         .await?
         .discard();
     let parent = stored.value.parent;
+    verify_placement_replay_revision_tx(
+        tx,
+        &srec.scope,
+        note,
+        &stored.value.revision,
+        canonical_seq,
+        &parent,
+    )
+    .await?;
     authorize_destination_tx(tx, &srec, auth, Some(&parent), class, slot.as_ref(), true).await?;
     if let Some(guard) = identity.canonical_effect() {
         guard.check()?;

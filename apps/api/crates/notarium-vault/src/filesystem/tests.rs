@@ -1802,3 +1802,46 @@ fn withdrawal_rejects_an_unreadable_stage_before_renaming_the_target() {
         io::ErrorKind::NotFound
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn prepared_generation_dir_cleanup_refuses_swapped_inode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let roots = fixture.open();
+    let space_dir = "vault-notes-swaptest".to_owned();
+    let gen_dir = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+    let prepared = super::PreparedGenerationDir::prepare(
+        roots.private_dir(),
+        space_dir.clone(),
+        gen_dir.clone(),
+    )
+    .unwrap();
+    let gen_path = fixture.data.root().join(&space_dir).join(&gen_dir);
+    assert!(gen_path.is_dir());
+
+    // Replace the generation directory with a brand-new empty directory at the
+    // exact same path (different inode). cleanup_empty must refuse to delete it.
+    let backup = fixture.data.root().join(&space_dir).join("moved-orig");
+    fs::rename(&gen_path, &backup).unwrap();
+    fs::create_dir(&gen_path).unwrap();
+    fs::set_permissions(&gen_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    prepared.cleanup_empty(roots.private_dir());
+    assert!(
+        gen_path.is_dir(),
+        "cleanup_empty must never delete a directory whose inode changed"
+    );
+
+    // Restoring the original inode (even with widened mode 0755) allows cleanup_empty
+    // to remove our own empty directory cleanly.
+    fs::remove_dir(&gen_path).unwrap();
+    fs::rename(&backup, &gen_path).unwrap();
+    fs::set_permissions(&gen_path, fs::Permissions::from_mode(0o755)).unwrap();
+    prepared.cleanup_empty(roots.private_dir());
+    assert!(
+        !gen_path.exists(),
+        "cleanup_empty must remove the original self-created directory even after mode drift"
+    );
+}

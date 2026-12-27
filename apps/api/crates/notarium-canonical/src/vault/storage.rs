@@ -17,7 +17,7 @@ use crate::{
     blobs::lock_and_check_space_tx,
     codec::{i64_to_space_seq, internal_not_committed},
     domain::common::{CommandDeadline, NoteRoomDirectWriteState, durable_note_room_state_tx},
-    runtime::{load_space_record, require_command_end_tx},
+    runtime::{load_space_record, lock_and_load_space_outer_tx, require_command_end_tx},
     sql_exec::BackendConn,
     writer::StandaloneCommitCheck,
 };
@@ -322,6 +322,28 @@ impl CanonicalStore {
                 let space = load_space_record(tx, &ctx.scope().space_id).await?;
                 check_actor(ctx.auth(), ctx.scope(), &space)?;
                 active_binding_tx(tx, &space.scope, ctx.auth()).await
+            })
+        })
+        .await
+    }
+
+    /// Reads the active vault binding behind the same writer serialization
+    /// barrier used by `bind_vault` so reconciliation cannot outrace an
+    /// in-flight `COMMIT` on the writer connection or read a stale WAL cut.
+    pub async fn vault_binding_consistent(
+        &self,
+        ctx: &SpaceContext,
+    ) -> Result<Option<VaultBinding>, PortError> {
+        let deadline = CommandDeadline::start(&ctx.budget, "vault_binding_consistent");
+        deadline.remaining(&ctx.budget)?;
+        let ctx_cl = ctx.clone();
+        self.with_write_tx_for_space(Some(ctx.scope().space_id.clone()), |tx| {
+            Box::pin(async move {
+                let space = lock_and_load_space_outer_tx(tx, &ctx_cl.scope().space_id, false)
+                    .await?
+                    .ok_or(DomainError::ResourceNotFound)?;
+                check_actor(ctx_cl.auth(), ctx_cl.scope(), &space)?;
+                active_binding_tx(tx, &space.scope, ctx_cl.auth()).await
             })
         })
         .await

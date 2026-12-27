@@ -1009,8 +1009,23 @@ async fn pre_commit_generation_dir_mode_change_fails_before_replacing_active_bin
     assert_eq!(after_binding.generation, original_binding.generation);
     assert_eq!(after_binding.root_identity, original_binding.root_identity);
 
-    let _ = fs::set_permissions(&new_gen_dir, fs::Permissions::from_mode(0o700));
-    let _ = fs::remove_dir(&new_gen_dir);
+    // Both notes and materials generation directories prepared for the aborted
+    // rebind must have been cleaned up automatically (even after chmod 0755).
+    assert!(
+        !new_gen_dir.exists(),
+        "aborted notes generation dir must be removed by cleanup_empty without manual cleanup"
+    );
+    let new_gen_name = new_gen_dir.file_name().unwrap().to_owned();
+    let materials_gen_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-materials-{}", fixture.scope.space_id))
+        .join(&new_gen_name);
+    assert!(
+        !materials_gen_dir.exists(),
+        "aborted materials generation dir must be removed by cleanup_empty"
+    );
     let restarted = fixture.start().await;
     restarted.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
@@ -1079,5 +1094,134 @@ async fn dropped_bind_response_recovers_seamlessly_and_persists_selection() {
             .exists(),
         "pending rebind intent must be removed after selection commit"
     );
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_saved_vault_heals_first_bind_and_deleted_prior_root_crash() {
+    let fixture = Fixture::open().await;
+    let ctx = context(&fixture.scope);
+    let selection_path = fixture
+        .roots
+        .data_root()
+        .root()
+        .join("vault-selection.json");
+    let pending_path = fixture
+        .roots
+        .data_root()
+        .root()
+        .join("vault-selection-pending.json");
+
+    // 1. First-bind crash: SQL committed binding A and vault-selection-pending.json
+    //    was written, but process died before vault-selection.json was persisted.
+    let worker = fixture.start().await;
+    worker.shutdown().await.unwrap();
+    let binding_a = fixture
+        .store
+        .vault_binding(&ctx)
+        .await
+        .unwrap()
+        .expect("initial binding A must exist");
+    let saved_a = notarium_vault::sync::saved_vault(&fixture.roots)
+        .unwrap()
+        .expect("initial saved selection A must exist");
+    fs::write(
+        &pending_path,
+        serde_json::to_vec(&serde_json::json!({
+            "generation": binding_a.generation,
+            "selection": saved_a,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(&selection_path).unwrap();
+
+    // Host opens private root WITHOUT a vault directory and reconciles first.
+    let no_vault_roots = ValidatedRoots::open(fixture.roots.data_root(), None).unwrap();
+    let healed_first =
+        notarium_vault::sync::reconcile_saved_vault(&no_vault_roots, &fixture.store, &ctx)
+            .await
+            .expect("first-bind crash reconciliation must succeed without vault_dir")
+            .expect("first-bind crash must recover saved selection A");
+    assert_eq!(healed_first, saved_a);
+    assert!(selection_path.exists());
+    assert!(!pending_path.exists());
+
+    // 2. Rebind A -> B crash where old directory A was subsequently deleted:
+    //    SQL committed B, vault-selection.json still points to deleted A, and
+    //    vault-selection-pending.json holds B.
+    let dir_b = fixture.base.join("reconcile-vault-b");
+    fs::create_dir(&dir_b).unwrap();
+    let roots_b = Arc::new(ValidatedRoots::open(fixture.roots.data_root(), Some(&dir_b)).unwrap());
+    let worker_b = VaultSupervisor::start(
+        Arc::clone(&roots_b),
+        fixture.store.clone(),
+        VaultConfig {
+            context: ctx.clone(),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: true,
+        },
+    )
+    .await
+    .unwrap();
+    worker_b.shutdown().await.unwrap();
+    let binding_b = fixture
+        .store
+        .vault_binding(&ctx)
+        .await
+        .unwrap()
+        .expect("rebound binding B must exist");
+    let saved_b = notarium_vault::sync::saved_vault(&roots_b)
+        .unwrap()
+        .expect("saved selection B must exist");
+    assert_eq!(saved_b.root, dir_b);
+
+    // Simulate crash state: vault-selection.json still points to A, pending points to B,
+    // and old vault directory A is deleted from disk.
+    fs::write(&selection_path, serde_json::to_vec(&saved_a).unwrap()).unwrap();
+    fs::write(
+        &pending_path,
+        serde_json::to_vec(&serde_json::json!({
+            "generation": binding_b.generation,
+            "selection": saved_b,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::remove_dir_all(&fixture.root).unwrap();
+
+    // Opening ValidatedRoots with deleted A would fail NotFound; host instead opens
+    // ValidatedRoots(data, None) and reconciles directly to B.
+    let no_vault_roots = ValidatedRoots::open(fixture.roots.data_root(), None).unwrap();
+    let healed_rebind =
+        notarium_vault::sync::reconcile_saved_vault(&no_vault_roots, &fixture.store, &ctx)
+            .await
+            .expect("rebind crash reconciliation must succeed even when prior dir A is deleted")
+            .expect("rebind crash must recover saved selection B");
+    assert_eq!(healed_rebind, saved_b);
+    assert!(!pending_path.exists());
+    assert_eq!(
+        notarium_vault::sync::saved_vault(&no_vault_roots).unwrap(),
+        Some(saved_b.clone())
+    );
+
+    // Reopening with the recovered path B starts cleanly without replace_binding.
+    let recovered_roots = Arc::new(
+        ValidatedRoots::open(fixture.roots.data_root(), Some(&healed_rebind.root)).unwrap(),
+    );
+    let resumed = VaultSupervisor::start(
+        recovered_roots,
+        fixture.store.clone(),
+        VaultConfig {
+            context: ctx,
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: false,
+        },
+    )
+    .await
+    .expect("resuming healed vault B must succeed without replace_binding");
+    resumed.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }

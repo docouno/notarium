@@ -5027,8 +5027,12 @@ async fn rename_vault_folder_for_note_replays_cleanly_and_interrupted_mint_and_p
         .await
         .expect_err("tampered pending_purges.canonical_seq must fail before completing purge");
     assert!(
-        !matches!(err, PortError::Domain(DomainError::IdempotencyKeyReused)),
-        "expected corrupt_replayed_target internal error, got {err:?}"
+        matches!(
+            err,
+            PortError::Internal(ref f)
+                if f.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ),
+        "expected Internal(NotCommitted) on tampered pending_purges.canonical_seq, got {err:?}"
     );
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let pending_phase: String = conn
@@ -5045,7 +5049,291 @@ async fn rename_vault_folder_for_note_replays_cleanly_and_interrupted_mint_and_p
         pending_phase, "sql_erased",
         "tampered pending_purges row must remain in sql_erased before receipt verification"
     );
+    // Restore canonical_seq and verify mint_and_purge now resumes and completes cleanly.
+    conn.execute(
+        "UPDATE pending_purges SET canonical_seq = canonical_seq - 1
+         WHERE space_id = ?1 AND idempotency_key = ?2",
+        rusqlite::params![
+            ctx.scope().space_id.as_str(),
+            mint_cmd.identity.key.as_str()
+        ],
+    )
+    .unwrap();
     drop(conn);
+    let resumed = store
+        .mint_and_purge(ctx.clone(), mint_cmd.clone())
+        .await
+        .expect("restored canonical_seq must resume and complete mint_and_purge");
+    assert_eq!(resumed.value.new_note.note, mint_cmd.input.new_note);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let completed_phase: String = conn
+        .query_row(
+            "SELECT phase FROM pending_purges WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                mint_cmd.identity.key.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(completed_phase, "completed");
+
+    // 3. Interrupted `purge_note` with tampered `retirement_ids_json = '[]'` while
+    //    `blob_retirements` still has pending rows must fail closed on both replay
+    //    and startup recovery without marking `pending_purges` completed.
+    let mut purge_target = candidate(54, None, "to-purge", "secret to purge");
+    purge_target.create.parent = Some(folder.clone());
+    purge_target.path = path("Docs/to-purge.md");
+    let to_purge = store
+        .import_vault_note(ctx.clone(), &binding, mutation(&ctx, purge_target))
+        .await
+        .unwrap();
+    let purge_cmd = mutation(
+        &ctx,
+        notarium_core::ports::DeleteNote {
+            note: to_purge.value.note.clone(),
+            disposition: notarium_core::ports::DeleteDisposition::Purge,
+        },
+    );
+    store
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = store
+        .delete_note(ctx.clone(), purge_cmd.clone())
+        .await
+        .expect_err("simulated crash after Step 1 must leave pending_purges row for purge_note");
+    let updated_ret = conn
+        .execute(
+            "UPDATE pending_purges SET retirement_ids_json = '[]'
+             WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                purge_cmd.identity.key.as_str()
+            ],
+        )
+        .unwrap();
+    assert_eq!(updated_ret, 1);
+    let pending_blobs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM blob_retirements
+             WHERE space_id = ?1 AND status <> 'completed'
+               AND purge_id = (SELECT purge_id FROM pending_purges WHERE space_id = ?1 AND idempotency_key = ?2)",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                purge_cmd.identity.key.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(pending_blobs >= 1, "expected pending blob_retirements row");
+    drop(conn);
+
+    let purge_replay_err = store
+        .delete_note(ctx.clone(), purge_cmd.clone())
+        .await
+        .expect_err("tampered retirement_ids_json = '[]' must fail purge_note replay closed");
+    assert!(
+        matches!(
+            purge_replay_err,
+            PortError::Internal(ref f)
+                if f.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ),
+        "expected Internal(NotCommitted) on tampered retirement_ids_json, got {purge_replay_err:?}"
+    );
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let purge_phase: String = conn
+        .query_row(
+            "SELECT phase FROM pending_purges WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                purge_cmd.identity.key.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        purge_phase, "sql_erased",
+        "tampered retirement_ids_json must leave pending_purges in sql_erased"
+    );
+    drop(conn);
+
+    runtime.shutdown().await.unwrap();
+    // Reopening CanonicalRuntime runs startup drain_pending_purges; tampered
+    // retirement_ids_json must fail startup closed with Internal(NotCommitted)
+    // and leave pending_purges in sql_erased.
+    let reopen_cfg = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let reopen_err = match CanonicalRuntime::open(reopen_cfg).await {
+        Ok((_, rt)) => {
+            rt.shutdown().await.unwrap();
+            panic!("startup drain_pending_purges must fail closed on tampered retirement_ids_json");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            reopen_err,
+            PortError::Internal(ref f)
+                if f.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ),
+        "expected Internal(NotCommitted) on startup drain of tampered retirement_ids_json, got {reopen_err:?}"
+    );
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let after_reopen_phase: String = conn
+        .query_row(
+            "SELECT phase FROM pending_purges WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                purge_cmd.identity.key.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        after_reopen_phase, "sql_erased",
+        "startup drain_pending_purges must refuse to complete purge when retirement_ids_json omits pending blob_retirements"
+    );
+    drop(conn);
+}
+
+#[tokio::test]
+async fn ensure_suffix_replay_rejects_tampered_revision_parent_and_incarnation() {
+    use notarium_core::ports::{CreateNoteAt, NoteDestination};
+
+    let root = TempDataRoot::new("ensure-suffix-replay-parent-verify");
+    let config = CanonicalConfig::local_default(sample_installation_id(32), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let note_id = NoteId::from_bytes([0x61; 16]);
+    let cmd = mutation(
+        &ctx,
+        CreateNoteAt {
+            folder_page: false,
+            note: note_id.clone(),
+            destination: NoteDestination::EnsureSuffix {
+                base: None,
+                suffix: "alpha/beta".into(),
+            },
+            slug: "placed".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Placed\n".into(),
+        },
+    );
+    let created = store
+        .create_note_at(ctx.clone(), cmd.clone())
+        .await
+        .expect("initial EnsureSuffix create_note_at must succeed");
+    assert!(!created.replayed);
+
+    // 1. Corrupt `revisions.history_incarnation` for the committed revision so
+    //    `verify_placement_replay_revision_tx` fails closed on incarnation mismatch.
+    let db_path = root.data_root().canonical();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let orig_inc: Vec<u8> = conn
+        .query_row(
+            "SELECT history_incarnation FROM revisions WHERE space_id = ?1 AND rev_id = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                created.value.revision.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let bad_inc = [0xeeu8; 16];
+    let updated = conn
+        .execute(
+            "UPDATE revisions SET history_incarnation = ?3 WHERE space_id = ?1 AND rev_id = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                created.value.revision.as_str(),
+                bad_inc.as_slice()
+            ],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    drop(conn);
+
+    let inc_err = store
+        .create_note_at(ctx.clone(), cmd.clone())
+        .await
+        .expect_err(
+            "EnsureSuffix replay with mismatched revision history_incarnation must fail closed",
+        );
+    assert!(
+        matches!(inc_err, PortError::Internal(_)),
+        "expected Internal on EnsureSuffix replay incarnation mismatch, got {inc_err:?}"
+    );
+
+    // 2. Restore incarnation, then tamper `revisions.metadata_msgpack` so its
+    //    `parent_folder_id` disagrees with `stored.value.parent` in `command_receipts`.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE revisions SET history_incarnation = ?3 WHERE space_id = ?1 AND rev_id = ?2",
+        rusqlite::params![
+            ctx.scope().space_id.as_str(),
+            created.value.revision.as_str(),
+            orig_inc.as_slice()
+        ],
+    )
+    .unwrap();
+    let orig_meta_bytes: Vec<u8> = conn
+        .query_row(
+            "SELECT metadata_msgpack FROM revisions WHERE space_id = ?1 AND rev_id = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                created.value.revision.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut env =
+        notarium_canonical::codec::RevisionMetadataEnvelope::decode(&orig_meta_bytes).unwrap();
+    if let notarium_canonical::codec::RevisionMetadataPayload::Note(ref mut note_meta) = env.payload
+    {
+        note_meta.parent_folder_id = FolderId::from_bytes([0xef; 16]);
+    } else {
+        panic!("expected Note revision metadata");
+    }
+    let tampered_bytes = env.encode().unwrap();
+    conn.execute(
+        "UPDATE revisions SET metadata_msgpack = ?3 WHERE space_id = ?1 AND rev_id = ?2",
+        rusqlite::params![
+            ctx.scope().space_id.as_str(),
+            created.value.revision.as_str(),
+            tampered_bytes.as_slice()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let parent_err = store
+        .create_note_at(ctx.clone(), cmd.clone())
+        .await
+        .expect_err("EnsureSuffix replay with tampered revision parent_folder_id must fail closed");
+    assert!(
+        matches!(parent_err, PortError::Internal(_)),
+        "expected Internal on EnsureSuffix replay parent mismatch, got {parent_err:?}"
+    );
+
+    // 3. Restoring original `metadata_msgpack` lets replay succeed cleanly.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE revisions SET metadata_msgpack = ?3 WHERE space_id = ?1 AND rev_id = ?2",
+        rusqlite::params![
+            ctx.scope().space_id.as_str(),
+            created.value.revision.as_str(),
+            orig_meta_bytes.as_slice()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    let replayed = store
+        .create_note_at(ctx, cmd)
+        .await
+        .expect("EnsureSuffix replay with intact revision metadata must succeed");
+    assert!(replayed.replayed);
+    assert_eq!(replayed.value, created.value);
 
     runtime.shutdown().await.unwrap();
 }

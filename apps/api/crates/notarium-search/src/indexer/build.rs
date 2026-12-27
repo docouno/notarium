@@ -702,17 +702,22 @@ fn smaller_page(size: usize) -> usize {
 
 // As for seeding, retain a single deadline and cut. A batch that times
 // out is safe to subdivide because these are read-only index inputs.
+// Returns a single contiguous byte-bounded prefix `1..=ids.len()` (or empty
+// when `ids` is empty) so callers advance monotonically without skipping
+// truncated tails or exceeding the canonical batch memory bound.
 pub(super) async fn selected_notes(
     services: &Services,
     budget: CallBudget,
     cutoff: &ChangeCursor,
-    mut ids: &[NoteId],
+    ids: &[NoteId],
 ) -> Result<Vec<(NoteId, Option<SearchIndexedNote>)>, IndexError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let clock = Clock::new(&budget)?;
     let mut limit = ids.len();
-    let mut rows = Vec::with_capacity(ids.len());
-    while !ids.is_empty() {
-        let (batch, rest) = ids.split_at(limit.min(ids.len()));
+    loop {
+        let batch = &ids[..limit.min(ids.len())];
         match services
             .deps
             .carriers
@@ -731,12 +736,14 @@ pub(super) async fn selected_notes(
                 limit = smaller_page(batch.len());
             }
             result => {
-                rows.extend(result?);
-                ids = rest;
+                let fetched = result?;
+                if fetched.is_empty() || fetched.len() > batch.len() {
+                    return Err(IndexError::Inconsistent);
+                }
+                return Ok(fetched);
             }
         }
     }
-    Ok(rows)
 }
 
 pub(super) async fn note_page_raw(

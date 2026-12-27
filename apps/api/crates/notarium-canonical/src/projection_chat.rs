@@ -124,6 +124,7 @@ impl ProjectionChatHead {
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectionChatEntryKey {
     pub thread: ChatThreadId,
     pub seq: ThreadEntrySeq,
@@ -131,6 +132,7 @@ pub struct ProjectionChatEntryKey {
 
 /// Identifies one exact canonical chat reference occurrence.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectionChatRefLocator {
     pub source: HistoryScope,
     pub entry: ProjectionChatEntryKey,
@@ -139,6 +141,7 @@ pub struct ProjectionChatRefLocator {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectionChatRef {
     pub locator: ProjectionChatRefLocator,
     pub target: NoteRef,

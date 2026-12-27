@@ -372,7 +372,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let path = root.space_fast_index(generation, &scope.space_id, seq);
+        let path = root.space_fast_index_with_nonce(
+            generation,
+            &scope.space_id,
+            seq,
+            "00000000000000000000000000000001",
+        );
         let mut builder = FastIndexBuilder::default();
         builder.reserve_dense(2, 0);
         let (base, _) = builder

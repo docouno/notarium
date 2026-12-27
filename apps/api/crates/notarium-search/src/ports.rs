@@ -143,6 +143,7 @@ pub trait SearchCarrierReadPort: Send + Sync {
         ctx: SpaceContext,
         filter_cut: SpaceSeq,
         targets: Vec<(NoteId, RevisionId)>,
+        max_batch_bytes: u64,
     ) -> PortFuture<'_, Vec<(NoteId, Option<SearchOverlayNote>)>>;
 
     /// Bounded carrier fetch that stops adding targets to a batch once cumulative
@@ -210,10 +211,17 @@ impl SearchCarrierReadPort for CanonicalStore {
         ctx: SpaceContext,
         filter_cut: SpaceSeq,
         targets: Vec<(NoteId, RevisionId)>,
+        max_batch_bytes: u64,
     ) -> PortFuture<'_, Vec<(NoteId, Option<SearchOverlayNote>)>> {
         Box::pin(async move {
-            self.read_note_revisions_for_overlay(&authority, ctx, filter_cut, targets)
-                .await
+            self.read_note_revisions_for_overlay(
+                &authority,
+                ctx,
+                filter_cut,
+                targets,
+                max_batch_bytes,
+            )
+            .await
         })
     }
 

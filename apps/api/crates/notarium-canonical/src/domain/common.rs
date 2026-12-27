@@ -4135,7 +4135,7 @@ pub(crate) async fn insert_folder_alias_tx(
 // Serializable Receipt Wire Envelopes (MessagePack-safe, adjacently tagged)
 // ============================================================================
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedNoteRevV1 {
     pub value: NoteRevision,
@@ -4195,7 +4195,7 @@ impl StoredCommittedFolderRevV1 {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StoredCommittedMintAndPurgeV1 {
     pub old_note: NoteId,

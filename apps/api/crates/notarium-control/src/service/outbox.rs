@@ -41,7 +41,7 @@ pub(super) async fn pending(
     }
     events
         .into_iter()
-        .map(|(id,)| RequestId::parse(&id).map_err(Into::into))
+        .map(|(id,)| RequestId::parse_v1(&id).map_err(Into::into))
         .collect()
 }
 
@@ -122,7 +122,7 @@ fn parse_revocation_event_row(
     ),
     PortError,
 > {
-    let request = RequestId::parse(&event.event_id)?;
+    let request = RequestId::parse_v1(&event.event_id)?;
     let envelope: SelectorEnvelope = serde_json::from_str(&event.selector)
         .map_err(|_| invalid(ValidationReason::InvalidState))?;
     if envelope.version != 1 {
@@ -450,7 +450,7 @@ impl ControlService {
                 }
             }
             if !delivered_ids.is_empty() {
-                let mark_request = RequestId::parse(&delivered_ids[0])
+                let mark_request = RequestId::parse_v1(&delivered_ids[0])
                     .unwrap_or_else(|_| RequestId::from_bytes([0u8; 16]));
                 let mark_budget = OperationBudget::new(CallBudget {
                     request: mark_request,

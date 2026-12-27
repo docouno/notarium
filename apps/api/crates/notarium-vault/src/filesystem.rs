@@ -62,15 +62,39 @@ impl PreparedGenerationDir {
     ) -> io::Result<Self> {
         let space = open_private_state_dir(private, &space_dir)?;
         let space_identity = platform::directory_identity(&space)?;
-        let existed = open_existing_private_state_dir(&space, OsStr::new(&generation_dir)).is_ok();
-        let dir = open_private_state_dir(&space, &generation_dir)?;
-        let generation_identity = platform::directory_identity(&dir)?;
+        let gen_name = OsStr::new(&generation_dir);
+        let (dir, created) = roots::open_or_create_private_dir_with_created(&space, gen_name)?;
+        let generation_identity = match platform::verify_private_dir(&dir)
+            .and_then(|()| platform::directory_identity(&dir))
+        {
+            Ok(identity) => identity,
+            Err(error) => {
+                if created {
+                    let same_entry = match (
+                        platform::directory_identity(&dir),
+                        platform::open_child_dir(&space, gen_name).and_then(|current| {
+                            platform::require_same_mount(&space, &current)?;
+                            platform::directory_identity(&current)
+                        }),
+                    ) {
+                        (Ok(opened), Ok(current)) => opened == current,
+                        _ => false,
+                    };
+                    drop(dir);
+                    if same_entry {
+                        let _ = space.remove_dir(gen_name);
+                        let _ = sync_dir(&space);
+                    }
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             space_dir,
             generation_dir,
             space_identity,
             generation_identity,
-            created: !existed,
+            created,
         })
     }
 
@@ -96,8 +120,25 @@ impl PreparedGenerationDir {
         if !self.created {
             return;
         }
-        if let Ok(space) = open_existing_private_state_dir(private, OsStr::new(&self.space_dir)) {
-            let _ = space.remove_dir(&self.generation_dir);
+        let Ok(space) = platform::open_child_dir(private, OsStr::new(&self.space_dir)) else {
+            return;
+        };
+        if platform::require_same_mount(private, &space).is_err()
+            || platform::directory_identity(&space).ok() != Some(self.space_identity)
+        {
+            return;
+        }
+        let Ok(dir) = platform::open_child_dir(&space, OsStr::new(&self.generation_dir)) else {
+            return;
+        };
+        if platform::require_same_mount(&space, &dir).is_err()
+            || platform::directory_identity(&dir).ok() != Some(self.generation_identity)
+        {
+            return;
+        }
+        drop(dir);
+        if space.remove_dir(&self.generation_dir).is_ok() {
+            let _ = sync_dir(&space);
         }
     }
 }

@@ -56,6 +56,25 @@ async fn administration(pg: bool) {
         ProviderConfig::default(),
     )
     .unwrap();
+    // Legacy 12-char and 16-hex CredentialIds must be rejected on create_credential.
+    for (legacy_id, key_byte) in [("abcdefghijkl", 101u8), ("0123456789abcdef", 102u8)] {
+        let mut legacy_input = credential_input("provider-secret");
+        legacy_input.id = CredentialId::parse(legacy_id).unwrap();
+        let err = provider
+            .create_credential(
+                ctx.clone(),
+                AccountMutation {
+                    identity: command(&owner, &owner, key_byte, bootstrap.account.revision),
+                    input: legacy_input,
+                },
+            )
+            .await
+            .expect_err("legacy CredentialId must be rejected by create_credential");
+        assert!(
+            matches!(err, PortError::Domain(DomainError::ValidationFailed { .. })),
+            "expected ValidationFailed for legacy CredentialId {legacy_id}, got {err:?}"
+        );
+    }
     let first = command(&owner, &owner, 1, bootstrap.account.revision);
     let created = provider
         .create_credential(
@@ -249,22 +268,86 @@ async fn administration(pg: bool) {
             .await
             .is_err()
     );
+    let pref_identity = command(&owner, &owner, 30, revision);
+    let pref_input = SetProviderPreference {
+        scope: ProviderPreferenceScope::Personal,
+        kind: PreferenceModelKind::Completion,
+        resource: resource.id.clone(),
+        model: model.id.clone(),
+    };
     let preferred = provider
         .set_preference(
             ctx.clone(),
             AccountMutation {
-                identity: command(&owner, &owner, 30, revision),
-                input: SetProviderPreference {
-                    scope: ProviderPreferenceScope::Personal,
-                    kind: PreferenceModelKind::Completion,
-                    resource: resource.id.clone(),
-                    model: model.id.clone(),
-                },
+                identity: pref_identity.clone(),
+                input: pref_input.clone(),
             },
         )
         .await
         .unwrap();
     revision = preferred.revision;
+    // Tampering saved.value in control_commands.safe_result must fail replay
+    // closed with InvalidState BEFORE returning or flushing events.
+    let (select_pref_sql, restore_pref_sql_prefix) = if pg {
+        (
+            "SELECT safe_result FROM v1_control.control_commands WHERE target='set-provider-preference'",
+            "UPDATE v1_control.control_commands SET safe_result=",
+        )
+    } else {
+        (
+            "SELECT safe_result FROM control_commands WHERE target='set-provider-preference'",
+            "UPDATE control_commands SET safe_result=",
+        )
+    };
+    let orig_pref_json = fixture.observer.text(select_pref_sql).await;
+    let mut tampered_pref: serde_json::Value = serde_json::from_str(&orig_pref_json).unwrap();
+    tampered_pref["value"]["model"] = serde_json::json!(ModelProfileId::from_bytes([0xee; 16]));
+    let tampered_pref_sql: &'static str = Box::leak(
+        format!(
+            "{restore_pref_sql_prefix}'{}' WHERE target='set-provider-preference'",
+            tampered_pref.to_string().replace('\'', "''")
+        )
+        .into_boxed_str(),
+    );
+    fixture.observer.execute(tampered_pref_sql).await;
+    let tampered_err = provider
+        .set_preference(
+            ctx.clone(),
+            AccountMutation {
+                identity: pref_identity.clone(),
+                input: pref_input.clone(),
+            },
+        )
+        .await
+        .expect_err("tampered set-provider-preference safe_result must fail replay closed");
+    assert!(
+        matches!(
+            tampered_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState
+        ),
+        "expected ValidationReason::InvalidState on tampered set-provider-preference replay, got {tampered_err:?}"
+    );
+    let restore_pref_sql: &'static str = Box::leak(
+        format!(
+            "{restore_pref_sql_prefix}'{}' WHERE target='set-provider-preference'",
+            orig_pref_json.replace('\'', "''")
+        )
+        .into_boxed_str(),
+    );
+    fixture.observer.execute(restore_pref_sql).await;
+    let replayed_pref = provider
+        .set_preference(
+            ctx.clone(),
+            AccountMutation {
+                identity: pref_identity,
+                input: pref_input,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(replayed_pref.replayed);
+    assert_eq!(replayed_pref.revision, revision);
     assert_eq!(
         provider
             .select_provider(
@@ -491,19 +574,46 @@ async fn administration(pg: bool) {
             .await,
         0
     );
+    let del_cred_identity = command(&owner, &owner, 12, revision);
+    let del_cred_input = DeleteProviderCredential {
+        credential: created.value.id,
+        expected: changed_credential_revision(),
+    };
     provider
         .delete_credential(
             ctx.clone(),
             AccountMutation {
-                identity: command(&owner, &owner, 12, revision),
-                input: DeleteProviderCredential {
-                    credential: created.value.id,
-                    expected: changed_credential_revision(),
-                },
+                identity: del_cred_identity.clone(),
+                input: del_cred_input.clone(),
             },
         )
         .await
         .unwrap();
+    // Tampering delete-provider-credential saved.events to empty must fail replay closed.
+    let del_update_sql = if pg {
+        "UPDATE v1_control.control_commands SET safe_result='{\"value\":null,\"events\":[]}' WHERE target='delete-provider-credential'"
+    } else {
+        "UPDATE control_commands SET safe_result='{\"value\":null,\"events\":[]}' WHERE target='delete-provider-credential'"
+    };
+    fixture.observer.execute(del_update_sql).await;
+    let del_tampered = provider
+        .delete_credential(
+            ctx.clone(),
+            AccountMutation {
+                identity: del_cred_identity,
+                input: del_cred_input,
+            },
+        )
+        .await
+        .expect_err("delete-provider-credential replay with empty events must fail closed");
+    assert!(
+        matches!(
+            del_tampered,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState
+        ),
+        "expected InvalidState on delete-provider-credential replay with empty events, got {del_tampered:?}"
+    );
     assert!(
         provider
             .list_credentials(ctx.clone(), ControlPageRequest::new(10, None).unwrap())

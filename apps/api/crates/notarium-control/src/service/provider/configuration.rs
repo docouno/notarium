@@ -24,6 +24,7 @@ impl ProviderService {
         request: AccountMutation<NewProviderCredential>,
     ) -> Result<ControlCommit<ProviderCredentialInfo>, PortError> {
         let mut input = request.input;
+        CredentialId::parse_v1(input.id.as_str())?;
         name(&input.name)?;
         injection(&mut input.injection)?;
         secret(input.secret.expose())?;

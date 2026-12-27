@@ -1779,18 +1779,35 @@ impl ProviderService {
         };
         let command = Command::new(request.identity, "set-provider-preference", &input)?;
         let auth = ctx.auth().clone();
-        let auth_check = auth.clone();
+        let auth_replay = auth.clone();
+        let auth_fresh = auth.clone();
+        let target_space_replay = target_space.clone();
+        let target_space_fresh = target_space;
+        let expected_input = input.clone();
         let clock = self.control.clock.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate_authorized(
+        self.mutate_replay_authorized(
             ctx,
             command,
+            move |tx, _, saved: &SetProviderPreference| {
+                Box::pin(async move {
+                    if let Some(space_id) = &target_space_replay {
+                        super::super::spaces::admission(tx, space_id, true).await?;
+                        check_member(tx, &auth_replay, space_id).await?;
+                        require_owner(tx, &auth_replay, space_id).await?;
+                    }
+                    if saved != &expected_input {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    Ok(())
+                })
+            },
             move |tx, _| {
                 Box::pin(async move {
-                    if let Some(space_id) = &target_space {
+                    if let Some(space_id) = &target_space_fresh {
                         super::super::spaces::admission(tx, space_id, true).await?;
-                        check_member(tx, &auth_check, space_id).await?;
-                        require_owner(tx, &auth_check, space_id).await?;
+                        check_member(tx, &auth_fresh, space_id).await?;
+                        require_owner(tx, &auth_fresh, space_id).await?;
                     }
                     Ok(())
                 })

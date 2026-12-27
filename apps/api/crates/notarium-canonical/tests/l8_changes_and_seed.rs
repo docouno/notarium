@@ -219,6 +219,7 @@ async fn run_changes_and_seed_suite(store: &CanonicalStore, seed: u8) {
                 (note_b.clone(), pairs_ab[0].1.clone()),
                 (note_a.clone(), pairs_ab[0].1.clone()),
             ],
+            CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
         )
         .await
         .expect("hydrate only the requested note and revision pair");
@@ -1706,4 +1707,246 @@ async fn postgres_s3_changes_effects_broadcast_and_seed_parity() {
     peer_runtime.shutdown().await.unwrap();
     runtime.shutdown().await.expect("shutdown pg+s3");
     fixtures.drop_pg_schema(&schema).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_search_batch_byte_budget_cas_size_and_missing_change_payload_fail_closed() {
+    use notarium_core::error::PortError;
+
+    let temp = TempDataRoot::new("l8-search-budget-and-missing-payload");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(0x88), temp.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.expect("open sqlite");
+
+    let owner = sample_principal_id(0x88);
+    let space = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(0x88),
+            incarnation: sample_incarnation(0x88),
+            root_folder_id: sample_folder_id(0x88),
+            slug: "l8-search-budget".to_owned(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Duplicate IDs in `read_note_documents_at_cutoff` must count every
+    //    output copy toward the 16 MiB batch byte budget while still deduping CAS I/O.
+    let big_note = note_id_seq(0x88, 1);
+    let big_body = format!("# Big\n{}", "a".repeat(5 * 1024 * 1024));
+    let (committed, revs) = store
+        .commit_synthetic_note_batch_for_test(
+            &space.scope,
+            space.active_epoch,
+            &owner,
+            vec![SyntheticNoteSpec {
+                note_id: big_note.clone(),
+                parent_folder: None,
+                slug: "big-note".into(),
+                title: "Big".into(),
+                doc_class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                carrier: big_body.clone(),
+                fields: BTreeMap::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    let big_rev = revs[0].1.clone();
+    let search_ctx = maintenance_ctx(ServicePurpose::Search);
+    let duplicated = vec![
+        big_note.clone(),
+        big_note.clone(),
+        big_note.clone(),
+        big_note.clone(),
+    ];
+    let fetched = store
+        .read_note_documents_at_cutoff(
+            &search_ctx.authority,
+            search_ctx.budget.clone(),
+            space.scope.clone(),
+            committed.last_seq,
+            duplicated,
+        )
+        .await
+        .unwrap();
+    // 3 * ~5 MiB = ~15 MiB <= 16 MiB; 4th copy would push past 16 MiB.
+    assert_eq!(
+        fetched.len(),
+        3,
+        "duplicate IDs must each count toward the 16 MiB batch byte budget"
+    );
+
+    // 2. `read_note_revisions_for_overlay` must enforce caller-supplied `max_batch_bytes`.
+    let human_ctx = SpaceContext::new(
+        EngineAuthContext::for_human(VerifiedHuman::attest(
+            owner.clone(),
+            GrantId::from_bytes([0x88; 16]),
+            BTreeMap::from([(
+                space.scope.space_id.clone(),
+                SpaceGrant {
+                    role: SpaceRole::Owner,
+                    read_classes: DocClass::all(),
+                    write_classes: DocClass::all(),
+                    project_root: None,
+                },
+            )]),
+            false,
+        )),
+        space.scope.clone(),
+        search_ctx.budget.clone(),
+    )
+    .unwrap();
+    let small_limit_err = store
+        .read_note_revisions_for_overlay(
+            &search_ctx.authority,
+            human_ctx.clone(),
+            committed.last_seq,
+            vec![(big_note.clone(), big_rev.clone())],
+            1024,
+        )
+        .await
+        .expect_err("overlay exceeding caller max_batch_bytes must fail BudgetExceeded");
+    assert_validation_err::<()>(&Err(small_limit_err), ValidationReason::BudgetExceeded);
+
+    // 3. Tampering `NoteRevisionMetadata.byte_size` in `revisions.metadata_msgpack`
+    //    so it disagrees with the actual CAS blob length must fail closed with
+    //    Internal on both index and overlay reads.
+    let mut raw = temp.open_raw_sqlite().await;
+    let orig_meta_bytes: Vec<u8> = sqlx::query_scalar(
+        "SELECT metadata_msgpack FROM revisions WHERE space_id = ? AND rev_id = ?",
+    )
+    .bind(space.scope.space_id.as_str())
+    .bind(big_rev.as_str())
+    .fetch_one(&mut raw)
+    .await
+    .unwrap();
+    let orig_env =
+        notarium_canonical::codec::RevisionMetadataEnvelope::decode(&orig_meta_bytes).unwrap();
+    let orig_size = match &orig_env.payload {
+        notarium_canonical::codec::RevisionMetadataPayload::Note(meta) => meta.byte_size,
+        other => panic!("expected Note revision metadata, got {other:?}"),
+    };
+    for bad_size in [orig_size - 10, orig_size + 10] {
+        let mut tampered_env = orig_env.clone();
+        if let notarium_canonical::codec::RevisionMetadataPayload::Note(ref mut meta) =
+            tampered_env.payload
+        {
+            meta.byte_size = bad_size;
+        }
+        let tampered_bytes = tampered_env.encode().unwrap();
+        sqlx::query("UPDATE revisions SET metadata_msgpack = ? WHERE space_id = ? AND rev_id = ?")
+            .bind(&tampered_bytes)
+            .bind(space.scope.space_id.as_str())
+            .bind(big_rev.as_str())
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        let idx_err = store
+            .read_note_documents_at_cutoff(
+                &search_ctx.authority,
+                search_ctx.budget.clone(),
+                space.scope.clone(),
+                committed.last_seq,
+                vec![big_note.clone()],
+            )
+            .await
+            .expect_err("mismatched metadata byte_size must fail index read closed");
+        let ov_err = store
+            .read_note_revisions_for_overlay(
+                &search_ctx.authority,
+                human_ctx.clone(),
+                committed.last_seq,
+                vec![(big_note.clone(), big_rev.clone())],
+                CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
+            )
+            .await
+            .expect_err("mismatched metadata byte_size must fail overlay read closed");
+        if bad_size < orig_size {
+            // Under-stated metadata byte_size must stop decompression at expected_size
+            // via `read_verified_blob_bounded` with BudgetExceeded.
+            assert_validation_err::<()>(&Err(idx_err), ValidationReason::BudgetExceeded);
+            assert_validation_err::<()>(&Err(ov_err), ValidationReason::BudgetExceeded);
+        } else {
+            // Over-stated metadata byte_size must fail closed on exact length mismatch.
+            assert!(
+                matches!(idx_err, PortError::Internal(_)),
+                "expected Internal on over-stated CAS size mismatch (bad_size={bad_size}), got {idx_err:?}"
+            );
+            assert!(
+                matches!(ov_err, PortError::Internal(_)),
+                "expected Internal on over-stated overlay CAS size mismatch (bad_size={bad_size}), got {ov_err:?}"
+            );
+        }
+    }
+    sqlx::query("UPDATE revisions SET metadata_msgpack = ? WHERE space_id = ? AND rev_id = ?")
+        .bind(&orig_meta_bytes)
+        .bind(space.scope.space_id.as_str())
+        .bind(big_rev.as_str())
+        .execute(&mut raw)
+        .await
+        .unwrap();
+
+    // 4. Missing `change_payloads` row for a non-null `change_commands.payload_id`
+    //    in `(after, head]` (`after > 0`) must fail closed on `subscribe` /
+    //    `durable_notice` instead of silently hiding it.
+    let second_note = note_id_seq(0x88, 2);
+    let (second_committed, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &space.scope,
+            space.active_epoch,
+            &owner,
+            vec![SyntheticNoteSpec {
+                note_id: second_note,
+                parent_folder: None,
+                slug: "second-note".into(),
+                title: "Second".into(),
+                doc_class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                carrier: "# Second".into(),
+                fields: BTreeMap::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    let deleted = sqlx::query(
+        "DELETE FROM change_payloads
+         WHERE space_id = ? AND created_seq = ?",
+    )
+    .bind(space.scope.space_id.as_str())
+    .bind(second_committed.last_seq.get() as i64)
+    .execute(&mut raw)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert!(
+        deleted >= 1,
+        "expected change_payloads row for second note commit"
+    );
+    drop(raw);
+
+    let sub_err = match store
+        .subscribe(
+            maintenance_ctx(ServicePurpose::Projection),
+            ChangeCursor {
+                scope: space.scope.clone(),
+                after: committed.last_seq,
+            },
+        )
+        .await
+    {
+        Ok(mut sub) => sub
+            .next()
+            .await
+            .expect_err("missing change_payloads row must fail closed in durable_notice"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(sub_err, PortError::Internal(_)),
+        "expected Internal on missing change_payloads row, got {sub_err:?}"
+    );
+    runtime.shutdown().await.expect("shutdown sqlite");
 }

@@ -94,7 +94,7 @@ impl OperationCommand<'_> {
         {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        let key = CommandKey::parse(self.command_key)
+        let key = CommandKey::parse_v1(self.command_key)
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
         Ok((key, revision))
     }
@@ -242,7 +242,7 @@ pub(crate) fn validate_command_operation_ref(
             return Err(invalid_state());
         }
         let _ = PrincipalId::parse(&row.actor).map_err(|_| invalid_state())?;
-        let _ = CommandKey::parse(&row.command_key).map_err(|_| invalid_state())?;
+        let _ = CommandKey::parse_v1(&row.command_key).map_err(|_| invalid_state())?;
         let result = reference.safe_result.ok_or_else(invalid_state)?;
         let require_monotonic = || -> Result<(), PortError> {
             if result_revision < row.expected {
@@ -283,11 +283,17 @@ pub(crate) fn validate_command_operation_ref(
                 let _ = closed_json::<SavedResult<ContextScopeInfo>>(result)?;
             }
             "change-membership" => {
-                if result_revision != next(row.expected)? {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<MembershipResult>>(result)?;
-                if saved.events.len() != 1 {
+                let expected_event = super::spaces::membership_revocation_event_id(
+                    &row.owner,
+                    &row.actor,
+                    &row.command_key,
+                    &row.request_hash,
+                );
+                if saved.events.as_slice() != [expected_event] {
                     return Err(invalid_state());
                 }
             }
@@ -338,9 +344,12 @@ pub(crate) fn validate_command_operation_ref(
                 if row.owner != row.actor || result_revision != next(row.expected)? {
                     return Err(invalid_state());
                 }
-                let _ = closed_json::<
+                let saved = closed_json::<
                     SavedResult<super::provider::attachments::RevokedAttachmentReplay>,
                 >(result)?;
+                if saved.events.len() != 1 {
+                    return Err(invalid_state());
+                }
             }
             "set-provider-preference" => {
                 if row.owner != row.actor || result_revision != next(row.expected)? {
@@ -352,7 +361,10 @@ pub(crate) fn validate_command_operation_ref(
                 if row.owner != row.actor || result_revision != next(row.expected)? {
                     return Err(invalid_state());
                 }
-                let _ = closed_json::<SavedResult<()>>(result)?;
+                let saved = closed_json::<SavedResult<()>>(result)?;
+                if saved.events.len() != 1 {
+                    return Err(invalid_state());
+                }
             }
             "delete-context-set" | "set-favorite" | "revoke-pat" | "revoke-oauth-grant"
             | "unlink-oidc" => {
@@ -380,7 +392,7 @@ pub(crate) fn validate_command_operation_ref(
 pub(super) struct Command {
     pub identity: AccountCommandIdentity,
     pub operation: &'static str,
-    hash: [u8; 32],
+    pub(super) hash: [u8; 32],
 }
 impl Command {
     /// The persisted fingerprint binds both the supplied digest and the actual

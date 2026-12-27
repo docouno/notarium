@@ -383,7 +383,7 @@ pub(crate) fn attachment_info(
 }
 
 pub(crate) fn validate_stored_credential(row: &CredentialsRow) -> Result<(), PortError> {
-    CredentialId::parse(&row.id)?;
+    CredentialId::parse_v1(&row.id)?;
     PrincipalId::parse(&row.owner_id)?;
     name(&row.name).map_err(|_| invalid(ValidationReason::InvalidState))?;
     if row.secret.is_empty()

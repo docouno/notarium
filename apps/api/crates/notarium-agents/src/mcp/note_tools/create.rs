@@ -755,13 +755,64 @@ type LinkTargetNotes = BTreeMap<NoteId, BTreeSet<Option<FolderId>>>;
 struct FailedCreateScope {
     space_metadata_probed: bool,
     link_target_scopes: LinkTargetScopes,
+    trashed_replay_targets: BTreeSet<NoteId>,
 }
 
 struct FailedCreateItem {
     index: usize,
     space_metadata_probed: bool,
     link_target_scopes: LinkTargetScopes,
+    trashed_replay_targets: BTreeSet<NoteId>,
     egress: notarium_core::ports::BranchEgressScope,
+}
+
+async fn live_valid_trashed_replay_ids(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    ids: &BTreeSet<NoteId>,
+) -> Result<BTreeSet<NoteId>, PortError> {
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let id_list: Vec<NoteId> = ids.iter().cloned().collect();
+    let metas = match call.fetch_live_note_metadata_chunked(scope, &id_list).await {
+        Ok(metas) => metas,
+        Err(err) if corpus::hidden(&err) => return Ok(BTreeSet::new()),
+        Err(err) => return Err(err),
+    };
+    let check_scope = if call.is_in_app() {
+        match call
+            .reconfine_post_write_keeping_caches(scope.clone())
+            .await
+        {
+            Ok(reconfined) => reconfined,
+            Err(err) if corpus::hidden(&err) => return Ok(BTreeSet::new()),
+            Err(err) => return Err(err),
+        }
+    } else {
+        scope.clone()
+    };
+    let mut valid = BTreeSet::new();
+    for id in ids {
+        let Some(live) = metas.get(id) else {
+            continue;
+        };
+        if live.lifecycle() == Lifecycle::Purged
+            || super::is_note_metadata_hidden(live, true)
+            || live.listing(check_scope.auth()).is_err()
+        {
+            continue;
+        }
+        if call.is_in_app() {
+            match corpus::admit_note_metadata_write(call, &check_scope, live).await {
+                Ok(()) => {}
+                Err(err) if corpus::hidden(&err) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        valid.insert(id.clone());
+    }
+    Ok(valid)
 }
 
 fn has_user_doc_read_class(scope: &SpaceContext) -> bool {
@@ -1241,6 +1292,10 @@ async fn prepare_links_journaled(
                         }
                         return Err(err);
                     }
+                    // Retain every initially-trashed target admitted during
+                    // revalidation (even if transiently restored to Active) so a
+                    // subsequent purge before receipt settlement is never missed.
+                    admitted_trashed_ids.insert(note_id.clone());
                     if live.lifecycle() == Lifecycle::Active {
                         if call.is_in_app() && !call.egress_overflowed() {
                             if let Err(err) = corpus::note_metadata(call, &scope, live).await {
@@ -1257,7 +1312,6 @@ async fn prepare_links_journaled(
                             }
                         }
                     } else {
-                        admitted_trashed_ids.insert(note_id.clone());
                         trashed_to_witness.push((planned_project.clone(), live.clone()));
                     }
                 }
@@ -1295,11 +1349,17 @@ async fn prepare_links_journaled(
         .await;
         if let Err(err) = trashed_res {
             failed_scope.link_target_scopes.extend(link_target_scopes);
+            failed_scope
+                .trashed_replay_targets
+                .extend(admitted_trashed_ids);
             return Err(err);
         }
     }
     if let Some(err) = loop_err {
         failed_scope.link_target_scopes.extend(link_target_scopes);
+        failed_scope
+            .trashed_replay_targets
+            .extend(admitted_trashed_ids);
         return Err(err);
     }
     Ok(JournaledLinksPrepared {
@@ -1988,12 +2048,15 @@ async fn verify_committed_create_targets(
     }
     let mut hidden_targets = Vec::new();
     let mut drifted = false;
+    let mut missing_or_hidden = false;
     for target_id in target_ids {
-        let current = metas
-            .remove(&target_id)
-            .ok_or(DomainError::ResourceNotFound)?;
+        let Some(current) = metas.remove(&target_id) else {
+            missing_or_hidden = true;
+            continue;
+        };
         if super::is_note_metadata_hidden(&current, true) {
-            return Err(DomainError::ResourceNotFound.into());
+            missing_or_hidden = true;
+            continue;
         }
         let planned_projects = target_notes.get(&target_id);
         match corpus::note_metadata(call, &query_scope, &current).await {
@@ -2022,13 +2085,21 @@ async fn verify_committed_create_targets(
         }
         for (target_id, current) in hidden_targets {
             let meta_project = current.current_project().map(|p| p.folder_id);
-            let (live_project, next_scope) = super::witness_hidden_note_container(
+            let (live_project, next_scope) = match super::witness_hidden_note_container(
                 call,
                 &query_scope,
                 &current,
                 corpus::ReadOnlyReconfinement::Immediate,
             )
-            .await?;
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) if corpus::hidden(&err) => {
+                    missing_or_hidden = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             query_scope = next_scope;
             if target_notes.get(&target_id).is_some_and(|planned| {
                 planned
@@ -2038,6 +2109,9 @@ async fn verify_committed_create_targets(
                 drifted = true;
             }
         }
+    }
+    if missing_or_hidden {
+        return Err(DomainError::ResourceNotFound.into());
     }
     if !has_user_doc_read_class(&query_scope)
         || !crate::mcp::egress_allowed_under_scope(
@@ -2148,17 +2222,26 @@ async fn result(
         if !crate::mcp::egress_allowed_under_scope(&wide_scope, &delta) {
             return Err(receipt_error(DomainError::ResourceNotFound.into()));
         }
-        let need_fresh_cut = if any_targets_checked {
-            true
-        } else if let Some(pre_snap) = &trashed_target_snap {
+        let mut trashed_seq_moved = false;
+        let need_fresh_cut = if let Some(pre_snap) = &trashed_target_snap {
             let post_space =
                 super::super::session::readable_space(call, &placement.project.scope.space_id)
                     .await
                     .map_err(receipt_error)?;
-            (post_space.history, post_space.last_seq) != *pre_snap
+            trashed_seq_moved = (post_space.history, post_space.last_seq) != *pre_snap;
+            any_targets_checked || trashed_seq_moved
         } else {
-            false
+            any_targets_checked
         };
+        if trashed_seq_moved && !draft.trashed_replay_targets.is_empty() {
+            let valid =
+                live_valid_trashed_replay_ids(call, &wide_scope, &draft.trashed_replay_targets)
+                    .await
+                    .map_err(receipt_error)?;
+            if valid.len() != draft.trashed_replay_targets.len() {
+                return Err(receipt_error(DomainError::ResourceNotFound.into()));
+            }
+        }
         if need_fresh_cut && !delta.is_empty() {
             let space_id = &placement.project.scope.space_id;
             let base_required = (
@@ -2177,6 +2260,22 @@ async fn result(
             .await
             .map_err(receipt_error)?;
             if !allowed {
+                return Err(receipt_error(DomainError::ResourceNotFound.into()));
+            }
+        }
+    } else if !draft.trashed_replay_targets.is_empty()
+        && let Some(pre_snap) = &trashed_target_snap
+    {
+        let post_space =
+            super::super::session::readable_space(call, &placement.project.scope.space_id)
+                .await
+                .map_err(receipt_error)?;
+        if (post_space.history, post_space.last_seq) != *pre_snap {
+            let valid =
+                live_valid_trashed_replay_ids(call, &freshest_wide, &draft.trashed_replay_targets)
+                    .await
+                    .map_err(receipt_error)?;
+            if valid.len() != draft.trashed_replay_targets.len() {
                 return Err(receipt_error(DomainError::ResourceNotFound.into()));
             }
         }
@@ -2238,6 +2337,9 @@ pub(super) async fn create_one(
         .await?;
         failed_scope.space_metadata_probed |= probed;
         failed_scope.link_target_scopes.extend(link_target_scopes);
+        failed_scope
+            .trashed_replay_targets
+            .extend(trashed_replay_targets.iter().cloned());
         let draft = execute(
             call,
             &placement,
@@ -2260,6 +2362,63 @@ pub(super) async fn create_one(
         Ok(ok) => ok,
         Err(error) => {
             if !call.has_real_commit() {
+                if !failed_scope.trashed_replay_targets.is_empty()
+                    && notarium_core::auth::PendingTaint::commits_on_error(&error)
+                    && let Some((scope, _)) = placement_scope.as_ref()
+                    && let Some(pre_snap) = trashed_target_snap.as_ref()
+                {
+                    let live_space =
+                        super::super::session::readable_space(call, &scope.space_id).await;
+                    let moved = match live_space {
+                        Ok(live) => (live.history, live.last_seq) != *pre_snap,
+                        Err(err) if corpus::hidden(&err) => true,
+                        Err(err) => {
+                            call.rollback_egress(pre_commit);
+                            return Err(err);
+                        }
+                    };
+                    if moved {
+                        let check_scope = if call.is_in_app() {
+                            match super::super::session::space(call, &scope.space_id).await {
+                                Ok(s) => Some(s),
+                                Err(err) if corpus::hidden(&err) => None,
+                                Err(err) => {
+                                    call.rollback_egress(pre_commit);
+                                    return Err(err);
+                                }
+                            }
+                        } else {
+                            match super::super::session::space(call, &scope.space_id).await {
+                                Ok(s) => Some(s),
+                                Err(err) if corpus::hidden(&err) => None,
+                                Err(err) => return Err(err),
+                            }
+                        };
+                        let all_valid = match check_scope {
+                            Some(s) => match live_valid_trashed_replay_ids(
+                                call,
+                                &s,
+                                &failed_scope.trashed_replay_targets,
+                            )
+                            .await
+                            {
+                                Ok(valid) => {
+                                    valid.len() == failed_scope.trashed_replay_targets.len()
+                                }
+                                Err(err) if corpus::hidden(&err) => false,
+                                Err(err) => {
+                                    call.rollback_egress(pre_commit);
+                                    return Err(err);
+                                }
+                            },
+                            None => false,
+                        };
+                        if !all_valid {
+                            call.rollback_egress(pre_commit);
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                    }
+                }
                 if call.egress_overflowed() {
                     call.rollback_egress(pre_commit);
                 } else if let Some((scope, project_id)) = placement_scope.as_ref() {
@@ -2992,12 +3151,17 @@ pub(super) async fn create_many(
                     && notarium_core::auth::PendingTaint::commits_on_error(&error)
                     && let PortError::Domain(domain) = error
                 {
-                    if call.is_in_app() {
+                    if call.is_in_app() || !failed_scope.trashed_replay_targets.is_empty() {
                         failed_items.push(FailedCreateItem {
                             index,
                             space_metadata_probed: failed_scope.space_metadata_probed,
                             link_target_scopes: failed_scope.link_target_scopes,
-                            egress: call.take_egress_since(item_checkpoint),
+                            trashed_replay_targets: failed_scope.trashed_replay_targets,
+                            egress: if call.is_in_app() {
+                                call.take_egress_since(item_checkpoint)
+                            } else {
+                                Default::default()
+                            },
                         });
                     }
                     created.push(Err(domain));
@@ -3042,8 +3206,10 @@ pub(super) async fn create_many(
     let any_succeeded = !ready_to_render.is_empty();
     let mut succeeded_target_scopes: LinkTargetScopes = BTreeSet::new();
     let mut succeeded_space_probed = false;
-    if call.is_in_app() {
-        for (_, draft, _) in &ready_to_render {
+    let mut succeeded_trashed_replay: BTreeSet<NoteId> = BTreeSet::new();
+    for (_, draft, _) in &ready_to_render {
+        succeeded_trashed_replay.extend(draft.trashed_replay_targets.iter().cloned());
+        if call.is_in_app() {
             succeeded_space_probed |= draft.space_metadata_probed;
             succeeded_target_scopes.extend(draft.link_target_scopes.iter().cloned());
         }
@@ -3105,7 +3271,42 @@ pub(super) async fn create_many(
     } else {
         false
     };
-    if call.is_in_app() && (!failed_items.is_empty() || any_live_committed_targets) {
+    let all_batch_trashed: BTreeSet<NoteId> = succeeded_trashed_replay
+        .iter()
+        .chain(
+            failed_items
+                .iter()
+                .flat_map(|item| item.trashed_replay_targets.iter()),
+        )
+        .cloned()
+        .collect();
+    let trashed_seq_moved = if !all_batch_trashed.is_empty()
+        && let Some(pre_snap) = batch_trashed_target_snap.as_ref()
+    {
+        match super::super::session::readable_space(call, &placement.project.scope.space_id).await {
+            Ok(live) => (live.history, live.last_seq) != *pre_snap,
+            Err(err) if corpus::hidden(&err) => true,
+            Err(err) => {
+                if !call.has_real_commit() {
+                    call.rollback_egress(pre_commit);
+                }
+                return Err(if call.has_committed() {
+                    super::finish_commit_receipt_error(
+                        LABEL,
+                        !call.has_real_commit(),
+                        call.collapse_hidden(err),
+                    )
+                } else {
+                    super::batch_operational_error(LABEL, err, false)
+                });
+            }
+        }
+    } else {
+        false
+    };
+    if call.is_in_app()
+        && (!failed_items.is_empty() || any_live_committed_targets || trashed_seq_moved)
+    {
         let settle_err = |err: PortError| {
             if !call.has_real_commit() {
                 call.rollback_egress(pre_commit.clone());
@@ -3148,23 +3349,65 @@ pub(super) async fn create_many(
         ))
         .await
         .map_err(settle_err)?;
+        let Some(live_space_scope) = cut.space_live(space_id) else {
+            return Err(settle_err(DomainError::ResourceNotFound.into()));
+        };
+        let valid_trashed_ids = if trashed_seq_moved {
+            Some(
+                live_valid_trashed_replay_ids(call, live_space_scope, &all_batch_trashed)
+                    .await
+                    .map_err(settle_err)?,
+            )
+        } else {
+            None
+        };
+        let succeeded_trashed_ok = valid_trashed_ids
+            .as_ref()
+            .is_none_or(|valid| succeeded_trashed_replay.iter().all(|id| valid.contains(id)));
         if !cut.delta_allowed(call, &pre_delta, Some(base_required))
-            || cut.space_live(space_id).is_none_or(|scope| {
-                (succeeded_space_probed && !scope.auth().can_access_space_wide(space_id))
-                    || !link_targets_allowed(scope, &succeeded_target_scopes)
-            })
+            || !succeeded_trashed_ok
+            || (succeeded_space_probed && !live_space_scope.auth().can_access_space_wide(space_id))
+            || !link_targets_allowed(live_space_scope, &succeeded_target_scopes)
         {
             return Err(settle_err(DomainError::ResourceNotFound.into()));
         }
         for item in failed_items {
-            let allowed =
-                cut.delta_allowed_with(call, &item.egress, Some(base_required), |scope| {
+            let item_trashed_ok = valid_trashed_ids.as_ref().is_none_or(|valid| {
+                item.trashed_replay_targets
+                    .iter()
+                    .all(|id| valid.contains(id))
+            });
+            let allowed = item_trashed_ok
+                && cut.delta_allowed_with(call, &item.egress, Some(base_required), |scope| {
                     (!item.space_metadata_probed || scope.auth().can_access_space_wide(space_id))
                         && link_targets_allowed(scope, &item.link_target_scopes)
                 });
             if allowed {
                 call.merge_egress(item.egress).map_err(settle_err)?;
             } else {
+                results[item.index] = Some(json!({
+                    "index": item.index,
+                    "ok": false,
+                    "error": DomainError::ResourceNotFound.code(),
+                }));
+            }
+        }
+    } else if trashed_seq_moved {
+        let live_scope = call.refresh_space(&placement.read_scope)?;
+        let valid_trashed_ids =
+            live_valid_trashed_replay_ids(call, &live_scope, &all_batch_trashed).await?;
+        if !succeeded_trashed_replay
+            .iter()
+            .all(|id| valid_trashed_ids.contains(id))
+        {
+            return Err(DomainError::ResourceNotFound.into());
+        }
+        for item in failed_items {
+            if !item
+                .trashed_replay_targets
+                .iter()
+                .all(|id| valid_trashed_ids.contains(id))
+            {
                 results[item.index] = Some(json!({
                     "index": item.index,
                     "ok": false,

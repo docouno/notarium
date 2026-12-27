@@ -13447,6 +13447,7 @@ struct DelegatingControl {
     fail_fence_space: Option<SpaceId>,
     fail_next_bootstrap_auth: Arc<std::sync::atomic::AtomicBool>,
     strip_skill_on: Option<Arc<std::sync::atomic::AtomicBool>>,
+    select_space_fault: std::sync::Mutex<Option<(SpaceId, ValidationReason, bool)>>,
     override_select_scope: Option<notarium_core::model::HistoryScope>,
     swapped_select_calls: Arc<AtomicUsize>,
     list_spaces_calls: Arc<AtomicUsize>,
@@ -13466,6 +13467,7 @@ impl DelegatingControl {
             fail_fence_space: None,
             fail_next_bootstrap_auth: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strip_skill_on: None,
+            select_space_fault: std::sync::Mutex::new(None),
             override_select_scope: None,
             swapped_select_calls: Arc::new(AtomicUsize::new(0)),
             list_spaces_calls: Arc::new(AtomicUsize::new(0)),
@@ -13573,6 +13575,22 @@ impl ControlPort for DelegatingControl {
         request: SelectProvider,
     ) -> PortFuture<'_, ProviderSelection> {
         self.select_calls.fetch_add(1, Ordering::SeqCst);
+        let fault_reason = {
+            let mut slot = self.select_space_fault.lock().unwrap();
+            match slot.as_ref() {
+                Some((fault_space, reason, once)) if fault_space == &ctx.scope().space_id => {
+                    let reason = *reason;
+                    if *once {
+                        *slot = None;
+                    }
+                    Some(reason)
+                }
+                _ => None,
+            }
+        };
+        if let Some(reason) = fault_reason {
+            return Box::pin(async move { Err(DomainError::validation(reason).into()) });
+        }
         let ctx = match &self.override_select_scope {
             Some(scope) if scope.space_id == ctx.scope().space_id => {
                 if ctx.scope() != scope {
@@ -19669,6 +19687,439 @@ async fn incarnation_destination_and_ability_regressions(
             reuse_list_spaces.load(Ordering::SeqCst),
             1,
             "{label} list_abilities with matching space & project slugs must call list_spaces only once"
+        );
+    }
+
+    // 5. True 12-char Space slug (`SpaceId::parse("twelveslugab").is_ok()`, absent
+    //    from grants): `matches_space_slug_only` must recognize it as a slug,
+    //    reuse the resolved SpaceContext (1 `list_spaces` call), and succeed.
+    assert!(
+        SpaceId::parse("twelveslugab").is_ok(),
+        "test slug must be a valid legacy 12-char SpaceId string"
+    );
+    let mut slug12_identity = identity(fixture, &fixture.human, 207).await;
+    slug12_identity.key = scoped_key(15, 207);
+    let slug12_history = fixture
+        .control
+        .create_space(
+            fixture.human.clone(),
+            AccountMutation {
+                identity: slug12_identity,
+                input: CreateSpace {
+                    id: SpaceId::from_bytes([0xf1; 16]),
+                    kind: notarium_core::auth::SpaceKind::Shared,
+                    name: "twelveslugab".into(),
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .history;
+    let slug12_owner = owner(&fixture.control, slug12_history).await;
+    let updated_slug = fixture
+        .canonical
+        .execute_diagnostic_write_sql_for_test(&format!(
+            "UPDATE spaces SET slug = 'twelveslugab' WHERE space_id = '{}'",
+            slug12_owner.scope().space_id.as_str(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated_slug, 1);
+    let slug12_space = fixture
+        .canonical
+        .read_space(&slug12_owner.scope().space_id)
+        .await
+        .unwrap();
+    assert_eq!(slug12_space.slug, "twelveslugab");
+    let slug12_proj = fixture
+        .canonical
+        .ensure_folder_path(
+            slug12_owner.clone(),
+            mutation(
+                &slug12_owner,
+                EnsureFolderPath {
+                    base: None,
+                    path: "sub".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .folder;
+    let mark_slug12 = change(
+        &fixture.canonical,
+        &slug12_owner,
+        &slug12_proj,
+        MarkProject {
+            folder: slug12_proj.folder_id.clone(),
+            project_slug: "sub".into(),
+            display_name: None,
+        },
+    )
+    .await;
+    fixture
+        .canonical
+        .mark_project(slug12_owner.clone(), mark_slug12)
+        .await
+        .unwrap();
+    let slug12_human = AccountContext::new(slug12_owner.auth().clone(), budget());
+    reuse_list_spaces.store(0, Ordering::SeqCst);
+    let _ = reuse_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: slug12_human,
+                target: EgressTarget::ExternalMcp,
+                request_key: scoped_key(15, 208),
+            },
+            "list_abilities",
+            json!({
+                "space": "twelveslugab",
+                "project": "twelveslugab/sub",
+                "scope": "project"
+            }),
+        )
+        .await
+        .expect("true 12-char Space slug must resolve cleanly and reuse SpaceContext");
+    assert_eq!(
+        reuse_list_spaces.load(Ordering::SeqCst),
+        1,
+        "12-char Space slug with matching project handle must call list_spaces only once"
+    );
+
+    // 6. `ability_tools`: foreign `get_ability(ref="note:<B>:<N>")` hitting
+    //    `resolve_ability_space_by_id` `BudgetExceeded` and foreign `list_abilities`
+    //    hitting `confine_ability_space_history` `BudgetExceeded` must witness
+    //    foreign Space B in `err_egress.skill_spaces`; foreign
+    //    `HistoryIncarnationMismatch` in `confine_ability_space_history` must
+    //    settle cleanly to `ResourceNotFound`.
+    {
+        let foreign_note_ref = notarium_core::model::NoteRef {
+            space_id: shared_space_id.clone(),
+            note_id: scoped_note(15, 60),
+        };
+        let foreign_selector = AbilityIdentity::Note {
+            note: foreign_note_ref,
+        }
+        .mute_key();
+
+        let id_calls = Arc::new(AtomicUsize::new(0));
+        let id_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let id_budget_reg = make_settlement_reg(
+            fixture,
+            Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+            super::boundary_invariants::settlement_catalog(
+                fixture,
+                SettlementFault::SpaceBudgetOnCall {
+                    space: shared_space_id.clone(),
+                    target_call: 0,
+                    calls: id_calls,
+                    fired: id_fired.clone(),
+                },
+            ),
+        );
+        let (get_err, get_egress) = *id_budget_reg
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 210),
+                },
+                "get_ability",
+                json!({"ref": foreign_selector}),
+            )
+            .await
+            .err()
+            .expect("foreign SpaceBudget on get_ability must fail");
+        assert!(id_fired.load(Ordering::SeqCst));
+        assert_eq!(
+            get_err,
+            PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded)),
+            "get_ability: expected BudgetExceeded, got {get_err:?}"
+        );
+        assert!(
+            get_egress.skill_spaces.contains(&shared_space_id),
+            "get_ability: foreign SpaceBudget must witness shared Space in skill_spaces: {get_egress:?}"
+        );
+
+        let list_budget_del =
+            DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+        *list_budget_del.select_space_fault.lock().unwrap() = Some((
+            shared_space_id.clone(),
+            ValidationReason::BudgetExceeded,
+            true,
+        ));
+        let list_budget_reg = make_settlement_reg(
+            fixture,
+            Arc::new(list_budget_del),
+            Arc::new(fixture.canonical.clone()),
+        );
+        let (list_err, list_egress) = *list_budget_reg
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 211),
+                },
+                "list_abilities",
+                json!({"space": shared_slug, "project": shared_work_handle, "scope": "project"}),
+            )
+            .await
+            .err()
+            .expect("foreign BudgetExceeded in confine_ability_space_history must fail");
+        assert_eq!(
+            list_err,
+            PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded)),
+            "list_abilities: expected BudgetExceeded, got {list_err:?}"
+        );
+        assert!(
+            list_egress.skill_spaces.contains(&shared_space_id),
+            "list_abilities: foreign BudgetExceeded must witness shared Space in skill_spaces: {list_egress:?}"
+        );
+
+        let inc_del =
+            DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+        *inc_del.select_space_fault.lock().unwrap() = Some((
+            shared_space_id.clone(),
+            ValidationReason::HistoryIncarnationMismatch,
+            false,
+        ));
+        let inc_ab_reg = make_settlement_reg(
+            fixture,
+            Arc::new(inc_del),
+            Arc::new(fixture.canonical.clone()),
+        );
+        let (inc_err, inc_egress) = *inc_ab_reg
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 212),
+                },
+                "get_ability",
+                json!({"ref": foreign_selector}),
+            )
+            .await
+            .err()
+            .expect("foreign incarnation mismatch on get_ability must fail closed");
+        assert_eq!(
+            inc_err,
+            PortError::Domain(DomainError::ResourceNotFound),
+            "persistent foreign HistoryIncarnationMismatch on get_ability must settle to ResourceNotFound, got {inc_err:?}"
+        );
+        assert!(inc_egress.is_empty());
+
+        let inc_once_del =
+            DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+        *inc_once_del.select_space_fault.lock().unwrap() = Some((
+            shared_space_id.clone(),
+            ValidationReason::HistoryIncarnationMismatch,
+            true,
+        ));
+        let inc_once_reg = make_settlement_reg(
+            fixture,
+            Arc::new(inc_once_del),
+            Arc::new(fixture.canonical.clone()),
+        );
+        let (inc_once_err, inc_once_egress) = *inc_once_reg
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 213),
+                },
+                "get_ability",
+                json!({"ref": foreign_selector}),
+            )
+            .await
+            .err()
+            .expect(
+                "transient foreign incarnation mismatch on get_ability must settle with witness",
+            );
+        assert_eq!(
+            inc_once_err,
+            PortError::Domain(DomainError::validation(
+                ValidationReason::HistoryIncarnationMismatch
+            )),
+            "transient foreign HistoryIncarnationMismatch with live Space-wide Skill consent must settle with skill_spaces witness, got {inc_once_err:?}"
+        );
+        assert!(
+            inc_once_egress.skill_spaces.contains(&shared_space_id),
+            "transient foreign HistoryIncarnationMismatch must witness shared Space in skill_spaces: {inc_once_egress:?}"
+        );
+    }
+
+    // 7. `create.rs` late purge of a trashed replay target during receipt
+    //    hydration (`result()`) must fail closed with `ResourceNotFound` instead
+    //    of returning a stale created receipt.
+    {
+        let late_trashed = scoped_note(15, 70);
+        case.note(
+            peer,
+            late_trashed.clone(),
+            "late-tr-target",
+            DocClass::UserDoc,
+        )
+        .await;
+        let late_args = json!({
+            "project": work_handle,
+            "title": "Late Trashed Target Replay",
+            "body": "Body",
+            "links": [{"relation": "references", "to": late_trashed}]
+        });
+        let first_key = scoped_key(15, 215);
+        let first_ctx = McpInvocationContext {
+            account: AccountContext::new(case.run(PROPOSAL), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: first_key.clone(),
+        };
+        let _ = case
+            .local
+            .registry
+            .call_tool_with_egress_for_test(first_ctx.clone(), "create_note", late_args.clone())
+            .await
+            .expect("initial create_note with live link target must succeed");
+        let mut trash_t = mutation(
+            &case.scope,
+            DeleteNote {
+                note: late_trashed.clone(),
+                disposition: DeleteDisposition::Trash,
+            },
+        );
+        trash_t.identity.key = scoped_key(15, 216);
+        fixture
+            .canonical
+            .delete_note(case.scope.clone(), trash_t)
+            .await
+            .unwrap();
+
+        let (entered, resume) = fixture.projections.pause_after_note_write();
+        let replay_fut =
+            case.local
+                .registry
+                .call_tool_with_egress_for_test(first_ctx, "create_note", late_args);
+        let (replay_res, ()) = tokio::join!(replay_fut, async {
+            tokio::time::timeout(budget().remaining, entered)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut purge_t = mutation(
+                &case.scope,
+                DeleteNote {
+                    note: late_trashed.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            );
+            purge_t.identity.key = scoped_key(15, 217);
+            fixture
+                .canonical
+                .delete_note(case.scope.clone(), purge_t)
+                .await
+                .unwrap();
+            resume.send(()).unwrap();
+        });
+        let (late_err, late_egress) = *replay_res
+            .err()
+            .expect("create_note replay whose trashed target is purged during receipt hydration must fail closed");
+        assert_eq!(
+            late_err,
+            PortError::Domain(DomainError::ResourceNotFound),
+            "late-purged trashed replay target must fail ResourceNotFound, got {late_err:?}"
+        );
+        assert!(late_egress.is_empty());
+    }
+
+    // 8. `links.rs` `link_many`: when source `S` disappears before canonical
+    //    `link_many` (`hidden_err == true`) while target `T` remains live and
+    //    confirmed, `link_many` must preserve `T`'s note witness and clear
+    //    `folders` rather than discarding `T` due to `S`'s unavailability.
+    {
+        let lm_src = scoped_note(15, 75);
+        let lm_dst = scoped_note(15, 76);
+        case.note(peer, lm_src.clone(), "lm-hidden-src", DocClass::UserDoc)
+            .await;
+        case.note(peer, lm_dst.clone(), "lm-live-dst", DocClass::UserDoc)
+            .await;
+        let (entered, resume) = fixture.projections.pause_before_note_write();
+        let lm_ctx = McpInvocationContext {
+            account: AccountContext::new(case.run(PROPOSAL), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(15, 220),
+        };
+        let lm_fut = case.local.registry.call_tool_with_egress_for_test(
+            lm_ctx,
+            "link_many",
+            json!({"links": [{"from": lm_src, "relation": "references", "to": lm_dst}]}),
+        );
+        let (lm_res, ()) = tokio::join!(lm_fut, async {
+            tokio::time::timeout(budget().remaining, entered)
+                .await
+                .unwrap()
+                .unwrap();
+            for (disp, k) in [
+                (DeleteDisposition::Trash, 221u8),
+                (DeleteDisposition::Purge, 222u8),
+            ] {
+                let mut del_src = mutation(
+                    &case.scope,
+                    DeleteNote {
+                        note: lm_src.clone(),
+                        disposition: disp,
+                    },
+                );
+                del_src.identity.key = scoped_key(15, k);
+                fixture
+                    .canonical
+                    .delete_note(case.scope.clone(), del_src)
+                    .await
+                    .unwrap();
+            }
+            resume.send(()).unwrap();
+        });
+        let lm_out =
+            lm_res.expect("link_many with per-item hidden source returns structured result");
+        assert_eq!(lm_out.structured_content["results"][0]["ok"], json!(false));
+        assert_eq!(
+            lm_out.structured_content["results"][0]["error"],
+            json!("resource_not_found")
+        );
+        assert!(
+            lm_out
+                .egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == lm_dst),
+            "link_many hidden source must preserve confirmed live target witness: {:?}",
+            lm_out.egress
+        );
+        assert!(
+            lm_out.egress.folders.is_empty(),
+            "link_many hidden source must clear folder witnesses: {:?}",
+            lm_out.egress
         );
     }
 }

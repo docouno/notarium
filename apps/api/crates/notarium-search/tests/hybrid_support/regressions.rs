@@ -52,7 +52,9 @@ pub async fn run_all(store: Arc<CanonicalStore>, root: DataRoot) {
     trash_and_restore_during_seed_recovers_cleanly(store.clone(), root.clone()).await;
     stray_files_and_orphan_tmps_do_not_break_reopen_or_scrub(store.clone(), root.clone()).await;
     empty_query_preserves_exact_causal_and_stale_incarnation(store.clone(), root.clone()).await;
-    concurrent_trash_during_search_and_recall_skips_vanished_notes(store, root).await;
+    concurrent_trash_during_search_and_recall_skips_vanished_notes(store.clone(), root.clone())
+        .await;
+    search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(store, root).await;
 }
 
 async fn trashed_folder_hidden_in_overlay_and_authorized_documents(
@@ -126,6 +128,7 @@ async fn trashed_folder_hidden_in_overlay_and_authorized_documents(
             ctx.clone(),
             trash_seq,
             vec![(hidden.clone(), revision.clone())],
+            CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
         )
         .await
         .unwrap();
@@ -1480,5 +1483,410 @@ async fn concurrent_trash_during_search_and_recall_skips_vanished_notes(
         .map(|hit| hit.card.document.provenance().reference().note_id.clone())
         .collect();
     assert_eq!(delivered, BTreeSet::from([vanished, survivor]));
+    engine.shutdown().await;
+}
+
+struct TruncatingAndSubdividingCarriers {
+    canonical: Arc<CanonicalStore>,
+    /// When `notes.len() > 2`, inject `DeadlineExceeded(NotCommitted)` once per unique call size.
+    fail_deadline_above: std::sync::atomic::AtomicUsize,
+    /// Cap returned prefix length from `read_note_documents_at_cutoff` (0 = uncapped).
+    max_index_prefix: std::sync::atomic::AtomicUsize,
+    /// When `targets.len() > 1`, inject `DeadlineExceeded(NotCommitted)` in overlay reads.
+    subdivide_overlay: AtomicBool,
+    /// Observed `max_batch_bytes` values passed to `read_note_revisions_for_overlay`.
+    overlay_budgets: std::sync::Mutex<Vec<u64>>,
+    /// Extra simulated failure: force `BudgetExceeded` if `max_batch_bytes < threshold`.
+    overlay_min_budget_for_ok: std::sync::atomic::AtomicU64,
+}
+
+impl notarium_search::ports::SearchCarrierReadPort for TruncatingAndSubdividingCarriers {
+    fn read_searchable_notes_seed_page(
+        &self,
+        authority: ServiceAuthority,
+        budget: notarium_core::ports::CallBudget,
+        scope: HistoryScope,
+        cutoff: Option<SpaceSeq>,
+        after_note: Option<NoteId>,
+        limit: PageLimit,
+    ) -> PortFuture<'_, notarium_search::ports::SearchNotesSeedPage> {
+        let canonical = self.canonical.clone();
+        Box::pin(async move {
+            canonical
+                .read_searchable_notes_seed_page(
+                    &authority, budget, scope, cutoff, after_note, limit,
+                )
+                .await
+        })
+    }
+
+    fn read_note_documents_at_cutoff(
+        &self,
+        authority: ServiceAuthority,
+        budget: notarium_core::ports::CallBudget,
+        scope: HistoryScope,
+        cutoff: SpaceSeq,
+        notes: Vec<NoteId>,
+    ) -> PortFuture<'_, Vec<(NoteId, Option<notarium_search::ports::SearchIndexedNote>)>> {
+        let canonical = self.canonical.clone();
+        let deadline_above = self.fail_deadline_above.load(Ordering::SeqCst);
+        let max_prefix = self.max_index_prefix.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if deadline_above > 0 && notes.len() > deadline_above {
+                return Err(PortError::DeadlineExceeded(
+                    notarium_core::error::OperationalFailure::new(
+                        notarium_core::ids::ContentDigest::from_bytes(
+                            *blake3::hash(b"test-index-batch-deadline").as_bytes(),
+                        ),
+                        notarium_core::error::CommitEffect::NotCommitted,
+                        notarium_core::error::RetryAdvice::RetrySameCommand,
+                        true,
+                    )
+                    .unwrap(),
+                ));
+            }
+            let capped = if max_prefix > 0 && notes.len() > max_prefix {
+                &notes[..max_prefix]
+            } else {
+                notes.as_slice()
+            };
+            canonical
+                .read_note_documents_at_cutoff(&authority, budget, scope, cutoff, capped.to_vec())
+                .await
+        })
+    }
+
+    fn read_note_revisions_for_overlay(
+        &self,
+        authority: ServiceAuthority,
+        ctx: SpaceContext,
+        filter_cut: SpaceSeq,
+        targets: Vec<(NoteId, notarium_core::ids::RevisionId)>,
+        max_batch_bytes: u64,
+    ) -> PortFuture<'_, Vec<(NoteId, Option<notarium_search::ports::SearchOverlayNote>)>> {
+        let canonical = self.canonical.clone();
+        self.overlay_budgets.lock().unwrap().push(max_batch_bytes);
+        let subdivide = self.subdivide_overlay.load(Ordering::SeqCst);
+        let min_ok = self.overlay_min_budget_for_ok.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if subdivide && targets.len() > 1 {
+                return Err(PortError::DeadlineExceeded(
+                    notarium_core::error::OperationalFailure::new(
+                        notarium_core::ids::ContentDigest::from_bytes(
+                            *blake3::hash(b"test-overlay-deadline").as_bytes(),
+                        ),
+                        notarium_core::error::CommitEffect::NotCommitted,
+                        notarium_core::error::RetryAdvice::RetrySameCommand,
+                        true,
+                    )
+                    .unwrap(),
+                ));
+            }
+            if min_ok > 0 && max_batch_bytes < min_ok {
+                return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+            }
+            canonical
+                .read_note_revisions_for_overlay(
+                    &authority,
+                    ctx,
+                    filter_cut,
+                    targets,
+                    max_batch_bytes,
+                )
+                .await
+        })
+    }
+
+    fn read_authorized_documents_for_search_bounded(
+        &self,
+        ctx: SpaceContext,
+        targets: Vec<SearchDocumentTarget>,
+        max_batch_bytes: u64,
+    ) -> PortFuture<'_, Vec<Option<Arc<notarium_core::classes::ClassifiedDocument>>>> {
+        let canonical = self.canonical.clone();
+        Box::pin(async move {
+            canonical
+                .read_authorized_documents_for_search_bounded(ctx, targets, max_batch_bytes)
+                .await
+        })
+    }
+
+    fn visible_chat_hit_keys<'a>(
+        &'a self,
+        ctx: &'a SpaceContext,
+        candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
+        folder: Option<&'a FolderId>,
+    ) -> PortFuture<'a, Vec<(ChatThreadId, ThreadEntrySeq)>> {
+        Box::pin(
+            self.canonical
+                .visible_chat_hit_keys(ctx, candidates, folder),
+        )
+    }
+
+    fn prepare_search_chat_hits<'a>(
+        &'a self,
+        authority: &'a ServiceAuthority,
+        ctx: &'a SpaceContext,
+        candidates: &'a [(ChatThreadId, ThreadEntrySeq)],
+        limit: PageLimit,
+    ) -> PortFuture<'a, notarium_canonical::chats::search::PreparedSearchChatHits> {
+        Box::pin(
+            self.canonical
+                .prepare_search_chat_hits(authority, ctx, candidates, limit),
+        )
+    }
+}
+
+async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
+    store: Arc<CanonicalStore>,
+    root: DataRoot,
+) {
+    let tag = 0xf2;
+    let owner = sample_principal_id(tag);
+    let folder = sample_folder_id(tag);
+    let lease = LeaseEpoch::new(1).unwrap();
+    let scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(tag),
+            incarnation: sample_incarnation(tag),
+            root_folder_id: folder.clone(),
+            slug: "reg-batch-trunc-overlay".into(),
+            kind: SpaceKind::Personal,
+            owner: owner.clone(),
+            active_epoch: lease,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+
+    let n1 = sample_note_id(tag);
+    let n2 = sample_note_id(tag + 1);
+    let n3 = sample_note_id(tag + 2);
+    let seed_ctx = context(&scope, &owner);
+    // Start with an empty Space so our 3-note batch arrives via incremental update
+    // (`selected_notes` + `EmbedBatchMode::DirtyNotes`), exercising BOTH
+    // DeadlineExceeded subdivision AND 1-note byte-prefix truncation.
+    let mut view = View::new(scope.clone(), folder.clone());
+    let projection = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(view.clone()),
+        live: RwLock::new(BTreeSet::new()),
+    });
+    let carriers = Arc::new(TruncatingAndSubdividingCarriers {
+        canonical: store.clone(),
+        fail_deadline_above: std::sync::atomic::AtomicUsize::new(2),
+        max_index_prefix: std::sync::atomic::AtomicUsize::new(1),
+        subdivide_overlay: AtomicBool::new(false),
+        overlay_budgets: std::sync::Mutex::new(Vec::new()),
+        overlay_min_budget_for_ok: std::sync::atomic::AtomicU64::new(0),
+    });
+    let engine_root = DataRoot::new(root.root().join("batch-trunc-overlay"));
+    fs::create_dir_all(engine_root.root()).unwrap();
+    let mut deps = SearchDependencies::new(store.clone(), projection.clone());
+    deps.carriers = carriers.clone();
+    let engine = SearchEngine::start(
+        SearchConfig::new(
+            engine_root.clone(),
+            VectorMode::DeterministicTest { dimension: 64 },
+        ),
+        deps,
+    );
+    engine.start_space(scope.clone()).unwrap();
+
+    let (batch, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            lease,
+            &owner,
+            vec![
+                note(&n1, &folder, "First", "batchtruncationone uniqueone"),
+                note(&n2, &folder, "Second", "batchtruncationtwo uniquetwo"),
+                note(&n3, &folder, "Third", "batchtruncationthree uniquethree"),
+            ],
+        )
+        .await
+        .unwrap();
+    view.index(n1.clone(), folder.clone());
+    view.index(n2.clone(), folder.clone());
+    view.index(n3.clone(), folder.clone());
+    view.advance(batch.last_seq);
+    *projection.snapshot.write().unwrap() = view.clone();
+    projection
+        .live
+        .write()
+        .unwrap()
+        .extend([n1.clone(), n2.clone(), n3.clone()]);
+
+    let status = acknowledged(&store, &engine_root, &scope, batch.last_seq).await;
+    assert_eq!(
+        status.vector_seq,
+        Some(batch.last_seq),
+        "all 3 dirty notes must be vector-embedded despite 1-note prefix truncation"
+    );
+    // Every single note must be lexically searchable AND present in vector hits
+    // (proving neither selected_notes subdivision nor DirtyNotes prefix dropped any tail note).
+    for (needle, expected_id) in [("uniqueone", &n1), ("uniquetwo", &n2), ("uniquethree", &n3)] {
+        let hits = engine
+            .search(seed_ctx.clone(), query(needle))
+            .await
+            .unwrap()
+            .hits;
+        assert!(
+            hits.iter()
+                .any(|h| h.card.document.provenance().reference().note_id == *expected_id),
+            "note {expected_id} ({needle}) must not be skipped after timeout subdivision / prefix truncation"
+        );
+    }
+
+    // Now test `load_overlay` cumulative 16 MiB byte budget tracking across
+    // `DeadlineExceeded` subdivided requests using a fresh Space paused behind
+    // `HeldPages` so two newly committed notes are fetched strictly via overlay.
+    let paused_root = DataRoot::new(root.root().join("overlay-subdivide"));
+    fs::create_dir_all(paused_root.root()).unwrap();
+    let paused_carriers = Arc::new(TruncatingAndSubdividingCarriers {
+        canonical: store.clone(),
+        fail_deadline_above: std::sync::atomic::AtomicUsize::new(0),
+        max_index_prefix: std::sync::atomic::AtomicUsize::new(0),
+        subdivide_overlay: AtomicBool::new(true),
+        overlay_budgets: std::sync::Mutex::new(Vec::new()),
+        overlay_min_budget_for_ok: std::sync::atomic::AtomicU64::new(0),
+    });
+    let mut paused_deps = SearchDependencies::new(store.clone(), projection.clone());
+    paused_deps.carriers = paused_carriers.clone();
+    // Seed up to `batch.last_seq` on a fresh space where only `n4` and `n5` are unindexed!
+    let ov_tag = 0xf8;
+    let ov_owner = sample_principal_id(ov_tag);
+    let ov_folder = sample_folder_id(ov_tag);
+    let ov_scope = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(ov_tag),
+            incarnation: sample_incarnation(ov_tag),
+            root_folder_id: ov_folder.clone(),
+            slug: "reg-overlay-cap".into(),
+            kind: SpaceKind::Personal,
+            owner: ov_owner.clone(),
+            active_epoch: lease,
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap()
+        .scope;
+    let ov_ctx = context(&ov_scope, &ov_owner);
+    let ov_base_note = sample_note_id(ov_tag);
+    let (ov_base, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &ov_scope,
+            lease,
+            &ov_owner,
+            vec![note(&ov_base_note, &ov_folder, "Base", "ovbase")],
+        )
+        .await
+        .unwrap();
+    let mut ov_view = View::new(ov_scope.clone(), ov_folder.clone());
+    ov_view.index(ov_base_note.clone(), ov_folder.clone());
+    ov_view.advance(ov_base.last_seq);
+    let ov_proj = Arc::new(Projection {
+        store: store.clone(),
+        snapshot: RwLock::new(ov_view.clone()),
+        live: RwLock::new(BTreeSet::from([ov_base_note])),
+    });
+    let held_pages = Arc::new(HeldPages::new(store.clone()));
+    paused_deps.structural = ov_proj.clone();
+    paused_deps.changes = held_pages.clone();
+    let paused_engine = SearchEngine::start(
+        SearchConfig::new(paused_root.clone(), VectorMode::Disabled),
+        paused_deps,
+    );
+    paused_engine.start_space(ov_scope.clone()).unwrap();
+    acknowledged(&store, &paused_root, &ov_scope, ov_base.last_seq).await;
+    held_pages.hold(ov_base.last_seq);
+
+    let ov1 = sample_note_id(ov_tag + 1);
+    let ov2 = sample_note_id(ov_tag + 2);
+    let c1 = store
+        .create_note(
+            ov_ctx.clone(),
+            mutation(
+                &ov_ctx,
+                notarium_core::ports::CreateNote {
+                    folder_page: false,
+                    note: ov1.clone(),
+                    parent: Some(ov_folder.clone()),
+                    slug: "ov1".into(),
+                    class: DocClass::UserDoc,
+                    carrier: format!("ovneedle {}", "a".repeat(4096)),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let c2 = store
+        .create_note(
+            ov_ctx.clone(),
+            mutation(
+                &ov_ctx,
+                notarium_core::ports::CreateNote {
+                    folder_page: false,
+                    note: ov2.clone(),
+                    parent: Some(ov_folder.clone()),
+                    slug: "ov2".into(),
+                    class: DocClass::UserDoc,
+                    carrier: format!("ovneedle {}", "b".repeat(4096)),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    // Keep `ov_view` at `ov_base.last_seq` so `indexed == projected < required`
+    // and Exact receipts take the immediate overlay path instead of waiting on
+    // the held indexer.
+    ov_proj.live.write().unwrap().extend([ov1, ov2]);
+
+    let mut q = query("ovneedle");
+    q.causal =
+        CausalBasis::Exact(ReceiptSet::new([c1.receipt.clone(), c2.receipt.clone()]).unwrap());
+    let ov_page = paused_engine
+        .search(ov_ctx.clone(), q.clone())
+        .await
+        .expect("subdivided overlay read within 16 MiB cumulative budget must succeed");
+    assert_eq!(ov_page.hits.len(), 2);
+    let budgets = paused_carriers.overlay_budgets.lock().unwrap().clone();
+    // Call 0: len=2 -> DeadlineExceeded with full 16 MiB
+    // Call 1: len=1 -> Ok with full 16 MiB (returns ~4105 bytes)
+    // Call 2: len=1 -> Ok with strictly reduced budget (16 MiB - first note bytes)
+    assert_eq!(
+        budgets.len(),
+        3,
+        "expected 1 subdivided failure + 2 single-note overlay fetches, got {budgets:?}"
+    );
+    assert_eq!(budgets[0], CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES);
+    assert_eq!(budgets[1], CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES);
+    assert!(
+        budgets[2] < budgets[1],
+        "second subdivided overlay call must receive strictly reduced cumulative byte budget: {budgets:?}"
+    );
+
+    // If the reduced budget on call 2 trips `BudgetExceeded`, `receipt_overlay`
+    // must decline the oversized overlay (`Ok(None)`) and fall back to waiting
+    // on the held indexer (hitting `DeadlineExceeded` instead of serving the overlay).
+    paused_carriers
+        .overlay_min_budget_for_ok
+        .store(CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES, Ordering::SeqCst);
+    let mut short_ctx = ov_ctx;
+    short_ctx.budget.remaining = Duration::from_millis(250);
+    let cap_err = paused_engine
+        .search(short_ctx, q)
+        .await
+        .expect_err("subdivided overlay exceeding cumulative budget must decline overlay and fall back to indexer wait");
+    assert!(
+        matches!(cap_err, PortError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded fallback after declining oversized subdivided overlay, got {cap_err:?}"
+    );
+
+    held_pages.release();
+    paused_engine.shutdown().await;
     engine.shutdown().await;
 }

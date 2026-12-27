@@ -485,15 +485,20 @@ impl CanonicalChangeSubscription {
                 let rec = load_space_record(tx, &processed.scope.space_id).await?;
                 let start = if lagged { processed.after } else { processed.after.max(checked) };
                 let must_reseed = if rec.scope == processed.scope && rec.last_seq > start {
-                    match tx {
+                    let has_purge = match tx {
                         BackendConn::Postgres(conn) => sqlx::query_scalar::<_, bool>(
                             "SELECT EXISTS (SELECT 1 FROM change_log WHERE space_id=$1
                              AND history_incarnation=$2 AND space_seq>$3 AND space_seq<=$4 AND op_kind='purge')",
-                        ).bind(rec.scope.space_id.as_str()).bind(rec.scope.incarnation.as_bytes().as_slice())
-                         .bind(start.get() as i64).bind(rec.last_seq.get() as i64)
-                         .fetch_one(&mut **conn).await.map_err(|e| crate::runtime::pg_read_error("pg_poll_purge_notice", e))?,
+                        )
+                        .bind(rec.scope.space_id.as_str())
+                        .bind(rec.scope.incarnation.as_bytes().as_slice())
+                        .bind(start.get() as i64)
+                        .bind(rec.last_seq.get() as i64)
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map_err(|e| crate::runtime::pg_read_error("pg_poll_purge_notice", e))?,
                         BackendConn::Sqlite(conn) => {
-                            let has_purge: bool = sqlx::query_scalar::<_, i64>(
+                            sqlx::query_scalar::<_, i64>(
                                 "SELECT EXISTS (SELECT 1 FROM change_log WHERE space_id=?
                                  AND history_incarnation=? AND space_seq>? AND space_seq<=? AND op_kind='purge')",
                             )
@@ -503,12 +508,16 @@ impl CanonicalChangeSubscription {
                             .bind(rec.last_seq.get() as i64)
                             .fetch_one(&mut **conn)
                             .await
-                            .map_err(|e| internal_not_committed("sqlite_poll_purge_notice", e.to_string()))?
-                                != 0;
-                            has_purge
-                                || has_erased_change_payload_in_range_tx(tx, &rec.scope, start, rec.last_seq).await?
+                            .map_err(|e| {
+                                internal_not_committed("sqlite_poll_purge_notice", e.to_string())
+                            })?
+                                != 0
                         }
-                    }
+                    };
+                    let erased_payload =
+                        has_erased_change_payload_in_range_tx(tx, &rec.scope, start, rec.last_seq)
+                            .await?;
+                    has_purge || erased_payload
                 } else {
                     false
                 };
@@ -2948,17 +2957,18 @@ async fn has_erased_change_payload_in_range_tx(
 ) -> Result<bool, PortError> {
     let after_i64 = after_seq.get() as i64;
     let through_i64 = through_seq.get() as i64;
-    type PayloadRangeRow = (String, i64, i64);
+    type PayloadRangeRow = (Option<String>, Option<i64>, i64);
     let rows: Vec<PayloadRangeRow> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
-            "SELECT cp.codec, cp.erased_by_purge,
+            "SELECT DISTINCT cp.codec, cp.erased_by_purge,
                     CASE WHEN cp.effect_msgpack IS NOT NULL THEN 1 ELSE 0 END
              FROM change_commands cc
-             INNER JOIN change_payloads cp
+             LEFT JOIN change_payloads cp
                ON cp.space_id = cc.space_id AND cp.payload_id = cc.payload_id
              WHERE cc.space_id = ? AND cc.history_incarnation = ?
                AND cc.last_seq > ? AND cc.first_seq <= ?
-               AND (cp.erased_by_purge <> 0 OR cp.codec <> ? OR cp.effect_msgpack IS NULL)",
+               AND cc.payload_id IS NOT NULL
+               AND (cp.payload_id IS NULL OR cp.erased_by_purge <> 0 OR cp.codec <> ? OR cp.effect_msgpack IS NULL)",
         )
         .bind(scope.space_id.as_str())
         .bind(scope.incarnation.as_bytes().as_slice())
@@ -2969,14 +2979,15 @@ async fn has_erased_change_payload_in_range_tx(
         .await
         .map_err(|err| internal_not_committed("sqlite_check_erased_range", err.to_string()))?,
         BackendConn::Postgres(conn) => sqlx::query_as(
-            "SELECT cp.codec, cp.erased_by_purge::BIGINT,
+            "SELECT DISTINCT cp.codec, cp.erased_by_purge::BIGINT,
                     CASE WHEN cp.effect_msgpack IS NOT NULL THEN 1::BIGINT ELSE 0::BIGINT END
              FROM change_commands cc
-             INNER JOIN change_payloads cp
+             LEFT JOIN change_payloads cp
                ON cp.space_id = cc.space_id AND cp.payload_id = cc.payload_id
              WHERE cc.space_id = $1 AND cc.history_incarnation = $2
                AND cc.last_seq > $3 AND cc.first_seq <= $4
-               AND (cp.erased_by_purge <> 0 OR cp.codec <> $5 OR cp.effect_msgpack IS NULL)",
+               AND cc.payload_id IS NOT NULL
+               AND (cp.payload_id IS NULL OR cp.erased_by_purge <> 0 OR cp.codec <> $5 OR cp.effect_msgpack IS NULL)",
         )
         .bind(scope.space_id.as_str())
         .bind(scope.incarnation.as_bytes().as_slice())
@@ -2988,21 +2999,27 @@ async fn has_erased_change_payload_in_range_tx(
         .map_err(|err| crate::runtime::pg_read_error("pg_check_erased_range", err))?,
     };
     let mut erased = false;
-    for (codec, erased_flag, has_msgpack) in rows {
+    for (codec_opt, erased_flag_opt, has_msgpack) in rows {
+        let Some(codec) = codec_opt else {
+            return Err(internal_not_committed(
+                "missing_change_payload",
+                "change command references missing change_payloads row",
+            ));
+        };
         if codec != EFFECT_CODEC_V1 {
             return Err(internal_not_committed(
                 "corrupt_change_payload",
                 format!("unexpected change payload codec {codec}"),
             ));
         }
-        match (erased_flag, has_msgpack != 0) {
-            (1, false) => erased = true,
-            (0, true) => {}
+        match (erased_flag_opt, has_msgpack != 0) {
+            (Some(1), false) => erased = true,
+            (Some(0), true) => {}
             _ => {
                 return Err(internal_not_committed(
                     "corrupt_change_payload",
                     format!(
-                        "inconsistent change payload erasure state (erased_by_purge={erased_flag}, has_msgpack={})",
+                        "inconsistent change payload erasure state (erased_by_purge={erased_flag_opt:?}, has_msgpack={})",
                         has_msgpack != 0
                     ),
                 ));

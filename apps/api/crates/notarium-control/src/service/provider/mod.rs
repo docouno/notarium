@@ -176,26 +176,6 @@ impl ProviderService {
             apply,
         )
     }
-    fn mutate_authorized<'a, T, A, F>(
-        &'a self,
-        ctx: AccountContext,
-        command: Command,
-        authorize: A,
-        apply: F,
-    ) -> impl std::future::Future<Output = Result<ControlCommit<T>, PortError>> + Send + 'a
-    where
-        T: Serialize + DeserializeOwned + Send + Sync + 'static,
-        A: for<'tx> FnOnce(&'tx mut Transaction, &'tx UsersRow) -> PortFuture<'tx, ()> + Send + 'a,
-        F: for<'tx> FnOnce(
-                &'tx mut Transaction,
-                &'tx UsersRow,
-                i64,
-            ) -> PortFuture<'tx, (T, Vec<(RevocationSelector, i64)>)>
-            + Send
-            + 'a,
-    {
-        self.mutate_authorized_inner(ctx, command, false, authorize, apply)
-    }
     fn mutate_authorized_scoped<'a, T, A, F>(
         &'a self,
         ctx: AccountContext,

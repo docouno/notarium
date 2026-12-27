@@ -352,7 +352,12 @@ async fn retained_board_pages_match_ordered_sql_ranks_and_exact_overlay() {
         scope: scope.clone(),
         seq: cut,
     };
-    let path = layout.space_fast_index(generation, &scope.space_id, cut);
+    let path = layout.space_fast_index_with_nonce(
+        generation,
+        &scope.space_id,
+        cut,
+        "00000000000000000000000000000003",
+    );
     let (handle, _) = index.publish(&path, identity).unwrap();
     let pool = MmapPool::new(NonZeroUsize::new(1).unwrap());
     let mut delta = L0Delta::default();

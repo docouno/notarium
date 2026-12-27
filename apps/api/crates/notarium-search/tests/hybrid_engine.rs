@@ -3503,6 +3503,7 @@ async fn exact_overlay_auth_and_structural_folder_receipts(
             project_viewer.clone(),
             moved.receipt.seq(),
             vec![(note_a.clone(), after_move_revs[0].1.clone())],
+            CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
         )
         .await
         .unwrap();

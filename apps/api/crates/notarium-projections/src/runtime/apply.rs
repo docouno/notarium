@@ -2181,6 +2181,7 @@ async fn open_checkpoint(
     let Some(path) =
         engine.checkpoint_path(store.generation(), &scope.space_id, seq, &record.file_nonce)
     else {
+        store.forget_checkpoint(&record).await?;
         return Ok(None);
     };
     let identity = IndexIdentity {

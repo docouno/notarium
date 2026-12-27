@@ -620,6 +620,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
             human.clone(),
             schema.receipt.seq(),
             vec![(sample_note_id(13), moved.value.revision)],
+            CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
         )
         .await
         .unwrap();
@@ -937,6 +938,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
             human.clone(),
             after_move_seq,
             vec![(nested_note, nested_created.value.revision)],
+            CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
         )
         .await
         .unwrap();

@@ -53,8 +53,12 @@ fn find_checkpoint_file(
         let name = entry.file_name();
         let name = name.to_str()?;
         let rest = name.strip_prefix(&prefix)?;
-        let matches = rest == ".mmap"
-            || (rest.starts_with('_') && rest.ends_with(".mmap") && rest.len() == 1 + 32 + 5);
+        let matches = rest.starts_with('_')
+            && rest.ends_with(".mmap")
+            && rest.len() == 1 + 32 + 5
+            && rest[1..33]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         matches.then(|| entry.path())
     })
 }
@@ -683,7 +687,8 @@ async fn exercise(
     // The writer has placed Q at its immutable name but never committed the
     // snapshot watermark. The wrong contents distinguish rebuilding from
     // installing an uncommitted file simply because its digest is known.
-    let path_q = root.space_fast_index(generation, &scope.space_id, q);
+    let orphan_nonce = "00000000000000000000000000000005";
+    let path_q = root.space_fast_index_with_nonce(generation, &scope.space_id, q, orphan_nonce);
     let mut file_scope = scope.clone();
     if matches!(orphan, Orphan::PreviousHistory) {
         file_scope.incarnation = HistoryIncarnation::from_bytes(entropy());
@@ -708,7 +713,7 @@ async fn exercise(
                 format_version: u32::from(FORMAT_VERSION),
                 platform_abi: trust.abi,
                 publication_id: cache.clone(),
-                file_nonce: String::new(),
+                file_nonce: orphan_nonce.to_owned(),
                 size_bytes: trust.size,
                 digest: ContentDigest::from_bytes(trust.digest),
                 graph_seq: q,
@@ -947,7 +952,12 @@ async fn exercise_purge_publication(
 
     // A crash from an older runtime could also have left an unregistered
     // immutable file in the resident generation.
-    let orphan = root.space_fast_index(generation, &scope.space_id, SpaceSeq::ZERO);
+    let orphan = root.space_fast_index_with_nonce(
+        generation,
+        &scope.space_id,
+        SpaceSeq::ZERO,
+        "00000000000000000000000000000006",
+    );
     drop(
         FastIndexBuilder::default()
             .publish(
@@ -1555,5 +1565,112 @@ async fn rebind_waits_for_a_cut_withdrawn_during_admission() {
     assert_eq!(snapshot.cut().projected_seq, seq);
     assert!(snapshot.lookup(&note.value.note).unwrap().is_some());
     runtime.shutdown().await.unwrap();
+    canonical_runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_checkpoint_nonce_is_forgotten_and_rebuilt_and_legacy_name_rejected() {
+    assert_eq!(
+        crate::mmap::parse_checkpoint_seq("fast_index_17.mmap"),
+        None,
+        "legacy checkpoint filename without 32-hex nonce must be rejected"
+    );
+    assert_eq!(
+        crate::mmap::parse_checkpoint_seq("fast_index_17_0123456789abcdef0123456789abcdef.mmap"),
+        Some(SpaceSeq::new(17).unwrap())
+    );
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let (canonical, canonical_runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
+        InstallationId::from_bytes(entropy()),
+        root.clone(),
+    ))
+    .await
+    .unwrap();
+    let context = owner(&canonical).await;
+    let scope = context.scope();
+    let note = create(&canonical, &context, "nonce-heal", "# Nonce Heal".into()).await;
+    let seq = note.receipt.seq();
+    let generation = ProjectionGeneration::new(GENERATION).unwrap();
+    let derived = DerivedStore::open_sqlite(&root, generation).await.unwrap();
+    let runtime = start(&canonical, &derived, &root).await;
+    let engine = runtime.engine();
+    engine
+        .wait_for_projected(scope, seq, &budget())
+        .await
+        .unwrap();
+    let cache = engine.cache_identity.clone();
+    let original = derived
+        .trusted_checkpoint(
+            scope,
+            seq,
+            u32::from(FORMAT_VERSION),
+            &platform_abi(),
+            &cache,
+        )
+        .await
+        .unwrap()
+        .expect("checkpoint must be registered after initial projection");
+    assert_eq!(original.file_nonce.len(), 32);
+    runtime.shutdown().await.unwrap();
+
+    let mut current = original;
+    for bad_nonce in [
+        "",
+        "short",
+        "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
+        "0123456789ABCDEF0123456789ABCDEF",
+    ] {
+        derived.forget_checkpoint(&current).await.unwrap();
+        let mut corrupt = current.clone();
+        corrupt.file_nonce = bad_nonce.to_owned();
+        derived.register_checkpoint(&corrupt).await.unwrap();
+
+        let restarted = start(&canonical, &derived, &root).await;
+        let engine = restarted.engine();
+        engine
+            .wait_for_projected(scope, seq, &budget())
+            .await
+            .unwrap();
+        let rebuilt = derived
+            .trusted_checkpoint(
+                scope,
+                seq,
+                u32::from(FORMAT_VERSION),
+                &platform_abi(),
+                &cache,
+            )
+            .await
+            .unwrap()
+            .expect(
+                "restarted projection must forget corrupt nonce and register a fresh checkpoint",
+            );
+        assert_eq!(
+            rebuilt.file_nonce.len(),
+            32,
+            "rebuilt checkpoint must have a valid 32-hex nonce (was {bad_nonce:?})"
+        );
+        assert!(
+            rebuilt
+                .file_nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "rebuilt checkpoint nonce must be lowercase hex: {:?}",
+            rebuilt.file_nonce
+        );
+        assert!(
+            find_checkpoint_file(&root, generation, &scope.space_id, seq).is_some(),
+            "rebuilt nonced checkpoint file must exist on disk"
+        );
+        let snapshot = engine
+            .acquire_snapshot(context.clone(), CausalBasis::Await(Default::default()))
+            .await
+            .unwrap();
+        assert!(snapshot.lookup(&note.value.note).unwrap().is_some());
+        restarted.shutdown().await.unwrap();
+        current = rebuilt;
+    }
+
     canonical_runtime.shutdown().await.unwrap();
 }

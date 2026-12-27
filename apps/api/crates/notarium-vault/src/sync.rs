@@ -32,7 +32,8 @@ use tokio::{
 
 use crate::{
     filesystem::{
-        EntryFingerprint, GitBusy, ValidatedRoots, VaultDir, random_digest, validate_relative_path,
+        EntryFingerprint, GitBusy, ValidatedRoots, VaultDir, random_digest, sync_dir,
+        validate_relative_path,
     },
     journal::{
         Action, ConflictReason, DiskConflict, Intent, Journal, MAX_ENTRY_BYTES, PublishPurpose,
@@ -64,7 +65,9 @@ struct PendingSelection {
 }
 
 fn remove_pending_selection(roots: &ValidatedRoots) {
-    let _ = roots.private_dir().remove_file(PENDING_SELECTION);
+    if roots.private_dir().remove_file(PENDING_SELECTION).is_ok() {
+        let _ = sync_dir(roots.private_dir());
+    }
 }
 
 /// Readable by the host after validating the private root, before reopening
@@ -84,6 +87,58 @@ pub fn saved_vault(roots: &ValidatedRoots) -> Result<Option<SavedVault>, VaultEr
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Reconciles any interrupted bind or rebind intent recorded in the private
+/// data root against the authoritative SQL binding before the host needs to
+/// open a vault directory. Works even when `roots` was opened without a vault
+/// (e.g. after a first-bind crash or when the previously selected directory
+/// has been deleted).
+pub async fn reconcile_saved_vault(
+    roots: &ValidatedRoots,
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+) -> Result<Option<SavedVault>, VaultError> {
+    let _worker_lock = roots.acquire_worker_lock()?;
+    let (_, saved) = reconcile_pending_selection_locked(roots, store, ctx).await?;
+    Ok(saved)
+}
+
+async fn reconcile_pending_selection_locked(
+    roots: &ValidatedRoots,
+    store: &CanonicalStore,
+    ctx: &SpaceContext,
+) -> Result<(Option<VaultBinding>, Option<SavedVault>), VaultError> {
+    let mut existing_saved = saved_vault(roots)?;
+    let existing = store.vault_binding_consistent(ctx).await?;
+    // Reconcile any interrupted bind/rebind intent against the active SQL
+    // binding behind the writer barrier so a crash, dropped response, or
+    // cancelled bind after commit heals saved selection automatically.
+    match read_record::<PendingSelection>(roots.private_dir(), PENDING_SELECTION, MAX_ENTRY_BYTES) {
+        Ok(pending) if pending.selection.scope.space_id == ctx.scope().space_id => {
+            let committed = existing.as_ref().is_some_and(|binding| {
+                binding.generation == pending.generation
+                    && binding.scope == pending.selection.scope
+                    && binding.root_identity == pending.selection.root_identity
+            });
+            if committed {
+                roots.verify_current()?;
+                write_record(
+                    roots.private_dir(),
+                    SELECTION,
+                    &pending.selection,
+                    MAX_ENTRY_BYTES,
+                )
+                .map_err(VaultError::Journal)?;
+                existing_saved = Some(pending.selection);
+            }
+            remove_pending_selection(roots);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(VaultError::Journal(error)),
+    }
+    Ok((existing, existing_saved))
 }
 
 pub struct VaultConfig {
@@ -402,7 +457,6 @@ impl<'a> Worker<'a> {
         let watcher = VaultWatch::open(vault.path_for_watcher())?;
         roots.verify_current()?;
         let root_identity = file_identity(&vault.root_identity());
-        let mut existing_saved = saved_vault(roots)?;
         let selection = SavedVault {
             scope: config.context.scope().clone(),
             root: vault.path_for_watcher().to_owned(),
@@ -417,38 +471,8 @@ impl<'a> Worker<'a> {
                 "vault selection entry exceeds its read limit",
             )));
         }
-        let existing = store.vault_binding(&config.context).await?;
-        // Reconcile any interrupted rebind intent against the active SQL binding
-        // so a crash or dropped response between `bind_vault` and
-        // `vault-selection.json` heals saved selection automatically.
-        match read_record::<PendingSelection>(
-            roots.private_dir(),
-            PENDING_SELECTION,
-            MAX_ENTRY_BYTES,
-        ) {
-            Ok(pending) if pending.selection.scope.space_id == config.context.scope().space_id => {
-                let committed = existing.as_ref().is_some_and(|binding| {
-                    binding.generation == pending.generation
-                        && binding.scope == pending.selection.scope
-                        && binding.root_identity == pending.selection.root_identity
-                });
-                if committed {
-                    roots.verify_current()?;
-                    write_record(
-                        roots.private_dir(),
-                        SELECTION,
-                        &pending.selection,
-                        MAX_ENTRY_BYTES,
-                    )
-                    .map_err(VaultError::Journal)?;
-                    existing_saved = Some(pending.selection);
-                }
-                remove_pending_selection(roots);
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(VaultError::Journal(error)),
-        }
+        let (existing, existing_saved) =
+            reconcile_pending_selection_locked(roots, &store, &config.context).await?;
         let reuse_generation = match &existing {
             Some(binding)
                 if binding.root_identity == root_identity
@@ -574,7 +598,8 @@ impl<'a> Worker<'a> {
                                 if f.effect() == notarium_core::error::CommitEffect::Unknown
                         ) =>
                     {
-                        if let Ok(Some(committed)) = store.vault_binding(&config.context).await
+                        if let Ok(Some(committed)) =
+                            store.vault_binding_consistent(&config.context).await
                             && committed.generation == target_generation
                             && committed.root_identity == root_identity
                             && &committed.scope == config.context.scope()

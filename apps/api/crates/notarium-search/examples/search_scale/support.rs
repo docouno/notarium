@@ -1059,18 +1059,23 @@ impl StructuralReadPort for Projection {
         notes: Vec<NoteId>,
     ) -> PortFuture<'_, Vec<Option<NoteCard>>> {
         Box::pin(async move {
-            let carriers = SearchCarrierReadPort::read_note_documents_at_cutoff(
-                &*self.store,
-                ServiceAuthority::admit(ServicePurpose::Search),
-                ctx.budget.clone(),
-                cut.scope,
-                cut.projected_seq,
-                notes,
-            )
-            .await?;
-            Ok(carriers
-                .into_iter()
-                .map(|(_, row)| {
+            let mut out = Vec::with_capacity(notes.len());
+            let mut offset = 0usize;
+            while offset < notes.len() {
+                let chunk = SearchCarrierReadPort::read_note_documents_at_cutoff(
+                    &*self.store,
+                    ServiceAuthority::admit(ServicePurpose::Search),
+                    ctx.budget.clone(),
+                    cut.scope.clone(),
+                    cut.projected_seq,
+                    notes[offset..].to_vec(),
+                )
+                .await?;
+                if chunk.is_empty() {
+                    break;
+                }
+                offset += chunk.len();
+                out.extend(chunk.into_iter().map(|(_, row)| {
                     let row = row?;
                     let document =
                         ClassEgressFence::search_metadata(row.document.metadata(), ctx.auth())
@@ -1081,8 +1086,9 @@ impl StructuralReadPort for Projection {
                         path: String::new(),
                         preview: String::new(),
                     })
-                })
-                .collect())
+                }));
+            }
+            Ok(out)
         })
     }
 }

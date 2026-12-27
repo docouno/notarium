@@ -2946,3 +2946,490 @@ async fn boundary_taint_and_taint_mask_invariants(store: &CanonicalStore) {
         .unwrap();
     assert_eq!(closing_ok.outcome, FinishChatRunOutcome::Cleared);
 }
+
+#[tokio::test]
+async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
+    let root = TempDataRoot::new("chat-anchor-invariants-and-v1-calls");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(0xb7), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(cfg).await.unwrap();
+    let (scope, owner, thread) =
+        setup(&store, 0xb7, SpaceKind::Personal, ChatThreadKind::Personal).await;
+    let ctx = owner_ctx(&scope, owner.clone());
+
+    // 1. Submit initial human entry via `submit_user_chat_input` so we can test
+    //    `StoredCommittedChatEntryV1::verify_replayed` on `Appended` replay.
+    let submit_cmd = SubmitUserChatInput {
+        identity: CommandIdentity {
+            scope: scope.clone(),
+            actor: owner.clone(),
+            key: CommandKey::from_bytes([0xb7; 16]),
+            hash: ContentDigest::from_bytes([0xb7; 32]),
+        },
+        id: PendingInputId::from_bytes([0xb7; 16]),
+        thread: thread.clone(),
+        expected_leaf: ThreadEntrySeq::ZERO,
+        body: "hello".into(),
+        mentions_agent: false,
+    };
+    let submitted = store
+        .submit_user_chat_input(ctx.clone(), submit_cmd.clone())
+        .await
+        .unwrap();
+    let SubmitUserChatOutcome::Appended(human) = submitted else {
+        panic!("expected Appended outcome on idle thread");
+    };
+    let run_id = AgentRunId::from_bytes([0xb7; 16]);
+    let agent_auth = EngineAuthContext::for_human(VerifiedHuman::attest(
+        owner.clone(),
+        GrantId::from_bytes([0xb7; 16]),
+        ctx.auth().spaces().clone(),
+        false,
+    ))
+    .for_agent_run(
+        run_id.clone(),
+        scope.space_id.clone(),
+        ChatAudience::Personal,
+        ctx.auth().spaces().clone(),
+    )
+    .unwrap();
+    let agent_ctx = SpaceContext::new(agent_auth, scope.clone(), make_budget()).unwrap();
+    store
+        .claim_active_run(
+            agent_ctx.clone(),
+            ClaimChatRun {
+                thread: thread.clone(),
+                run: run_id.clone(),
+                expected_leaf: human.value.seq,
+                previous_run: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Append a Model entry with a single v1 tool call.
+    let valid_call = CommandKey::from_bytes([0xb8; 16]);
+    let other_call = CommandKey::from_bytes([0xb9; 16]);
+    let mut parent_scope = BranchEgressScope::default();
+    parent_scope.space_metadata.insert(scope.space_id.clone());
+    let model = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: human.value.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("calling tool".into()),
+                    tool_calls: vec![ProviderToolCall {
+                        id: ProviderToolCallId::new(valid_call.to_string()).unwrap(),
+                        name: "get_note".into(),
+                        arguments: BTreeMap::new(),
+                    }],
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    egress_delta: Some(parent_scope.clone()),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+
+    // 2. Legacy CommandKey on `ChatEntryKind::Tool` must be rejected by `prepare`.
+    for legacy_key in ["abcdefghijkl", "0123456789abcdef"] {
+        let err = store
+            .append_chat(
+                agent_ctx.clone(),
+                next_mutation(
+                    &scope,
+                    &owner,
+                    AppendChat {
+                        thread: thread.clone(),
+                        parent: model.seq,
+                        kind: ChatEntryKind::Tool {
+                            call_id: CommandKey::parse(legacy_key).unwrap(),
+                        },
+                        body: ChatInputBody::Text("ok".into()),
+                        tool_calls: Vec::new(),
+                        interruption: None,
+                        compacts_through: None,
+                        proposed_diff: None,
+                        proposed_effect: None,
+                        referenced_notes: Vec::new(),
+                        egress_delta: None,
+                        tainted: false,
+                    },
+                ),
+            )
+            .await
+            .expect_err("legacy CommandKey on Tool entry must be rejected");
+        assert!(
+            matches!(err, PortError::Domain(DomainError::ValidationFailed { .. })),
+            "expected ValidationFailed for legacy Tool call_id {legacy_key}, got {err:?}"
+        );
+    }
+
+    // 3. Proposal referencing a call_id NOT in parent ModelTurn.tool_calls must fail.
+    let bad_prop_err = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: other_call,
+                    },
+                    body: ChatInputBody::Text("proposed".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: Some("{\"ops\":[]}".into()),
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .expect_err("proposal call_id absent from parent ModelTurn.tool_calls must fail");
+    assert!(
+        matches!(
+            bad_prop_err,
+            PortError::Domain(DomainError::ValidationFailed { .. })
+        ),
+        "expected ValidationFailed for orphan proposal call_id, got {bad_prop_err:?}"
+    );
+
+    // Commit a valid Tool entry with an expanded egress anchor.
+    let mut child_scope = parent_scope.clone();
+    child_scope.space_projects.insert(scope.space_id.clone());
+    let tool = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: valid_call,
+                    },
+                    body: ChatInputBody::Text("tool output".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    egress_delta: Some(child_scope),
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .value;
+
+    let db_path = root.data_root().canonical();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+
+    // 4. Tampering `human_origin = 0` on a `kind = 'human'` entry must fail read_chat_contents.
+    conn.execute(
+        "UPDATE chat_entries SET human_origin = 0 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+        rusqlite::params![
+            scope.space_id.as_str(),
+            thread.as_str(),
+            human.value.seq.get() as i64
+        ],
+    )
+    .unwrap();
+    let human_origin_err = store
+        .read_chat_contents(
+            ctx.clone(),
+            ChatContentRead {
+                thread: thread.clone(),
+                leaf: tool.seq,
+                entries: vec![human.value.seq, tool.seq],
+            },
+        )
+        .await
+        .expect_err("kind='human' with human_origin=0 must fail closed");
+    assert!(
+        matches!(human_origin_err, PortError::Internal(_)),
+        "expected Internal on human_origin=0 for human entry, got {human_origin_err:?}"
+    );
+    conn.execute(
+        "UPDATE chat_entries SET human_origin = 1 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+        rusqlite::params![
+            scope.space_id.as_str(),
+            thread.as_str(),
+            human.value.seq.get() as i64
+        ],
+    )
+    .unwrap();
+
+    // 5. Tampering `human_origin = 1` on a `branch_egress_json` anchor must fail closed.
+    conn.execute(
+        "UPDATE chat_entries SET human_origin = 1 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+        rusqlite::params![scope.space_id.as_str(), thread.as_str(), model.seq.get() as i64],
+    )
+    .unwrap();
+    let anchor_human_err = store
+        .read_chat_contents(
+            ctx.clone(),
+            ChatContentRead {
+                thread: thread.clone(),
+                leaf: tool.seq,
+                entries: vec![tool.seq],
+            },
+        )
+        .await
+        .expect_err("anchor with human_origin=1 must fail closed");
+    assert!(
+        matches!(anchor_human_err, PortError::Internal(_)),
+        "expected Internal on anchor with human_origin=1, got {anchor_human_err:?}"
+    );
+    conn.execute(
+        "UPDATE chat_entries SET human_origin = 0 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+        rusqlite::params![scope.space_id.as_str(), thread.as_str(), model.seq.get() as i64],
+    )
+    .unwrap();
+
+    // 6. Tampering child's own `branch_egress_json` to drop parent's `space_metadata` witness
+    //    must fail closed (`!child.contains_all(parent)`).
+    let orig_tool_json: String = conn
+        .query_row(
+            "SELECT branch_egress_json FROM chat_entries WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+            rusqlite::params![scope.space_id.as_str(), thread.as_str(), tool.seq.get() as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let empty_anchor = serde_json::to_string(&BranchEgressScope::default()).unwrap();
+    conn.execute(
+        "UPDATE chat_entries SET branch_egress_json = ?4 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+        rusqlite::params![
+            scope.space_id.as_str(),
+            thread.as_str(),
+            tool.seq.get() as i64,
+            empty_anchor
+        ],
+    )
+    .unwrap();
+    let dropped_parent_err = store
+        .read_chat_contents(
+            ctx.clone(),
+            ChatContentRead {
+                thread: thread.clone(),
+                leaf: tool.seq,
+                entries: vec![tool.seq],
+            },
+        )
+        .await
+        .expect_err("child own anchor dropping parent witness must fail closed");
+    assert!(
+        matches!(dropped_parent_err, PortError::Internal(_)),
+        "expected Internal when child anchor drops parent witness, got {dropped_parent_err:?}"
+    );
+    conn.execute(
+        "UPDATE chat_entries SET branch_egress_json = ?4 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
+        rusqlite::params![
+            scope.space_id.as_str(),
+            thread.as_str(),
+            tool.seq.get() as i64,
+            orig_tool_json
+        ],
+    )
+    .unwrap();
+
+    // 7. Replaying `submit_user_chat_input` (`Appended`) when the stored
+    //    `command_receipts` envelope has a tampered `author` or `parent` must
+    //    fail closed in `StoredCommittedChatEntryV1::verify_replayed`.
+    let other_actor = PrincipalId::from_bytes([0xee; 16]);
+    assert_eq!(owner.as_str().len(), other_actor.as_str().len());
+    let replace_bytes = |mut buf: Vec<u8>, needle: &[u8], repl: &[u8]| -> Vec<u8> {
+        assert_eq!(needle.len(), repl.len());
+        let pos = buf
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("expected needle in stored receipt msgpack");
+        buf[pos..pos + needle.len()].copy_from_slice(repl);
+        buf
+    };
+    let (orig_payload_id, orig_sanitized): (Option<String>, Vec<u8>) = conn
+        .query_row(
+            "SELECT response_payload_id, sanitized_envelope_msgpack
+             FROM command_receipts WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![scope.space_id.as_str(), submit_cmd.identity.key.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let orig_detail: Option<Vec<u8>> = orig_payload_id.as_ref().map(|pid| {
+        conn.query_row(
+            "SELECT effect_msgpack FROM change_payloads WHERE space_id = ?1 AND payload_id = ?2",
+            rusqlite::params![scope.space_id.as_str(), pid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    });
+    let bad_author_sanitized = replace_bytes(
+        orig_sanitized.clone(),
+        owner.as_str().as_bytes(),
+        other_actor.as_str().as_bytes(),
+    );
+    conn.execute(
+        "UPDATE command_receipts SET sanitized_envelope_msgpack = ?3
+         WHERE space_id = ?1 AND idempotency_key = ?2",
+        rusqlite::params![
+            scope.space_id.as_str(),
+            submit_cmd.identity.key.as_str(),
+            bad_author_sanitized
+        ],
+    )
+    .unwrap();
+    if let (Some(pid), Some(detail)) = (&orig_payload_id, &orig_detail) {
+        let bad_detail = replace_bytes(
+            detail.clone(),
+            owner.as_str().as_bytes(),
+            other_actor.as_str().as_bytes(),
+        );
+        conn.execute(
+            "UPDATE change_payloads SET effect_msgpack = ?3 WHERE space_id = ?1 AND payload_id = ?2",
+            rusqlite::params![scope.space_id.as_str(), pid, bad_detail],
+        )
+        .unwrap();
+    }
+    let replay_author_err = store
+        .submit_user_chat_input(ctx.clone(), submit_cmd.clone())
+        .await
+        .expect_err("Appended replay with mismatched stored author must fail closed");
+    assert!(
+        matches!(replay_author_err, PortError::Internal(_)),
+        "expected Internal on Appended replay stored author mismatch, got {replay_author_err:?}"
+    );
+    conn.execute(
+        "UPDATE command_receipts SET sanitized_envelope_msgpack = ?3
+         WHERE space_id = ?1 AND idempotency_key = ?2",
+        rusqlite::params![
+            scope.space_id.as_str(),
+            submit_cmd.identity.key.as_str(),
+            orig_sanitized
+        ],
+    )
+    .unwrap();
+    if let (Some(pid), Some(detail)) = (&orig_payload_id, &orig_detail) {
+        conn.execute(
+            "UPDATE change_payloads SET effect_msgpack = ?3 WHERE space_id = ?1 AND payload_id = ?2",
+            rusqlite::params![scope.space_id.as_str(), pid, detail],
+        )
+        .unwrap();
+    }
+
+    // Clear the active run and submit a non-root human entry (parent = tool.seq = 3),
+    // then tamper the stored msgpack `parent` field from 3 to 1.
+    store
+        .finish_run_if_queue_empty(
+            agent_ctx,
+            ChatRunRequest {
+                thread: thread.clone(),
+                expected_run: run_id,
+            },
+        )
+        .await
+        .unwrap();
+    let submit_cmd2 = SubmitUserChatInput {
+        identity: CommandIdentity {
+            scope: scope.clone(),
+            actor: owner.clone(),
+            key: CommandKey::from_bytes([0xba; 16]),
+            hash: ContentDigest::from_bytes([0xba; 32]),
+        },
+        id: PendingInputId::from_bytes([0xba; 16]),
+        thread: thread.clone(),
+        expected_leaf: tool.seq,
+        body: "follow up".into(),
+        mentions_agent: false,
+    };
+    let SubmitUserChatOutcome::Appended(_human2) = store
+        .submit_user_chat_input(ctx.clone(), submit_cmd2.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Appended outcome for follow-up human entry");
+    };
+    let (orig_payload_id2, orig_sanitized2): (Option<String>, Vec<u8>) = conn
+        .query_row(
+            "SELECT response_payload_id, sanitized_envelope_msgpack
+             FROM command_receipts WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![scope.space_id.as_str(), submit_cmd2.identity.key.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let parent_needle = [
+        b'\xa6',
+        b'p',
+        b'a',
+        b'r',
+        b'e',
+        b'n',
+        b't',
+        tool.seq.get() as u8,
+    ];
+    let parent_repl = [
+        b'\xa6',
+        b'p',
+        b'a',
+        b'r',
+        b'e',
+        b'n',
+        b't',
+        human.value.seq.get() as u8,
+    ];
+    let bad_parent_sanitized = replace_bytes(orig_sanitized2, &parent_needle, &parent_repl);
+    conn.execute(
+        "UPDATE command_receipts SET sanitized_envelope_msgpack = ?3
+         WHERE space_id = ?1 AND idempotency_key = ?2",
+        rusqlite::params![
+            scope.space_id.as_str(),
+            submit_cmd2.identity.key.as_str(),
+            bad_parent_sanitized
+        ],
+    )
+    .unwrap();
+    if let Some(pid) = &orig_payload_id2 {
+        let orig_detail2: Vec<u8> = conn
+            .query_row(
+                "SELECT effect_msgpack FROM change_payloads WHERE space_id = ?1 AND payload_id = ?2",
+                rusqlite::params![scope.space_id.as_str(), pid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bad_detail2 = replace_bytes(orig_detail2, &parent_needle, &parent_repl);
+        conn.execute(
+            "UPDATE change_payloads SET effect_msgpack = ?3 WHERE space_id = ?1 AND payload_id = ?2",
+            rusqlite::params![scope.space_id.as_str(), pid, bad_detail2],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let replay_parent_err = store
+        .submit_user_chat_input(ctx, submit_cmd2)
+        .await
+        .expect_err("Appended replay with mismatched stored parent must fail closed");
+    assert!(
+        matches!(replay_parent_err, PortError::Internal(_)),
+        "expected Internal on Appended replay stored parent mismatch, got {replay_parent_err:?}"
+    );
+
+    runtime.shutdown().await.unwrap();
+}

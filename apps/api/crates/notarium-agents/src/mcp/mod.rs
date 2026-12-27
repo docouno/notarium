@@ -3558,7 +3558,7 @@ impl<'a> ToolCallContext<'a> {
                     .map(|scope| scope.history())
                     .filter(|history| {
                         batch_delta_spaces.contains(&history.space_id)
-                            || all_foreign.contains_key(&history.space_id)
+                            || preserved_foreign.contains_key(&history.space_id)
                     })
                 {
                     all_known.push(RejectedKnownScope::SpaceOnly(history));
@@ -3580,9 +3580,7 @@ impl<'a> ToolCallContext<'a> {
             let mut fetch_known: Vec<RejectedKnownScope<'_>> = all_known.clone();
             for rejected in rejected_deltas {
                 for (history, class, project) in &rejected.required_scopes {
-                    if (check_required
-                        || batch_delta_spaces.contains(&history.space_id)
-                        || all_foreign.contains_key(&history.space_id))
+                    if batch_delta_spaces.contains(&history.space_id)
                         && seen_fatal_histories.insert(history)
                     {
                         all_known.push(RejectedKnownScope::SpaceOnly(history));
@@ -3598,9 +3596,7 @@ impl<'a> ToolCallContext<'a> {
                         .insert(std::sync::Arc::as_ptr(notes) as *const () as usize)
                 {
                     for (history, facts) in notes.iter() {
-                        if (check_required
-                            || batch_delta_spaces.contains(&history.space_id)
-                            || all_foreign.contains_key(&history.space_id))
+                        if batch_delta_spaces.contains(&history.space_id)
                             && seen_fatal_histories.insert(history)
                         {
                             all_known.push(RejectedKnownScope::SpaceOnly(history));
@@ -3615,9 +3611,7 @@ impl<'a> ToolCallContext<'a> {
                         as usize)
                 {
                     for history in rejected.observed_histories.iter() {
-                        if (check_required
-                            || batch_delta_spaces.contains(&history.space_id)
-                            || all_foreign.contains_key(&history.space_id))
+                        if batch_delta_spaces.contains(&history.space_id)
                             && seen_fatal_histories.insert(history)
                         {
                             all_known.push(RejectedKnownScope::SpaceOnly(history));

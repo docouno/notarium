@@ -1150,6 +1150,23 @@ fn plan_allowed_post_write(scope: &SpaceContext, plan: &LinkPlan) -> bool {
     source_ok && target_ok && extra_ok
 }
 
+fn target_allowed_post_write(scope: &SpaceContext, plan: &LinkPlan) -> bool {
+    let space_id = &scope.scope().space_id;
+    let Some(grant) = scope.auth().spaces().get(space_id) else {
+        return false;
+    };
+    match &plan.target {
+        Target::Stable { project, class, .. } => {
+            grant.read_classes.contains(class)
+                && match project {
+                    Some(project) => scope.auth().can_access_project(space_id, project),
+                    None => scope.auth().can_access_space_wide(space_id),
+                }
+        }
+        Target::Authored { .. } => false,
+    }
+}
+
 type SettledStableTargets = (
     BTreeSet<NoteId>,
     Vec<(NoteId, notarium_core::classes::ClassifiedMetadata)>,
@@ -1899,20 +1916,37 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                 let confirmed_target_witness = if call.is_in_app()
                     && let Target::Stable { note, .. } = &plan.target
                 {
-                    call.egress_delta_since(&pre_commit)
+                    let delta = call.egress_delta_since(&pre_commit);
+                    let space_id = &post_scope.scope().space_id;
+                    let had_space_metadata = delta.space_metadata.contains(space_id);
+                    let had_space_projects = delta.space_projects.contains(space_id);
+                    delta
                         .notes
                         .iter()
                         .rev()
                         .find(|w| w.reference.note_id == *note)
-                        .map(|w| (w.project.clone(), w.class))
+                        .map(|w| {
+                            (
+                                w.project.clone(),
+                                w.class,
+                                had_space_metadata,
+                                had_space_projects,
+                            )
+                        })
                 } else {
                     None
                 };
                 call.rollback_uncommitted_hidden(pre_commit, &collapsed);
                 // If target `T` was already admitted during hydration and remains
                 // live, visible, and unchanged after `S` vanished before write,
-                // preserve its confirmed egress witness on `commits_on_error`.
-                if let Some((confirmed_project, confirmed_class)) = confirmed_target_witness
+                // preserve its confirmed egress witness (and any Space-wide
+                // project-change witnesses) on `commits_on_error`.
+                if let Some((
+                    confirmed_project,
+                    confirmed_class,
+                    had_space_metadata,
+                    had_space_projects,
+                )) = confirmed_target_witness
                     && notarium_core::auth::PendingTaint::commits_on_error(&collapsed)
                     && let Target::Stable { note, .. } = &plan.target
                 {
@@ -1934,22 +1968,32 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                         Err(err) if corpus::hidden(&err) => return Err(collapsed),
                         Err(err) => return Err(err),
                     };
-                    if let Some(meta) = metas.get(note).filter(|meta| {
-                        !is_note_metadata_hidden(meta, false)
-                            && meta.can_view(post_confined.auth()).is_ok()
-                            && post_confined
-                                .auth()
-                                .spaces()
-                                .get(&post_confined.scope().space_id)
-                                .is_some_and(|grant| {
-                                    grant.read_classes.contains(&meta.current_class())
-                                })
-                            && meta.current_project().map(|p| p.folder_id) == confirmed_project
-                            && meta.current_class() == confirmed_class
-                    }) && let Err(err) = corpus::note_metadata(call, &post_confined, meta).await
-                        && !corpus::hidden(&err)
+                    let space_id = &post_confined.scope().space_id;
+                    let space_wide_ok = (!had_space_metadata && !had_space_projects)
+                        || post_confined.auth().can_access_space_wide(space_id);
+                    if space_wide_ok
+                        && let Some(meta) = metas.get(note).filter(|meta| {
+                            !is_note_metadata_hidden(meta, false)
+                                && meta.can_view(post_confined.auth()).is_ok()
+                                && post_confined.auth().spaces().get(space_id).is_some_and(
+                                    |grant| grant.read_classes.contains(&meta.current_class()),
+                                )
+                                && meta.current_project().map(|p| p.folder_id) == confirmed_project
+                                && meta.current_class() == confirmed_class
+                        })
                     {
-                        return Err(err);
+                        if let Err(err) = corpus::note_metadata(call, &post_confined, meta).await {
+                            if !corpus::hidden(&err) {
+                                return Err(err);
+                            }
+                        } else {
+                            if had_space_metadata {
+                                call.record_space_metadata_witness(space_id)?;
+                            }
+                            if had_space_projects {
+                                call.record_space_projects_witness(space_id)?;
+                            }
+                        }
                     }
                 }
                 return Err(collapsed);
@@ -2372,10 +2416,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
     let mut any_failed_mid_loop_async = false;
     let mut any_mixed_committed_and_failed = false;
     let mut all_committed_plans: Vec<LinkPlan> = Vec::new();
-    let mut all_accepted_failed: Vec<(usize, LinkPlan, BranchEgressScope)> = Vec::new();
+    let mut all_accepted_failed: Vec<(usize, LinkPlan, BranchEgressScope, bool)> = Vec::new();
     struct LinksManyRejectOut<'a> {
         results: &'a mut [Option<Value>],
-        accepted_failed: &'a mut Vec<(usize, LinkPlan, BranchEgressScope)>,
+        accepted_failed: &'a mut Vec<(usize, LinkPlan, BranchEgressScope, bool)>,
         any_failed_confined_none: &'a mut bool,
         any_failed_mid_loop_async: &'a mut bool,
     }
@@ -2405,7 +2449,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }));
             if call.is_in_app() && !hidden {
                 out.accepted_failed
-                    .push((index, prepared.plan, prepared.egress));
+                    .push((index, prepared.plan, prepared.egress, false));
                 *out.any_failed_mid_loop_async = true;
             }
         }
@@ -2898,7 +2942,13 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             let mut active_failed = Vec::with_capacity(failed_witnesses.len());
             if let Some(confined) = failed_confined {
                 for (index, prepared, error) in failed_witnesses {
-                    if plan_allowed_post_write(&confined, &prepared.plan) {
+                    let hidden_err = corpus::provider_hidden(&PortError::Domain(error.clone()));
+                    let allowed = if hidden_err {
+                        target_allowed_post_write(&confined, &prepared.plan)
+                    } else {
+                        plan_allowed_post_write(&confined, &prepared.plan)
+                    };
+                    if allowed {
                         active_failed.push((index, prepared, error));
                     } else {
                         results[index] = Some(json!({
@@ -3123,7 +3173,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     }
                     continue;
                 };
-                let mut accepted_failed: Vec<(usize, LinkPlan, BranchEgressScope)> =
+                let mut accepted_failed: Vec<(usize, LinkPlan, BranchEgressScope, bool)> =
                     Vec::with_capacity(active_failed.len());
                 let mut any_mid_loop_async = false;
                 for (index, mut prepared, error) in active_failed {
@@ -3148,9 +3198,17 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                     && meta.current_class() == w.class
                             })
                     });
-                    let mut admitted = plan_allowed_post_write(&post_confined, &prepared.plan)
-                        && folders_fresh
-                        && other_notes_fresh;
+                    let mut admitted = if hidden_err {
+                        target_allowed_post_write(&post_confined, &prepared.plan)
+                            && other_notes_fresh
+                    } else {
+                        plan_allowed_post_write(&post_confined, &prepared.plan)
+                            && folders_fresh
+                            && other_notes_fresh
+                    };
+                    if hidden_err {
+                        prepared.egress.folders.clear();
+                    }
                     let mut source_container_drifted = false;
                     if admitted {
                         if origin_only(&error) {
@@ -3473,7 +3531,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     {
                         let mut item_egress = call.take_egress_since(item_cp);
                         item_egress.merge_from(&prepared.egress);
-                        accepted_failed.push((index, prepared.plan, item_egress));
+                        accepted_failed.push((index, prepared.plan, item_egress, hidden_err));
                     } else {
                         call.restore_egress(item_cp);
                         results[index] = Some(json!({
@@ -3523,11 +3581,16 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             DomainError::ResourceNotFound.into(),
                         ));
                     }
-                    for (index, plan, item_egress) in accepted_failed {
-                        if plan_allowed_post_write(&final_scope, &plan)
+                    for (index, plan, item_egress, target_only) in accepted_failed {
+                        let plan_ok = if target_only {
+                            target_allowed_post_write(&final_scope, &plan)
+                        } else {
+                            plan_allowed_post_write(&final_scope, &plan)
+                        };
+                        if plan_ok
                             && crate::mcp::egress_allowed_under_scope(&final_scope, &item_egress)
                         {
-                            all_accepted_failed.push((index, plan, item_egress));
+                            all_accepted_failed.push((index, plan, item_egress, target_only));
                         } else {
                             results[index] = Some(json!({
                                 "index": index,
@@ -3547,7 +3610,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             DomainError::ResourceNotFound.into(),
                         ));
                     }
-                    for (index, _, _) in accepted_failed {
+                    for (index, _, _, _) in accepted_failed {
                         results[index] = Some(json!({
                             "index": index,
                             "ok": false,
@@ -3598,8 +3661,8 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             .chain(
                 all_accepted_failed
                     .iter()
-                    .filter(|(_, _, egress)| !egress.is_empty())
-                    .map(|(_, _, egress)| egress),
+                    .filter(|(_, _, egress, _)| !egress.is_empty())
+                    .map(|(_, _, egress, _)| egress),
             )
             .collect();
         if !existing_delta.is_empty() {
@@ -3609,7 +3672,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
         for plan in &all_committed_plans {
             known_scopes.push(crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope));
         }
-        for (_, plan, _) in &all_accepted_failed {
+        for (_, plan, _, _) in &all_accepted_failed {
             known_scopes.push(crate::mcp::RejectedKnownScope::SpaceOnly(&plan.scope));
         }
         for item in &planning_failed {
@@ -3650,9 +3713,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                 DomainError::ResourceNotFound.into(),
             ));
         }
-        for (index, plan, item_egress) in all_accepted_failed {
+        for (index, plan, item_egress, target_only) in all_accepted_failed {
             let plan_ok = cut.space_live(&plan.scope.space_id).is_some_and(|live| {
-                live.scope() == &plan.scope && plan_allowed_post_write(live, &plan)
+                live.scope() == &plan.scope
+                    && if target_only {
+                        target_allowed_post_write(live, &plan)
+                    } else {
+                        plan_allowed_post_write(live, &plan)
+                    }
             });
             let egress_ok = item_egress.is_empty() || cut.delta_allowed(call, &item_egress, None);
             if plan_ok && egress_ok {
@@ -3713,7 +3781,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
             }
         }
     } else if call.is_in_app() && !all_accepted_failed.is_empty() {
-        for (_, _, item_egress) in all_accepted_failed {
+        for (_, _, item_egress, _) in all_accepted_failed {
             if !item_egress.is_empty() {
                 call.merge_egress(item_egress)
                     .map_err(|err| links_many_batch_error(call, err))?;

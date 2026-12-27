@@ -3289,7 +3289,7 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
     )
     .await;
     drop(c_step1);
-    let (mut c_step2, _) = tokio::select! {
+    let (mut c_step2, c_step2_req) = tokio::select! {
         req = timeout(Duration::from_secs(15), read_request(&listener)) => req.expect("clean step2 timed out"),
         snap = async {
             loop {
@@ -3301,6 +3301,17 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
             }
         } => panic!("clean run terminated before step2: {snap:?}"),
     };
+    assert!(
+        c_step2_req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|msg| msg["role"] == "tool"
+                && msg["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("Cross-space content."))),
+        "clean thread tool step must deliver cross-Space note content to the model"
+    );
     send_ollama(
         &mut c_step2,
         json!({"role": "assistant", "content": "Clean thread done."}),
@@ -3354,6 +3365,28 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
     assert!(
         clean_entries[2].tainted,
         "final Model entry after cross-Space tool call must inherit taint"
+    );
+    let clean_contents = fixture
+        .canonical
+        .read_chat_contents(
+            personal_scope.clone(),
+            ChatContentRead {
+                thread: clean_thread.clone(),
+                leaf: clean_branch.thread.head,
+                entries: vec![clean_entries[1].seq],
+            },
+        )
+        .await
+        .unwrap();
+    let clean_scope = clean_contents[0]
+        .content
+        .egress_scope_arc()
+        .expect("clean thread cross-Space tool entry must persist branch_egress_json");
+    assert!(
+        clean_scope.notes.iter().any(|w| {
+            w.reference.space_id == shared.history.space_id && w.reference.note_id == foreign_note
+        }),
+        "clean thread persisted branch_egress_json must record foreign Space B note witness: {clean_scope:?}"
     );
     fixture.close().await;
 }

@@ -115,6 +115,7 @@ pub enum DescriptorState {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompiledViews {
     pub descriptors: BTreeMap<ViewKey, DescriptorState>,
     pub has_pending_nota: bool,

@@ -181,19 +181,42 @@ impl StorageLayout {
 }
 
 pub(super) fn open_or_create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
-    let dir = match open_child_dir(parent, name) {
+    open_or_create_private_dir_with_created(parent, name).map(|(dir, _)| dir)
+}
+
+pub(super) fn open_or_create_private_dir_with_created(
+    parent: &Dir,
+    name: &OsStr,
+) -> io::Result<(Dir, bool)> {
+    let (dir, created) = match open_child_dir(parent, name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match platform::create_private_dir(parent, name) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-                result => result?,
+            let created = match platform::create_private_dir(parent, name) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(error),
+            };
+            if let Err(error) = sync_dir(parent) {
+                if created {
+                    let _ = parent.remove_dir(name);
+                }
+                return Err(error);
             }
-            sync_dir(parent)?;
-            open_child_dir(parent, name)?
+            let dir = match open_child_dir(parent, name) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    if created {
+                        let _ = parent.remove_dir(name);
+                    }
+                    return Err(error);
+                }
+            };
+            (dir, created)
         }
-        result => result?,
+        Ok(dir) => (dir, false),
+        Err(error) => return Err(error),
     };
     platform::require_same_mount(parent, &dir)?;
-    Ok(dir)
+    Ok((dir, created))
 }
 
 pub(super) struct WalkedPath {

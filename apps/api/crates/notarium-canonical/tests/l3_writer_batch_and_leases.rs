@@ -867,20 +867,37 @@ async fn write_group_isolates_corrupt_replayed_item_from_committed_sibling() {
         .accept_batch(
             ctx.clone(),
             notarium_core::ports::AcceptBatch {
-                items: vec![item1, item2],
+                items: vec![item1.clone(), item2],
             },
         )
         .await
         .expect_err("corrupt replayed item must fail batch decode");
     // Because sibling item2 committed, submit_write_group must preserve its
-    // outcome so batch_results reports CommitEffect::Unknown (never NotCommitted).
+    // outcome so batch_results reports Internal(CommitEffect::Unknown) (never NotCommitted).
     assert!(
         matches!(
             group_err,
-            PortError::Internal(ref f) | PortError::Unavailable(ref f)
+            PortError::Internal(ref f)
                 if f.effect() == notarium_core::error::CommitEffect::Unknown
         ),
-        "corrupt replayed item with committed sibling must report CommitEffect::Unknown, got {group_err:?}"
+        "corrupt replayed item with committed sibling must report Internal(CommitEffect::Unknown), got {group_err:?}"
+    );
+    // Replaying the same corrupt item standalone (with no committed sibling)
+    // must report exact Internal(CommitEffect::NotCommitted).
+    let standalone_err = store
+        .accept_batch(
+            ctx.clone(),
+            notarium_core::ports::AcceptBatch { items: vec![item1] },
+        )
+        .await
+        .expect_err("standalone corrupt replayed item must fail decode");
+    assert!(
+        matches!(
+            standalone_err,
+            PortError::Internal(ref f)
+                if f.effect() == notarium_core::error::CommitEffect::NotCommitted
+        ),
+        "standalone corrupt replayed item must report Internal(CommitEffect::NotCommitted), got {standalone_err:?}"
     );
     let seq_after_second = store
         .get_space(&space.scope.space_id)
