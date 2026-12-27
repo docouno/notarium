@@ -929,11 +929,19 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                             Ok(Some(notification)) => {
                                 match serde_json::from_str::<PgRevocationNotify>(notification.payload()) {
                                     Ok(payload) => {
+                                        let Ok(request) = RequestId::parse(&payload.event_id) else {
+                                            registry.record_listener_failure();
+                                            registry.mark_authority_lost();
+                                            break;
+                                        };
+                                        if payload.authority_version < 1 {
+                                            registry.record_listener_failure();
+                                            registry.mark_authority_lost();
+                                            break;
+                                        }
                                         if seen_events.contains(&payload.event_id) {
                                             continue;
                                         }
-                                        let request = RequestId::parse(&payload.event_id)
-                                            .unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
                                         let revoke_outcome = tokio::select! {
                                             biased;
                                             () = shutdown.cancelled() => {
@@ -1187,8 +1195,14 @@ async fn poll_pg_events(
                 registry.record_listener_failure();
                 return Err(());
             };
-            let request =
-                RequestId::parse(&event_id).unwrap_or_else(|_| RequestId::from_bytes([0; 16]));
+            if authority_version < 1 {
+                registry.record_listener_failure();
+                return Err(());
+            }
+            let Ok(request) = RequestId::parse(&event_id) else {
+                registry.record_listener_failure();
+                return Err(());
+            };
             let revoke_outcome = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return Err(()),

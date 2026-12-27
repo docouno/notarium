@@ -69,10 +69,11 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredUserChatSubmissionV1
                 crate::writer::replay::verify_receipt_token(&input.receipt, scope, canonical_seq)?;
                 if !idemp.matches_chat_thread(&input.thread)
                     || !idemp.matches_chat_input(&input.id)
+                    || !idemp.matches_chat_queued_meta(input.queued_base_leaf, input.mentions_agent)
                     || input.sender != idemp.actor
                 {
                     return Err(crate::writer::replay::corrupt_replayed_target(
-                        "replayed queued chat receipt does not match thread, input, or actor",
+                        "replayed queued chat receipt does not match thread, input, metadata, or actor",
                     ));
                 }
                 Ok(())
@@ -110,7 +111,14 @@ pub(super) fn identity(
         COMMAND,
         fingerprint.finalize().as_bytes(),
     )
-    .for_chat_input(ctx.auth(), &request.thread, request.id.clone(), boundary))
+    .for_chat_input(
+        ctx.auth(),
+        &request.thread,
+        request.id.clone(),
+        request.expected_leaf,
+        request.mentions_agent,
+        boundary,
+    ))
 }
 
 pub(super) async fn lookup(

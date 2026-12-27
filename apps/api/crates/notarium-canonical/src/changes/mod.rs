@@ -1140,7 +1140,9 @@ impl CanonicalStore {
                         } else {
                             None
                         };
-                        let mut payload_cache: HashMap<String, MutationEffect> = HashMap::new();
+                        type PayloadCacheKey = (String, u64, u64, Option<String>);
+                        let mut payload_cache: HashMap<PayloadCacheKey, MutationEffect> =
+                            HashMap::new();
                         let mut changes = Vec::with_capacity(page_rows.len());
                         let mut activity_remaining =
                             notarium_core::document::MAX_BATCH_METADATA_BYTES;
@@ -1193,7 +1195,13 @@ impl CanonicalStore {
                                     row.folder_command.as_deref(),
                                 ),
                                 Some(pid) => {
-                                    if let Some(cached) = payload_cache.get(pid) {
+                                    let cache_key = (
+                                        pid.clone(),
+                                        first_seq.get(),
+                                        last_seq.get(),
+                                        row.folder_command.clone(),
+                                    );
+                                    if let Some(cached) = payload_cache.get(&cache_key) {
                                         cached.clone()
                                     } else {
                                         let loaded = match decode_change_payload_row(
@@ -1223,7 +1231,7 @@ impl CanonicalStore {
                                             }
                                             result => result?,
                                         };
-                                        payload_cache.insert(pid.clone(), loaded.clone());
+                                        payload_cache.insert(cache_key, loaded.clone());
                                         loaded
                                     }
                                 }
@@ -2940,41 +2948,68 @@ async fn has_erased_change_payload_in_range_tx(
 ) -> Result<bool, PortError> {
     let after_i64 = after_seq.get() as i64;
     let through_i64 = through_seq.get() as i64;
-    let found: Option<i64> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "SELECT 1 FROM change_commands cc
+    type PayloadRangeRow = (String, i64, i64);
+    let rows: Vec<PayloadRangeRow> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(
+            "SELECT cp.codec, cp.erased_by_purge,
+                    CASE WHEN cp.effect_msgpack IS NOT NULL THEN 1 ELSE 0 END
+             FROM change_commands cc
              INNER JOIN change_payloads cp
                ON cp.space_id = cc.space_id AND cp.payload_id = cc.payload_id
              WHERE cc.space_id = ? AND cc.history_incarnation = ?
                AND cc.last_seq > ? AND cc.first_seq <= ?
-               AND cp.erased_by_purge = 1
-             LIMIT 1",
+               AND (cp.erased_by_purge <> 0 OR cp.codec <> ? OR cp.effect_msgpack IS NULL)",
         )
         .bind(scope.space_id.as_str())
         .bind(scope.incarnation.as_bytes().as_slice())
         .bind(after_i64)
         .bind(through_i64)
-        .fetch_optional(&mut **conn)
+        .bind(EFFECT_CODEC_V1)
+        .fetch_all(&mut **conn)
         .await
         .map_err(|err| internal_not_committed("sqlite_check_erased_range", err.to_string()))?,
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "SELECT 1::BIGINT FROM change_commands cc
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "SELECT cp.codec, cp.erased_by_purge::BIGINT,
+                    CASE WHEN cp.effect_msgpack IS NOT NULL THEN 1::BIGINT ELSE 0::BIGINT END
+             FROM change_commands cc
              INNER JOIN change_payloads cp
                ON cp.space_id = cc.space_id AND cp.payload_id = cc.payload_id
              WHERE cc.space_id = $1 AND cc.history_incarnation = $2
                AND cc.last_seq > $3 AND cc.first_seq <= $4
-               AND cp.erased_by_purge = 1
-             LIMIT 1",
+               AND (cp.erased_by_purge <> 0 OR cp.codec <> $5 OR cp.effect_msgpack IS NULL)",
         )
         .bind(scope.space_id.as_str())
         .bind(scope.incarnation.as_bytes().as_slice())
         .bind(after_i64)
         .bind(through_i64)
-        .fetch_optional(&mut **conn)
+        .bind(EFFECT_CODEC_V1)
+        .fetch_all(&mut **conn)
         .await
         .map_err(|err| crate::runtime::pg_read_error("pg_check_erased_range", err))?,
     };
-    Ok(found.is_some())
+    let mut erased = false;
+    for (codec, erased_flag, has_msgpack) in rows {
+        if codec != EFFECT_CODEC_V1 {
+            return Err(internal_not_committed(
+                "corrupt_change_payload",
+                format!("unexpected change payload codec {codec}"),
+            ));
+        }
+        match (erased_flag, has_msgpack != 0) {
+            (1, false) => erased = true,
+            (0, true) => {}
+            _ => {
+                return Err(internal_not_committed(
+                    "corrupt_change_payload",
+                    format!(
+                        "inconsistent change payload erasure state (erased_by_purge={erased_flag}, has_msgpack={})",
+                        has_msgpack != 0
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(erased)
 }
 
 pub(crate) async fn has_post_cutoff_purge_of_prior_note_tx(

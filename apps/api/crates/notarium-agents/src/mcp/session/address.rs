@@ -159,7 +159,7 @@ pub(in super::super) async fn resolve_space(
     resolve_space_for_project(call, value, None).await
 }
 
-pub(in super::super) async fn resolve_space_raw(
+async fn resolve_space_raw(
     call: &ToolCallContext<'_>,
     value: &str,
 ) -> Result<SpaceContext, PortError> {

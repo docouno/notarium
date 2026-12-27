@@ -1975,6 +1975,62 @@ fn active_plan_prevents_overlap_and_reopen_skips_fully_tombstoned_newer_notes() 
                 "tampered manifest without strict pooling/recovery must be rejected: {tampered}"
             );
         }
+
+        // 3. WAL recovery with a valid frame checksum rejects unknown fields in ChunkMetadata.
+        {
+            let wal_scratch = Scratch::new();
+            let wal_scope = HistoryScope {
+                space_id: SpaceId::from_bytes([12; 16]),
+                incarnation: HistoryIncarnation::from_bytes([13; 16]),
+            };
+            let wal_layout =
+                Arc::new(SearchLayout::open(&DataRoot::new(&wal_scratch.0), wal_scope).unwrap());
+            let mut wal_epoch = VectorEpoch::open(wal_layout.clone(), model(), 64).unwrap();
+            let chunk = fixture(1, 64);
+            wal_epoch
+                .apply_batch(
+                    SpaceSeq::new(1).unwrap(),
+                    vec![MutableOperation::Upsert {
+                        note: chunk.metadata.note.clone(),
+                        chunks: vec![chunk.clone()],
+                    }],
+                )
+                .unwrap();
+            let wal_dir = wal_layout
+                .model_epoch(&VectorModel::local(model(), 64))
+                .unwrap();
+            drop(wal_epoch);
+            // Positive control: untampered WAL recovers cleanly.
+            assert!(VectorEpoch::open(wal_layout.clone(), model(), 64).is_ok());
+
+            // Build a WAL frame with a valid BLAKE3 checksum whose ChunkMetadata has an extra field.
+            let wal_path = wal_dir.join("l0.wal");
+            let mut frame = Vec::new();
+            frame.extend_from_slice(b"L0W1");
+            frame.push(1u8); // op = Upsert
+            frame.extend_from_slice(&1u64.to_le_bytes()); // seq
+            frame.extend_from_slice(&[0u8; 4]); // placeholder for payload len
+            let mut meta_val = serde_json::to_value(&chunk.metadata).unwrap();
+            meta_val["extra"] = serde_json::json!(true);
+            let meta_bytes = serde_json::to_vec(&meta_val).unwrap();
+            let note_bytes = chunk.metadata.note.as_str().as_bytes();
+            frame.extend_from_slice(&(note_bytes.len() as u16).to_le_bytes());
+            frame.extend_from_slice(note_bytes);
+            frame.extend_from_slice(&1u32.to_le_bytes()); // count
+            frame.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+            frame.extend_from_slice(&meta_bytes);
+            frame.extend_from_slice(&chunk.vector.scale().to_le_bytes());
+            frame.extend(chunk.vector.values().iter().map(|&v| v as u8));
+            let payload_len = (frame.len() - 17) as u32;
+            frame[13..17].copy_from_slice(&payload_len.to_le_bytes());
+            let checksum = blake3::hash(&frame);
+            frame.extend_from_slice(checksum.as_bytes());
+            std::fs::write(&wal_path, &frame).unwrap();
+            assert!(
+                VectorEpoch::open(wal_layout, model(), 64).is_err(),
+                "WAL frame with valid checksum and extra ChunkMetadata field must fail closed"
+            );
+        }
     }
 }
 

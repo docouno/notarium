@@ -286,13 +286,17 @@ pub(crate) fn validate_command_operation_ref(
                 if result_revision != next(row.expected)? {
                     return Err(invalid_state());
                 }
-                let _ = closed_json::<SavedResult<MembershipResult>>(result)?;
+                let saved = closed_json::<SavedResult<MembershipResult>>(result)?;
+                if saved.events.len() != 1 {
+                    return Err(invalid_state());
+                }
             }
             "telemetry-settings" => {
                 let saved = closed_json::<SavedResult<TelemetrySettings>>(result)?;
                 if row.owner != row.actor
                     || result_revision != next(row.expected)?
                     || saved.value.revision == ControlRevision::ZERO
+                    || !super::telemetry::valid_retention(&saved.value)
                     || !saved.events.is_empty()
                 {
                     return Err(invalid_state());
@@ -331,23 +335,27 @@ pub(crate) fn validate_command_operation_ref(
                 let _ = closed_json::<SavedResult<ProviderAttachmentInfo>>(result)?;
             }
             "revoke-provider-attachment" => {
-                require_monotonic()?;
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
                 let _ = closed_json::<
                     SavedResult<super::provider::attachments::RevokedAttachmentReplay>,
                 >(result)?;
             }
             "set-provider-preference" => {
-                require_monotonic()?;
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
                 let _ = closed_json::<SavedResult<SetProviderPreference>>(result)?;
             }
-            "delete-context-set"
-            | "set-favorite"
-            | "revoke-pat"
-            | "revoke-oauth-grant"
-            | "unlink-oidc"
-            | "delete-provider-credential"
-            | "delete-provider-resource"
-            | "delete-provider-model" => {
+            "delete-provider-credential" | "delete-provider-resource" | "delete-provider-model" => {
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
+                let _ = closed_json::<SavedResult<()>>(result)?;
+            }
+            "delete-context-set" | "set-favorite" | "revoke-pat" | "revoke-oauth-grant"
+            | "unlink-oidc" => {
                 require_monotonic()?;
                 let _ = closed_json::<SavedResult<()>>(result)?;
             }

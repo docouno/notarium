@@ -47,8 +47,10 @@ pub enum SourceFolder {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewSource {
     pub scope: SourceScope,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub folder: Option<SourceFolder>,
     pub recursive: bool,
     pub classes: BTreeSet<DocClass>,
@@ -69,12 +71,15 @@ impl Default for ViewSource {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NotaDescriptor {
     pub kind: ViewKind,
     pub source: ViewSource,
     pub filter: FieldFilterAstV1,
     pub sort: SortSpec,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub group_by: Option<String>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub date_field: Option<String>,
     pub columns: Vec<GroupKey>,
     /// Authored presentation data survives projection and schema recompilation.

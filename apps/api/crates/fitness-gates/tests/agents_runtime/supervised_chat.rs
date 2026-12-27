@@ -3005,7 +3005,7 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
                 scope: personal.history.clone(),
                 thread: thread.clone(),
                 expected_leaf: human_entry.seq,
-                options,
+                options: options.clone(),
             },
         )
         .await
@@ -3078,6 +3078,22 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
     )
     .await;
     drop(step2);
+    let terminal = timeout(Duration::from_secs(15), async {
+        loop {
+            match sub.next().await {
+                StreamRead::Snapshot(s) if s.terminal.is_some() => break s.terminal,
+                StreamRead::Closed => break None,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal,
+        Some(RunTerminal::Finished),
+        "supervised run {run_id} must terminate with RunTerminal::Finished"
+    );
     timeout(Duration::from_secs(15), async {
         while supervisor.active_task_count() > 0 {
             sleep(Duration::from_millis(20)).await;
@@ -3139,6 +3155,205 @@ async fn sqlite_supervised_chat_cross_space_egress_and_referenced_notes() {
             w.reference.space_id == shared.history.space_id && w.reference.note_id == foreign_note
         }),
         "persisted branch egress scope must record foreign Space B note witness: {scope:?}"
+    );
+
+    // 3. Repeat on a clean untainted thread (no cross-Space referenced_notes)
+    //    so pre-existing thread taint cannot mask the Tool -> Model taint transition.
+    let clean_owner_auth = fixture
+        .control
+        .trusted_none(
+            PerimeterAttestation::attest_checked().with_human_management(),
+            budget(),
+        )
+        .await
+        .unwrap();
+    let clean_personal_scope =
+        SpaceContext::new(clean_owner_auth, personal.history.clone(), budget()).unwrap();
+    let clean_thread = ChatThreadId::from_bytes([0xe8; 16]);
+    fixture
+        .canonical
+        .create_chat(
+            clean_personal_scope.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.history.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([0xe9; 16]),
+                    hash: ContentDigest::from_bytes([0xe9; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: clean_thread.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    project_folder: None,
+                    title: "Clean thread cross-space tool run".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let clean_human = fixture
+        .canonical
+        .append_chat(
+            clean_personal_scope,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.history.clone(),
+                    actor: actor.clone(),
+                    key: CommandKey::from_bytes([0xea; 16]),
+                    hash: ContentDigest::from_bytes([0xea; 32]),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: clean_thread.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Check the note.".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: false,
+                },
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    assert!(
+        !clean_human.tainted,
+        "clean human entry must start untainted"
+    );
+    let clean_run_owner = AccountContext::new(
+        fixture
+            .control
+            .trusted_none(
+                PerimeterAttestation::attest_checked().with_human_management(),
+                budget(),
+            )
+            .await
+            .unwrap(),
+        budget(),
+    );
+    let clean_run_id = supervisor
+        .start(
+            clean_run_owner.clone(),
+            StartChatRun {
+                scope: personal.history.clone(),
+                thread: clean_thread.clone(),
+                expected_leaf: clean_human.seq,
+                options,
+            },
+        )
+        .await
+        .expect("clean supervised run start must succeed");
+    let mut clean_sub = supervisor
+        .subscribe(
+            clean_run_owner.clone(),
+            personal.history.clone(),
+            clean_thread.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("clean active run stream must be open");
+    let (mut c_step1, _) = tokio::select! {
+        req = timeout(Duration::from_secs(15), read_request(&listener)) => req.expect("clean step1 timed out"),
+        snap = async {
+            loop {
+                match clean_sub.next().await {
+                    StreamRead::Snapshot(s) if s.terminal.is_some() => break s,
+                    StreamRead::Closed => panic!("clean stream closed before step1"),
+                    _ => {}
+                }
+            }
+        } => panic!("clean run terminated before step1: {snap:?}"),
+    };
+    send_ollama(
+        &mut c_step1,
+        json!({
+            "role": "assistant",
+            "tool_calls": [{
+                "function": {
+                    "index": 0,
+                    "name": "get_note",
+                    "arguments": {"ref": foreign_note.as_str()}
+                }
+            }]
+        }),
+        "tool_calls",
+    )
+    .await;
+    drop(c_step1);
+    let (mut c_step2, _) = tokio::select! {
+        req = timeout(Duration::from_secs(15), read_request(&listener)) => req.expect("clean step2 timed out"),
+        snap = async {
+            loop {
+                match clean_sub.next().await {
+                    StreamRead::Snapshot(s) if s.terminal.is_some() => break s,
+                    StreamRead::Closed => panic!("clean stream closed before step2"),
+                    _ => {}
+                }
+            }
+        } => panic!("clean run terminated before step2: {snap:?}"),
+    };
+    send_ollama(
+        &mut c_step2,
+        json!({"role": "assistant", "content": "Clean thread done."}),
+        "stop",
+    )
+    .await;
+    drop(c_step2);
+    let clean_terminal = timeout(Duration::from_secs(15), async {
+        loop {
+            match clean_sub.next().await {
+                StreamRead::Snapshot(s) if s.terminal.is_some() => break s.terminal,
+                StreamRead::Closed => break None,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(clean_terminal, Some(RunTerminal::Finished));
+    timeout(Duration::from_secs(15), async {
+        while supervisor.active_task_count() > 0 {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let clean_head = branch(
+        &fixture,
+        &personal_scope,
+        &clean_thread,
+        ThreadEntrySeq::ZERO,
+    )
+    .await
+    .thread
+    .head;
+    let clean_branch = branch(&fixture, &personal_scope, &clean_thread, clean_head).await;
+    let clean_entries: Vec<_> = clean_branch
+        .entries
+        .iter()
+        .filter(|entry| entry.run.as_ref() == Some(&clean_run_id))
+        .collect();
+    assert_eq!(clean_entries.len(), 3);
+    assert!(
+        !clean_entries[0].tainted,
+        "first Model entry before cross-Space tool call must remain untainted"
+    );
+    assert!(
+        clean_entries[1].tainted,
+        "Tool entry after cross-Space get_note must be tainted"
+    );
+    assert!(
+        clean_entries[2].tainted,
+        "final Model entry after cross-Space tool call must inherit taint"
     );
     fixture.close().await;
 }

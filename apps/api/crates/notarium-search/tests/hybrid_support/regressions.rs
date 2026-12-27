@@ -136,13 +136,14 @@ async fn trashed_folder_hidden_in_overlay_and_authorized_documents(
     );
 
     let auth_docs = store
-        .read_authorized_documents_for_search(
+        .read_authorized_documents_for_search_bounded(
             ctx.clone(),
             vec![SearchDocumentTarget {
                 note_id: hidden.clone(),
                 revision,
                 projected_at: None,
             }],
+            16 * 1024 * 1024,
         )
         .await
         .unwrap();

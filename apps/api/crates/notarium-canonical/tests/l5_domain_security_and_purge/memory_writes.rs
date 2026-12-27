@@ -856,9 +856,10 @@ async fn check_move_history(
             .await
             .unwrap();
         let hits = store
-            .read_authorized_documents_for_search(
+            .read_authorized_documents_for_search_bounded(
                 nested_ctx.clone(),
                 vec![target(Some(seq)), target(None)],
+                16 * 1024 * 1024,
             )
             .await
             .unwrap();

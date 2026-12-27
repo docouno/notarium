@@ -746,3 +746,169 @@ async fn l3_postgres_and_s3_writer_cross_space_independence_and_epoch_takeover()
     s3_rt.shutdown().await.unwrap();
     fixtures.drop_pg_schema(&pg_s3_schema).await;
 }
+
+#[tokio::test]
+async fn write_group_isolates_corrupt_replayed_item_from_committed_sibling() {
+    use notarium_core::{
+        classes::DocClass,
+        ids::NoteId,
+        ports::{CreateNote, Mutation, NoteWritePort, Preconditions, SpaceContext},
+        receipt::CommandIdentity,
+    };
+
+    let temp = TempDataRoot::new("l3-group-corrupt-replay-isolation");
+    let cfg = CanonicalConfig::local_default(sample_installation_id(91), temp.data_root());
+    let (store, rt) = CanonicalRuntime::open(cfg).await.unwrap();
+
+    let owner = sample_principal_id(91);
+    let space = store
+        .create_space(CreateSpaceSpec {
+            space_id: sample_space_id(91),
+            incarnation: sample_incarnation(91),
+            root_folder_id: sample_folder_id(91),
+            kind: SpaceKind::Personal,
+            slug: "group-iso".into(),
+            owner: owner.clone(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let ctx = SpaceContext::new(
+        notarium_core::auth::EngineAuthContext::for_human(
+            notarium_core::auth::VerifiedHuman::attest(
+                owner.clone(),
+                notarium_core::ids::GrantId::from_bytes([91; 16]),
+                std::collections::BTreeMap::from([(
+                    space.scope.space_id.clone(),
+                    notarium_core::auth::SpaceGrant {
+                        role: notarium_core::auth::SpaceRole::Owner,
+                        read_classes: DocClass::all(),
+                        write_classes: DocClass::all(),
+                        project_root: None,
+                    },
+                )]),
+                false,
+            ),
+        ),
+        space.scope.clone(),
+        default_budget(),
+    )
+    .unwrap();
+
+    let note1 = NoteId::from_bytes([0x91; 16]);
+    let item1 = Mutation {
+        identity: CommandIdentity {
+            scope: space.scope.clone(),
+            actor: owner.clone(),
+            key: CommandKey::from_bytes([0x91; 16]),
+            hash: ContentDigest::from_bytes([0x91; 32]),
+        },
+        input: notarium_core::ports::BatchItem::Create(CreateNote {
+            folder_page: false,
+            note: note1.clone(),
+            parent: None,
+            slug: "first".into(),
+            class: DocClass::UserDoc,
+            carrier: "# First".into(),
+        }),
+        preconditions: Preconditions::default(),
+    };
+    let first = store
+        .accept_batch(
+            ctx.clone(),
+            notarium_core::ports::AcceptBatch {
+                items: vec![item1.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(first.items[0].is_ok());
+    let seq_after_first = store
+        .get_space(&space.scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+
+    // Corrupt item1's stored command_receipts sanitized_envelope_msgpack in SQLite.
+    let db_path = temp.data_root().canonical();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let updated = conn
+        .execute(
+            "UPDATE command_receipts SET sanitized_envelope_msgpack = X'ffff'
+             WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![space.scope.space_id.as_str(), item1.identity.key.as_str()],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    drop(conn);
+
+    // Submit a 2-item write group containing the corrupt replay AND a fresh note2.
+    let note2 = NoteId::from_bytes([0x92; 16]);
+    let item2 = Mutation {
+        identity: CommandIdentity {
+            scope: space.scope.clone(),
+            actor: owner,
+            key: CommandKey::from_bytes([0x92; 16]),
+            hash: ContentDigest::from_bytes([0x92; 32]),
+        },
+        input: notarium_core::ports::BatchItem::Create(CreateNote {
+            folder_page: false,
+            note: note2.clone(),
+            parent: None,
+            slug: "second".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Second".into(),
+        }),
+        preconditions: Preconditions::default(),
+    };
+    let group_err = store
+        .accept_batch(
+            ctx.clone(),
+            notarium_core::ports::AcceptBatch {
+                items: vec![item1, item2],
+            },
+        )
+        .await
+        .expect_err("corrupt replayed item must fail batch decode");
+    // Because sibling item2 committed, submit_write_group must preserve its
+    // outcome so batch_results reports CommitEffect::Unknown (never NotCommitted).
+    assert!(
+        matches!(
+            group_err,
+            PortError::Internal(ref f) | PortError::Unavailable(ref f)
+                if f.effect() == notarium_core::error::CommitEffect::Unknown
+        ),
+        "corrupt replayed item with committed sibling must report CommitEffect::Unknown, got {group_err:?}"
+    );
+    let seq_after_second = store
+        .get_space(&space.scope.space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    assert_eq!(
+        seq_after_second.get(),
+        seq_after_first.get() + 1,
+        "healthy sibling item2 must commit and advance space sequence by 1"
+    );
+    let committed_note2 = store
+        .get_note_metadata(
+            ctx,
+            notarium_core::ports::GetNote {
+                note: note2.clone(),
+                revision: None,
+                causal: notarium_core::receipt::CausalBasis::Await(Default::default()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        committed_note2.metadata.reference().note_id,
+        note2,
+        "sibling item2 must remain durably committed despite item1 replay decode failure"
+    );
+
+    drop(store);
+    rt.shutdown().await.unwrap();
+}

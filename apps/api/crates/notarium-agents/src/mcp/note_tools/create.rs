@@ -829,7 +829,13 @@ async fn witness_journaled_prefix(
     corpus::witness_create_prefix_probe(call, project, path).await
 }
 
-type JournaledLinksPrepared = (Vec<PreparedLink>, bool, LinkTargetScopes, LinkTargetNotes);
+struct JournaledLinksPrepared {
+    links: Vec<PreparedLink>,
+    space_metadata_probed: bool,
+    target_scopes: LinkTargetScopes,
+    target_notes: LinkTargetNotes,
+    trashed_replay_targets: BTreeSet<NoteId>,
+}
 
 async fn prepare_links_journaled(
     call: &ToolCallContext<'_>,
@@ -855,7 +861,13 @@ async fn prepare_links_journaled(
                 target,
             })
             .collect();
-        return Ok((links, false, BTreeSet::new(), BTreeMap::new()));
+        return Ok(JournaledLinksPrepared {
+            links,
+            space_metadata_probed: false,
+            target_scopes: BTreeSet::new(),
+            target_notes: BTreeMap::new(),
+            trashed_replay_targets: BTreeSet::new(),
+        });
     }
     let mut closure_probed = false;
     let mut closure_scopes = LinkTargetScopes::new();
@@ -925,6 +937,10 @@ async fn prepare_links_journaled(
         planned.space_metadata_probed
     };
     failed_scope.space_metadata_probed |= space_metadata_probed;
+    let mut pre_batch_snap: Option<(
+        notarium_core::model::HistoryScope,
+        notarium_core::ids::SpaceSeq,
+    )> = None;
     let mut batch_metas = if replayed && !planned.targets.is_empty() {
         let unique_planned_ids: Vec<NoteId> = planned
             .targets
@@ -934,14 +950,12 @@ async fn prepare_links_journaled(
             .into_iter()
             .collect();
         let scope = call.refresh_space(&placement.read_scope)?;
-        // Snapshot the Space sequence BEFORE the initial batch read so concurrent
-        // purges of previously admitted trashed targets are detected even if
-        // later links refresh only a subset.
-        if trashed_target_snap.is_none() {
-            let live_space =
-                super::super::session::readable_space(call, &scope.scope().space_id).await?;
-            *trashed_target_snap = Some((live_space.history, live_space.last_seq));
-        }
+        // Snapshot the Space sequence locally BEFORE the initial batch read so
+        // concurrent purges or drift of trashed replay targets are detected
+        // without polluting `trashed_target_snap` when no targets are trashed.
+        let live_space =
+            super::super::session::readable_space(call, &scope.scope().space_id).await?;
+        pre_batch_snap = Some((live_space.history, live_space.last_seq));
         match call
             .fetch_live_note_metadata_chunked(&scope, &unique_planned_ids)
             .await
@@ -1164,31 +1178,32 @@ async fn prepare_links_journaled(
     if loop_err.is_none() && stable.next().is_some() {
         loop_err = Some(invalid(ValidationReason::SourceMismatch));
     }
+    let mut admitted_trashed_ids = BTreeSet::new();
     if !trashed_replay_targets.is_empty()
-        && call.is_in_app()
-        && !call.egress_overflowed()
         && loop_err
             .as_ref()
             .is_none_or(notarium_core::auth::PendingTaint::commits_on_error)
     {
+        if trashed_target_snap.is_none() {
+            *trashed_target_snap = pre_batch_snap.clone();
+        }
         let trashed_res: Result<(), PortError> = async {
-            let scope = call.refresh_space(&placement.read_scope)?;
-            // If the Space advanced since the initial snapshot (e.g. a previously
-            // admitted trashed target was purged before a duplicate reference or
-            // loop completion), batch-revalidate all trashed replay targets while
-            // keeping the original metadata for container error witnesses.
+            let mut scope = call.refresh_space(&placement.read_scope)?;
+            // If the Space advanced since the pre-batch snapshot (e.g. a
+            // previously admitted trashed target was purged, restored, or moved),
+            // batch-revalidate all trashed replay targets under live reconfined
+            // authorization for both InAppProvider and ExternalMcp.
             let live_space =
                 super::super::session::readable_space(call, &scope.scope().space_id).await?;
-            let changed_since_snap = match trashed_target_snap {
-                Some((snap_history, snap_seq)) => {
-                    snap_history != &live_space.history || live_space.last_seq > *snap_seq
-                }
-                None => {
-                    *trashed_target_snap = Some((live_space.history, live_space.last_seq));
-                    false
-                }
-            };
-            if changed_since_snap && loop_err.is_none() {
+            let changed_since_snap = pre_batch_snap
+                .as_ref()
+                .is_some_and(|(h, seq)| h != &live_space.history || live_space.last_seq > *seq);
+            let mut reval_err: Option<PortError> = None;
+            let mut trashed_to_witness: Vec<(
+                Option<FolderId>,
+                notarium_core::classes::ClassifiedMetadata,
+            )> = Vec::new();
+            if changed_since_snap {
                 let unique_trashed_ids: Vec<NoteId> = trashed_replay_targets
                     .iter()
                     .map(|(note, _, _)| note.clone())
@@ -1198,34 +1213,82 @@ async fn prepare_links_journaled(
                 let live_metas = call
                     .fetch_live_note_metadata_chunked(&scope, &unique_trashed_ids)
                     .await?;
-                for id in &unique_trashed_ids {
-                    let Some(live) = live_metas.get(id) else {
-                        return Err(DomainError::ResourceNotFound.into());
+                if call.is_in_app() {
+                    scope = call.reconfine_post_write_keeping_caches(scope).await?;
+                }
+                for (note_id, planned_project, _) in &trashed_replay_targets {
+                    let Some(live) = live_metas.get(note_id) else {
+                        reval_err.get_or_insert_with(|| DomainError::ResourceNotFound.into());
+                        continue;
                     };
                     if live.lifecycle() == Lifecycle::Purged
                         || super::is_note_metadata_hidden(live, true)
+                        || live.listing(scope.auth()).is_err()
                     {
-                        return Err(DomainError::ResourceNotFound.into());
+                        reval_err.get_or_insert_with(|| DomainError::ResourceNotFound.into());
+                        continue;
+                    }
+                    let live_project = live.current_project().map(|p| p.folder_id);
+                    link_target_notes
+                        .entry(note_id.clone())
+                        .or_default()
+                        .insert(live_project.clone());
+                    link_target_scopes.insert((live_project.clone(), live.current_class()));
+                    if let Err(err) = corpus::admit_note_metadata_write(call, &scope, live).await {
+                        if corpus::hidden(&err) {
+                            reval_err.get_or_insert_with(|| DomainError::ResourceNotFound.into());
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if live.lifecycle() == Lifecycle::Active {
+                        if call.is_in_app() && !call.egress_overflowed() {
+                            if let Err(err) = corpus::note_metadata(call, &scope, live).await {
+                                if corpus::hidden(&err) {
+                                    reval_err.get_or_insert_with(|| {
+                                        DomainError::ResourceNotFound.into()
+                                    });
+                                    continue;
+                                }
+                                return Err(err);
+                            }
+                            if live_project != *planned_project {
+                                corpus::witness_folder_project_change(call, &scope)?;
+                            }
+                        }
+                    } else {
+                        admitted_trashed_ids.insert(note_id.clone());
+                        trashed_to_witness.push((planned_project.clone(), live.clone()));
+                    }
+                }
+            } else {
+                for (note_id, planned_project, observed) in &trashed_replay_targets {
+                    admitted_trashed_ids.insert(note_id.clone());
+                    trashed_to_witness.push((planned_project.clone(), observed.clone()));
+                }
+            }
+            if call.is_in_app() && !call.egress_overflowed() && !trashed_to_witness.is_empty() {
+                let mut preload_ids = BTreeSet::new();
+                let preload_metas: Vec<_> = trashed_to_witness
+                    .iter()
+                    .filter(|(_, meta)| preload_ids.insert(meta.reference().note_id.clone()))
+                    .map(|(_, meta)| meta.clone())
+                    .collect();
+                super::preload_hidden_note_containers(call, &scope, &preload_metas).await?;
+                scope = call.reconfine_post_write_keeping_caches(scope).await?;
+                for (planned_project, meta) in &trashed_to_witness {
+                    let meta_project = meta.current_project().map(|p| p.folder_id);
+                    let (container_project, next_scope) =
+                        super::witness_hidden_note_container(call, &scope, meta, reconfinement)
+                            .await?;
+                    scope = next_scope;
+                    if meta_project != *planned_project || container_project != *planned_project {
+                        corpus::witness_folder_project_change(call, &scope)?;
                     }
                 }
             }
-            let mut preload_ids = BTreeSet::new();
-            let preload_metas: Vec<_> = trashed_replay_targets
-                .iter()
-                .filter(|(note, _, _)| preload_ids.insert(note))
-                .map(|(_, _, observed)| observed.clone())
-                .collect();
-            super::preload_hidden_note_containers(call, &scope, &preload_metas).await?;
-            let mut scope = call.reconfine_post_write_keeping_caches(scope).await?;
-            for (_, planned_project, observed) in &trashed_replay_targets {
-                let observed_project = observed.current_project().map(|p| p.folder_id);
-                let (container_project, next_scope) =
-                    super::witness_hidden_note_container(call, &scope, observed, reconfinement)
-                        .await?;
-                scope = next_scope;
-                if observed_project != *planned_project || container_project != *planned_project {
-                    corpus::witness_folder_project_change(call, &scope)?;
-                }
+            if let Some(err) = reval_err {
+                return Err(err);
             }
             Ok(())
         }
@@ -1239,12 +1302,13 @@ async fn prepare_links_journaled(
         failed_scope.link_target_scopes.extend(link_target_scopes);
         return Err(err);
     }
-    Ok((
+    Ok(JournaledLinksPrepared {
         links,
         space_metadata_probed,
-        link_target_scopes,
-        link_target_notes,
-    ))
+        target_scopes: link_target_scopes,
+        target_notes: link_target_notes,
+        trashed_replay_targets: admitted_trashed_ids,
+    })
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1263,6 +1327,11 @@ async fn execute(
     links: Vec<PreparedLink>,
     links_probed: bool,
     link_target_notes: LinkTargetNotes,
+    trashed_replay_targets: BTreeSet<NoteId>,
+    trashed_target_snap: Option<&(
+        notarium_core::model::HistoryScope,
+        notarium_core::ids::SpaceSeq,
+    )>,
     pre_write: &notarium_core::ports::BranchEgressScope,
     failed_scope: &mut FailedCreateScope,
     writer_error: Option<&mut Option<DomainError>>,
@@ -1704,6 +1773,8 @@ async fn execute(
                                 &wide_scope,
                                 pre_write,
                                 &link_target_notes,
+                                &trashed_replay_targets,
+                                trashed_target_snap,
                             ))
                             .await
                             .map_err(|err| call.collapse_hidden(err))?;
@@ -1812,6 +1883,7 @@ async fn execute(
         links,
         link_target_scopes: std::mem::take(&mut failed_scope.link_target_scopes),
         link_target_notes,
+        trashed_replay_targets,
         committed,
         parent,
         post_scope: unpinned_post_scope,
@@ -1824,8 +1896,39 @@ async fn verify_committed_create_targets(
     live_read: &SpaceContext,
     pre_commit: &notarium_core::ports::BranchEgressScope,
     target_notes: &LinkTargetNotes,
+    trashed_replay_targets: &BTreeSet<NoteId>,
+    trashed_target_snap: Option<&(
+        notarium_core::model::HistoryScope,
+        notarium_core::ids::SpaceSeq,
+    )>,
 ) -> Result<(bool, bool, SpaceContext), PortError> {
-    if !call.is_in_app() || target_notes.is_empty() {
+    if !call.is_in_app() {
+        if !trashed_replay_targets.is_empty()
+            && let Some((snap_history, snap_seq)) = trashed_target_snap
+        {
+            let live_space =
+                super::super::session::readable_space(call, &live_read.scope().space_id).await?;
+            if &live_space.history != snap_history || live_space.last_seq > *snap_seq {
+                let ids: Vec<NoteId> = trashed_replay_targets.iter().cloned().collect();
+                let metas = call
+                    .fetch_live_note_metadata_chunked(live_read, &ids)
+                    .await?;
+                for id in &ids {
+                    let Some(live) = metas.get(id) else {
+                        return Err(DomainError::ResourceNotFound.into());
+                    };
+                    if live.lifecycle() == Lifecycle::Purged
+                        || super::is_note_metadata_hidden(live, true)
+                        || live.listing(live_read.auth()).is_err()
+                    {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                }
+            }
+        }
+        return Ok((false, false, live_read.clone()));
+    }
+    if target_notes.is_empty() && trashed_replay_targets.is_empty() {
         return Ok((false, false, live_read.clone()));
     }
     // Use an unpinned Space-read scope when Space-wide consent is active so a
@@ -1836,19 +1939,31 @@ async fn verify_committed_create_targets(
     if !crate::mcp::egress_allowed_under_scope(&query_scope, &pre_delta) {
         return Err(DomainError::ResourceNotFound.into());
     }
-    // Targets already trashed during replay planning were container-witnessed
-    // once and emitted no `NoteEgressWitness`; only live-witnessed targets need
-    // post-write metadata re-verification and replacement.
     let pre_note_ids: BTreeSet<&NoteId> = pre_delta
         .notes
         .iter()
         .map(|w| &w.reference.note_id)
         .collect();
-    let target_ids: Vec<NoteId> = target_notes
+    let mut target_id_set: BTreeSet<NoteId> = target_notes
         .keys()
         .filter(|id| pre_note_ids.contains(id))
         .cloned()
         .collect();
+    if !trashed_replay_targets.is_empty() {
+        let should_recheck_trashed = match trashed_target_snap {
+            Some((snap_history, snap_seq)) => {
+                let live_space =
+                    super::super::session::readable_space(call, &query_scope.scope().space_id)
+                        .await?;
+                &live_space.history != snap_history || live_space.last_seq > *snap_seq
+            }
+            None => true,
+        };
+        if should_recheck_trashed {
+            target_id_set.extend(trashed_replay_targets.iter().cloned());
+        }
+    }
+    let target_ids: Vec<NoteId> = target_id_set.into_iter().collect();
     if target_ids.is_empty() {
         return Ok((false, false, query_scope));
     }
@@ -1969,10 +2084,16 @@ async fn result(
     )
     .await
     .map_err(receipt_error)?;
-    let (targets_drifted, any_targets_checked, freshest_wide) =
-        verify_committed_create_targets(call, &live_read, &pre_commit, &draft.link_target_notes)
-            .await
-            .map_err(receipt_error)?;
+    let (targets_drifted, any_targets_checked, freshest_wide) = verify_committed_create_targets(
+        call,
+        &live_read,
+        &pre_commit,
+        &draft.link_target_notes,
+        &draft.trashed_replay_targets,
+        trashed_target_snap.as_ref(),
+    )
+    .await
+    .map_err(receipt_error)?;
     let confined = if call.is_in_app() {
         freshest_wide
             .clone()
@@ -2100,7 +2221,13 @@ pub(super) async fn create_one(
         failed_scope.space_metadata_probed = placement.project.space_metadata_probed;
         let prepared =
             PreparedDraft::new(call, &placement, input.draft, input.folder_page, 0, None)?;
-        let (links, probed, link_target_scopes, link_target_notes) = prepare_links_journaled(
+        let JournaledLinksPrepared {
+            links,
+            space_metadata_probed: probed,
+            target_scopes: link_target_scopes,
+            target_notes: link_target_notes,
+            trashed_replay_targets,
+        } = prepare_links_journaled(
             call,
             &placement,
             &prepared,
@@ -2118,6 +2245,8 @@ pub(super) async fn create_one(
             links,
             probed,
             link_target_notes,
+            trashed_replay_targets,
+            trashed_target_snap.as_ref(),
             &pre_commit,
             &mut failed_scope,
             None,
@@ -2160,6 +2289,7 @@ struct CreatedDraft {
     links: Vec<PreparedLink>,
     link_target_scopes: LinkTargetScopes,
     link_target_notes: LinkTargetNotes,
+    trashed_replay_targets: BTreeSet<NoteId>,
     committed: Committed<NoteRevision>,
     parent: FolderId,
     post_scope: SpaceContext,
@@ -2209,7 +2339,13 @@ async fn create_draft(
         }
     }
     failed_scope.space_metadata_probed = placement.project.space_metadata_probed;
-    let (links, probed, link_target_scopes, link_target_notes) = prepare_links_journaled(
+    let JournaledLinksPrepared {
+        links,
+        space_metadata_probed: probed,
+        target_scopes: link_target_scopes,
+        target_notes: link_target_notes,
+        trashed_replay_targets,
+    } = prepare_links_journaled(
         call,
         placement,
         &prepared,
@@ -2230,6 +2366,8 @@ async fn create_draft(
         links,
         probed,
         link_target_notes,
+        trashed_replay_targets,
+        trashed_target_snap.as_ref(),
         pre_write,
         failed_scope,
         Some(writer_error),
@@ -2499,6 +2637,26 @@ async fn render_created_batch(
         )?;
     }
     if !call.is_in_app() {
+        let mut all_trashed_replay = BTreeSet::new();
+        for (_, draft, _) in &items {
+            all_trashed_replay.extend(draft.trashed_replay_targets.iter().cloned());
+        }
+        if !all_trashed_replay.is_empty() {
+            let live_read = items
+                .last()
+                .map(|(_, draft, _)| draft.post_scope.clone())
+                .unwrap_or_else(|| placement.read_scope.clone());
+            let _ = verify_committed_create_targets(
+                call,
+                &live_read,
+                pre_commit,
+                &LinkTargetNotes::new(),
+                &all_trashed_replay,
+                batch_trashed_target_snap,
+            )
+            .await
+            .map_err(receipt_error)?;
+        }
         for (index, draft, link_error) in items {
             let mut value = json!({
                 "noteId": draft.committed.value.note,
@@ -2519,6 +2677,7 @@ async fn render_created_batch(
     Box::pin(async {
         let expected_project = &placement.project.reference.folder_id;
         let mut all_target_notes = LinkTargetNotes::new();
+        let mut all_trashed_replay = BTreeSet::new();
         for (_, draft, _) in &items {
             for (note, projects) in &draft.link_target_notes {
                 all_target_notes
@@ -2526,6 +2685,7 @@ async fn render_created_batch(
                     .or_default()
                     .extend(projects.iter().cloned());
             }
+            all_trashed_replay.extend(draft.trashed_replay_targets.iter().cloned());
         }
         let batch_unpinned = items
             .last()
@@ -2562,9 +2722,16 @@ async fn render_created_batch(
         .await
         .map_err(receipt_error)?;
         let (targets_drifted, any_targets_checked, freshest_wide) =
-            verify_committed_create_targets(call, &live_read, pre_commit, &all_target_notes)
-                .await
-                .map_err(receipt_error)?;
+            verify_committed_create_targets(
+                call,
+                &live_read,
+                pre_commit,
+                &all_target_notes,
+                &all_trashed_replay,
+                batch_trashed_target_snap,
+            )
+            .await
+            .map_err(receipt_error)?;
         let confined = freshest_wide
             .clone()
             .restrict_to_project(&placement.project.reference)

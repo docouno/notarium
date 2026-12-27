@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceSchemaSnapshot {
+    #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
     pub revision: Option<RevisionId>,
     pub fields: BTreeMap<String, FieldSchema>,
 }

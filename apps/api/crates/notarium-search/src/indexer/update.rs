@@ -148,15 +148,23 @@ pub(super) async fn apply(
         .map_err(|_| IndexError::Inconsistent)??
     };
 
-    let mut updated_notes = Vec::new();
+    let mut updated_note_ids = Vec::new();
     let mut missing_or_denied = Vec::new();
-    for ids in active.chunks(200) {
-        for (id, carrier) in build::selected_notes(cx.services, cx.budget(), &cutoff, ids).await? {
+    let mut staged_notes: Option<SeedLease> = None;
+    let mut saved_folder_count = old_folder_count;
+    let mut offset = 0usize;
+    while offset < active.len() {
+        let slice = &active[offset..(offset + 200).min(active.len())];
+        let fetched = build::selected_notes(cx.services, cx.budget(), &cutoff, slice).await?;
+        let step = fetched.len();
+        let mut batch_notes = Vec::with_capacity(step);
+        for (id, carrier) in fetched {
             if let Some(row) = carrier
                 && let Some(content) = build::prepare_note(cx, &row)
             {
                 let folder = disk.folders.get_or_insert_shared(&row.parent_folder_id)?;
-                updated_notes.push(PreparedNote {
+                updated_note_ids.push(row.note_id.clone());
+                batch_notes.push(PreparedNote {
                     row,
                     content,
                     folder,
@@ -165,6 +173,35 @@ pub(super) async fn apply(
                 missing_or_denied.push(id);
             }
         }
+        if !batch_notes.is_empty() {
+            let needs_folders = disk.folders.len() != saved_folder_count;
+            let folders_snapshot = needs_folders.then(|| disk.folders.clone());
+            let prev_saved = saved_folder_count;
+            let layout = disk.layout.clone();
+            let lexical_stage = lexical.clone();
+            let writers = cx.services.writers.clone();
+            let lease = tokio::task::spawn_blocking(move || -> Result<SeedLease, IndexError> {
+                if let Some(dict) = folders_snapshot {
+                    build::save_new_folders(&layout, &dict, prev_saved)?;
+                }
+                let updates: Vec<_> = batch_notes
+                    .iter()
+                    .map(|note| Update::Note {
+                        content: &note.content,
+                        title: &note.row.title,
+                        folder: note.folder,
+                    })
+                    .collect();
+                Ok(lexical_stage.stage_updates(&writers, &updates)?)
+            })
+            .await
+            .map_err(|_| IndexError::Inconsistent)??;
+            if needs_folders {
+                saved_folder_count = disk.folders.len();
+            }
+            staged_notes = Some(lease);
+        }
+        offset += step.max(1);
     }
     if !missing_or_denied.is_empty() {
         let lexical_check = lexical.clone();
@@ -194,41 +231,36 @@ pub(super) async fn apply(
     )
     .await?;
     let has_chat_removed = !chat.removed.is_empty();
-    let updated_note_ids: Vec<NoteId> = updated_notes
-        .iter()
-        .map(|note| note.row.note_id.clone())
-        .collect();
     let deleted_ids: Vec<NoteId> = deleted.iter().cloned().collect();
 
-    let needs_folders = disk.folders.len() != old_folder_count;
+    let needs_folders = disk.folders.len() != saved_folder_count;
     let folders_snapshot = needs_folders.then(|| disk.folders.clone());
     let layout = disk.layout.clone();
     let writers = cx.services.writers.clone();
     let lexical_apply = lexical.clone();
     let chat_removed = chat.removed;
+    let combined_staged = match (staged_notes, chat.staged) {
+        (Some(notes_lease), Some(chat_lease)) => {
+            drop(notes_lease);
+            Some(chat_lease)
+        }
+        (notes_lease, chat_lease) => notes_lease.or(chat_lease),
+    };
     let new_commit_id = tokio::task::spawn_blocking(move || -> Result<Option<u64>, IndexError> {
         if let Some(dict) = folders_snapshot {
-            build::save_new_folders(&layout, &dict, old_folder_count)?;
+            build::save_new_folders(&layout, &dict, saved_folder_count)?;
         }
-        let mut updates =
-            Vec::with_capacity(chat_removed.len() + deleted.len() + updated_notes.len());
+        let mut updates = Vec::with_capacity(chat_removed.len() + deleted.len());
         for (thread, seq) in &chat_removed {
             updates.push(Update::RemoveChat(thread, *seq));
         }
         for id in &deleted {
             updates.push(Update::RemoveNote(id));
         }
-        for note in &updated_notes {
-            updates.push(Update::Note {
-                content: &note.content,
-                title: &note.row.title,
-                folder: note.folder,
-            });
-        }
-        if updates.is_empty() && chat.staged.is_none() {
+        if updates.is_empty() && combined_staged.is_none() {
             return Ok(None);
         }
-        lexical_apply.commit_updates(&writers, &updates, chat.staged)?;
+        lexical_apply.commit_updates(&writers, &updates, combined_staged)?;
         if !chat_removed.is_empty() {
             lexical_apply.merge_deleted(&writers)?;
         }

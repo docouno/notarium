@@ -214,8 +214,10 @@ fn checked_ordinal(ordinal: usize) -> Result<u32, PortError> {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ScratchSource {
     dense: u32,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     parent: Option<FolderId>,
     visible: bool,
     replace_links: bool,

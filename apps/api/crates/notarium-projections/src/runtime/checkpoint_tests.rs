@@ -759,8 +759,9 @@ async fn exercise(
     assert_ne!(registered.digest.as_bytes(), &wrong_digest);
     assert_eq!(registered.graph_seq, q);
     assert!(!registered.file_nonce.is_empty());
-    let published_q =
-        engine.checkpoint_path(generation, &scope.space_id, q, &registered.file_nonce);
+    let published_q = engine
+        .checkpoint_path(generation, &scope.space_id, q, &registered.file_nonce)
+        .expect("registered checkpoint must have valid hex file_nonce");
     assert_eq!(
         canonical
             .read_space(&scope.space_id)

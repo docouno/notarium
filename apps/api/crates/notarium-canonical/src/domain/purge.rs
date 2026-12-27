@@ -877,7 +877,7 @@ pub(crate) async fn mint_and_purge_impl(
     }
     fp_hasher.update(&[0]);
     fp_hasher.update(encrypted_digest.as_bytes());
-    let idemp = derive_command_identity_spec(
+    let mut idemp = derive_command_identity_spec(
         &ctx,
         &request.identity,
         "mint_and_purge",
@@ -894,6 +894,7 @@ pub(crate) async fn mint_and_purge_impl(
             ),
         ]),
     );
+    idemp.require_receipt_detail = true;
 
     store
         .inner
@@ -932,7 +933,7 @@ pub(crate) async fn mint_and_purge_impl(
     if let Some((mut receipt, mut receipt_epoch)) = existing {
         if receipt.status != "completed" {
             let mut delivery_taint = receipt.pending_taint;
-            if let Some((pending, _, resume_taint)) = deadline
+            if let Some((pending, pending_response, resume_taint)) = deadline
                 .prepare(&ctx.budget, || {
                     load_pending_purge_for_idempotency(store, &space_rec.scope, &idemp, &ctx.budget)
                 })
@@ -943,6 +944,49 @@ pub(crate) async fn mint_and_purge_impl(
                 })?
             {
                 delivery_taint.merge(resume_taint);
+                if pending.canonical_seq != receipt.canonical_seq
+                    || pending.scope != space_rec.scope
+                {
+                    delivery_taint.discard();
+                    return Err(crate::writer::replay::corrupt_replayed_target(
+                        "pending purge sequence or scope does not match command receipt",
+                    ));
+                }
+                let pending_stored: StoredCommittedMintAndPurgeV1 =
+                    match decode_and_verify_replayed_purge_receipt(
+                        &pending_response,
+                        &pending.scope,
+                        pending.canonical_seq,
+                        &idemp,
+                    ) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            delivery_taint.discard();
+                            return Err(err);
+                        }
+                    };
+                let receipt_stored: StoredCommittedMintAndPurgeV1 =
+                    match decode_and_verify_replayed_purge_receipt(
+                        &receipt.response_blob,
+                        &space_rec.scope,
+                        receipt.canonical_seq,
+                        &idemp,
+                    ) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            delivery_taint.discard();
+                            return Err(err);
+                        }
+                    };
+                if pending_stored.old_note != receipt_stored.old_note
+                    || pending_stored.new_note != receipt_stored.new_note
+                    || pending_stored.receipt != receipt_stored.receipt
+                {
+                    delivery_taint.discard();
+                    return Err(crate::writer::replay::corrupt_replayed_target(
+                        "pending purge response does not match command receipt",
+                    ));
+                }
                 store.record_replayed_erasure(
                     &pending.scope,
                     pending.active_epoch,
@@ -950,7 +994,8 @@ pub(crate) async fn mint_and_purge_impl(
                     true,
                 );
                 finish_committed_purge(store, &pending, &ctx.budget, &deadline).await?;
-                receipt.pending_taint = delivery_taint;
+                delivery_taint.commit(ctx.auth());
+                return Ok(receipt_stored.into_committed(true));
             } else if let Some((completed, completed_epoch)) = deadline
                 .prepare(&ctx.budget, || {
                     load_completed_receipt_for_idempotency(
@@ -2307,13 +2352,32 @@ async fn load_pending_purge_for_idempotency(
                     return Err(DomainError::IdempotencyKeyReused.into());
                 }
                 let pending_taint = idemp_cl.authorize_replay_match_tx(tx, &srec).await?;
-                let old_note_id = NoteId::parse(&old_note_raw).map_err(|_| {
-                    internal_not_committed("corrupt_pending_purge_note", "invalid old_note_id")
-                })?;
-                let retirement_ids: Vec<String> =
-                    serde_json::from_str(&ret_json).map_err(|err| {
-                        internal_not_committed("corrupt_pending_purge_ret", err.to_string())
-                    })?;
+                let old_note_id = match NoteId::parse(&old_note_raw) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        pending_taint.discard();
+                        return Err(internal_not_committed(
+                            "corrupt_pending_purge_note",
+                            "invalid old_note_id",
+                        ));
+                    }
+                };
+                if !idemp_cl.matches_note_target(&old_note_id) {
+                    pending_taint.discard();
+                    return Err(crate::writer::replay::corrupt_replayed_target(
+                        "pending purge old_note_id does not match command target",
+                    ));
+                }
+                let retirement_ids: Vec<String> = match serde_json::from_str(&ret_json) {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        pending_taint.discard();
+                        return Err(internal_not_committed(
+                            "corrupt_pending_purge_ret",
+                            err.to_string(),
+                        ));
+                    }
+                };
 
                 Ok(Some((
                     PendingPurgeExecution {

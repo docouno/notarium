@@ -44,6 +44,63 @@ pub(crate) fn open_existing_private_state_dir(parent: &Dir, name: &OsStr) -> io:
     platform::verify_private_dir(&dir)?;
     Ok(dir)
 }
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedGenerationDir {
+    space_dir: String,
+    generation_dir: String,
+    space_identity: FileIdentity,
+    generation_identity: FileIdentity,
+    created: bool,
+}
+
+impl PreparedGenerationDir {
+    pub(crate) fn prepare(
+        private: &Dir,
+        space_dir: String,
+        generation_dir: String,
+    ) -> io::Result<Self> {
+        let space = open_private_state_dir(private, &space_dir)?;
+        let space_identity = platform::directory_identity(&space)?;
+        let existed = open_existing_private_state_dir(&space, OsStr::new(&generation_dir)).is_ok();
+        let dir = open_private_state_dir(&space, &generation_dir)?;
+        let generation_identity = platform::directory_identity(&dir)?;
+        Ok(Self {
+            space_dir,
+            generation_dir,
+            space_identity,
+            generation_identity,
+            created: !existed,
+        })
+    }
+
+    pub(crate) fn verify(&self, private: &Dir) -> io::Result<()> {
+        let space = open_existing_private_state_dir(private, OsStr::new(&self.space_dir))?;
+        if platform::directory_identity(&space)? != self.space_identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private vault state directory was replaced",
+            ));
+        }
+        let dir = open_existing_private_state_dir(&space, OsStr::new(&self.generation_dir))?;
+        if platform::directory_identity(&dir)? != self.generation_identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private vault generation directory was replaced",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cleanup_empty(&self, private: &Dir) {
+        if !self.created {
+            return;
+        }
+        if let Ok(space) = open_existing_private_state_dir(private, OsStr::new(&self.space_dir)) {
+            let _ = space.remove_dir(&self.generation_dir);
+        }
+    }
+}
 pub use roots::{ValidatedRoots, platform_data_root};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

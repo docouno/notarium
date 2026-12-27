@@ -126,7 +126,7 @@ pub(super) fn prepare(
         let mut ids = BTreeSet::new();
         if input.tool_calls.len() > MAX_TURN_CALLS
             || input.tool_calls.iter().any(|call| {
-                CommandKey::parse(call.id.as_str()).is_err() || !ids.insert(call.id.as_str())
+                CommandKey::parse_v1(call.id.as_str()).is_err() || !ids.insert(call.id.as_str())
             })
         {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
@@ -288,8 +288,10 @@ pub(super) fn authorize_recorded_egress_delta(
 #[derive(sqlx::FromRow)]
 pub(super) struct PayloadRow {
     pub(super) entry_seq: i64,
+    pub(super) parent_seq: Option<i64>,
     pub(super) revision_id: String,
     pub(super) kind: String,
+    pub(super) human_origin: i32,
     pub(super) author_id: String,
     pub(super) agent_run_id: Option<String>,
     pub(super) tool_call_id: Option<String>,
@@ -305,11 +307,30 @@ pub(super) struct PayloadRow {
 
 impl PayloadRow {
     fn check_egress_anchor_invariant(&self) -> Result<(), PortError> {
-        if self.has_branch_egress_json != 0 && self.egress_anchor_seq != Some(self.entry_seq) {
+        if self.human_origin != 0 && self.human_origin != 1 {
+            return Err(internal_not_committed(
+                "corrupt_human_origin",
+                format!(
+                    "chat entry {} has invalid human_origin {}",
+                    self.entry_seq, self.human_origin
+                ),
+            ));
+        }
+        if self.has_branch_egress_json != 0 {
+            if self.egress_anchor_seq != Some(self.entry_seq) || self.human_origin != 0 {
+                return Err(internal_not_committed(
+                    "corrupt_egress_anchor",
+                    format!(
+                        "chat entry {} has invalid own branch_egress_json (anchor={:?}, human_origin={})",
+                        self.entry_seq, self.egress_anchor_seq, self.human_origin
+                    ),
+                ));
+            }
+        } else if self.parent_seq.is_none() && self.egress_anchor_seq.is_some() {
             return Err(internal_not_committed(
                 "corrupt_egress_anchor",
                 format!(
-                    "chat entry {} has branch_egress_json without matching egress_anchor_seq ({:?})",
+                    "root chat entry {} has egress_anchor_seq ({:?}) without branch_egress_json",
                     self.entry_seq, self.egress_anchor_seq
                 ),
             ));
@@ -377,104 +398,60 @@ impl PayloadRow {
     }
 }
 
+pub(super) struct DecodedEgressAnchor {
+    pub(super) branch_depth: i32,
+    pub(super) scope: Arc<BranchEgressScope>,
+}
+
 pub(super) async fn load_egress_scopes_for_rows_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     thread_id: &ChatThreadId,
+    thread_kind: ChatThreadKind,
     rows: &[PayloadRow],
     total_bytes: &mut usize,
 ) -> Result<HashMap<i64, Arc<BranchEgressScope>>, PortError> {
     let mut distinct_anchors = BTreeSet::new();
     for row in rows {
-        if row.kind != "human"
-            && let Some(anchor) = row.egress_anchor_seq
-        {
+        row.check_egress_anchor_invariant()?;
+        if let Some(anchor) = row.egress_anchor_seq {
             distinct_anchors.insert(anchor);
         }
     }
-    load_egress_anchors_by_seq_tx(tx, space_id, thread_id, &distinct_anchors, total_bytes).await
+    let decoded =
+        load_egress_anchors_by_seq_tx(tx, space_id, thread_id, &distinct_anchors, total_bytes)
+            .await?;
+    let refs: Vec<(&ChatThreadId, ChatThreadKind, &PayloadRow)> = rows
+        .iter()
+        .map(|row| (thread_id, thread_kind, row))
+        .collect();
+    verify_egress_anchor_inheritance_batch_tx(tx, space_id, &refs, |_, seq| {
+        decoded.get(&seq).map(|anchor| anchor.branch_depth)
+    })
+    .await?;
+    Ok(decoded
+        .into_iter()
+        .map(|(seq, anchor)| (seq, anchor.scope))
+        .collect())
 }
 
 const MAX_AGGREGATE_EGRESS_ANCHOR_BYTES: usize = 8 * 1024 * 1024;
 
-async fn load_egress_anchors_by_seq_tx(
-    tx: &mut BackendConn<'_>,
-    space_id: &SpaceId,
-    thread_id: &ChatThreadId,
-    anchors: &BTreeSet<i64>,
-    total_bytes: &mut usize,
-) -> Result<HashMap<i64, Arc<BranchEgressScope>>, PortError> {
-    if anchors.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let all: Vec<i64> = anchors.iter().copied().collect();
-    let mut decoded = HashMap::with_capacity(anchors.len());
-    for chunk in all.chunks(32) {
-        let part: Vec<(i64, Option<String>)> = match tx {
-            BackendConn::Sqlite(conn) => {
-                let encoded = serde_json::to_string(chunk).map_err(|error| {
-                    internal_not_committed("encode_egress_anchor_seqs", error.to_string())
-                })?;
-                sqlx::query_as(
-                    "SELECT entry_seq, branch_egress_json FROM chat_entries
-                     WHERE space_id = ?1 AND thread_id = ?2
-                       AND entry_seq IN (SELECT value FROM json_each(?3))",
-                )
-                .bind(space_id.as_str())
-                .bind(thread_id.as_str())
-                .bind(encoded)
-                .fetch_all(&mut **conn)
-                .await
-                .map_err(|error| {
-                    internal_not_committed("sqlite_egress_anchors_batch", error.to_string())
-                })?
-            }
-            BackendConn::Postgres(conn) => sqlx::query_as(
-                "SELECT entry_seq, branch_egress_json FROM chat_entries
-                 WHERE space_id = $1 AND thread_id = $2
-                   AND entry_seq = ANY($3::BIGINT[])",
-            )
-            .bind(space_id.as_str())
-            .bind(thread_id.as_str())
-            .bind(chunk)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|error| crate::runtime::pg_read_error("pg_egress_anchors_batch", error))?,
-        };
-        for (_, raw) in &part {
-            if let Some(json) = raw.as_deref() {
-                *total_bytes = total_bytes.saturating_add(json.len());
-                if *total_bytes > MAX_AGGREGATE_EGRESS_ANCHOR_BYTES {
-                    return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
-                }
-            }
-        }
-        for (seq, raw) in part {
-            let Some(raw) = raw else {
-                return Err(internal_not_committed(
-                    "corrupt_egress_anchor",
-                    format!("branch egress anchor {seq} has null branch_egress_json"),
-                ));
-            };
-            decoded.insert(seq, Arc::new(decode_egress_scope(space_id, &raw)?));
-        }
-    }
-    Ok(decoded)
-}
+type ParentAnchorInfo = (Option<i64>, i32, Option<String>);
 
-async fn load_egress_anchors_for_space_tx(
+async fn load_parent_anchor_info_batch_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
-    anchors: &BTreeSet<(ChatThreadId, i64)>,
-    total_bytes: &mut usize,
-) -> Result<HashMap<(ChatThreadId, i64), Arc<BranchEgressScope>>, PortError> {
-    if anchors.is_empty() {
+    parents: &BTreeSet<(ChatThreadId, i64)>,
+) -> Result<HashMap<(ChatThreadId, i64), ParentAnchorInfo>, PortError> {
+    if parents.is_empty() {
         return Ok(HashMap::new());
     }
-    let all: Vec<(ChatThreadId, i64)> = anchors.iter().cloned().collect();
-    let mut decoded = HashMap::with_capacity(all.len());
-    for chunk in all.chunks(32) {
-        let part: Vec<(String, i64, Option<String>)> = match tx {
+    let all: Vec<(ChatThreadId, i64)> = parents.iter().cloned().collect();
+    let mut out = HashMap::with_capacity(all.len());
+    type ParentQueryRow = (String, i64, Option<i64>, i32, Option<String>);
+    for chunk in all.chunks(200) {
+        let part: Vec<ParentQueryRow> = match tx {
             BackendConn::Sqlite(conn) => {
                 let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                     "WITH pairs(thread_id, entry_seq) AS (VALUES ",
@@ -488,14 +465,265 @@ async fn load_egress_anchors_for_space_tx(
                     sep.push_unseparated(")");
                 }
                 qb.push(
-                    ") SELECT e.thread_id, e.entry_seq, e.branch_egress_json
+                    ") SELECT e.thread_id, e.entry_seq, e.egress_anchor_seq,
+                             CASE WHEN e.branch_egress_json IS NOT NULL THEN 1 ELSE 0 END,
+                             e.agent_run_id
+                      FROM pairs p
+                      JOIN chat_entries e
+                        ON e.space_id = ",
+                );
+                qb.push_bind(space_id.as_str());
+                qb.push(" AND e.thread_id = p.thread_id AND e.entry_seq = p.entry_seq");
+                qb.build_query_as::<ParentQueryRow>()
+                    .fetch_all(&mut **conn)
+                    .await
+                    .map_err(|error| {
+                        internal_not_committed("sqlite_parent_egress_info", error.to_string())
+                    })?
+            }
+            BackendConn::Postgres(conn) => {
+                let threads: Vec<&str> = chunk.iter().map(|(t, _)| t.as_str()).collect();
+                let seqs: Vec<i64> = chunk.iter().map(|(_, s)| *s).collect();
+                sqlx::query_as(
+                    "SELECT e.thread_id, e.entry_seq, e.egress_anchor_seq,
+                            CASE WHEN e.branch_egress_json IS NOT NULL THEN 1 ELSE 0 END,
+                            e.agent_run_id
+                     FROM UNNEST($2::TEXT[], $3::BIGINT[]) AS p(thread_id, entry_seq)
+                     JOIN chat_entries e
+                       ON e.space_id = $1 AND e.thread_id = p.thread_id AND e.entry_seq = p.entry_seq",
+                )
+                .bind(space_id.as_str())
+                .bind(&threads)
+                .bind(&seqs)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|error| crate::runtime::pg_read_error("pg_parent_egress_info", error))?
+            }
+        };
+        for (thread_raw, seq, anchor, has_json, run_id) in part {
+            let thread_id = ChatThreadId::parse(&thread_raw).map_err(|_| {
+                internal_not_committed("corrupt_parent_thread_id", "invalid ChatThreadId")
+            })?;
+            out.insert((thread_id, seq), (anchor, has_json, run_id));
+        }
+    }
+    Ok(out)
+}
+
+async fn verify_egress_anchor_inheritance_batch_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    entries: &[(&ChatThreadId, ChatThreadKind, &PayloadRow)],
+    anchor_depth: impl Fn(&ChatThreadId, i64) -> Option<i32>,
+) -> Result<(), PortError> {
+    let mut needed_parents: BTreeSet<(ChatThreadId, i64)> = BTreeSet::new();
+    for (thread_id, _, row) in entries {
+        row.check_egress_anchor_invariant()?;
+        if row.has_branch_egress_json == 0
+            && let Some(parent_seq) = row.parent_seq
+        {
+            needed_parents.insert(((*thread_id).clone(), parent_seq));
+        }
+    }
+    let parents = load_parent_anchor_info_batch_tx(tx, space_id, &needed_parents).await?;
+    let mut checked_ancestry = BTreeSet::new();
+    for (thread_id, thread_kind, row) in entries {
+        if row.has_branch_egress_json != 0 {
+            continue;
+        }
+        let Some(parent_seq) = row.parent_seq else {
+            continue;
+        };
+        let Some((parent_anchor, parent_has_json, parent_run_id)) =
+            parents.get(&((*thread_id).clone(), parent_seq))
+        else {
+            return Err(internal_not_committed(
+                "corrupt_egress_anchor",
+                format!(
+                    "chat entry {} references missing parent {}",
+                    row.entry_seq, parent_seq
+                ),
+            ));
+        };
+        if *parent_has_json != 0 && *parent_anchor != Some(parent_seq) {
+            return Err(internal_not_committed(
+                "corrupt_egress_anchor",
+                format!(
+                    "parent chat entry {} has branch_egress_json without matching egress_anchor_seq ({:?})",
+                    parent_seq, parent_anchor
+                ),
+            ));
+        }
+        let keeper_reset = *thread_kind == ChatThreadKind::KeeperLog
+            && row.human_origin == 0
+            && row.agent_run_id.as_deref() != parent_run_id.as_deref();
+        let expected_anchor = if keeper_reset { None } else { *parent_anchor };
+        if row.egress_anchor_seq != expected_anchor {
+            return Err(internal_not_committed(
+                "corrupt_egress_anchor",
+                format!(
+                    "chat entry {} egress_anchor_seq ({:?}) does not match inherited anchor ({:?})",
+                    row.entry_seq, row.egress_anchor_seq, expected_anchor
+                ),
+            ));
+        }
+        if let Some(anchor_seq) = row.egress_anchor_seq {
+            let Some(depth) = anchor_depth(thread_id, anchor_seq) else {
+                return Err(internal_not_committed(
+                    "missing_branch_egress_anchor",
+                    format!("missing branch_egress_json for anchor {anchor_seq}"),
+                ));
+            };
+            if depth < 0 || depth >= row.branch_depth {
+                return Err(internal_not_committed(
+                    "corrupt_egress_anchor",
+                    format!(
+                        "chat entry {} (depth {}) has invalid anchor {} (depth {})",
+                        row.entry_seq, row.branch_depth, anchor_seq, depth
+                    ),
+                ));
+            }
+            if checked_ancestry.insert(((*thread_id).clone(), row.entry_seq, anchor_seq)) {
+                let target_anchor = queue::seq_from_db(anchor_seq)?;
+                let actual = super::jump_to_ancestor_at_depth_tx(
+                    tx,
+                    space_id,
+                    thread_id,
+                    row.seq()?,
+                    depth as u32,
+                )
+                .await?;
+                if actual != Some(target_anchor) {
+                    return Err(internal_not_committed(
+                        "corrupt_egress_anchor",
+                        format!(
+                            "chat entry {} egress anchor {} is not on its branch ancestry",
+                            row.entry_seq, anchor_seq
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn load_egress_anchors_by_seq_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    thread_id: &ChatThreadId,
+    anchors: &BTreeSet<i64>,
+    total_bytes: &mut usize,
+) -> Result<HashMap<i64, DecodedEgressAnchor>, PortError> {
+    if anchors.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let all: Vec<i64> = anchors.iter().copied().collect();
+    let mut decoded = HashMap::with_capacity(anchors.len());
+    type ThreadAnchorRow = (i64, Option<i64>, i32, Option<String>);
+    for chunk in all.chunks(32) {
+        let part: Vec<ThreadAnchorRow> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let encoded = serde_json::to_string(chunk).map_err(|error| {
+                    internal_not_committed("encode_egress_anchor_seqs", error.to_string())
+                })?;
+                sqlx::query_as(
+                    "SELECT entry_seq, egress_anchor_seq, CAST(branch_depth AS INTEGER), branch_egress_json
+                     FROM chat_entries
+                     WHERE space_id = ?1 AND thread_id = ?2
+                       AND entry_seq IN (SELECT value FROM json_each(?3))",
+                )
+                .bind(space_id.as_str())
+                .bind(thread_id.as_str())
+                .bind(encoded)
+                .fetch_all(&mut **conn)
+                .await
+                .map_err(|error| {
+                    internal_not_committed("sqlite_egress_anchors_batch", error.to_string())
+                })?
+            }
+            BackendConn::Postgres(conn) => sqlx::query_as(
+                "SELECT entry_seq, egress_anchor_seq, CAST(branch_depth AS INTEGER), branch_egress_json
+                 FROM chat_entries
+                 WHERE space_id = $1 AND thread_id = $2
+                   AND entry_seq = ANY($3::BIGINT[])",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(chunk)
+            .fetch_all(&mut **conn)
+            .await
+            .map_err(|error| crate::runtime::pg_read_error("pg_egress_anchors_batch", error))?,
+        };
+        for (_, _, _, raw) in &part {
+            if let Some(json) = raw.as_deref() {
+                *total_bytes = total_bytes.saturating_add(json.len());
+                if *total_bytes > MAX_AGGREGATE_EGRESS_ANCHOR_BYTES {
+                    return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+                }
+            }
+        }
+        for (seq, anchor_seq, branch_depth, raw) in part {
+            if anchor_seq != Some(seq) {
+                return Err(internal_not_committed(
+                    "corrupt_egress_anchor",
+                    format!("branch egress anchor {seq} does not self-reference ({anchor_seq:?})"),
+                ));
+            }
+            let Some(raw) = raw else {
+                return Err(internal_not_committed(
+                    "corrupt_egress_anchor",
+                    format!("branch egress anchor {seq} has null branch_egress_json"),
+                ));
+            };
+            decoded.insert(
+                seq,
+                DecodedEgressAnchor {
+                    branch_depth,
+                    scope: Arc::new(decode_egress_scope(space_id, &raw)?),
+                },
+            );
+        }
+    }
+    Ok(decoded)
+}
+
+async fn load_egress_anchors_for_space_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    anchors: &BTreeSet<(ChatThreadId, i64)>,
+    total_bytes: &mut usize,
+) -> Result<HashMap<(ChatThreadId, i64), DecodedEgressAnchor>, PortError> {
+    if anchors.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let all: Vec<(ChatThreadId, i64)> = anchors.iter().cloned().collect();
+    let mut decoded = HashMap::with_capacity(all.len());
+    type SpaceAnchorRow = (String, i64, Option<i64>, i32, Option<String>);
+    for chunk in all.chunks(32) {
+        let part: Vec<SpaceAnchorRow> = match tx {
+            BackendConn::Sqlite(conn) => {
+                let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                    "WITH pairs(thread_id, entry_seq) AS (VALUES ",
+                );
+                let mut sep = qb.separated(", ");
+                for (thread, seq) in chunk {
+                    sep.push("(");
+                    sep.push_bind_unseparated(thread.as_str());
+                    sep.push_unseparated(", ");
+                    sep.push_bind_unseparated(*seq);
+                    sep.push_unseparated(")");
+                }
+                qb.push(
+                    ") SELECT e.thread_id, e.entry_seq, e.egress_anchor_seq,
+                             CAST(e.branch_depth AS INTEGER), e.branch_egress_json
                      FROM pairs p
                      JOIN chat_entries e
                        ON e.space_id = ",
                 );
                 qb.push_bind(space_id.as_str());
                 qb.push(" AND e.thread_id = p.thread_id AND e.entry_seq = p.entry_seq");
-                qb.build_query_as::<(String, i64, Option<String>)>()
+                qb.build_query_as::<SpaceAnchorRow>()
                     .fetch_all(&mut **conn)
                     .await
                     .map_err(|error| {
@@ -509,7 +737,8 @@ async fn load_egress_anchors_for_space_tx(
                 let threads: Vec<&str> = chunk.iter().map(|(t, _)| t.as_str()).collect();
                 let seqs: Vec<i64> = chunk.iter().map(|(_, s)| *s).collect();
                 sqlx::query_as(
-                    "SELECT e.thread_id, e.entry_seq, e.branch_egress_json
+                    "SELECT e.thread_id, e.entry_seq, e.egress_anchor_seq,
+                            CAST(e.branch_depth AS INTEGER), e.branch_egress_json
                      FROM UNNEST($2::TEXT[], $3::BIGINT[]) AS p(thread_id, entry_seq)
                      JOIN chat_entries e
                        ON e.space_id = $1 AND e.thread_id = p.thread_id AND e.entry_seq = p.entry_seq",
@@ -524,7 +753,7 @@ async fn load_egress_anchors_for_space_tx(
                 })?
             }
         };
-        for (_, _, raw) in &part {
+        for (_, _, _, _, raw) in &part {
             if let Some(json) = raw.as_deref() {
                 *total_bytes = total_bytes.saturating_add(json.len());
                 if *total_bytes > MAX_AGGREGATE_EGRESS_ANCHOR_BYTES {
@@ -532,10 +761,19 @@ async fn load_egress_anchors_for_space_tx(
                 }
             }
         }
-        for (thread_raw, seq, raw) in part {
+        for (thread_raw, seq, anchor_seq, branch_depth, raw) in part {
             let thread_id = ChatThreadId::parse(&thread_raw).map_err(|_| {
                 internal_not_committed("corrupt_anchor_thread_id", "invalid ChatThreadId")
             })?;
+            if anchor_seq != Some(seq) {
+                return Err(internal_not_committed(
+                    "corrupt_egress_anchor",
+                    format!(
+                        "branch egress anchor ({}, {seq}) does not self-reference ({anchor_seq:?})",
+                        thread_id.as_str()
+                    ),
+                ));
+            }
             let Some(raw) = raw else {
                 return Err(internal_not_committed(
                     "corrupt_egress_anchor",
@@ -547,7 +785,10 @@ async fn load_egress_anchors_for_space_tx(
             };
             decoded.insert(
                 (thread_id, seq),
-                Arc::new(decode_egress_scope(space_id, &raw)?),
+                DecodedEgressAnchor {
+                    branch_depth,
+                    scope: Arc::new(decode_egress_scope(space_id, &raw)?),
+                },
             );
         }
     }
@@ -645,6 +886,7 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
     let pair_vec: Vec<(ChatThreadId, i64)> = distinct_pairs.into_iter().collect();
     struct PreparedChatRow {
         thread_id: ChatThreadId,
+        thread_kind: ChatThreadKind,
         seq: ThreadEntrySeq,
         is_human: bool,
         anchor_seq: Option<i64>,
@@ -652,12 +894,13 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
         entry_taint_mask: u32,
         group_author: Option<PrincipalId>,
         derived: Option<DerivedChatEntryMeta>,
+        row_for_anchor_check: PayloadRow,
     }
     let mut prepared = Vec::with_capacity(pair_vec.len());
     let mut distinct_anchors: BTreeSet<(ChatThreadId, i64)> = BTreeSet::new();
     for chunk in pair_vec.chunks(200) {
         let rows = load_space_payloads_chunk_tx(tx, &space.scope.space_id, chunk).await?;
-        for (thread_id, row) in rows {
+        for (thread_id, mut row) in rows {
             let thread = heads.get(&thread_id).ok_or(DomainError::ResourceNotFound)?;
             let entry_taint_mask = thread.taint_mask();
             let read_taint = auth.check_chat_thread_read_mask(
@@ -676,9 +919,14 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
             let seq = row.seq()?;
             row.check_egress_anchor_invariant()?;
             let is_human = row.kind == "human";
-            if !is_human && let Some(anchor) = row.egress_anchor_seq {
+            if let Some(anchor) = row.egress_anchor_seq {
                 distinct_anchors.insert((thread_id.clone(), anchor));
             }
+            let digest = row.digest()?;
+            let group_author = row.group_author(auth, thread.kind)?;
+            // Drop inline body immediately after hashing so batch RAM stays bounded.
+            row.inline_text = None;
+            row.payload_blake3 = None;
             let derived = (!is_human).then(|| DerivedChatEntryMeta {
                 space_id: space.space.id.clone(),
                 thread_id: thread_id.clone(),
@@ -688,13 +936,15 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
             });
             prepared.push(PreparedChatRow {
                 thread_id: thread_id.clone(),
+                thread_kind: thread.kind,
                 seq,
                 is_human,
                 anchor_seq: row.egress_anchor_seq,
-                digest: row.digest()?,
+                digest,
                 entry_taint_mask,
-                group_author: row.group_author(auth, thread.kind)?,
+                group_author,
                 derived,
+                row_for_anchor_check: row,
             });
         }
     }
@@ -703,6 +953,27 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
         &space.scope.space_id,
         &distinct_anchors,
         aggregate_anchor_bytes,
+    )
+    .await?;
+    let check_refs: Vec<(&ChatThreadId, ChatThreadKind, &PayloadRow)> = prepared
+        .iter()
+        .map(|item| {
+            (
+                &item.thread_id,
+                item.thread_kind,
+                &item.row_for_anchor_check,
+            )
+        })
+        .collect();
+    verify_egress_anchor_inheritance_batch_tx(
+        tx,
+        &space.scope.space_id,
+        &check_refs,
+        |tid, seq| {
+            anchors
+                .get(&(tid.clone(), seq))
+                .map(|anchor| anchor.branch_depth)
+        },
     )
     .await?;
     let empty_scope = Arc::new(BranchEgressScope::default());
@@ -718,7 +989,7 @@ pub(crate) async fn load_current_chats_for_egress_space_batch_tx(
                 None => Some(Arc::clone(&empty_scope)),
                 Some(anchor) => anchors
                     .get(&(item.thread_id.clone(), anchor))
-                    .map(Arc::clone)
+                    .map(|decoded| Arc::clone(&decoded.scope))
                     .map(Some)
                     .ok_or_else(|| {
                         internal_not_committed(
@@ -870,7 +1141,7 @@ fn validate_model_turn(turn: &ModelTurn) -> Result<(), PortError> {
     let mut ids = BTreeSet::new();
     if turn.tool_calls.len() > MAX_TURN_CALLS
         || turn.tool_calls.iter().any(|call| {
-            CommandKey::parse(call.id.as_str()).is_err() || !ids.insert(call.id.as_str())
+            CommandKey::parse_v1(call.id.as_str()).is_err() || !ids.insert(call.id.as_str())
         })
     {
         return Err(internal_not_committed(
@@ -888,6 +1159,12 @@ fn validate_model_turn(turn: &ModelTurn) -> Result<(), PortError> {
 }
 
 fn decode_model(text: &str) -> Result<ModelTurn, PortError> {
+    if text.len() > MAX_TURN_BYTES {
+        return Err(internal_not_committed(
+            "decode_chat_model",
+            "serialized model turn exceeds byte limit",
+        ));
+    }
     let turn: ModelTurn = serde_json::from_str(text)
         .map_err(|error| internal_not_committed("decode_chat_model", error.to_string()))?;
     validate_model_turn(&turn)?;
@@ -986,6 +1263,7 @@ pub(super) async fn read_chat_contents(
                         tx,
                         &scope.space_id,
                         &request.thread,
+                        thread.kind,
                         &payloads,
                         &mut anchor_bytes,
                     )
@@ -1131,8 +1409,15 @@ pub(super) async fn hydrate_payloads_bounded(
         }
         .saturating_sub(hydrated_bytes) as u64;
 
+        let is_model_turn = row.body_format == BodyFormat::Model.db();
         let (planned_body, body_len) = if let Some(inline) = row.inline_text.clone() {
             let len = inline.len();
+            if is_model_turn && len > MAX_TURN_BYTES {
+                return Err(internal_not_committed(
+                    "decode_chat_model",
+                    "serialized model turn exceeds byte limit",
+                ));
+            }
             if len as u64 > decode_cap {
                 if max_bytes.is_some() && planned.len() >= 2 {
                     let next_starts_non_tool_group =
@@ -1157,6 +1442,12 @@ pub(super) async fn hydrate_payloads_bounded(
                 .get(&digest)
                 .ok_or(DomainError::ResourceNotFound)?
                 .clone();
+            if is_model_turn && plan.raw_size > MAX_TURN_BYTES as u64 {
+                return Err(internal_not_committed(
+                    "decode_chat_model",
+                    "serialized model turn exceeds byte limit",
+                ));
+            }
             if plan.raw_size > decode_cap {
                 if max_bytes.is_some() && planned.len() >= 2 {
                     let next_starts_non_tool_group =
@@ -1170,7 +1461,18 @@ pub(super) async fn hydrate_payloads_bounded(
             }
             let len = usize::try_from(plan.raw_size)
                 .map_err(|_| DomainError::validation(ValidationReason::BudgetExceeded))?;
-            (PlannedBody::Blob { plan, decode_cap }, len)
+            let blob_cap = if is_model_turn {
+                decode_cap.min(MAX_TURN_BYTES as u64)
+            } else {
+                decode_cap
+            };
+            (
+                PlannedBody::Blob {
+                    plan,
+                    decode_cap: blob_cap,
+                },
+                len,
+            )
         };
 
         hydrated_bytes = hydrated_bytes.saturating_add(body_len);
@@ -1694,16 +1996,13 @@ pub(super) async fn read_chat_proposal(
                     {
                         return Err(DomainError::ResourceNotFound.into());
                     }
-                    let mut anchor_seqs = BTreeSet::new();
-                    if let Some(anchor) = tool.egress_anchor_seq {
-                        anchor_seqs.insert(anchor);
-                    }
                     let mut anchor_bytes = 0usize;
-                    let anchors = load_egress_anchors_by_seq_tx(
+                    let anchors = load_egress_scopes_for_rows_tx(
                         tx,
                         &scope.space_id,
                         &request.thread,
-                        &anchor_seqs,
+                        thread.kind,
+                        std::slice::from_ref(&tool),
                         &mut anchor_bytes,
                     )
                     .await?;
@@ -1886,9 +2185,9 @@ pub(crate) async fn verify_confirmed_chat_step_tx(
     Ok(())
 }
 
-const COLUMNS: &str = "e.entry_seq, e.revision_id,
+const COLUMNS: &str = "e.entry_seq, e.parent_seq, e.revision_id,
     CASE WHEN e.checkpoint_stale <> 0 THEN 'redacted' ELSE e.kind END AS kind,
-    e.author_id, e.agent_run_id, e.tool_call_id, e.inline_text, e.payload_blake3,
+    CAST(e.human_origin AS INTEGER) AS human_origin, e.author_id, e.agent_run_id, e.tool_call_id, e.inline_text, e.payload_blake3,
     CAST(e.ext_space_tainted AS INTEGER) AS ext_space_tainted, e.body_format,
     e.created_space_seq, e.branch_depth,
     CASE WHEN e.branch_egress_json IS NOT NULL THEN 1 ELSE 0 END AS has_branch_egress_json,
@@ -2067,6 +2366,27 @@ mod format_tests {
             )
             .is_err()
         );
+        // Legacy 12-char and 16-hex IDs are rejected for v1 ModelTurn tool calls.
+        for legacy_id in ["abcdefghijkl", "0123456789abcdef"] {
+            assert!(
+                verify_chat_body(
+                    1,
+                    "model",
+                    Some(&format!(
+                        r#"{{"text":"legacy id","interruption":null,"tool_calls":[{{"id":"{legacy_id}","name":"read","arguments":{{}}}}]}}"#
+                    ))
+                )
+                .is_err(),
+                "legacy tool call id {legacy_id} must be rejected"
+            );
+        }
+        // Serialized ModelTurn exceeding MAX_TURN_BYTES via tool arguments is rejected.
+        let huge_arg = "x".repeat(super::MAX_TURN_BYTES);
+        let oversized = format!(
+            r#"{{"text":"","interruption":null,"tool_calls":[{{"id":"{valid_id}","name":"read","arguments":{{"x":"{huge_arg}"}}}}]}}"#
+        );
+        assert!(verify_chat_body(1, "model", Some(&oversized)).is_err());
+        assert!(decode_turn(1, "model", oversized).is_err());
         assert!(
             verify_chat_body(
                 1,

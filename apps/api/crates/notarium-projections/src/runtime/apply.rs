@@ -2139,7 +2139,9 @@ pub(super) async fn publish_checkpoint_file(
     let mut nonce_bytes = [0u8; 16];
     getrandom::fill(&mut nonce_bytes).map_err(checkpoint_error)?;
     let file_nonce = hex::encode(nonce_bytes);
-    let path = engine.checkpoint_path(*generation, &scope.space_id, *seq, &file_nonce);
+    let path = engine
+        .checkpoint_path(*generation, &scope.space_id, *seq, &file_nonce)
+        .expect("fresh hex checkpoint nonce");
     let pool = engine.pool.clone();
     let cache_lease = store.cache_lease()?;
     let cache_owner = engine.postgres_cache_owner.clone();
@@ -2176,7 +2178,11 @@ async fn open_checkpoint(
     let Some(record) = record else {
         return Ok(None);
     };
-    let path = engine.checkpoint_path(store.generation(), &scope.space_id, seq, &record.file_nonce);
+    let Some(path) =
+        engine.checkpoint_path(store.generation(), &scope.space_id, seq, &record.file_nonce)
+    else {
+        return Ok(None);
+    };
     let identity = IndexIdentity {
         generation: store.generation(),
         scope: scope.clone(),

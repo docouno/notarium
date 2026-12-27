@@ -54,6 +54,18 @@ const PAGE: u16 = 64;
 const POLL: Duration = Duration::from_millis(250);
 const MAX_FEED_DEFER: Duration = Duration::from_secs(1);
 const SELECTION: &str = "vault-selection.json";
+const PENDING_SELECTION: &str = "vault-selection-pending.json";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingSelection {
+    generation: ContentDigest,
+    selection: SavedVault,
+}
+
+fn remove_pending_selection(roots: &ValidatedRoots) {
+    let _ = roots.private_dir().remove_file(PENDING_SELECTION);
+}
 
 /// Readable by the host after validating the private root, before reopening
 /// the selected vault. Opening it still revalidates both root capabilities.
@@ -379,7 +391,7 @@ struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     async fn open(
-        roots: &'a ValidatedRoots,
+        roots: &'a Arc<ValidatedRoots>,
         store: CanonicalStore,
         config: VaultConfig,
         stopping: Cancellation,
@@ -390,7 +402,7 @@ impl<'a> Worker<'a> {
         let watcher = VaultWatch::open(vault.path_for_watcher())?;
         roots.verify_current()?;
         let root_identity = file_identity(&vault.root_identity());
-        let existing_saved = saved_vault(roots)?;
+        let mut existing_saved = saved_vault(roots)?;
         let selection = SavedVault {
             scope: config.context.scope().clone(),
             root: vault.path_for_watcher().to_owned(),
@@ -406,6 +418,37 @@ impl<'a> Worker<'a> {
             )));
         }
         let existing = store.vault_binding(&config.context).await?;
+        // Reconcile any interrupted rebind intent against the active SQL binding
+        // so a crash or dropped response between `bind_vault` and
+        // `vault-selection.json` heals saved selection automatically.
+        match read_record::<PendingSelection>(
+            roots.private_dir(),
+            PENDING_SELECTION,
+            MAX_ENTRY_BYTES,
+        ) {
+            Ok(pending) if pending.selection.scope.space_id == config.context.scope().space_id => {
+                let committed = existing.as_ref().is_some_and(|binding| {
+                    binding.generation == pending.generation
+                        && binding.scope == pending.selection.scope
+                        && binding.root_identity == pending.selection.root_identity
+                });
+                if committed {
+                    roots.verify_current()?;
+                    write_record(
+                        roots.private_dir(),
+                        SELECTION,
+                        &pending.selection,
+                        MAX_ENTRY_BYTES,
+                    )
+                    .map_err(VaultError::Journal)?;
+                    existing_saved = Some(pending.selection);
+                }
+                remove_pending_selection(roots);
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(VaultError::Journal(error)),
+        }
         let reuse_generation = match &existing {
             Some(binding)
                 if binding.root_identity == root_identity
@@ -433,18 +476,23 @@ impl<'a> Worker<'a> {
             Some(generation) => generation,
             None => random_digest()?,
         };
-        Journal::prepare_generation_dir(
+        let notes_gen = Journal::prepare_generation_dir(
             roots.private_dir(),
             &config.context.scope().space_id,
             &target_generation,
         )
         .map_err(VaultError::Journal)?;
-        ReservedMaterials::prepare_generation_dir(
+        let materials_gen = match ReservedMaterials::prepare_generation_dir(
             roots.private_dir(),
             &config.context.scope().space_id,
             &target_generation,
-        )
-        .map_err(VaultError::Journal)?;
+        ) {
+            Ok(dir) => dir,
+            Err(error) => {
+                notes_gen.cleanup_empty(roots.private_dir());
+                return Err(VaultError::Journal(error));
+            }
+        };
         let binding = match existing {
             Some(ref binding)
                 if binding.root_identity == root_identity
@@ -453,11 +501,45 @@ impl<'a> Worker<'a> {
                 binding.clone()
             }
             previous => {
-                roots.verify_current()?;
-                let verifier = roots.root_verifier()?;
+                let wrote_pending = if existing_saved.as_ref() != Some(&selection) {
+                    let pending = PendingSelection {
+                        generation: target_generation,
+                        selection: selection.clone(),
+                    };
+                    if let Err(error) = write_record(
+                        roots.private_dir(),
+                        PENDING_SELECTION,
+                        &pending,
+                        MAX_ENTRY_BYTES,
+                    ) {
+                        notes_gen.cleanup_empty(roots.private_dir());
+                        materials_gen.cleanup_empty(roots.private_dir());
+                        return Err(VaultError::Journal(error));
+                    }
+                    true
+                } else {
+                    false
+                };
+                if let Err(error) = roots.verify_current() {
+                    if wrote_pending {
+                        remove_pending_selection(roots);
+                    }
+                    notes_gen.cleanup_empty(roots.private_dir());
+                    materials_gen.cleanup_empty(roots.private_dir());
+                    return Err(error.into());
+                }
+                let roots_check = Arc::clone(roots);
+                let notes_check = notes_gen.clone();
+                let materials_check = materials_gen.clone();
                 let before_commit: Box<dyn Fn() -> Result<(), PortError> + Send + Sync> =
                     Box::new(move || {
-                        verifier().map_err(|err| {
+                        let check = || -> io::Result<()> {
+                            roots_check.verify_current()?;
+                            notes_check.verify(roots_check.private_dir())?;
+                            materials_check.verify(roots_check.private_dir())?;
+                            Ok(())
+                        };
+                        check().map_err(|err| {
                             PortError::Unavailable(
                                 notarium_core::error::OperationalFailure::new(
                                     notarium_core::ids::ContentDigest::from_bytes(
@@ -471,7 +553,7 @@ impl<'a> Worker<'a> {
                             )
                         })
                     });
-                store
+                match store
                     .bind_vault(
                         config.context.clone(),
                         root_identity,
@@ -479,7 +561,38 @@ impl<'a> Worker<'a> {
                         previous.map(|binding| binding.generation),
                         Some(before_commit),
                     )
-                    .await?
+                    .await
+                {
+                    Ok(binding) => binding,
+                    Err(err)
+                        if matches!(
+                            err,
+                            PortError::Unavailable(ref f)
+                                | PortError::Internal(ref f)
+                                | PortError::DeadlineExceeded(ref f)
+                                | PortError::Cancelled(ref f)
+                                if f.effect() == notarium_core::error::CommitEffect::Unknown
+                        ) =>
+                    {
+                        if let Ok(Some(committed)) = store.vault_binding(&config.context).await
+                            && committed.generation == target_generation
+                            && committed.root_identity == root_identity
+                            && &committed.scope == config.context.scope()
+                        {
+                            committed
+                        } else {
+                            return Err(err.into());
+                        }
+                    }
+                    Err(err) => {
+                        if wrote_pending {
+                            remove_pending_selection(roots);
+                        }
+                        notes_gen.cleanup_empty(roots.private_dir());
+                        materials_gen.cleanup_empty(roots.private_dir());
+                        return Err(err.into());
+                    }
+                }
             }
         };
         let journal = Journal::open(roots.private_dir(), &binding).map_err(VaultError::Journal)?;
@@ -498,6 +611,7 @@ impl<'a> Worker<'a> {
             roots.verify_current()?;
             write_record(roots.private_dir(), SELECTION, &selection, MAX_ENTRY_BYTES)
                 .map_err(VaultError::Journal)?;
+            remove_pending_selection(roots);
         }
         let reserved =
             ReservedMaterials::open(roots.private_dir(), &binding).map_err(
@@ -1327,7 +1441,7 @@ mod tests {
     struct TestEnv {
         _temp: tempfile::TempDir,
         root: PathBuf,
-        roots: ValidatedRoots,
+        roots: Arc<ValidatedRoots>,
         scope: HistoryScope,
         store: CanonicalStore,
         runtime: CanonicalRuntime,
@@ -1379,7 +1493,7 @@ mod tests {
             let root = base.join("markdown");
             fs::create_dir(&root).unwrap();
             let data = DataRoot::new(base.join("private"));
-            let roots = ValidatedRoots::open(&data, Some(&root)).unwrap();
+            let roots = Arc::new(ValidatedRoots::open(&data, Some(&root)).unwrap());
             let mut config =
                 CanonicalConfig::local_default(InstallationId::from_bytes([40; 16]), data);
             if let SqlBackendConfig::Sqlite {

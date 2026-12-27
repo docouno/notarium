@@ -377,7 +377,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
             .await
             .unwrap();
         let carriers = store
-            .read_authorized_documents_for_search(
+            .read_authorized_documents_for_search_bounded(
                 keeper.clone(),
                 vec![
                     notarium_canonical::changes::search::SearchDocumentTarget {
@@ -391,6 +391,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                         projected_at: Some(stray_create.receipt.seq()),
                     },
                 ],
+                16 * 1024 * 1024,
             )
             .await
             .unwrap();
@@ -907,7 +908,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
         "trashed folder ancestry must return None"
     );
     let hidden_projected = store
-        .read_authorized_documents_for_search(
+        .read_authorized_documents_for_search_bounded(
             human.clone(),
             vec![
                 notarium_canonical::changes::search::SearchDocumentTarget {
@@ -921,6 +922,7 @@ async fn run_projection_reads(store: &CanonicalStore) {
                     projected_at: None,
                 },
             ],
+            16 * 1024 * 1024,
         )
         .await
         .unwrap();

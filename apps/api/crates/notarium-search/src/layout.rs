@@ -903,6 +903,9 @@ mod tests {
         let mut unknown_val = serde_json::to_value(&remote_target).unwrap();
         unknown_val["extra"] = serde_json::json!(true);
         assert!(serde_json::from_value::<ResolvedEmbeddingTarget>(unknown_val).is_err());
+        let mut nested_unknown_val = serde_json::to_value(&remote_target).unwrap();
+        nested_unknown_val["backend"]["Remote"]["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ResolvedEmbeddingTarget>(nested_unknown_val).is_err());
     }
 
     #[test]

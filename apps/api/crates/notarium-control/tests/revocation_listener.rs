@@ -203,7 +203,7 @@ async fn postgres_revocation_listener_notifies_fails_closed_and_catches_up() {
     // while disconnected (using a monotonic authority version bump for `owner`),
     // so reconnect catch-up via `poll_pg_events` must deliver it BEFORE
     // re-enabling admissions.
-    let missed_event_id = "rev_missed_during_disconnect_01";
+    let missed_event_id = notarium_core::ids::RequestId::from_bytes([0xab; 16]).to_string();
     let selector_json = serde_json::json!({
         "version": 1,
         "selector": principal_selector,

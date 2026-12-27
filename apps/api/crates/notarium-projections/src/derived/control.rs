@@ -26,6 +26,7 @@ use super::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GenerationDescriptor {
     pub generation: ProjectionGeneration,
     pub publication_epoch: u64,
@@ -34,8 +35,11 @@ pub struct GenerationDescriptor {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DescriptorState {
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub(crate) active: Option<GenerationDescriptor>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub(crate) candidate: Option<GenerationDescriptor>,
 }
 

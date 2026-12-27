@@ -302,11 +302,12 @@ impl ReservedMaterials {
         private_root: &Dir,
         space_id: &notarium_core::ids::SpaceId,
         generation: &ContentDigest,
-    ) -> io::Result<()> {
-        let space_dir =
-            open_private_state_dir(private_root, &format!("vault-materials-{space_id}"))?;
-        let _state_dir = open_private_state_dir(&space_dir, &generation.to_hex())?;
-        Ok(())
+    ) -> io::Result<crate::filesystem::PreparedGenerationDir> {
+        crate::filesystem::PreparedGenerationDir::prepare(
+            private_root,
+            format!("vault-materials-{space_id}"),
+            generation.to_hex(),
+        )
     }
 
     /// Use a generation-specific journal and reject mismatched history or roots.

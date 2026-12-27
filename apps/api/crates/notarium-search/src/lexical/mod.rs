@@ -288,6 +288,31 @@ impl LexicalIndex {
         })
     }
 
+    /// Stage replacements/deletions without publishing them. Hold the returned lease
+    /// across batches until `commit_updates` commits; dropping it discards pending writes.
+    pub(crate) fn stage_updates(
+        &self,
+        pool: &WriterPool,
+        updates: &[Update<'_>],
+    ) -> Result<SeedLease, LexicalError> {
+        if updates.is_empty() {
+            return pool.pin_existing_stage(&self.path);
+        }
+        let mutations = build_mutations(&self.fields, updates)?;
+        pool.with_stage_writer(&self.path, &self.index, |writer| {
+            for (term, doc) in mutations {
+                writer.delete_term(term);
+                if let Some(doc) = doc {
+                    writer.add_document(doc)?;
+                    #[cfg(feature = "test-support")]
+                    pool.document_additions
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Stage new identities without publishing them. Hold the returned lease across
     /// pages until the command or cold build commits; dropping it discards pending writes.
     pub fn stage_seed(

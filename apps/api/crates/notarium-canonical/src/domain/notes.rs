@@ -3264,7 +3264,7 @@ fn move_note_to_identity(
             .with_confirmed_chat_step(ctx, "move_note");
     match resolved {
         super::folder_paths::ResolvedNoteDestination::Existing(_) => {
-            unbound.for_move(ctx.auth(), note, base_opt.as_ref())
+            unbound.for_move(ctx.auth(), note, Some(base_opt.as_ref().unwrap_or(root)))
         }
         super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. } => {
             unbound.for_move_at(ctx.auth(), note)

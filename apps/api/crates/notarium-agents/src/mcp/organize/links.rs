@@ -1896,36 +1896,45 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
         Err(error) => {
             if corpus::provider_hidden(&error) {
                 let collapsed = call.collapse_hidden(error);
-                let had_target_witness = call.is_in_app()
-                    && matches!(
-                        &plan.target,
-                        Target::Stable { note, .. }
-                            if call
-                                .egress_delta_since(&pre_commit)
-                                .notes
-                                .iter()
-                                .any(|w| w.reference.note_id == *note)
-                    );
+                let confirmed_target_witness = if call.is_in_app()
+                    && let Target::Stable { note, .. } = &plan.target
+                {
+                    call.egress_delta_since(&pre_commit)
+                        .notes
+                        .iter()
+                        .rev()
+                        .find(|w| w.reference.note_id == *note)
+                        .map(|w| (w.project.clone(), w.class))
+                } else {
+                    None
+                };
                 call.rollback_uncommitted_hidden(pre_commit, &collapsed);
                 // If target `T` was already admitted during hydration and remains
                 // live, visible, and unchanged after `S` vanished before write,
                 // preserve its confirmed egress witness on `commits_on_error`.
-                if had_target_witness
+                if let Some((confirmed_project, confirmed_class)) = confirmed_target_witness
                     && notarium_core::auth::PendingTaint::commits_on_error(&collapsed)
-                    && let Target::Stable {
-                        note,
-                        project,
-                        class,
-                        ..
-                    } = &plan.target
-                    && let Ok(post_confined) = call.confine_post_write_scope(post_scope).await
-                    && let Ok(metas) = call
-                        .fetch_live_note_metadata_chunked(
-                            &post_confined,
-                            std::slice::from_ref(note),
-                        )
+                    && let Target::Stable { note, .. } = &plan.target
+                {
+                    let pre_confined = match call.confine_post_write_scope(post_scope).await {
+                        Ok(scope) => scope,
+                        Err(err) if corpus::hidden(&err) => return Err(collapsed),
+                        Err(err) => return Err(err),
+                    };
+                    let metas = match call
+                        .fetch_live_note_metadata_chunked(&pre_confined, std::slice::from_ref(note))
                         .await
-                    && let Some(meta) = metas.get(note).filter(|meta| {
+                    {
+                        Ok(metas) => metas,
+                        Err(err) if corpus::hidden(&err) => return Err(collapsed),
+                        Err(err) => return Err(err),
+                    };
+                    let post_confined = match call.confine_post_write_scope(pre_confined).await {
+                        Ok(scope) => scope,
+                        Err(err) if corpus::hidden(&err) => return Err(collapsed),
+                        Err(err) => return Err(err),
+                    };
+                    if let Some(meta) = metas.get(note).filter(|meta| {
                         !is_note_metadata_hidden(meta, false)
                             && meta.can_view(post_confined.auth()).is_ok()
                             && post_confined
@@ -1935,13 +1944,13 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
                                 .is_some_and(|grant| {
                                     grant.read_classes.contains(&meta.current_class())
                                 })
-                            && meta.current_project().map(|p| p.folder_id) == *project
-                            && meta.current_class() == *class
-                    })
-                    && let Err(err) = corpus::note_metadata(call, &post_confined, meta).await
-                    && !corpus::hidden(&err)
-                {
-                    return Err(err);
+                            && meta.current_project().map(|p| p.folder_id) == confirmed_project
+                            && meta.current_class() == confirmed_class
+                    }) && let Err(err) = corpus::note_metadata(call, &post_confined, meta).await
+                        && !corpus::hidden(&err)
+                    {
+                        return Err(err);
+                    }
                 }
                 return Err(collapsed);
             }
@@ -3273,18 +3282,14 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     }
                     let admitted = if !admitted {
                         false
-                    } else if let Target::Stable {
-                        note,
-                        project,
-                        class,
-                        ..
-                    } = &prepared.plan.target
-                    {
-                        let had_target_witness = prepared
+                    } else if let Target::Stable { note, project, .. } = &prepared.plan.target {
+                        let confirmed_target_witness = prepared
                             .egress
                             .notes
                             .iter()
-                            .any(|witness| witness.reference.note_id == *note);
+                            .rev()
+                            .find(|witness| witness.reference.note_id == *note)
+                            .map(|witness| (witness.project.clone(), witness.class));
                         let only_target_notes = prepared
                             .egress
                             .notes
@@ -3298,26 +3303,27 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                             .egress
                             .notes
                             .retain(|witness| witness.reference.note_id != *note);
-                        if !had_target_witness {
-                            !hidden_err
-                        } else if let Some(meta) = failed_metas.get(note).filter(|meta| {
-                            !is_note_metadata_hidden(meta, true)
-                                && meta.can_view(post_confined.auth()).is_ok()
-                                && post_confined
-                                    .auth()
-                                    .spaces()
-                                    .get(&post_confined.scope().space_id)
-                                    .is_some_and(|grant| {
-                                        grant.read_classes.contains(&meta.current_class())
-                                    })
-                        }) {
+                        if let Some((ref confirmed_project, confirmed_class)) =
+                            confirmed_target_witness
+                            && let Some(meta) = failed_metas.get(note).filter(|meta| {
+                                !is_note_metadata_hidden(meta, true)
+                                    && meta.can_view(post_confined.auth()).is_ok()
+                                    && post_confined
+                                        .auth()
+                                        .spaces()
+                                        .get(&post_confined.scope().space_id)
+                                        .is_some_and(|grant| {
+                                            grant.read_classes.contains(&meta.current_class())
+                                        })
+                            })
+                        {
                             let live_project = meta.current_project().map(|p| p.folder_id);
                             let live_class = meta.current_class();
                             if !is_note_metadata_hidden(meta, false) {
                                 if hidden_err {
                                     if only_target_notes
-                                        && live_project == *project
-                                        && live_class == *class
+                                        && live_project == *confirmed_project
+                                        && live_class == confirmed_class
                                     {
                                         match corpus::note_metadata(call, &post_confined, meta)
                                             .await
@@ -3453,7 +3459,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                                 }
                             }
                         } else {
-                            false
+                            confirmed_target_witness.is_none() && !hidden_err
                         }
                     } else {
                         !hidden_err

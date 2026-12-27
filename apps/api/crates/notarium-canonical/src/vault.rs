@@ -67,6 +67,7 @@ pub(crate) use storage::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultBinding {
     pub scope: HistoryScope,
     pub generation: ContentDigest,
@@ -76,12 +77,14 @@ pub struct VaultBinding {
 
 /// The adapter supplies the actual relative path and its volume comparison key.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultPath {
     pub relative: String,
     pub key: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultObservation {
     pub note: NoteId,
     /// Last canonical base known to the file. A pending room merge can leave
@@ -98,8 +101,10 @@ pub struct VaultObservation {
 /// The minimum evidence needed to withdraw a retired publication or hand its
 /// name to the encrypted successor. The old note's carrier is never retained.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultHandoff {
     pub old_note: NoteId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub new_note: Option<NoteRevision>,
     pub observation: VaultObservation,
     pub purge_seq: SpaceSeq,

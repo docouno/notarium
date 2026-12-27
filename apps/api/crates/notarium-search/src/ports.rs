@@ -228,7 +228,7 @@ impl SearchCarrierReadPort for CanonicalStore {
                 self,
                 ctx,
                 targets,
-                Some(max_batch_bytes),
+                max_batch_bytes,
             ),
         )
     }

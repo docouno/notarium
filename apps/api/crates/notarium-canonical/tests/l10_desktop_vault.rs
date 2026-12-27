@@ -4883,3 +4883,169 @@ async fn vault_replay_policy_rejects_instance_space_and_non_vault_write_classes_
 
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rename_vault_folder_for_note_replays_cleanly_and_interrupted_mint_and_purge_rejects_seq_mismatch()
+ {
+    let root = TempDataRoot::new("vault-folder-replay-and-mint-seq");
+    let config = CanonicalConfig::local_default(sample_installation_id(31), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let binding = store
+        .bind_vault(
+            ctx.clone(),
+            ContentDigest::from_bytes([11; 32]),
+            ContentDigest::from_bytes([12; 32]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let folder = store
+        .resolve_vault_folder(ctx.clone(), &binding, None, "docs", DocClass::UserDoc)
+        .await
+        .unwrap();
+    let folder_snap = store
+        .vault_folder_at(&ctx, &binding, None, "docs")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut input = candidate(51, None, "note", "body");
+    input.create.parent = Some(folder.clone());
+    input.path = path("docs/note.md");
+    let created = store
+        .import_vault_note(ctx.clone(), &binding, mutation(&ctx, input))
+        .await
+        .unwrap();
+
+    // 1. Replay identical `rename_vault_folder_for_note` command: must succeed
+    //    via `ReplayPolicy::Vault` with `replayed == true` and no sequence advance.
+    let mut rename_cmd = mutation(
+        &ctx,
+        RenameFolder {
+            folder: folder.clone(),
+            name: "Docs".into(),
+        },
+    );
+    rename_cmd.preconditions.revision = Some(folder_snap.revision.clone());
+    let first = store
+        .rename_vault_folder_for_note(
+            ctx.clone(),
+            &binding,
+            created.value.note.clone(),
+            created.value.revision.clone(),
+            vec![folder.clone()],
+            "docs".into(),
+            rename_cmd.clone(),
+            || true,
+        )
+        .await
+        .unwrap();
+    assert!(!first.replayed);
+    let seq_after_first = store
+        .read_space(&ctx.scope().space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let replay = store
+        .rename_vault_folder_for_note(
+            ctx.clone(),
+            &binding,
+            created.value.note.clone(),
+            created.value.revision.clone(),
+            vec![folder.clone()],
+            "docs".into(),
+            rename_cmd,
+            || true,
+        )
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.receipt, first.receipt);
+    assert_eq!(replay.value, first.value);
+    assert_eq!(
+        store
+            .read_space(&ctx.scope().space_id)
+            .await
+            .unwrap()
+            .last_seq,
+        seq_after_first
+    );
+
+    // 2. Interrupted `mint_and_purge` with tampered `pending_purges.canonical_seq`:
+    //    must fail closed BEFORE completing `pending_purges` or retiring blobs.
+    let mut mint_target = candidate(52, None, "secret", "plain secret");
+    mint_target.create.parent = Some(folder.clone());
+    mint_target.path = path("Docs/secret.md");
+    let old = store
+        .import_vault_note(ctx.clone(), &binding, mutation(&ctx, mint_target))
+        .await
+        .unwrap();
+    let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let encrypted =
+        format!("---\nclass: encrypted-note\n---\n\n\x60\x60\x60age\n{armor}\x60\x60\x60\n");
+    let mint_cmd = mutation(
+        &ctx,
+        notarium_core::ports::MintAndPurge {
+            old_note: old.value.note.clone(),
+            expected_revision: old.value.revision.clone(),
+            new_note: NoteId::from_bytes([0x53; 16]),
+            new_slug: Some("secret-enc".into()),
+            encrypted_carrier: encrypted,
+        },
+    );
+    store
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = store
+        .mint_and_purge(ctx.clone(), mint_cmd.clone())
+        .await
+        .expect_err("simulated crash after Step 1 must leave pending_purges row");
+
+    let db_path = root.data_root().canonical();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let updated = conn
+        .execute(
+            "UPDATE pending_purges SET canonical_seq = canonical_seq + 1
+             WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                mint_cmd.identity.key.as_str()
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        updated, 1,
+        "pending_purges row must exist after Step 1 pause"
+    );
+    drop(conn);
+
+    let err = store
+        .mint_and_purge(ctx.clone(), mint_cmd.clone())
+        .await
+        .expect_err("tampered pending_purges.canonical_seq must fail before completing purge");
+    assert!(
+        !matches!(err, PortError::Domain(DomainError::IdempotencyKeyReused)),
+        "expected corrupt_replayed_target internal error, got {err:?}"
+    );
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let pending_phase: String = conn
+        .query_row(
+            "SELECT phase FROM pending_purges WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                mint_cmd.identity.key.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        pending_phase, "sql_erased",
+        "tampered pending_purges row must remain in sql_erased before receipt verification"
+    );
+    drop(conn);
+
+    runtime.shutdown().await.unwrap();
+}

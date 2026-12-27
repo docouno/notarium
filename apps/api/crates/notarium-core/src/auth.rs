@@ -89,6 +89,7 @@ pub enum SpaceKind {
     Instance,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Space {
     pub id: SpaceId,
     pub lifecycle: SpaceLifecycle,

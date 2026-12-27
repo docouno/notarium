@@ -479,10 +479,18 @@ impl ControlService {
                 async {
                     let actor = user_read(rtx.inner_mut(), ctx.auth().principal().as_str()).await?;
                     self.live_human(rtx.inner_mut(), ctx.auth(), &actor).await?;
-                    command
+                    let (revision, saved) = command
                         .replay::<MembershipResult>(rtx.inner_mut())
                         .await?
-                        .ok_or(DomainError::ResourceNotFound.into())
+                        .ok_or(DomainError::ResourceNotFound)?;
+                    if saved.value.space != scope.space_id
+                        || saved.value.member != request.member
+                        || saved.value.role != request.role
+                        || saved.events.len() != 1
+                    {
+                        return Err(invalid(ValidationReason::InvalidState));
+                    }
+                    Ok((revision, saved))
                 },
                 CommitEffect::NotCommitted,
             )
@@ -491,12 +499,6 @@ impl ControlService {
             // Only the already committed receipt is resumed. No catalog read,
             // new membership admission or mutation is needed after self-removal.
             budget.run(rtx.finish(), CommitEffect::Unknown).await?;
-            if saved.value.space != scope.space_id
-                || saved.value.member != request.member
-                || saved.value.role != request.role
-            {
-                return Err(invalid(ValidationReason::InvalidState));
-            }
             for event in &saved.events {
                 let _ = self.flush_event(&budget, event).await?;
             }
@@ -562,6 +564,7 @@ impl ControlService {
                 if saved.value.space != *space
                     || saved.value.member != request.member
                     || saved.value.role != request.role
+                    || saved.events.len() != 1
                 {
                     return Err(invalid(ValidationReason::InvalidState));
                 }

@@ -10894,6 +10894,76 @@ async fn batch_link_and_confinement_regressions(
         "rolled-back foreign deferred_collision must not leak TAINT_EXTERNAL_SPACE to caller_taint"
     );
 
+    // 13b. Multi-Space live freshness cut with ZERO note/folder reads:
+    // `list_abilities(space=shared, scope=Space)` on a space-wide consented
+    // foreign Space whose catalog lookup returns `BudgetExceeded` settles
+    // primary (`personal_source`) + foreign (`skill_spaces`) with zero note or
+    // folder reads; revoking foreign consent between the first check and the
+    // multi-Space stability re-check must collapse to `ResourceNotFound` and
+    // emit empty egress.
+    let zero_read_ctrl = Arc::new(ProjectOnlySelectControl {
+        inner: Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+        project_only: work.clone(),
+        active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        flip_after_selects: Some(2),
+        strip_class_after_selects: None,
+        select_calls: AtomicUsize::new(0),
+        inspect_calls: Arc::new(AtomicUsize::new(0)),
+        force_memory_readonly: false,
+        force_readonly_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        restrict_project_on_fence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    let zero_read_reg = make_settlement_reg(
+        fixture,
+        zero_read_ctrl.clone(),
+        super::boundary_invariants::settlement_catalog(
+            fixture,
+            SettlementFault::SpaceBudgetOnCall {
+                space: shared_space.scope.space_id.clone(),
+                target_call: 0,
+                calls: Arc::new(AtomicUsize::new(0)),
+                fired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        ),
+    );
+    let zero_read_auth = case.run(PROPOSAL);
+    let (zr_err, zr_egress) = *zero_read_reg
+        .call_personal_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(zero_read_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: foreign_prov.resource.id.clone(),
+                    model: foreign_prov.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(9, 12),
+            },
+            binding.clone(),
+            "list_abilities",
+            json!({
+                "space": shared_space.scope.space_id.as_str(),
+                "scope": "space",
+                "view": "authoring"
+            }),
+        )
+        .await
+        .err()
+        .expect("revoked foreign space during zero-note-read multi-Space cut must fail closed");
+    assert_eq!(zr_err, PortError::Domain(DomainError::ResourceNotFound));
+    assert!(
+        zero_read_ctrl.select_calls.load(Ordering::SeqCst) >= 4,
+        "multi-Space zero-read settlement must perform post-pass stability re-check (select_calls={})",
+        zero_read_ctrl.select_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        zr_egress.is_empty(),
+        "zero-note-read multi-Space revocation must emit empty egress: {zr_egress:?}"
+    );
+    assert!(
+        !zero_read_auth.taint().has_external_read(),
+        "zero-note-read multi-Space revocation must not leak TAINT_EXTERNAL_SPACE"
+    );
+
     // 14. `read_tools/retrieval.rs`: empty-delta primary-Space error (`CursorStale` from search)
     // must check `observed_scope` (`known_scope`) in `settle_rejected_error_egress` and collapse
     // to `ResourceNotFound` if primary consent is revoked before settlement.
@@ -19547,6 +19617,59 @@ async fn incarnation_destination_and_ability_regressions(
             );
             assert!(!shared_fired.load(Ordering::SeqCst));
         }
+    }
+
+    // Matching normalized `space` & `project` slugs must reuse the resolved
+    // SpaceContext on a single-page `list_abilities` call (only 1 `list_spaces`
+    // call instead of 2) for both InAppProvider and ExternalMcp.
+    let reuse_del =
+        DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+    let reuse_list_spaces = reuse_del.list_spaces_calls.clone();
+    let reuse_reg = make_settlement_reg(
+        fixture,
+        Arc::new(reuse_del),
+        Arc::new(fixture.canonical.clone()),
+    );
+    let upper_slug = case.slug.to_uppercase();
+    for (label, target, key_byte) in [
+        (
+            "InAppProvider",
+            EgressTarget::InAppProvider {
+                provider: foreign_prov.resource.id.clone(),
+                model: foreign_prov.model.clone(),
+                primary_project: None,
+            },
+            205u8,
+        ),
+        ("ExternalMcp", EgressTarget::ExternalMcp, 206u8),
+    ] {
+        reuse_list_spaces.store(0, Ordering::SeqCst);
+        let auth = if label == "ExternalMcp" {
+            fixture.human.auth().clone()
+        } else {
+            case.run(PROPOSAL)
+        };
+        let _ = reuse_reg
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(auth, budget()),
+                    target,
+                    request_key: scoped_key(15, key_byte),
+                },
+                "list_abilities",
+                json!({
+                    "space": upper_slug,
+                    "project": work_handle,
+                    "scope": "project"
+                }),
+            )
+            .await
+            .expect("matching case-insensitive space + project slugs must succeed");
+        assert_eq!(
+            reuse_list_spaces.load(Ordering::SeqCst),
+            1,
+            "{label} list_abilities with matching space & project slugs must call list_spaces only once"
+        );
     }
 }
 

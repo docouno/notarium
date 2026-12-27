@@ -1709,6 +1709,7 @@ pub struct RedactedChat {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewRef {
     pub note: NoteId,
     pub key: ViewKey,

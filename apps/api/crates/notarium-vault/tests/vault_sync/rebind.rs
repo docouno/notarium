@@ -868,3 +868,216 @@ async fn non_utf8_vault_path_fails_before_replacing_active_binding() {
     restarted.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_commit_generation_dir_mode_change_fails_before_replacing_active_binding() {
+    use notarium_canonical::writer::ActiveSqlPauseGate;
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::open().await;
+    let worker = fixture.start().await;
+    worker.shutdown().await.unwrap();
+
+    let original_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("initial vault binding must exist");
+    let notes_space_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", fixture.scope.space_id));
+    let before_gens: std::collections::BTreeSet<String> = fs::read_dir(&notes_space_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+
+    let other = fixture.base.join("other-precommit-chmod");
+    fs::create_dir(&other).unwrap();
+    let other_roots =
+        Arc::new(ValidatedRoots::open(fixture.roots.data_root(), Some(&other)).unwrap());
+
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *fixture
+        .store
+        .writer_faults()
+        .unwrap()
+        .active_sql_pause_once
+        .lock()
+        .unwrap() = Some(ActiveSqlPauseGate {
+        entered,
+        release: resume,
+    });
+
+    struct ActiveLease;
+    impl notarium_core::ports::RevocationLease for ActiveLease {
+        fn check(&self) -> Result<(), notarium_core::error::PortError> {
+            Ok(())
+        }
+    }
+
+    let rebind_handle = tokio::spawn({
+        let store = fixture.store.clone();
+        let scope = fixture.scope.clone();
+        async move {
+            let base_ctx = context(&scope);
+            let auth = notarium_core::auth::EngineAuthContext::for_human(
+                notarium_core::auth::VerifiedHuman::attest(
+                    principal(),
+                    notarium_core::ids::GrantId::from_bytes([15; 16]),
+                    std::collections::BTreeMap::from([(
+                        scope.space_id.clone(),
+                        notarium_core::auth::SpaceGrant {
+                            role: notarium_core::auth::SpaceRole::Owner,
+                            read_classes: notarium_core::classes::DocClass::all(),
+                            write_classes: notarium_core::classes::DocClass::all(),
+                            project_root: None,
+                        },
+                    )]),
+                    false,
+                )
+                .with_credential(notarium_core::auth::AuthenticatedCredential::TrustedNone),
+            );
+            let cred_ctx = notarium_core::ports::SpaceContext::new(
+                auth.clone(),
+                scope.clone(),
+                base_ctx.budget.clone(),
+            )
+            .unwrap();
+            let account = notarium_core::ports::AccountContext::new(auth, base_ctx.budget);
+            let guard = notarium_core::ports::AuthorityGuard::new(
+                notarium_core::ports::Cancellation::default(),
+                None,
+                Arc::new(ActiveLease),
+            );
+            let guarded_ctx = cred_ctx.with_canonical_effect(&account, guard).unwrap();
+            VaultSupervisor::start(
+                other_roots,
+                store,
+                VaultConfig {
+                    context: guarded_ctx,
+                    owned_abilities: vec![],
+                    live_collaboration: None,
+                    replace_binding: true,
+                },
+            )
+            .await
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Locate the newly prepared generation directory and widen its mode to 0755
+    // while bind_vault is paused before COMMIT.
+    let new_gen_dir = fs::read_dir(&notes_space_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            !before_gens.contains(&name)
+        })
+        .expect("new prepared generation dir must exist before bind_vault commits");
+    fs::set_permissions(&new_gen_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    release.send(()).unwrap();
+
+    let err = rebind_handle
+        .await
+        .unwrap()
+        .err()
+        .expect("widening prepared generation dir mode before commit must fail bind_vault");
+    assert!(
+        matches!(err, notarium_vault::sync::VaultError::Canonical(_)),
+        "expected pre-commit Canonical failure, got {err:?}"
+    );
+
+    // Active SQL binding must remain on original generation A!
+    let after_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("original vault binding must remain active after pre-commit failure");
+    assert_eq!(after_binding.generation, original_binding.generation);
+    assert_eq!(after_binding.root_identity, original_binding.root_identity);
+
+    let _ = fs::set_permissions(&new_gen_dir, fs::Permissions::from_mode(0o700));
+    let _ = fs::remove_dir(&new_gen_dir);
+    let restarted = fixture.start().await;
+    restarted.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_bind_response_recovers_seamlessly_and_persists_selection() {
+    use std::sync::atomic::Ordering;
+
+    let fixture = Fixture::open().await;
+    let worker = fixture.start().await;
+    worker.shutdown().await.unwrap();
+
+    let original_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("initial vault binding must exist");
+
+    let other = fixture.base.join("other-dropped-ack");
+    fs::create_dir(&other).unwrap();
+    let other_roots =
+        Arc::new(ValidatedRoots::open(fixture.roots.data_root(), Some(&other)).unwrap());
+
+    fixture
+        .store
+        .writer_faults()
+        .unwrap()
+        .drop_auxiliary_commit_response_once
+        .store(true, Ordering::SeqCst);
+
+    let rebound = VaultSupervisor::start(
+        Arc::clone(&other_roots),
+        fixture.store.clone(),
+        VaultConfig {
+            context: context(&fixture.scope),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: true,
+        },
+    )
+    .await
+    .expect("rebind must recover seamlessly when bind_vault commits before response is dropped");
+    rebound.shutdown().await.unwrap();
+
+    let active_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("rebound binding must be active in SQL");
+    assert_ne!(active_binding.generation, original_binding.generation);
+
+    let saved = notarium_vault::sync::saved_vault(&other_roots)
+        .unwrap()
+        .expect("vault-selection.json must be updated to the rebound vault");
+    assert_eq!(saved.root, other);
+    assert_eq!(saved.root_identity, active_binding.root_identity);
+    assert!(
+        !fixture
+            .roots
+            .data_root()
+            .root()
+            .join("vault-selection-pending.json")
+            .exists(),
+        "pending rebind intent must be removed after selection commit"
+    );
+    fixture.runtime.shutdown().await.unwrap();
+}

@@ -19,10 +19,13 @@ use std::collections::BTreeMap;
 /// The compiler inputs retained for re-evaluation after schema changes.
 /// Syntax diagnostics and raw Markdown remain on the authored revision.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ViewInput {
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     id: Option<ViewKey>,
     parsed_id: bool,
     state: ViewState,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     config: Option<YamlValue>,
 }
 

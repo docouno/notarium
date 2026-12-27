@@ -32,6 +32,12 @@ use notarium_core::{
 };
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+#[derive(Clone, Copy, Debug)]
+enum SearchBatchByteBudget {
+    TruncatePrefix(u64),
+    StrictReject(u64),
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchIndexedNote {
     pub note_id: NoteId,
@@ -193,6 +199,7 @@ impl CanonicalStore {
         filter_cut: SpaceSeq,
         targets: Vec<(NoteId, RevisionId)>,
     ) -> Result<Vec<(NoteId, Option<SearchOverlayNote>)>, PortError> {
+        const MAX_OVERLAY_HYDRATE_BYTES: u64 = 16 * 1024 * 1024;
         authority.require(ServicePurpose::Search)?;
         if targets.len() > 8 {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
@@ -207,33 +214,37 @@ impl CanonicalStore {
             .collect();
         let scope = ctx.scope().clone();
         let auth = ctx.auth().clone();
-        self.read_search_targets(ctx.budget, scope, targets, auth, Some(filter_cut), None)
-            .await?
-            .into_iter()
-            .map(|(key, row)| {
-                let overlay = row
-                    .map(|row| {
-                        let note = row.note;
-                        let content =
-                            ClassEgressFence::index_for_search(note.document.clone(), authority)?;
-                        Ok::<_, DomainError>(SearchOverlayNote {
-                            note_id: note.note_id,
-                            preview: extract_note_preview(
-                                content.text(),
-                                content.provenance().class(),
-                            ),
-                            document: note.document,
-                            title: note.title,
-                            path: row.path,
-                            parent_folder_id: note.parent_folder_id,
-                            space_service: row.space_service,
-                            fields: row.fields,
-                        })
+        self.read_search_targets(
+            ctx.budget,
+            scope,
+            targets,
+            auth,
+            Some(filter_cut),
+            SearchBatchByteBudget::StrictReject(MAX_OVERLAY_HYDRATE_BYTES),
+        )
+        .await?
+        .into_iter()
+        .map(|(key, row)| {
+            let overlay = row
+                .map(|row| {
+                    let note = row.note;
+                    let content =
+                        ClassEgressFence::index_for_search(note.document.clone(), authority)?;
+                    Ok::<_, DomainError>(SearchOverlayNote {
+                        note_id: note.note_id,
+                        preview: extract_note_preview(content.text(), content.provenance().class()),
+                        document: note.document,
+                        title: note.title,
+                        path: row.path,
+                        parent_folder_id: note.parent_folder_id,
+                        space_service: row.space_service,
+                        fields: row.fields,
                     })
-                    .transpose()?;
-                Ok((key, overlay))
-            })
-            .collect()
+                })
+                .transpose()?;
+            Ok((key, overlay))
+        })
+        .collect()
     }
 
     /// Recipient preflight needs the projected and current facts, without opening CAS for previews.
@@ -302,20 +313,11 @@ impl CanonicalStore {
         .await
     }
 
-    pub async fn read_authorized_documents_for_search(
-        &self,
-        ctx: SpaceContext,
-        targets: Vec<SearchDocumentTarget>,
-    ) -> Result<Vec<Option<Arc<ClassifiedDocument>>>, PortError> {
-        self.read_authorized_documents_for_search_bounded(ctx, targets, None)
-            .await
-    }
-
     pub async fn read_authorized_documents_for_search_bounded(
         &self,
         ctx: SpaceContext,
         targets: Vec<SearchDocumentTarget>,
-        max_batch_bytes: Option<u64>,
+        max_batch_bytes: u64,
     ) -> Result<Vec<Option<Arc<ClassifiedDocument>>>, PortError> {
         if targets.len() > 200 {
             return Err(DomainError::validation(ValidationReason::InvalidLimit).into());
@@ -329,7 +331,7 @@ impl CanonicalStore {
                 targets,
                 auth.clone(),
                 None,
-                max_batch_bytes,
+                SearchBatchByteBudget::TruncatePrefix(max_batch_bytes),
             )
             .await?;
         Ok(rows
@@ -350,7 +352,7 @@ impl CanonicalStore {
         targets: Vec<SearchDocumentTarget>,
         auth: EngineAuthContext,
         filter_cut: Option<SpaceSeq>,
-        max_batch_bytes: Option<u64>,
+        byte_budget: SearchBatchByteBudget,
     ) -> Result<Vec<(NoteId, Option<SearchTargetNote>)>, PortError> {
         let deadline = CommandDeadline::start(&budget, "read_search_targets");
         let mut tx_budget = budget.clone();
@@ -446,20 +448,33 @@ impl CanonicalStore {
                 })
             })
             .await?;
-        let pending = if let Some(limit_bytes) = max_batch_bytes {
-            let mut bounded = Vec::with_capacity(pending.len());
-            let mut acc_bytes = 0u64;
-            for (key, row) in pending {
-                let sz = row.as_ref().map_or(0, |(p, _)| p.meta.byte_size);
-                if !bounded.is_empty() && acc_bytes.saturating_add(sz) > limit_bytes {
-                    break;
+        let pending = match byte_budget {
+            SearchBatchByteBudget::TruncatePrefix(limit_bytes) => {
+                let mut bounded = Vec::with_capacity(pending.len());
+                let mut acc_bytes = 0u64;
+                for (key, row) in pending {
+                    let sz = row.as_ref().map_or(0, |(p, _)| p.meta.byte_size);
+                    if !bounded.is_empty() && acc_bytes.saturating_add(sz) > limit_bytes {
+                        break;
+                    }
+                    acc_bytes = acc_bytes.saturating_add(sz);
+                    bounded.push((key, row));
                 }
-                acc_bytes = acc_bytes.saturating_add(sz);
-                bounded.push((key, row));
+                bounded
             }
-            bounded
-        } else {
-            pending
+            SearchBatchByteBudget::StrictReject(limit_bytes) => {
+                let mut total_bytes = 0u64;
+                for (_, row) in &pending {
+                    let sz = row.as_ref().map_or(0, |(p, _)| p.meta.byte_size);
+                    total_bytes = total_bytes.saturating_add(sz);
+                    if total_bytes > limit_bytes {
+                        return Err(
+                            DomainError::validation(ValidationReason::BudgetExceeded).into()
+                        );
+                    }
+                }
+                pending
+            }
         };
         use futures_util::stream::{self, StreamExt};
         const BLOB_FETCH_CONCURRENCY: usize = 8;
@@ -824,6 +839,42 @@ impl CanonicalStore {
                 })
             })
             .await?;
+
+        const MAX_INDEX_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+        let pending_by_id: BTreeMap<NoteId, PendingNote> = pending
+            .into_iter()
+            .map(|note| (note.meta.note_id.clone(), note))
+            .collect();
+        let mut bounded_keys = Vec::with_capacity(keys.len());
+        let mut bounded_pending = Vec::with_capacity(pending_by_id.len());
+        let mut included_pending = std::collections::BTreeSet::new();
+        let mut acc_bytes = 0u64;
+        let mut truncated_at: Option<NoteId> = None;
+        for key in &keys {
+            let sz = if included_pending.contains(key) {
+                0
+            } else {
+                pending_by_id.get(key).map_or(0, |p| p.meta.byte_size)
+            };
+            if !bounded_keys.is_empty() && acc_bytes.saturating_add(sz) > MAX_INDEX_BATCH_BYTES {
+                truncated_at = bounded_keys.last().cloned();
+                break;
+            }
+            if let Some(p) = pending_by_id.get(key)
+                && included_pending.insert(key.clone())
+            {
+                acc_bytes = acc_bytes.saturating_add(p.meta.byte_size);
+                bounded_pending.push(p.clone());
+            }
+            bounded_keys.push(key.clone());
+        }
+        let keys = bounded_keys;
+        let pending = bounded_pending;
+        let next_after = if seed {
+            truncated_at.or(next_after)
+        } else {
+            next_after
+        };
 
         let mut loaded = BTreeMap::new();
         let mut deferred = BTreeMap::new();

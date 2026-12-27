@@ -153,7 +153,15 @@ impl SearchEngine {
             .into_iter()
             .map(|version| (version.note_id, version.revision))
             .collect::<Vec<_>>();
-        Ok(Some(self.load_overlay(ctx, clock, base, targets).await?))
+        match self.load_overlay(ctx, clock, base, targets).await {
+            Ok(overlay) => Ok(Some(overlay)),
+            Err(PortError::Domain(notarium_core::DomainError::ValidationFailed { diagnostic }))
+                if diagnostic.reason == notarium_core::error::ValidationReason::BudgetExceeded =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) async fn load_overlay(

@@ -145,6 +145,8 @@ pub(crate) enum ReplayPolicy {
         creating: bool,
         expected_input: Option<notarium_core::ids::PendingInputId>,
         expected_entry: Option<notarium_core::ids::ThreadEntrySeq>,
+        expected_leaf: Option<notarium_core::ids::ThreadEntrySeq>,
+        expected_mentions_agent: Option<bool>,
     },
     Job(
         Option<JobId>,
@@ -287,6 +289,8 @@ impl UnboundCommand {
                 creating: false,
                 expected_input: None,
                 expected_entry: None,
+                expected_leaf: None,
+                expected_mentions_agent: None,
             },
         )
     }
@@ -296,6 +300,8 @@ impl UnboundCommand {
         auth: &EngineAuthContext,
         thread: &ChatThreadId,
         input: notarium_core::ids::PendingInputId,
+        expected_leaf: notarium_core::ids::ThreadEntrySeq,
+        mentions_agent: bool,
         boundary: &BoundaryTaint,
     ) -> CommandIdentitySpec {
         self.with_policy(
@@ -307,6 +313,8 @@ impl UnboundCommand {
                 creating: false,
                 expected_input: Some(input),
                 expected_entry: None,
+                expected_leaf: Some(expected_leaf),
+                expected_mentions_agent: Some(mentions_agent),
             },
         )
     }
@@ -327,6 +335,8 @@ impl UnboundCommand {
                 creating: false,
                 expected_input: None,
                 expected_entry: Some(entry),
+                expected_leaf: None,
+                expected_mentions_agent: None,
             },
         )
     }
@@ -346,6 +356,8 @@ impl UnboundCommand {
                 creating: true,
                 expected_input: None,
                 expected_entry: None,
+                expected_leaf: None,
+                expected_mentions_agent: None,
             },
         )
     }
@@ -468,6 +480,24 @@ impl CommandIdentitySpec {
                 thread: expected,
                 ..
             } if expected == thread
+        )
+    }
+
+    pub(crate) fn matches_chat_queued_meta(
+        &self,
+        queued_base_leaf: notarium_core::ids::ThreadEntrySeq,
+        mentions_agent: bool,
+    ) -> bool {
+        let Some(authority) = self.authority.as_deref() else {
+            return true;
+        };
+        matches!(
+            &authority.policy,
+            ReplayPolicy::Chat {
+                expected_leaf: Some(expected_leaf),
+                expected_mentions_agent: Some(expected_mentions),
+                ..
+            } if *expected_leaf == queued_base_leaf && *expected_mentions == mentions_agent
         )
     }
 
@@ -1193,17 +1223,70 @@ impl CommandIdentitySpec {
             crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
         let parent = &stored.value.parent;
         for target in targets {
-            let (class, slot) = match target {
-                ReplayResource::CreateAt(_, orig_class) => (*orig_class, None),
+            let (note, class, slot) = match target {
+                ReplayResource::CreateAt(note, orig_class) => (note, *orig_class, None),
                 ReplayResource::MoveAt(note) => {
                     let Some(head) = load_note_head_row_opt_tx(tx, &srec.space.id, note).await?
                     else {
                         return Err(DomainError::ResourceNotFound.into());
                     };
-                    (head.doc_class, head.memory_slot)
+                    (note, head.doc_class, head.memory_slot)
                 }
                 _ => continue,
             };
+            // Verify that `stored.value.parent` matches the historical revision
+            // committed at `canonical_seq` so tampered EnsureSuffix receipts
+            // cannot substitute another accessible folder.
+            let rev_metadata: Option<(Vec<u8>,)> = match tx {
+                BackendConn::Sqlite(conn) => sqlx::query_as(
+                    "SELECT metadata_msgpack FROM revisions
+                     WHERE space_id = ? AND entity_type = 'note'
+                       AND entity_key = ? AND visibility_seq = ?
+                     LIMIT 1",
+                )
+                .bind(srec.space.id.as_str())
+                .bind(note.as_str())
+                .bind(canonical_seq.get() as i64)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| {
+                    crate::codec::internal_not_committed(
+                        "sqlite_verify_placement_replay_rev",
+                        err.to_string(),
+                    )
+                })?,
+                BackendConn::Postgres(conn) => sqlx::query_as(
+                    "SELECT metadata_msgpack FROM revisions
+                     WHERE space_id = $1 AND entity_type = 'note'
+                       AND entity_key = $2 AND visibility_seq = $3
+                     LIMIT 1",
+                )
+                .bind(srec.space.id.as_str())
+                .bind(note.as_str())
+                .bind(canonical_seq.get() as i64)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| {
+                    crate::runtime::pg_read_error("pg_verify_placement_replay_rev", err)
+                })?,
+            };
+            let Some((raw_meta,)) = rev_metadata else {
+                return Err(corrupt_replayed_target(
+                    "replayed placement receipt missing historical note revision",
+                ));
+            };
+            let env = crate::codec::RevisionMetadataEnvelope::decode(&raw_meta).map_err(|err| {
+                crate::codec::internal_not_committed("decode_placement_replay_rev", err.to_string())
+            })?;
+            match env.payload {
+                crate::codec::RevisionMetadataPayload::Note(rev_note)
+                    if rev_note.parent_folder_id == *parent => {}
+                _ => {
+                    return Err(corrupt_replayed_target(
+                        "replayed placement receipt parent does not match historical revision",
+                    ));
+                }
+            }
             authorize_destination_tx(tx, &srec, auth, Some(parent), class, slot.as_ref(), false)
                 .await?;
         }
@@ -1276,13 +1359,7 @@ pub(crate) async fn replay_note_placement_parent_tx(
         .ok_or(DomainError::ResourceNotFound)?;
     let stored: crate::domain::common::StoredCommittedNotePlacementV1 =
         crate::codec::decode_msgpack_bounded(&blob, 16 * 1024)?;
-    scope.check(stored.receipt.scope())?;
-    if stored.receipt.seq() != canonical_seq {
-        return Err(crate::codec::internal_not_committed(
-            "corrupt_replayed_receipt",
-            "replayed placement receipt sequence mismatch",
-        ));
-    }
+    stored.verify_replayed(scope, canonical_seq, identity)?;
     let (note, class, slot) = match proof {
         NotePlacementReplayProof::CreateAt(create) => (&create.note, create.class, None),
         NotePlacementReplayProof::Move { note, .. } => {

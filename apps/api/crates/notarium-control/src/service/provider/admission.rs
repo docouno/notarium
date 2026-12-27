@@ -1,6 +1,6 @@
 //! Reusable pre-send checks. These helpers never perform a provider request.
-pub(crate) const CALL_RUN_EPOCHS_SQLITE_SQL: &str = "SELECT policy_epochs FROM provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65";
-pub(crate) const CALL_RUN_EPOCHS_POSTGRES_SQL: &str = "SELECT policy_epochs FROM v1_control.provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65";
+pub(crate) const CALL_RUN_EPOCHS_SQLITE_SQL: &str = "SELECT policy_epochs, participating_spaces, credential_id FROM provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65";
+pub(crate) const CALL_RUN_EPOCHS_POSTGRES_SQL: &str = "SELECT policy_epochs, participating_spaces, credential_id FROM v1_control.provider_call_log WHERE run_id=$1 AND (delivery_state<>'settled' OR outcome IS NULL OR outcome<>'not_sent') ORDER BY call_id LIMIT 65";
 use super::{
     ProviderService,
     accounting::BudgetLimit,
@@ -86,41 +86,43 @@ pub(super) async fn required_query_source_disclosure(
             });
         }
     };
-    let fail_closed = || RunQuerySourceDisclosure {
-        classes: BTreeSet::new(),
-        confined_project: Some(None),
-        fail_closed: true,
-    };
     let prior_calls = rows!(
         tx,
-        (String,),
+        (String, String, Option<String>),
         fetch_all,
         CALL_RUN_EPOCHS_SQLITE_SQL,
         CALL_RUN_EPOCHS_POSTGRES_SQL;
         run.as_str()
     )?;
+    Ok(aggregate_logged_disclosure_rows(&prior_calls))
+}
+
+fn aggregate_logged_disclosure_rows(
+    prior_calls: &[(String, String, Option<String>)],
+) -> RunQuerySourceDisclosure {
+    let fail_closed = || RunQuerySourceDisclosure {
+        classes: BTreeSet::new(),
+        confined_project: Some(None),
+        fail_closed: true,
+    };
     if prior_calls.is_empty() {
-        return Ok(RunQuerySourceDisclosure {
+        return RunQuerySourceDisclosure {
             classes: BTreeSet::new(),
             confined_project: None,
             fail_closed: false,
-        });
+        };
     }
     if prior_calls.len() > 64 {
-        return Ok(fail_closed());
+        return fail_closed();
     }
     let mut required = BTreeSet::new();
     let mut confined_project: Option<Option<FolderRef>> = None;
-    for (raw_epochs,) in prior_calls {
-        let Some((classes, call_project_only)) = parse_logged_disclosure(&raw_epochs) else {
-            return Ok(fail_closed());
+    for (raw_epochs, raw_spaces, credential_id) in prior_calls {
+        let Some((classes, call_project_only)) =
+            parse_logged_disclosure_row(raw_epochs, raw_spaces, credential_id.as_deref())
+        else {
+            return fail_closed();
         };
-        // Provider calls logged with a non-null `run_id` always disclose at
-        // least one non-encrypted class; an empty set or `EncryptedNote`
-        // indicates a corrupt history row and must fail closed.
-        if classes.is_empty() || classes.contains(&DocClass::EncryptedNote) {
-            return Ok(fail_closed());
-        }
         required.extend(classes);
         confined_project = match (confined_project, call_project_only) {
             (None, next) => Some(next),
@@ -128,11 +130,11 @@ pub(super) async fn required_query_source_disclosure(
             _ => Some(None),
         };
     }
-    Ok(RunQuerySourceDisclosure {
+    RunQuerySourceDisclosure {
         classes: required,
         confined_project,
         fail_closed: false,
-    })
+    }
 }
 
 type LoggedDisclosureTuple = (
@@ -144,16 +146,42 @@ type LoggedDisclosureTuple = (
     Option<FolderRef>,
 );
 
-fn parse_logged_disclosure(raw: &str) -> Option<(BTreeSet<DocClass>, Option<FolderRef>)> {
+fn parse_logged_disclosure_row(
+    raw_epochs: &str,
+    raw_spaces: &str,
+    column_credential_id: Option<&str>,
+) -> Option<(BTreeSet<DocClass>, Option<FolderRef>)> {
     let (version, res_consent, res_runtime, credential, classes, project_only): LoggedDisclosureTuple =
-        serde_json::from_str(raw).ok()?;
+        serde_json::from_str(raw_epochs).ok()?;
     if version != 2 || res_consent <= 0 || res_runtime <= 0 {
         return None;
     }
-    if let Some((cred_id, cred_consent, cred_runtime)) = credential
-        && (notarium_core::ids::CredentialId::parse(&cred_id).is_err()
-            || cred_consent <= 0
-            || cred_runtime <= 0)
+    // Provider calls logged with a non-null `run_id` always disclose at least
+    // one non-encrypted class; an empty set or `EncryptedNote` is corrupt.
+    if classes.is_empty() || classes.contains(&DocClass::EncryptedNote) {
+        return None;
+    }
+    let epochs_cred = match &credential {
+        Some((cred_id, cred_consent, cred_runtime)) => {
+            if notarium_core::ids::CredentialId::parse_v1(cred_id).is_err()
+                || *cred_consent <= 0
+                || *cred_runtime <= 0
+            {
+                return None;
+            }
+            Some(cred_id.as_str())
+        }
+        None => None,
+    };
+    if epochs_cred != column_credential_id {
+        return None;
+    }
+    let spaces: Vec<SpaceId> = serde_json::from_str(raw_spaces).ok()?;
+    if spaces.is_empty() {
+        return None;
+    }
+    if let Some(folder) = &project_only
+        && (spaces.len() != 1 || spaces[0] != folder.space_id)
     {
         return None;
     }
@@ -891,12 +919,17 @@ mod disclosure_tests {
 
     #[test]
     fn parse_logged_disclosure_requires_exact_v2_six_element_envelope() {
+        let space_a = SpaceId::from_bytes([0x11; 16]);
+        let space_b = SpaceId::from_bytes([0x33; 16]);
+        let spaces_a = serde_json::json!([space_a]).to_string();
+        let spaces_ab = serde_json::json!([space_a, space_b]).to_string();
+        let cred_v1 = "crd_01010101010101010101010101010101";
         let project = FolderRef {
-            space_id: SpaceId::from_bytes([0x11; 16]),
+            space_id: space_a.clone(),
             folder_id: FolderId::from_bytes([0x22; 16]),
         };
         let valid_unconfined = serde_json::json!([2, 1, 2, null, ["user-doc"], null]).to_string();
-        let parsed = parse_logged_disclosure(&valid_unconfined)
+        let parsed = parse_logged_disclosure_row(&valid_unconfined, &spaces_a, None)
             .expect("valid v2 6-element unconfined envelope must parse");
         assert_eq!(parsed.0, BTreeSet::from([DocClass::UserDoc]));
         assert_eq!(parsed.1, None);
@@ -905,72 +938,150 @@ mod disclosure_tests {
             2,
             1,
             2,
-            ["crd_01010101010101010101010101010101", 3, 4],
+            [cred_v1, 3, 4],
             ["user-doc", "agent-memory"],
             project
         ])
         .to_string();
-        let parsed = parse_logged_disclosure(&valid_confined)
+        let parsed = parse_logged_disclosure_row(&valid_confined, &spaces_a, Some(cred_v1))
             .expect("valid v2 6-element confined envelope must parse");
         assert_eq!(
             parsed.0,
             BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory])
         );
         assert_eq!(parsed.1, Some(project.clone()));
+        let ok_disclosure = aggregate_logged_disclosure_rows(&[(
+            valid_confined.clone(),
+            spaces_a.clone(),
+            Some(cred_v1.to_owned()),
+        )]);
+        assert!(!ok_disclosure.fail_closed);
+        assert!(ok_disclosure.allows_embedder(
+            &BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
+            Some(&project)
+        ));
 
-        for malformed in [
-            serde_json::json!([2, 1, 2, null, ["user-doc"]]).to_string(),
-            serde_json::json!([2, 1, 2, null, ["user-doc"], null, "extra"]).to_string(),
-            serde_json::json!([2, 1, 2, 3, ["user-doc"], null]).to_string(),
-            serde_json::json!([2, 0, 2, null, ["user-doc"], null]).to_string(),
-            serde_json::json!([2, -1, 2, null, ["user-doc"], null]).to_string(),
-            serde_json::json!([2, 1, 0, null, ["user-doc"], null]).to_string(),
-            serde_json::json!([2, 1, -2, null, ["user-doc"], null]).to_string(),
-            serde_json::json!([2, 1, 2, ["", 3, 4], ["user-doc"], null]).to_string(),
-            serde_json::json!([2, 1, 2, ["not-a-cred-id", 3, 4], ["user-doc"], null]).to_string(),
-            serde_json::json!([
-                2,
-                1,
-                2,
-                ["crd_01010101010101010101010101010101", 0, 4],
-                ["user-doc"],
-                null
-            ])
-            .to_string(),
-            serde_json::json!([
-                2,
-                1,
-                2,
-                ["crd_01010101010101010101010101010101", -1, 4],
-                ["user-doc"],
-                null
-            ])
-            .to_string(),
-            serde_json::json!([
-                2,
-                1,
-                2,
-                ["crd_01010101010101010101010101010101", 3, 0],
-                ["user-doc"],
-                null
-            ])
-            .to_string(),
-            serde_json::json!([
-                2,
-                1,
-                2,
-                ["crd_01010101010101010101010101010101", 3, -4],
-                ["user-doc"],
-                null
-            ])
-            .to_string(),
-            serde_json::json!([1, 1, 2, null, ["user-doc"], null]).to_string(),
-            serde_json::json!([3, 1, 2, null, ["user-doc"], null]).to_string(),
-            serde_json::json!({"version": 2}).to_string(),
-            "not-json".to_owned(),
+        // Empty classes and EncryptedNote rows with a run_id must fail closed
+        // through aggregation (refusing even all-classes embedders).
+        for bad_classes_epochs in [
+            serde_json::json!([2, 1, 2, null, [], null]).to_string(),
+            serde_json::json!([2, 1, 2, null, ["user-doc", "encrypted-note"], null]).to_string(),
+        ] {
+            let dis = aggregate_logged_disclosure_rows(&[(
+                bad_classes_epochs.clone(),
+                spaces_a.clone(),
+                None,
+            )]);
+            assert!(
+                dis.fail_closed && !dis.allows_embedder(&DocClass::all(), None),
+                "corrupt classes row must fail closed: {bad_classes_epochs}"
+            );
+        }
+
+        // Cross-column contradictions must fail closed:
+        // - multi-space participating_spaces with single-project project_only
+        // - empty participating_spaces
+        // - credential_id column disagreeing with policy_epochs
+        for (epochs, spaces, cred_col) in [
+            (valid_confined.clone(), spaces_ab.clone(), Some(cred_v1)),
+            (valid_unconfined.clone(), "[]".to_owned(), None),
+            (valid_confined.clone(), spaces_a.clone(), None),
+            (valid_unconfined.clone(), spaces_a.clone(), Some(cred_v1)),
+            (
+                valid_confined.clone(),
+                spaces_a.clone(),
+                Some("crd_02020202020202020202020202020202"),
+            ),
+        ] {
+            let dis = aggregate_logged_disclosure_rows(&[(
+                epochs.clone(),
+                spaces.clone(),
+                cred_col.map(str::to_owned),
+            )]);
+            assert!(
+                dis.fail_closed && !dis.allows_embedder(&DocClass::all(), Some(&project)),
+                "contradictory call log row must fail closed: epochs={epochs} spaces={spaces} cred={cred_col:?}"
+            );
+        }
+
+        for (malformed, cred_col) in [
+            (
+                serde_json::json!([2, 1, 2, null, ["user-doc"]]).to_string(),
+                None,
+            ),
+            (
+                serde_json::json!([2, 1, 2, null, ["user-doc"], null, "extra"]).to_string(),
+                None,
+            ),
+            (
+                serde_json::json!([2, 1, 2, 3, ["user-doc"], null]).to_string(),
+                None,
+            ),
+            (
+                serde_json::json!([2, 0, 2, null, ["user-doc"], null]).to_string(),
+                None,
+            ),
+            (
+                serde_json::json!([2, -1, 2, null, ["user-doc"], null]).to_string(),
+                None,
+            ),
+            (
+                serde_json::json!([2, 1, 0, null, ["user-doc"], null]).to_string(),
+                None,
+            ),
+            (
+                serde_json::json!([2, 1, -2, null, ["user-doc"], null]).to_string(),
+                None,
+            ),
+            (
+                serde_json::json!([2, 1, 2, ["", 3, 4], ["user-doc"], null]).to_string(),
+                Some(""),
+            ),
+            (
+                serde_json::json!([2, 1, 2, ["not-a-cred-id", 3, 4], ["user-doc"], null])
+                    .to_string(),
+                Some("not-a-cred-id"),
+            ),
+            // Legacy 12-char and 16-hex credential IDs are rejected (strict v1 only).
+            (
+                serde_json::json!([2, 1, 2, ["abcdefghijkl", 3, 4], ["user-doc"], null])
+                    .to_string(),
+                Some("abcdefghijkl"),
+            ),
+            (
+                serde_json::json!([2, 1, 2, ["0123456789abcdef", 3, 4], ["user-doc"], null])
+                    .to_string(),
+                Some("0123456789abcdef"),
+            ),
+            (
+                serde_json::json!([2, 1, 2, [cred_v1, 0, 4], ["user-doc"], null]).to_string(),
+                Some(cred_v1),
+            ),
+            (
+                serde_json::json!([2, 1, 2, [cred_v1, -1, 4], ["user-doc"], null]).to_string(),
+                Some(cred_v1),
+            ),
+            (
+                serde_json::json!([2, 1, 2, [cred_v1, 3, 0], ["user-doc"], null]).to_string(),
+                Some(cred_v1),
+            ),
+            (
+                serde_json::json!([2, 1, 2, [cred_v1, 3, -4], ["user-doc"], null]).to_string(),
+                Some(cred_v1),
+            ),
+            (
+                serde_json::json!([1, 1, 2, null, ["user-doc"], null]).to_string(),
+                None,
+            ),
+            (
+                serde_json::json!([3, 1, 2, null, ["user-doc"], null]).to_string(),
+                None,
+            ),
+            (serde_json::json!({"version": 2}).to_string(), None),
+            ("not-json".to_owned(), None),
         ] {
             assert!(
-                parse_logged_disclosure(&malformed).is_none(),
+                parse_logged_disclosure_row(&malformed, &spaces_a, cred_col).is_none(),
                 "malformed policy_epochs must fail closed: {malformed}"
             );
         }

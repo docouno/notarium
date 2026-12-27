@@ -28,6 +28,12 @@ use notarium_core::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 const DAY: i64 = 86_400_000;
 const MIN_COMPACT_DAYS: u16 = 1;
+pub(super) fn valid_retention(settings: &TelemetrySettings) -> bool {
+    settings.compact_retention_days >= MIN_COMPACT_DAYS
+        && settings.compact_retention_days <= 3650
+        && settings.detailed_retention_days != 0
+        && settings.detailed_retention_days <= settings.compact_retention_days
+}
 fn json(value: &impl Serialize) -> Result<String, PortError> {
     serde_json::to_string(value).map_err(|_| invalid(ValidationReason::InvalidState))
 }
@@ -142,11 +148,7 @@ impl ControlService {
     ) -> Result<ControlCommit<TelemetrySettings>, PortError> {
         ctx.auth().authorize_human_management()?;
         let input = request.input;
-        if input.compact_retention_days < MIN_COMPACT_DAYS
-            || input.compact_retention_days > 3650
-            || input.detailed_retention_days == 0
-            || input.detailed_retention_days > input.compact_retention_days
-        {
+        if !valid_retention(&input) {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
         let command = Command::new(request.identity, "telemetry-settings", &input)?;
@@ -157,7 +159,11 @@ impl ControlService {
             let (owner,_)=self.manager(tx.inner_mut(),ctx.auth(),ctx.auth().principal()).await?;if owner.is_admin!=1{return Err(access_denied());}
             if let Some((revision,saved))=command.replay::<TelemetrySettings>(tx.inner_mut()).await?{
                 let expected_version = next(i64::try_from(input.revision.get()).map_err(|_| invalid(ValidationReason::InvalidState))?)?;
-                if saved.value.revision.get() as i64 != expected_version {
+                let expected_settings = TelemetrySettings {
+                    revision: ControlRevision::new(expected_version as u64)?,
+                    ..input
+                };
+                if saved.value != expected_settings || !saved.events.is_empty() {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
                 return Ok((revision,saved,true));

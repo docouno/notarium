@@ -514,6 +514,7 @@ pub trait BoardMutationFactsProvider: Send + Sync {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultFileStamp {
     pub identity: ContentDigest,
     pub size: u64,

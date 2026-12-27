@@ -1336,6 +1336,7 @@ async fn compute_skip_pointers_for_parent_tx(
     tx: &mut BackendConn<'_>,
     space_id: &SpaceId,
     thread_id: &ChatThreadId,
+    thread_kind: ChatThreadKind,
     parent: ThreadEntrySeq,
 ) -> Result<ParentSkipInfo, PortError> {
     if parent == ThreadEntrySeq::ZERO {
@@ -1349,12 +1350,12 @@ async fn compute_skip_pointers_for_parent_tx(
             parent_run_id: None,
         });
     }
-    type ParentSkipRow = (i64, i64, Option<i64>, i64, Option<String>);
+    type ParentSkipRow = (i64, i64, Option<i64>, i64, Option<String>, Option<i64>, i64);
     let parent_row: Option<ParentSkipRow> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
             "SELECT branch_depth, ext_space_tainted, egress_anchor_seq,
                     CASE WHEN branch_egress_json IS NOT NULL THEN 1 ELSE 0 END AS has_egress_json,
-                    agent_run_id
+                    agent_run_id, parent_seq, human_origin
              FROM chat_entries
              WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
         )
@@ -1367,7 +1368,7 @@ async fn compute_skip_pointers_for_parent_tx(
         BackendConn::Postgres(conn) => sqlx::query_as(
             "SELECT branch_depth::BIGINT, ext_space_tainted::BIGINT, egress_anchor_seq,
                     CASE WHEN branch_egress_json IS NOT NULL THEN 1::BIGINT ELSE 0::BIGINT END AS has_egress_json,
-                    agent_run_id
+                    agent_run_id, parent_seq, human_origin::BIGINT
              FROM chat_entries
              WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
         )
@@ -1378,23 +1379,140 @@ async fn compute_skip_pointers_for_parent_tx(
         .await
         .map_err(|err| crate::runtime::pg_read_error("pg_parent_skip_info", err))?,
     };
-    let Some((parent_depth_raw, parent_tainted_raw, anchor_raw, has_egress_json, parent_run_id)) =
-        parent_row
+    let Some((
+        parent_depth_raw,
+        parent_tainted_raw,
+        anchor_raw,
+        has_egress_json,
+        parent_run_id,
+        grandparent_seq,
+        parent_human_origin,
+    )) = parent_row
     else {
         return Err(DomainError::ResourceNotFound.into());
     };
-    if has_egress_json != 0 && anchor_raw != Some(parent.get() as i64) {
+    let parent_depth = u32::try_from(parent_depth_raw)
+        .map_err(|_| internal_not_committed("corrupt_branch_depth", "invalid branch_depth"))?;
+    if parent_human_origin != 0 && parent_human_origin != 1 {
         return Err(internal_not_committed(
-            "corrupt_egress_anchor",
+            "corrupt_human_origin",
             format!(
-                "parent entry {} has branch_egress_json without matching egress_anchor_seq ({anchor_raw:?})",
+                "parent entry {} has invalid human_origin {parent_human_origin}",
                 parent.get()
             ),
         ));
     }
-    let parent_depth = u32::try_from(parent_depth_raw)
-        .map_err(|_| internal_not_committed("corrupt_branch_depth", "invalid branch_depth"))?;
+    if has_egress_json != 0 {
+        if anchor_raw != Some(parent.get() as i64) || parent_human_origin != 0 {
+            return Err(internal_not_committed(
+                "corrupt_egress_anchor",
+                format!(
+                    "parent entry {} has invalid own branch_egress_json (anchor={anchor_raw:?}, human_origin={parent_human_origin})",
+                    parent.get()
+                ),
+            ));
+        }
+    } else if let Some(gp_seq) = grandparent_seq {
+        type GrandparentRow = (Option<i64>, i64, Option<String>);
+        let gp: Option<GrandparentRow> = match tx {
+            BackendConn::Sqlite(conn) => sqlx::query_as(
+                "SELECT egress_anchor_seq,
+                        CASE WHEN branch_egress_json IS NOT NULL THEN 1 ELSE 0 END,
+                        agent_run_id
+                 FROM chat_entries
+                 WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(gp_seq)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| internal_not_committed("sqlite_gp_egress_info", err.to_string()))?,
+            BackendConn::Postgres(conn) => sqlx::query_as(
+                "SELECT egress_anchor_seq,
+                        CASE WHEN branch_egress_json IS NOT NULL THEN 1::BIGINT ELSE 0::BIGINT END,
+                        agent_run_id
+                 FROM chat_entries
+                 WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
+            )
+            .bind(space_id.as_str())
+            .bind(thread_id.as_str())
+            .bind(gp_seq)
+            .fetch_optional(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_gp_egress_info", err))?,
+        };
+        let Some((gp_anchor, gp_has_json, gp_run_id)) = gp else {
+            return Err(internal_not_committed(
+                "corrupt_egress_anchor",
+                format!(
+                    "parent entry {} references missing grandparent {}",
+                    parent.get(),
+                    gp_seq
+                ),
+            ));
+        };
+        if gp_has_json != 0 && gp_anchor != Some(gp_seq) {
+            return Err(internal_not_committed(
+                "corrupt_egress_anchor",
+                format!(
+                    "grandparent entry {} has branch_egress_json without matching egress_anchor_seq ({gp_anchor:?})",
+                    gp_seq
+                ),
+            ));
+        }
+        let keeper_reset = thread_kind == ChatThreadKind::KeeperLog
+            && parent_human_origin == 0
+            && parent_run_id.as_deref() != gp_run_id.as_deref();
+        let expected_anchor = if keeper_reset { None } else { gp_anchor };
+        if anchor_raw != expected_anchor {
+            return Err(internal_not_committed(
+                "corrupt_egress_anchor",
+                format!(
+                    "parent entry {} egress_anchor_seq ({anchor_raw:?}) does not match inherited anchor ({expected_anchor:?})",
+                    parent.get()
+                ),
+            ));
+        }
+    } else if anchor_raw.is_some() {
+        return Err(internal_not_committed(
+            "corrupt_egress_anchor",
+            format!(
+                "root parent entry {} has egress_anchor_seq ({anchor_raw:?}) without branch_egress_json",
+                parent.get()
+            ),
+        ));
+    }
     let parent_egress_anchor = anchor_raw.map(queue::seq_from_db).transpose()?;
+    if let Some(anchor_seq) = parent_egress_anchor {
+        let (anchor_raw_json, anchor_depth) =
+            load_anchor_egress_json_tx(tx, space_id, thread_id, anchor_seq).await?;
+        let _ = content::decode_egress_scope(space_id, &anchor_raw_json)?;
+        if anchor_seq != parent {
+            if anchor_depth >= parent_depth {
+                return Err(internal_not_committed(
+                    "corrupt_egress_anchor",
+                    format!(
+                        "parent entry {} (depth {parent_depth}) has invalid anchor {} (depth {anchor_depth})",
+                        parent.get(),
+                        anchor_seq.get()
+                    ),
+                ));
+            }
+            let actual =
+                jump_to_ancestor_at_depth_tx(tx, space_id, thread_id, parent, anchor_depth).await?;
+            if actual != Some(anchor_seq) {
+                return Err(internal_not_committed(
+                    "corrupt_egress_anchor",
+                    format!(
+                        "parent entry {} egress anchor {} is not on its branch ancestry",
+                        parent.get(),
+                        anchor_seq.get()
+                    ),
+                ));
+            }
+        }
+    }
     let depth = parent_depth
         .checked_add(1)
         .ok_or_else(|| DomainError::validation(ValidationReason::SequenceOverflow))?;
@@ -2608,10 +2726,11 @@ async fn load_anchor_egress_json_tx(
     space_id: &SpaceId,
     thread_id: &ChatThreadId,
     anchor_seq: ThreadEntrySeq,
-) -> Result<String, PortError> {
-    let anchor_raw: Option<String> = match tx {
-        BackendConn::Sqlite(conn) => sqlx::query_scalar(
-            "SELECT branch_egress_json FROM chat_entries
+) -> Result<(String, u32), PortError> {
+    type AnchorJsonRow = (Option<String>, Option<i64>, i64);
+    let anchor_row: Option<AnchorJsonRow> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(
+            "SELECT branch_egress_json, egress_anchor_seq, branch_depth FROM chat_entries
              WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
         )
         .bind(space_id.as_str())
@@ -2619,10 +2738,9 @@ async fn load_anchor_egress_json_tx(
         .bind(anchor_seq.get() as i64)
         .fetch_optional(&mut **conn)
         .await
-        .map_err(|err| internal_not_committed("sqlite_egress_anchor", err.to_string()))?
-        .flatten(),
-        BackendConn::Postgres(conn) => sqlx::query_scalar(
-            "SELECT branch_egress_json FROM chat_entries
+        .map_err(|err| internal_not_committed("sqlite_egress_anchor", err.to_string()))?,
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "SELECT branch_egress_json, egress_anchor_seq, branch_depth::BIGINT FROM chat_entries
              WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
         )
         .bind(space_id.as_str())
@@ -2630,18 +2748,29 @@ async fn load_anchor_egress_json_tx(
         .bind(anchor_seq.get() as i64)
         .fetch_optional(&mut **conn)
         .await
-        .map_err(|err| crate::runtime::pg_read_error("pg_egress_anchor", err))?
-        .flatten(),
+        .map_err(|err| crate::runtime::pg_read_error("pg_egress_anchor", err))?,
     };
-    anchor_raw.ok_or_else(|| {
-        internal_not_committed(
+    let Some((Some(raw), self_anchor, depth_raw)) = anchor_row else {
+        return Err(internal_not_committed(
             "corrupt_egress_anchor",
             format!(
                 "inherited branch egress anchor {} missing or null",
                 anchor_seq.get()
             ),
-        )
-    })
+        ));
+    };
+    if self_anchor != Some(anchor_seq.get() as i64) {
+        return Err(internal_not_committed(
+            "corrupt_egress_anchor",
+            format!(
+                "inherited branch egress anchor {} does not self-reference ({self_anchor:?})",
+                anchor_seq.get()
+            ),
+        ));
+    }
+    let depth = u32::try_from(depth_raw)
+        .map_err(|_| internal_not_committed("corrupt_branch_depth", "invalid branch_depth"))?;
+    Ok((raw, depth))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2665,7 +2794,7 @@ async fn compute_entry_egress_tx(
 > {
     let Some(delta) = delta.filter(|d| !d.is_empty()) else {
         if let Some(anchor_seq) = inherited_anchor {
-            let raw = load_anchor_egress_json_tx(tx, space_id, thread_id, anchor_seq).await?;
+            let (raw, _) = load_anchor_egress_json_tx(tx, space_id, thread_id, anchor_seq).await?;
             let _ = content::decode_egress_scope(space_id, &raw)?;
         }
         return Ok((
@@ -2675,7 +2804,7 @@ async fn compute_entry_egress_tx(
         ));
     };
     let mut merged = if let Some(anchor_seq) = inherited_anchor {
-        let raw = load_anchor_egress_json_tx(tx, space_id, thread_id, anchor_seq).await?;
+        let (raw, _) = load_anchor_egress_json_tx(tx, space_id, thread_id, anchor_seq).await?;
         content::decode_egress_scope(space_id, &raw)?
     } else {
         notarium_core::ports::BranchEgressScope::default()
@@ -2800,16 +2929,21 @@ async fn append_chat_tx(
         }
         .into());
     }
-    let skip =
-        match compute_skip_pointers_for_parent_tx(tx, &scope.space_id, &input.thread, input.parent)
-            .await
-        {
-            Ok(skip) => skip,
-            Err(err) => {
-                thread_taint.discard();
-                return Err(err);
-            }
-        };
+    let skip = match compute_skip_pointers_for_parent_tx(
+        tx,
+        &scope.space_id,
+        &input.thread,
+        th.kind,
+        input.parent,
+    )
+    .await
+    {
+        Ok(skip) => skip,
+        Err(err) => {
+            thread_taint.discard();
+            return Err(err);
+        }
+    };
 
     // Validate local thread compaction and proposal ancestry BEFORE touching
     // any foreign Space's `referenced_notes` or egress collapse so local
@@ -3970,15 +4104,10 @@ async fn consume_chat_input_impl(
                     tx,
                     &scope.space_id,
                     &input.thread,
+                    th.kind,
                     input.current_leaf,
                 )
                 .await?;
-                if let Some(anchor_seq) = skip.parent_egress_anchor {
-                    let raw =
-                        load_anchor_egress_json_tx(tx, &scope.space_id, &input.thread, anchor_seq)
-                            .await?;
-                    let _ = content::decode_egress_scope(&scope.space_id, &raw)?;
-                }
 
                 let author = PrincipalId::parse(&author_raw).map_err(|_| {
                     internal_not_committed("corrupt_pending_author", "invalid PrincipalId")

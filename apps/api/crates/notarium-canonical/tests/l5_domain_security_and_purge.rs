@@ -2925,13 +2925,14 @@ async fn run_domain_and_security_suite(
                 continue;
             }
             if matches!(operation, RenameReader::Search) {
-                let fetch = store.read_authorized_documents_for_search(
+                let fetch = store.read_authorized_documents_for_search_bounded(
                     ctx.clone(),
                     vec![notarium_canonical::changes::search::SearchDocumentTarget {
                         note_id: doomed.clone(),
                         revision: created.value.revision.clone(),
                         projected_at: Some(mark.receipt.seq()),
                     }],
+                    16 * 1024 * 1024,
                 );
                 let (result, _) = tokio::join!(fetch, rename);
                 let document = result

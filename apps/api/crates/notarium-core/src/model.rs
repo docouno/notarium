@@ -83,6 +83,7 @@ impl LifecycleMask {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotCut {
     pub scope: HistoryScope,
     pub generation: ProjectionGeneration,

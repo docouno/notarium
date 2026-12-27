@@ -1022,13 +1022,18 @@ impl ProjectionEngine {
         space: &SpaceId,
         seq: SpaceSeq,
         file_nonce: &str,
-    ) -> PathBuf {
-        if file_nonce.is_empty() {
-            self.cache_root.space_fast_index(generation, space, seq)
-        } else {
-            self.cache_root
-                .space_fast_index_with_nonce(generation, space, seq, file_nonce)
+    ) -> Option<PathBuf> {
+        if file_nonce.len() != 32
+            || !file_nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
         }
+        Some(
+            self.cache_root
+                .space_fast_index_with_nonce(generation, space, seq, file_nonce),
+        )
     }
 
     fn subscribe_space_events(&self, space: &SpaceId) -> broadcast::Receiver<events::QueuedEvent> {
