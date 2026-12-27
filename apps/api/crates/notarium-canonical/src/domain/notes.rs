@@ -52,13 +52,12 @@ use crate::{
     domain::common::{
         CommandDeadline, FolderAncestryCache, NoteHeadRow, SpaceSchemaRevision,
         StoredCommittedNotePlacementV1, StoredCommittedNoteRevV1, StoredCommittedSchemaRevV1,
-        StoredExternalObsOutcomeV1, StoredExternalObsReceiptV1, UpdateSpaceSchema,
-        active_note_sibling_exists_tx, build_resource_facts_tx, check_collab_preconditions_tx,
-        derive_command_identity_spec, enforce_abilities_folder_note_cap_tx,
-        extract_agent_run_from_auth, insert_note_alias_tx, is_note_room_active_tx,
-        load_current_space_schema_tx, load_folder_ancestry_tx, load_note_head_row_opt_tx,
-        load_note_head_row_tx, note_rank_version_digest, upsert_agent_run_head_tx,
-        validate_mutation_identity,
+        StoredExternalObsReceiptV1, UpdateSpaceSchema, active_note_sibling_exists_tx,
+        build_resource_facts_tx, check_collab_preconditions_tx, derive_command_identity_spec,
+        enforce_abilities_folder_note_cap_tx, extract_agent_run_from_auth, insert_note_alias_tx,
+        is_note_room_active_tx, load_current_space_schema_tx, load_folder_ancestry_tx,
+        load_note_head_row_opt_tx, load_note_head_row_tx, note_rank_version_digest,
+        upsert_agent_run_head_tx, validate_mutation_identity,
     },
     runtime::{
         insert_revision_row, is_note_purge_fenced_tx, load_space_record,
@@ -836,23 +835,6 @@ fn validate_create_preconditions(
     Ok(())
 }
 
-pub(crate) async fn create_note_impl(
-    store: &CanonicalStore,
-    ctx: SpaceContext,
-    request: Mutation<CreateNote>,
-) -> Result<Committed<NoteRevision>, PortError> {
-    create_note_inner(store, ctx, request, None).await
-}
-
-pub(crate) async fn create_note_with_vault(
-    store: &CanonicalStore,
-    ctx: SpaceContext,
-    request: Mutation<CreateNote>,
-    vault: Option<Box<VaultWrite>>,
-) -> Result<Committed<NoteRevision>, PortError> {
-    create_note_inner(store, ctx, request, vault).await
-}
-
 struct PreparedCreateNote {
     planned: super::folder_paths::PlannedNoteDestination,
     binding: Option<MemorySlotBinding>,
@@ -1041,7 +1023,7 @@ async fn prepare_create_note_tx(
     })
 }
 
-async fn create_note_inner(
+pub(crate) async fn create_note_impl(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
     request: Mutation<CreateNote>,
@@ -1969,12 +1951,16 @@ pub(crate) async fn edit_note_impl(
                             {
                                 let crate::writer::StoredReceiptRow {
                                     status,
+                                    canonical_seq,
                                     response_blob,
                                     pending_taint,
                                 } = existing;
                                 if status == "completed" {
                                     let decoded: StoredCommittedNoteRevV1 =
-                                        match rmp_serde::from_slice(&response_blob) {
+                                        match crate::codec::decode_msgpack_bounded(
+                                            &response_blob,
+                                            crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+                                        ) {
                                             Ok(decoded) => decoded,
                                             Err(err) => {
                                                 pending_taint.discard();
@@ -1984,6 +1970,16 @@ pub(crate) async fn edit_note_impl(
                                                 ));
                                             }
                                         };
+                                    if decoded.value.note != nid_p1
+                                        || decoded.receipt.scope() != &scope_p1
+                                        || decoded.receipt.seq() != canonical_seq
+                                    {
+                                        pending_taint.discard();
+                                        return Err(internal_not_committed(
+                                            "corrupt_replayed_receipt",
+                                            "replayed edit_note receipt does not match target note, scope, or sequence",
+                                        ));
+                                    }
                                     return Ok(EditPhase1Read::Replayed(decoded, pending_taint));
                                 }
                                 pending_taint.discard();
@@ -2263,8 +2259,6 @@ pub(crate) enum CarrierRoomWrite {
     Accepted(crate::peers::RoomCarrierTransition),
 }
 
-// Room receipts preserve the grant that admitted the mutation alongside its normal
-// typed outcome. Purge can erase this detail and retain the ordinary sanitized reply.
 enum CarrierRoomCommit {
     Direct { has_closed_session: bool },
     Accepted(crate::peers::RoomCarrierTransition),
@@ -2742,7 +2736,11 @@ pub(crate) async fn delete_note_impl(
     store: &CanonicalStore,
     ctx: SpaceContext,
     request: Mutation<DeleteNote>,
+    vault: Option<Box<VaultWrite>>,
 ) -> Result<Committed<NoteRevision>, PortError> {
+    if vault.is_some() && request.input.disposition != DeleteDisposition::Trash {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
     if ctx.confirmed_chat_step().is_some() && request.input.disposition != DeleteDisposition::Trash
     {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
@@ -2750,15 +2748,6 @@ pub(crate) async fn delete_note_impl(
     if request.input.disposition == DeleteDisposition::Purge {
         return crate::domain::purge::purge_note_impl(store, ctx, request).await;
     }
-    delete_note_with_vault(store, ctx, request, None).await
-}
-
-pub(crate) async fn delete_note_with_vault(
-    store: &CanonicalStore,
-    ctx: SpaceContext,
-    request: Mutation<DeleteNote>,
-    vault: Option<Box<VaultWrite>>,
-) -> Result<Committed<NoteRevision>, PortError> {
     let deadline = crate::domain::common::CommandDeadline::start(&ctx.budget, "delete_note");
 
     if vault.is_none() && request.input.disposition == DeleteDisposition::Trash {
@@ -3309,14 +3298,6 @@ fn validate_confirmed_move(
     Ok(())
 }
 
-pub(crate) async fn move_note_impl(
-    store: &CanonicalStore,
-    ctx: SpaceContext,
-    request: Mutation<MoveNote>,
-) -> Result<Committed<NoteRevision>, PortError> {
-    move_note_with_vault(store, ctx, request, None).await
-}
-
 struct PreparedMoveBeforePin {
     head: NoteHeadRow,
     current: notarium_core::auth::ResourceFacts,
@@ -3504,7 +3485,7 @@ async fn finish_move_plan_after_pin_tx(
     Ok((head, folder_page, planned, after_anc))
 }
 
-pub(crate) async fn move_note_with_vault(
+pub(crate) async fn move_note_impl(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
     request: Mutation<MoveNote>,
@@ -6714,7 +6695,7 @@ async fn verify_observation_replay(
     mut ctx: SpaceContext,
     deadline: &super::common::CommandDeadline,
     observation: &ExternalObservation,
-    replayed: &StoredExternalObsOutcomeV1,
+    replayed: &StoredExternalObsReceiptV1,
     idemp: &crate::writer::CommandIdentitySpec,
 ) -> Result<(), PortError> {
     match &observation.content {
@@ -6722,11 +6703,8 @@ async fn verify_observation_replay(
             check_observed_digest(carrier, observation.observed_digest)
         }
         ObservedContent::Planned(plan) => {
-            if let StoredExternalObsOutcomeV1::Committed {
-                verified_plan: Some(verified),
-                ..
-            } = replayed
-                && *verified == observation_plan_fingerprint(plan)
+            if let Some(verified) = replayed.verified_plan
+                && verified == observation_plan_fingerprint(plan)
             {
                 return Ok(());
             }
@@ -6845,14 +6823,13 @@ async fn preflight_or_replay_observation_head(
                         ctx.clone(),
                         deadline,
                         &request.input,
-                        &replayed.result,
+                        &replayed,
                         idemp,
                     ))
                 })
                 .await?;
             Ok(PreflightOrReplay::Replayed(external_observation_result(
-                replayed.result,
-                true,
+                replayed, true,
             )))
         }
         PreflightOrReplay::Proceed(head) => Ok(PreflightOrReplay::Proceed(head)),
@@ -6907,24 +6884,14 @@ fn external_observation_identity(
 }
 
 fn external_observation_result(
-    outcome: StoredExternalObsOutcomeV1,
+    outcome: StoredExternalObsReceiptV1,
     replayed: bool,
 ) -> ExternalObservationResult {
-    match outcome {
-        StoredExternalObsOutcomeV1::Committed { value, receipt, .. } => {
-            ExternalObservationResult::Committed(Committed {
-                value,
-                receipt,
-                replayed,
-            })
-        }
-        StoredExternalObsOutcomeV1::NoChange { revision } => {
-            ExternalObservationResult::NoChange { revision }
-        }
-        StoredExternalObsOutcomeV1::Conflict { current } => {
-            ExternalObservationResult::Conflict { current }
-        }
-    }
+    ExternalObservationResult::Committed(Committed {
+        value: outcome.value,
+        receipt: outcome.receipt,
+        replayed,
+    })
 }
 
 impl CanonicalStore {
@@ -6966,12 +6933,12 @@ impl CanonicalStore {
                             ctx.clone(),
                             &deadline,
                             &request.input,
-                            &replayed.result,
+                            &replayed,
                             &idemp,
                         ))
                     })
                     .await?;
-                return Ok(external_observation_result(replayed.result, true));
+                return Ok(external_observation_result(replayed, true));
             }
             Ok(PreflightOrReplay::Proceed(work)) => work,
             Err(error) => return observation_error(error),
@@ -7014,21 +6981,13 @@ impl CanonicalStore {
             )
             .await
         {
-            Ok((outcome, replayed)) => Ok(external_observation_result(outcome.result, replayed)),
+            Ok((outcome, replayed)) => Ok(external_observation_result(outcome, replayed)),
             Err(error) => observation_error(error),
         }
     }
 }
 
 pub(crate) async fn accept_external_observation_impl(
-    store: &CanonicalStore,
-    ctx: SpaceContext,
-    request: Mutation<ExternalObservation>,
-) -> Result<ExternalObservationResult, PortError> {
-    accept_external_observation_with_vault(store, ctx, request, None).await
-}
-
-pub(crate) async fn accept_external_observation_with_vault(
     store: &CanonicalStore,
     mut ctx: SpaceContext,
     request: Mutation<ExternalObservation>,
@@ -7296,7 +7255,7 @@ pub(crate) async fn accept_external_observation_with_vault(
         .submit_with_replay::<StoredExternalObsReceiptV1>(store, &ctx.budget, intent)
         .await
     {
-        Ok((outcome, replayed)) => Ok(external_observation_result(outcome.result, replayed)),
+        Ok((outcome, replayed)) => Ok(external_observation_result(outcome, replayed)),
         Err(error) => observation_error(error),
     }
 }
@@ -7586,15 +7545,13 @@ fn build_observation_intent(
 
                 let receipt = MutationReceiptToken::new(scope_cl.clone(), seq)?;
                 let mut stored_resp = StoredExternalObsReceiptV1 {
-                    result: StoredExternalObsOutcomeV1::Committed {
-                        value: NoteRevision {
-                            note: obs_input.note.clone(),
-                            revision: new_rev.clone(),
-                        },
-                        receipt,
-                        verified_plan,
-                        vault_binding,
+                    value: NoteRevision {
+                        note: obs_input.note.clone(),
+                        revision: new_rev.clone(),
                     },
+                    receipt,
+                    verified_plan,
+                    vault_binding,
                     originating_grant: None,
                 };
                 let resp_bytes = CanonicalStore::encode_command_outcome(&stored_resp)?;
@@ -7608,12 +7565,7 @@ fn build_observation_intent(
                 } else {
                     None
                 };
-                let sanitized = if let StoredExternalObsOutcomeV1::Committed {
-                    verified_plan: plan @ Some(_),
-                    ..
-                } = &mut stored_resp.result
-                {
-                    *plan = None;
+                let sanitized = if stored_resp.verified_plan.take().is_some() {
                     CanonicalStore::encode_command_outcome(&stored_resp)?
                 } else {
                     resp_bytes.clone()
@@ -10154,6 +10106,7 @@ where
                     {
                         let crate::writer::StoredReceiptRow {
                             status,
+                            canonical_seq: _,
                             response_blob,
                             pending_taint,
                         } = existing;
@@ -10168,23 +10121,28 @@ where
             })
             .await?;
         match outcome {
-            TxOutcome::Replayed(bytes, pending_taint) => match rmp_serde::from_slice::<R>(&bytes) {
-                Ok(decoded) => {
-                    if let Some(auth) = idemp.authority_auth() {
-                        pending_taint.commit(auth);
-                    } else {
-                        pending_taint.discard();
+            TxOutcome::Replayed(bytes, pending_taint) => {
+                match crate::codec::decode_msgpack_bounded::<R>(
+                    &bytes,
+                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+                ) {
+                    Ok(decoded) => {
+                        if let Some(auth) = idemp.authority_auth() {
+                            pending_taint.commit(auth);
+                        } else {
+                            pending_taint.discard();
+                        }
+                        Ok(PreflightOrReplay::Replayed(decoded))
                     }
-                    Ok(PreflightOrReplay::Replayed(decoded))
+                    Err(err) => {
+                        pending_taint.discard();
+                        Err(internal_not_committed(
+                            "decode_replayed_receipt",
+                            err.to_string(),
+                        ))
+                    }
                 }
-                Err(err) => {
-                    pending_taint.discard();
-                    Err(internal_not_committed(
-                        "decode_replayed_receipt",
-                        err.to_string(),
-                    ))
-                }
-            },
+            }
             TxOutcome::Proceed(prepared) => Ok(PreflightOrReplay::Proceed(prepared)),
         }
     })
@@ -10264,6 +10222,7 @@ pub(crate) async fn read_space_and_receipt_staged<R: serde::de::DeserializeOwned
                 };
                 let crate::writer::StoredReceiptRow {
                     status,
+                    canonical_seq: _,
                     response_blob,
                     pending_taint,
                 } = existing;
@@ -10278,7 +10237,10 @@ pub(crate) async fn read_space_and_receipt_staged<R: serde::de::DeserializeOwned
         .await?;
 
     match blob_opt {
-        Some((bytes, pending_taint)) => match rmp_serde::from_slice(&bytes) {
+        Some((bytes, pending_taint)) => match crate::codec::decode_msgpack_bounded(
+            &bytes,
+            crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+        ) {
             Ok(decoded) => Ok((space, Some((decoded, pending_taint)))),
             Err(err) => {
                 pending_taint.discard();

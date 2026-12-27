@@ -870,14 +870,15 @@ pub(super) mod tests {
 
     #[test]
     fn archive_chat_uses_transcript_format_and_hides_invalidated_payloads() {
-        let row = || ChatRow {
+        let row = || {
+            ChatRow {
             thread: String::new(),
             seq: 4,
             parent: Some(3),
             kind: "model".into(),
             author: PrincipalId::from_bytes([1; 16]).as_str().to_owned(),
             inline_text: Some(
-                r#"{"text":"answer","tool_calls":[{"id":"a","name":"read","arguments":{}}]}"#
+                r#"{"text":"answer","interruption":null,"tool_calls":[{"id":"a","name":"read","arguments":{}}]}"#
                     .into(),
             ),
             payload_blake3: None,
@@ -888,6 +889,7 @@ pub(super) mod tests {
             tool_call_id: None,
             compacts_through: None,
             ext_space_tainted: 0,
+        }
         };
         let entry = chat_entry(row(), SpaceKind::Personal).unwrap();
         let ExportChatBody::Inline(raw) = &entry.body else {

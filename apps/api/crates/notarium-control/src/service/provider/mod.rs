@@ -1,7 +1,7 @@
 //! Provider configuration, current disclosure admission and durable accounting.
 mod accounting;
 pub(crate) mod admission;
-mod attachments;
+pub(super) mod attachments;
 mod configuration;
 mod dispatch;
 mod execution;

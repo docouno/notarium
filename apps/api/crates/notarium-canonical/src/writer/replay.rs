@@ -327,7 +327,11 @@ impl CommandIdentitySpec {
                 .is_some_and(|a| matches!(a.policy, ReplayPolicy::RollbackRun(_)))
         {
             let wire: crate::domain::common::StoredCommittedRollbackV1 =
-                rmp_serde::from_slice(&receipt.response_blob).map_err(|err| {
+                crate::codec::decode_msgpack_bounded(
+                    &receipt.response_blob,
+                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+                )
+                .map_err(|err| {
                     crate::codec::internal_not_committed(
                         "decode_replayed_rollback",
                         err.to_string(),
@@ -773,18 +777,11 @@ impl CommandIdentitySpec {
         }) = self.authority.as_deref()
             && matches!(check.as_ref(), VaultReplayCheck::ObservationOutcome)
         {
-            use crate::{
-                domain::common::{StoredExternalObsOutcomeV1, StoredExternalObsReceiptV1},
-                vault,
-            };
+            use crate::{domain::common::StoredExternalObsReceiptV1, vault};
 
             let receipt: StoredExternalObsReceiptV1 =
                 crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
-            let StoredExternalObsOutcomeV1::Committed {
-                vault_binding: Some((generation, root_identity)),
-                ..
-            } = receipt.result
-            else {
+            let Some((generation, root_identity)) = receipt.vault_binding else {
                 return Err(vault::observation_changed());
             };
             if !vault::active_binding_tx(tx, scope, auth)
@@ -916,7 +913,7 @@ pub(crate) async fn replay_note_placement_parent_tx(
     if let Some(guard) = identity.canonical_effect() {
         guard.check()?;
     }
-    let Some((srec, status, _, blob)) =
+    let Some((srec, status, _, blob, canonical_seq)) =
         super::lookup_matching_command_receipt_tx(tx, scope, identity, false).await?
     else {
         return Ok(None);
@@ -930,6 +927,12 @@ pub(crate) async fn replay_note_placement_parent_tx(
     let stored: crate::domain::common::StoredCommittedNotePlacementV1 =
         crate::codec::decode_msgpack_bounded(&blob, 16 * 1024)?;
     scope.check(stored.receipt.scope())?;
+    if stored.receipt.seq() != canonical_seq {
+        return Err(crate::codec::internal_not_committed(
+            "corrupt_replayed_receipt",
+            "replayed placement receipt sequence mismatch",
+        ));
+    }
     let (note, class, slot) = match proof {
         NotePlacementReplayProof::CreateAt(create) => (&create.note, create.class, None),
         NotePlacementReplayProof::Move { note, .. } => {

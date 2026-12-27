@@ -67,13 +67,16 @@ impl PerimeterAttestation {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccountInfo {
     pub id: PrincipalId,
     pub username: String,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub email: Option<String>,
     pub display_name: String,
     pub is_admin: bool,
     pub disabled: bool,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub personal_space: Option<SpaceId>,
     pub revision: ControlRevision,
 }
@@ -149,27 +152,33 @@ pub enum BearerScope {
     Write,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreatePat {
     pub name: String,
     pub scope: BearerScope,
-    #[serde(default)]
     pub ability_write: bool,
     /// None means all current memberships; Some(empty) means no Spaces.
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub selected_spaces: Option<Vec<SpaceId>>,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub expires_at_ms: Option<i64>,
     pub expected: ControlRevision,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PatInfo {
     pub id: CredentialTokenId,
     pub account: PrincipalId,
     pub name: String,
     pub scope: BearerScope,
-    #[serde(default)]
     pub ability_write: bool,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub selected_spaces: Option<Vec<SpaceId>>,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub expires_at_ms: Option<i64>,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub last_used_at_ms: Option<i64>,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub revoked_at_ms: Option<i64>,
     pub created_at_ms: i64,
 }

@@ -341,7 +341,7 @@ async fn offline_sqlite_purge_cleans_derived_db_and_mmap_checkpoint() {
 }
 
 #[tokio::test]
-async fn is_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_auth() {
+async fn filter_live_visible_hydrate_and_note_links_enforce_cross_space_taint_and_auth() {
     let scratch = Scratch::new();
     let root = scratch.root();
     let installation = InstallationId::from_bytes(rand16());

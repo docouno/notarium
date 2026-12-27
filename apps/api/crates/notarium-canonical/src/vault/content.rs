@@ -646,7 +646,7 @@ impl CanonicalStore {
                 file: request.input.file,
             },
         };
-        Box::pin(notes::create_note_with_vault(
+        Box::pin(notes::create_note_impl(
             self,
             ctx,
             Mutation {
@@ -682,7 +682,7 @@ impl CanonicalStore {
             slug: request.input.slug.clone(),
         };
         let fence: WatchFence = Arc::new(still_safe);
-        Box::pin(notes::move_note_with_vault(
+        Box::pin(notes::move_note_impl(
             self,
             ctx,
             request,
@@ -718,7 +718,7 @@ impl CanonicalStore {
         let target = request.input.note.clone();
         set_expected_revision(&mut request, &expected, &target)?;
         let fence: WatchFence = Arc::new(still_safe);
-        Box::pin(notes::delete_note_with_vault(
+        Box::pin(notes::delete_note_impl(
             self,
             ctx,
             request,
@@ -765,13 +765,8 @@ impl CanonicalStore {
             observed,
             claimed_note,
         };
-        notes::accept_external_observation_with_vault(
-            self,
-            ctx,
-            request,
-            Some(Box::new((guard, commit))),
-        )
-        .await
+        notes::accept_external_observation_impl(self, ctx, request, Some(Box::new((guard, commit))))
+            .await
     }
 
     pub async fn vault_is_purge_fenced(
@@ -1206,6 +1201,6 @@ impl VaultWrite {
 }
 
 fn decode_note_result(bytes: &[u8]) -> Result<StoredCommittedNoteRevV1, PortError> {
-    rmp_serde::from_slice(bytes)
+    crate::codec::decode_msgpack_bounded(bytes, crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES)
         .map_err(|err| internal_not_committed("vault_note_result", err.to_string()))
 }

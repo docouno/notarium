@@ -13,6 +13,7 @@ pub(super) enum UserInputReceipt {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub(super) enum StoredUserChatSubmissionV1 {
     Appended(StoredCommittedChatEntryV1),
@@ -20,6 +21,7 @@ pub(super) enum StoredUserChatSubmissionV1 {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct StoredQueuedChatMetadataV1 {
     pub(super) id: PendingInputId,
     pub(super) sender: PrincipalId,

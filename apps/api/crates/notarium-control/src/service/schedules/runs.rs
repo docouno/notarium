@@ -324,7 +324,7 @@ impl ControlService {
                     claimed_schedule_revision: row.revision,
                     reserved_next_slot: next_slot,
                     approved_skills: row.approved_skills.clone(),
-                    keeper_log_id: Some(log_id.to_string()),
+                    keeper_log_id: log_id.to_string(),
                     keeper_project_folder_id: scope.project.map(|project| project.folder_id.to_string()),
                     status: "claimed".into(),
                     started_at: now,

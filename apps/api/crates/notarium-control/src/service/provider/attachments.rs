@@ -22,6 +22,13 @@ use notarium_core::{
     ports::{control::*, *},
 };
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::service) struct RevokedAttachmentReplay {
+    target: ProviderAttachmentTarget,
+    resource_owner: PrincipalId,
+}
+
 pub(super) fn disclosure(value: &ProviderDisclosure, kind: SpaceKind) -> Result<(), PortError> {
     if value.classes.is_empty()
         || kind == SpaceKind::Instance
@@ -609,12 +616,6 @@ impl ProviderService {
         mut ctx: AccountContext,
         request: AccountMutation<RevokeProviderAttachment>,
     ) -> Result<ControlCommit<()>, PortError> {
-        #[derive(serde::Serialize, serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RevokedAttachmentReplay {
-            target: ProviderAttachmentTarget,
-            resource_owner: PrincipalId,
-        }
         let input = request.input;
         let budget = OperationBudget::new(ctx.budget.clone());
         self.management(&ctx).await?;

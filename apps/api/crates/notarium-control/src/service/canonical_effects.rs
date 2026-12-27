@@ -87,13 +87,15 @@ impl ControlService {
         // Space membership, credential expiry, provider consent, and revocation
         // selector versions come from the same commit point without duplicate
         // provider/attachment queries.
+        let reval_scope = if effect == CanonicalEffect::ChatClaim {
+            // `ChatClaim` initializes the active `AgentRun` context used for
+            // subsequent cross-Space reads, so it must revalidate all live Space grants.
+            super::provider::selection::ProviderRevalidationScope::All
+        } else {
+            super::provider::selection::ProviderRevalidationScope::Spaces(&reval_spaces)
+        };
         let (mut tx, mut auth, reval_facts) = self
-            .open_revalidated_read_with_provider_scope(
-                &budget,
-                &request,
-                &authority,
-                super::provider::selection::ProviderRevalidationScope::Spaces(&reval_spaces),
-            )
+            .open_revalidated_read_with_provider_scope(&budget, &request, &authority, reval_scope)
             .await?;
         let (now_ms, cred_expiry) = budget
             .run(

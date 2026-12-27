@@ -61,7 +61,8 @@ impl ScheduleRunGuard {
         &self,
         schedule_id: &str,
         slot_utc_ms: i64,
-        keeper_log_id: Option<&str>,
+        history_scope: &str,
+        keeper_log_id: &str,
         keeper_project_folder_id: Option<&str>,
     ) -> Result<(), PortError> {
         if self.deleted_at.is_none()
@@ -71,17 +72,19 @@ impl ScheduleRunGuard {
         {
             return Err(invalid(ValidationReason::InvalidState));
         }
-        let Some(log) = keeper_log_id else {
+        let schedule_space = SpaceId::parse(&self.space_id)?;
+        let history: HistoryScope = parse(history_scope)?;
+        if history.space_id != schedule_space {
             return Err(invalid(ValidationReason::InvalidState));
-        };
+        }
         let project = keeper_project_folder_id.map(FolderId::parse).transpose()?;
         let expected = schedule_log_id(
             &ScheduleId::parse(schedule_id)?,
             &self.owner_id,
-            &SpaceId::parse(&self.space_id)?,
+            &schedule_space,
             project.as_ref(),
         );
-        if log != expected.as_str() {
+        if keeper_log_id != expected.as_str() {
             return Err(invalid(ValidationReason::InvalidState));
         }
         Ok(())
@@ -95,7 +98,8 @@ pub(super) async fn validate_schedule_slots(tx: &mut Transaction) -> Result<(), 
         #[sqlx(flatten)]
         schedule: ScheduleRunGuard,
         slot_utc_ms: i64,
-        keeper_log_id: Option<String>,
+        history_scope: String,
+        keeper_log_id: String,
         keeper_project_folder_id: Option<String>,
     }
 
@@ -104,13 +108,13 @@ pub(super) async fn validate_schedule_slots(tx: &mut Transaction) -> Result<(), 
     let mut runs = match tx {
         Transaction::Sqlite(conn) => sqlx::query_as::<_, Run>(
             "SELECT s.schedule_id,s.owner_id,s.space_id,s.deleted_at,s.revision,s.config_revision,
-                    s.updated_at,s.next_slot_utc_ms,r.slot_utc_ms,r.keeper_log_id,r.keeper_project_folder_id
+                    s.updated_at,s.next_slot_utc_ms,r.slot_utc_ms,r.history_scope,r.keeper_log_id,r.keeper_project_folder_id
              FROM agent_schedules s JOIN agent_schedule_runs r ON r.schedule_id=s.schedule_id",
         )
         .fetch(&mut **conn),
         Transaction::Postgres(conn) => sqlx::query_as::<_, Run>(
             "SELECT s.schedule_id,s.owner_id,s.space_id,s.deleted_at,s.revision,s.config_revision,
-                    s.updated_at,s.next_slot_utc_ms,r.slot_utc_ms,r.keeper_log_id,r.keeper_project_folder_id
+                    s.updated_at,s.next_slot_utc_ms,r.slot_utc_ms,r.history_scope,r.keeper_log_id,r.keeper_project_folder_id
              FROM v1_control.agent_schedules s JOIN v1_control.agent_schedule_runs r ON r.schedule_id=s.schedule_id",
         )
         .fetch(&mut **conn),
@@ -120,7 +124,8 @@ pub(super) async fn validate_schedule_slots(tx: &mut Transaction) -> Result<(), 
         run.schedule.check_run(
             &run.schedule_id,
             run.slot_utc_ms,
-            run.keeper_log_id.as_deref(),
+            &run.history_scope,
+            &run.keeper_log_id,
             run.keeper_project_folder_id.as_deref(),
         )?;
     }
@@ -686,8 +691,6 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             expires_at,
             reserved_next_slot,
             approved_skills,
-            keeper_log_id,
-            keeper_project_folder_id,
             status,
             finished_at,
             started_at,
@@ -697,13 +700,6 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             reserved_next_slot.map(schedule_timestamp).transpose()?;
             skill_pins(approved_skills)?;
             let _: HistoryScope = parse(history_scope)?;
-            let Some(keeper_log_id) = keeper_log_id.as_deref() else {
-                return Err(invalid(ValidationReason::InvalidState));
-            };
-            ChatThreadId::parse(keeper_log_id)?;
-            if let Some(project_id) = keeper_project_folder_id.as_deref() {
-                FolderId::parse(project_id)?;
-            }
             if history_scope.len() > 2048
                 || claim_request_hash.len() != 32
                 || *expires_at <= *started_at

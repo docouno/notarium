@@ -643,10 +643,13 @@ async fn purge_note_inner(
                     true,
                 );
                 finish_committed_purge(store, &pending, &ctx.budget, &deadline).await?;
-                let stored: StoredCommittedNoteRevV1 =
-                    rmp_serde::from_slice(&response).map_err(|err| {
-                        unknown_commit_outcome("decode_resumed_purge_resp", err.to_string())
-                    })?;
+                let stored: StoredCommittedNoteRevV1 = crate::codec::decode_msgpack_bounded(
+                    &response,
+                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+                )
+                .map_err(|err| {
+                    unknown_commit_outcome("decode_resumed_purge_resp", err.to_string())
+                })?;
                 pending_taint.commit(ctx.auth());
                 return Ok(stored.into_committed(true));
             }
@@ -661,10 +664,13 @@ async fn purge_note_inner(
                 })
                 .await?
             {
-                let stored: StoredCommittedNoteRevV1 =
-                    rmp_serde::from_slice(&receipt.response_blob).map_err(|err| {
-                        unknown_commit_outcome("decode_completed_purge_resp", err.to_string())
-                    })?;
+                let stored: StoredCommittedNoteRevV1 = crate::codec::decode_msgpack_bounded(
+                    &receipt.response_blob,
+                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+                )
+                .map_err(|err| {
+                    unknown_commit_outcome("decode_completed_purge_resp", err.to_string())
+                })?;
                 let committed = stored.into_committed(true);
                 store.record_replayed_erasure(
                     committed.receipt.scope(),
@@ -959,10 +965,11 @@ pub(crate) async fn mint_and_purge_impl(
                 ));
             }
         }
-        let stored: StoredCommittedMintAndPurgeV1 = rmp_serde::from_slice(&receipt.response_blob)
-            .map_err(|err| {
-            unknown_commit_outcome("decode_replayed_mint_purge", err.to_string())
-        })?;
+        let stored: StoredCommittedMintAndPurgeV1 = crate::codec::decode_msgpack_bounded(
+            &receipt.response_blob,
+            crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+        )
+        .map_err(|err| unknown_commit_outcome("decode_replayed_mint_purge", err.to_string()))?;
         let committed = stored.into_committed(true);
         if receipt.status == "completed" {
             store.record_replayed_erasure(
@@ -1362,10 +1369,13 @@ pub(crate) async fn mint_and_purge_impl(
                     true,
                 );
                 finish_committed_purge(store, &pending, &ctx.budget, &deadline).await?;
-                let stored: StoredCommittedMintAndPurgeV1 = rmp_serde::from_slice(&response)
-                    .map_err(|err| {
-                        unknown_commit_outcome("decode_resumed_mint_purge_resp", err.to_string())
-                    })?;
+                let stored: StoredCommittedMintAndPurgeV1 = crate::codec::decode_msgpack_bounded(
+                    &response,
+                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+                )
+                .map_err(|err| {
+                    unknown_commit_outcome("decode_resumed_mint_purge_resp", err.to_string())
+                })?;
                 pending_taint.commit(ctx.auth());
                 return Ok(stored.into_committed(true));
             }
@@ -1380,10 +1390,13 @@ pub(crate) async fn mint_and_purge_impl(
                 })
                 .await?
             {
-                let stored: StoredCommittedMintAndPurgeV1 =
-                    rmp_serde::from_slice(&receipt.response_blob).map_err(|err| {
-                        unknown_commit_outcome("decode_completed_mint_purge_resp", err.to_string())
-                    })?;
+                let stored: StoredCommittedMintAndPurgeV1 = crate::codec::decode_msgpack_bounded(
+                    &receipt.response_blob,
+                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+                )
+                .map_err(|err| {
+                    unknown_commit_outcome("decode_completed_mint_purge_resp", err.to_string())
+                })?;
                 let committed = stored.into_committed(true);
                 store.record_replayed_erasure(
                     committed.receipt.scope(),

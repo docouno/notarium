@@ -391,7 +391,37 @@ impl<'a> Worker<'a> {
         roots.verify_current()?;
         let root_identity = file_identity(&vault.root_identity());
         let existing_saved = saved_vault(roots)?;
+        let selection = SavedVault {
+            scope: config.context.scope().clone(),
+            root: vault.path_for_watcher().to_owned(),
+            root_identity,
+        };
+        let selection_bytes = serde_json::to_vec(&selection).map_err(|error| {
+            VaultError::Journal(io::Error::new(io::ErrorKind::InvalidData, error))
+        })?;
+        if selection_bytes.len() as u64 > MAX_ENTRY_BYTES {
+            return Err(VaultError::Journal(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vault selection entry exceeds its read limit",
+            )));
+        }
         let existing = store.vault_binding(&config.context).await?;
+        let reuse_generation = match &existing {
+            Some(binding)
+                if binding.root_identity == root_identity
+                    && &binding.scope == config.context.scope() =>
+            {
+                Some(binding.generation)
+            }
+            Some(_) if !config.replace_binding => return Err(VaultError::BindingChanged),
+            _ => None,
+        };
+        Journal::validate_prior_generations(
+            roots.private_dir(),
+            config.context.scope(),
+            reuse_generation,
+        )
+        .map_err(VaultError::Journal)?;
         let binding = match existing {
             Some(ref binding)
                 if binding.root_identity == root_identity
@@ -399,7 +429,6 @@ impl<'a> Worker<'a> {
             {
                 binding.clone()
             }
-            Some(_) if !config.replace_binding => return Err(VaultError::BindingChanged),
             previous => {
                 store
                     .bind_vault(
@@ -423,12 +452,8 @@ impl<'a> Worker<'a> {
         let has_prior_bindings = store
             .has_prior_vault_bindings(&config.context, &binding)
             .await?;
-        let selection = SavedVault {
-            scope: binding.scope.clone(),
-            root: vault.path_for_watcher().to_owned(),
-            root_identity,
-        };
         if existing_saved.as_ref() != Some(&selection) {
+            roots.verify_current()?;
             write_record(roots.private_dir(), SELECTION, &selection, MAX_ENTRY_BYTES)
                 .map_err(VaultError::Journal)?;
         }

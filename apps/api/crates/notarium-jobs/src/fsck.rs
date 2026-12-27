@@ -1855,7 +1855,7 @@ mod tests {
 
     #[test]
     fn archived_chat_checks_text_and_model_limits_before_decoding() {
-        let mut body = br#"{"text":"reply","tool_calls":[]}"#.to_vec();
+        let mut body = br#"{"text":"reply","interruption":null,"tool_calls":[]}"#.to_vec();
         body.resize(ChatInputBody::MAX_ENTRY_BYTES, b' ');
         let compressed = zstd::stream::encode_all(body.as_slice(), 3).unwrap();
         let record = CasRecord {

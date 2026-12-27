@@ -28,6 +28,7 @@ pub struct FinishOidcCallback {
     pub browser_binding: SecretString,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OidcIdentity {
     pub issuer: String,
     pub subject: String,

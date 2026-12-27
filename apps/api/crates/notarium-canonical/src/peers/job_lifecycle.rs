@@ -371,6 +371,7 @@ impl CanonicalStore {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredClaimedJobV1 {
     job: StoredContentJobV1,
     lease_owner: String,

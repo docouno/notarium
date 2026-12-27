@@ -206,14 +206,6 @@ impl<T: AsTargetValue> AsTargetValue for Option<T> {
     }
 }
 
-fn deserialize_required_target_col<'de, T, D>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    T::deserialize(deserializer)
-}
-
 macro_rules! target_tables {
     ($(
         $variant:ident ($row_ty:ident, $table_str:literal) {
@@ -312,7 +304,7 @@ macro_rules! target_tables {
             $(
                 $variant {
                     $(
-                        #[serde(deserialize_with = "deserialize_required_target_col")]
+                        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required")]
                         $(#[$col_meta])*
                         $col: $col_ty,
                     )+
@@ -1395,7 +1387,7 @@ target_tables! {
             claimed_schedule_revision: i64 => num,
             reserved_next_slot: Option<i64> => num,
             approved_skills: String => text,
-            keeper_log_id: Option<String> => opt_id(ChatThreadId),
+            keeper_log_id: String => id(ChatThreadId),
             keeper_project_folder_id: Option<String> => opt_id(FolderId),
             status: String => text,
             started_at: i64 => num,

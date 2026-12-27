@@ -31,7 +31,7 @@ pub(crate) const SESSION_BY_OWNER_NAME_POSTGRES_SQL: &str =
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-enum Started {
+pub(super) enum Started {
     New(EpisodeId),
     Resumed(EpisodeId),
 }
@@ -1189,7 +1189,7 @@ impl ControlService {
             .precheck_keeper_catalog(ctx.auth(), &budget, &ctx.budget.request)
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
-        let (revision, current, saved_id, replayed) = budget
+        let (revision, current, saved_id, replayed) = match budget
             .run(
                 async {
                     let auth = self
@@ -1222,6 +1222,9 @@ impl ControlService {
                     if let Some((revision, saved)) =
                         command.replay::<EpisodeId>(tx.inner_mut()).await?
                     {
+                        if saved.value != episode_id {
+                            return Err(invalid(ValidationReason::InvalidState));
+                        }
                         let replayed =
                             episode(tx.inner_mut(), current.auth().principal(), &saved.value)
                                 .await?;
@@ -1358,7 +1361,14 @@ impl ControlService {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
         if replayed {
             budget.rollback_tx(tx).await;
         } else {

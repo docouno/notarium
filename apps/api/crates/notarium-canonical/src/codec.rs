@@ -22,6 +22,9 @@ use notarium_syntax::unicode::lookup_key;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_MSGPACK_DECODE_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound for stored command outcomes/receipts, which wrap domain values
+/// up to `MAX_MSGPACK_DECODE_BYTES` alongside `MutationReceiptToken` metadata.
+pub const MAX_COMMAND_OUTCOME_DECODE_BYTES: usize = MAX_MSGPACK_DECODE_BYTES + 64 * 1024;
 pub const EFFECT_PAYLOAD_BUDGET_BYTES: usize = 64 * 1024;
 pub const EFFECT_MAX_NOTES: usize = 8;
 
@@ -327,8 +330,20 @@ pub fn decode_msgpack_bounded<T: DeserializeOwned>(
             format!("payload {} exceeds limit {max_bytes}", bytes.len()),
         ));
     }
-    rmp_serde::from_slice(bytes)
-        .map_err(|err| internal_not_committed("msgpack_decode", err.to_string()))
+    let mut cursor = std::io::Cursor::new(bytes);
+    let value = rmp_serde::from_read(&mut cursor)
+        .map_err(|err| internal_not_committed("msgpack_decode", err.to_string()))?;
+    if cursor.position() as usize != bytes.len() {
+        return Err(internal_not_committed(
+            "msgpack_trailing_bytes",
+            format!(
+                "trailing bytes after msgpack payload ({} of {} consumed)",
+                cursor.position(),
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(value)
 }
 
 pub(crate) fn encode_schema_descriptor(

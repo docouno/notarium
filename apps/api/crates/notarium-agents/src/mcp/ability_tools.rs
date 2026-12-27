@@ -922,26 +922,34 @@ async fn resolve_ability_target_scope(
 
     // Before resolving a foreign slug, require Skill consent and witness
     // the Space. Keep that admitted context for the actual project lookup.
-    let admitted_project = if !external
-        && project_ref.is_none()
+    // For ExternalMcp, also reuse any preloaded project Space context so
+    // Stage 3 does not re-scan `list_spaces`.
+    let admitted_project = if project_ref.is_none()
         && let Some(handle) = explicit_project
     {
         let (space_slug, slug) = session::project_handle(handle)?;
-        let scope = match preloaded_project_space {
-            Some(scope) => scope,
-            None => session::space_by_slug(call, space_slug).await?,
-        };
-        let space_id = scope.scope().space_id.clone();
-        space_cache.insert(space_id.clone(), Some(scope));
-        let scope = admit_and_witness_foreign_ability_target(
-            call,
-            &mut space_cache,
-            &space_id,
-            None,
-            err_witnesses,
-        )
-        .await?;
-        Some((scope, slug))
+        if !external {
+            let scope = match preloaded_project_space {
+                Some(scope) => scope,
+                None => session::space_by_slug(call, space_slug).await?,
+            };
+            let space_id = scope.scope().space_id.clone();
+            space_cache.insert(space_id.clone(), Some(scope));
+            let scope = admit_and_witness_foreign_ability_target(
+                call,
+                &mut space_cache,
+                &space_id,
+                None,
+                err_witnesses,
+            )
+            .await?;
+            Some((scope, slug))
+        } else if let Some(scope) = preloaded_project_space {
+            space_cache.insert(scope.scope().space_id.clone(), Some(scope.clone()));
+            Some((scope, slug))
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1174,6 +1182,11 @@ async fn resolve_ability_target_scope(
                 None => session::resolve_space_for_project(call, sp, project.as_ref()).await?,
             };
             let space_id = resolved.scope().space_id.clone();
+            if let Some(Some(prev)) = space_cache.get(&space_id) {
+                prev.scope()
+                    .check(resolved.scope())
+                    .map_err(|err| call.collapse_hidden(err.into()))?;
+            }
             err_witnesses.record_observed_scope(
                 call,
                 &resolved,
@@ -1602,6 +1615,14 @@ async fn list_with_project(
             let space_id = resolved_space.scope().space_id.clone();
             if cross_space_mismatch(&space_id) {
                 return Err(DomainError::ResourceNotFound.into());
+            }
+            if let Some(explicit) = preloaded_explicit_space.as_ref()
+                && explicit.scope().space_id == space_id
+            {
+                explicit
+                    .scope()
+                    .check(resolved_space.scope())
+                    .map_err(|err| call.collapse_hidden(err.into()))?;
             }
             preloaded_project_space = Some(resolved_space);
             has_project_target = true;
@@ -2301,12 +2322,14 @@ async fn resolve_ability(
             && let Some(handle) = explicit_project
         {
             let (space, _) = session::project_handle(handle)?;
+            if let Some(sp) = explicit_space {
+                check_static_foreign_ability_space_id(call, sp)?;
+            }
             let history = session::space_history_by_slug(call, space).await?;
             if call.auth.pinned_write_space() == Some(&history.space_id) {
                 // Conflicting selectors still go through normal scope validation.
                 let same_space = match explicit_space {
                     Some(sp) => {
-                        check_static_foreign_ability_space_id(call, sp)?;
                         session::resolve_space_raw(call, sp).await?.scope().space_id
                             == history.space_id
                     }

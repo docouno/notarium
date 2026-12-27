@@ -58,9 +58,55 @@ impl Dirty {
 }
 
 #[derive(Default)]
+struct DirtyTrie {
+    terminal: bool,
+    children: HashMap<std::ffi::OsString, DirtyTrie>,
+}
+
+impl DirtyTrie {
+    fn insert(&mut self, path: &Path) {
+        let mut node = self;
+        let mut inserted = false;
+        for component in path.components() {
+            if node.terminal {
+                return;
+            }
+            node = node
+                .children
+                .entry(component.as_os_str().to_os_string())
+                .or_default();
+            inserted = true;
+        }
+        if inserted {
+            node.terminal = true;
+            node.children.clear();
+        }
+    }
+
+    fn contains_ancestor(&self, path: &Path) -> bool {
+        let mut node = self;
+        for component in path.components() {
+            let Some(next) = node.children.get(component.as_os_str()) else {
+                return false;
+            };
+            if next.terminal {
+                return true;
+            }
+            node = next;
+        }
+        false
+    }
+
+    fn clear(&mut self) {
+        self.terminal = false;
+        self.children.clear();
+    }
+}
+
+#[derive(Default)]
 struct Window {
     dirty: Dirty,
-    dirty_keys: HashSet<PathBuf>,
+    dirty_keys: DirtyTrie,
     split: HashMap<usize, SplitRename>,
     untracked: HashSet<PathBuf>,
     completed: HashSet<usize>,
@@ -137,7 +183,7 @@ impl Inbox {
                     window.dirty.removed_files.remove(path);
                 }
                 if window.dirty.paths.insert(path.clone()) {
-                    window.dirty_keys.insert(watcher_key(path));
+                    window.dirty_keys.insert(&watcher_key(path));
                 }
             }
             if window.dirty.paths.len() > MAX_PATHS {
@@ -191,8 +237,7 @@ impl Inbox {
         }
         !paths.iter().any(|path| {
             let key = watcher_key(path);
-            key.ancestors()
-                .any(|name| !name.as_os_str().is_empty() && state.window.dirty_keys.contains(name))
+            state.window.dirty_keys.contains_ancestor(&key)
         })
     }
 

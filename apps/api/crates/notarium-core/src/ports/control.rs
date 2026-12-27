@@ -136,6 +136,14 @@ pub struct MembershipChange {
     pub role: Option<SpaceRole>,
     pub expected: ControlRevision,
 }
+pub fn deserialize_required<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(deserializer)
+}
+
 pub fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,

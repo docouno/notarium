@@ -631,3 +631,147 @@ async fn malformed_saved_vault_json_fails_before_replacing_active_binding() {
     restarted.shutdown().await.unwrap();
     fixture.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_prior_intent_fails_before_replacing_active_binding() {
+    let fixture = Fixture::open().await;
+    let worker = fixture.start().await;
+    worker.shutdown().await.unwrap();
+
+    let original_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("initial vault binding must exist");
+
+    // Inject a corrupt `.intent` with mismatched ancestor depth into generation A's journal dir.
+    let gen_dir = fixture
+        .roots
+        .data_root()
+        .root()
+        .join(format!("vault-notes-{}", fixture.scope.space_id))
+        .join(original_binding.generation.to_hex());
+    let bad_id = ContentDigest::from_bytes([0xAB; 16].repeat(2).try_into().unwrap());
+    let bad_intent = serde_json::json!({
+        "scope": fixture.scope,
+        "generation": original_binding.generation,
+        "id": bad_id,
+        "target": "Notes/a.md",
+        "action": {
+            "Publish": {
+                "desired": {
+                    "note": NoteId::from_bytes([0x42; 16]),
+                    "revision": notarium_core::ids::RevisionId::from_bytes([0x43; 16]),
+                    "digest": ContentDigest::from_bytes([0x44; 32]),
+                    "folder": FolderId::from_bytes([0x45; 16]),
+                    "ancestors": [],
+                    "conversion_path": null
+                },
+                "purpose": "Note",
+                "expected": null,
+                "staged": null,
+                "retire": null,
+                "abandoned": false
+            }
+        },
+        "disposing": false
+    });
+    let intent_path = gen_dir.join(format!("{}.intent", bad_id.to_hex()));
+    fs::write(&intent_path, serde_json::to_vec(&bad_intent).unwrap()).unwrap();
+
+    let other = fixture.base.join("other-corrupt-prior");
+    fs::create_dir(&other).unwrap();
+    let other_roots = ValidatedRoots::open(fixture.roots.data_root(), Some(&other)).unwrap();
+    let err = VaultSupervisor::start(
+        Arc::new(other_roots),
+        fixture.store.clone(),
+        VaultConfig {
+            context: context(&fixture.scope),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: true,
+        },
+    )
+    .await
+    .err()
+    .expect("corrupt prior-generation intent must fail startup before bind_vault");
+    assert!(
+        matches!(
+            err,
+            notarium_vault::sync::VaultError::Journal(ref io)
+                if io.kind() == std::io::ErrorKind::InvalidData
+        ),
+        "expected VaultError::Journal(InvalidData), got {err:?}"
+    );
+
+    let after_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("original vault binding must remain active");
+    assert_eq!(after_binding.generation, original_binding.generation);
+    assert_eq!(after_binding.root_identity, original_binding.root_identity);
+
+    fs::remove_file(&intent_path).unwrap();
+    let restarted = fixture.start().await;
+    restarted.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_utf8_vault_path_fails_before_replacing_active_binding() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = Fixture::open().await;
+    let worker = fixture.start().await;
+    worker.shutdown().await.unwrap();
+
+    let original_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("initial vault binding must exist");
+
+    let non_utf8 = fixture.base.join(OsStr::from_bytes(b"vault-non-utf8-\xff"));
+    fs::create_dir(&non_utf8).unwrap();
+    let other_roots = ValidatedRoots::open(fixture.roots.data_root(), Some(&non_utf8)).unwrap();
+    let err = VaultSupervisor::start(
+        Arc::new(other_roots),
+        fixture.store.clone(),
+        VaultConfig {
+            context: context(&fixture.scope),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: true,
+        },
+    )
+    .await
+    .err()
+    .expect("non-UTF-8 vault root path must fail JSON selection precheck before bind_vault");
+    assert!(
+        matches!(
+            err,
+            notarium_vault::sync::VaultError::Journal(ref io)
+                if io.kind() == std::io::ErrorKind::InvalidData
+        ),
+        "expected VaultError::Journal(InvalidData), got {err:?}"
+    );
+
+    let after_binding = fixture
+        .store
+        .vault_binding(&context(&fixture.scope))
+        .await
+        .unwrap()
+        .expect("original vault binding must remain active");
+    assert_eq!(after_binding.generation, original_binding.generation);
+    assert_eq!(after_binding.root_identity, original_binding.root_identity);
+
+    let restarted = fixture.start().await;
+    restarted.shutdown().await.unwrap();
+    fixture.runtime.shutdown().await.unwrap();
+}

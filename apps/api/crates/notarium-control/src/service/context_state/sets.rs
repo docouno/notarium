@@ -4,6 +4,13 @@ use crate::store::statements::read_rows;
 pub(crate) const LIST_CONTEXT_SETS_PROJECT_SQLITE_SQL: &str = "SELECT s.* FROM context_set_attachments a INDEXED BY context_attachment_target CROSS JOIN context_sets s WHERE a.target_kind='project' AND a.target_id=$3 AND a.target_space=$1 AND a.set_id>$2 AND s.set_id=a.set_id AND s.home_space=$1 ORDER BY a.set_id LIMIT $4";
 pub(crate) const LIST_CONTEXT_SETS_PROJECT_POSTGRES_SQL: &str = "SELECT s.* FROM v1_control.context_set_attachments a JOIN v1_control.context_sets s ON s.set_id=a.set_id WHERE a.target_kind='project' AND a.target_id=$3 AND a.target_space=$1 AND a.set_id>$2 AND s.home_space=$1 ORDER BY a.set_id LIMIT $4";
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::service) struct SavedContextSetMeta {
+    owner: PrincipalId,
+    revision: ControlRevision,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
@@ -590,12 +597,6 @@ impl ControlService {
                 .await
         }
         .await;
-        #[derive(Clone, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct SavedContextSetMeta {
-            owner: PrincipalId,
-            revision: ControlRevision,
-        }
         let mut tx = self.store.write(budget.clone()).await?;
         let (revision, current_ctx, saved_meta, replayed) = budget.run(async {
             let owner = self.context_manager(tx.inner_mut(), &ctx).await?;

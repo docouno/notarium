@@ -40,6 +40,7 @@ use super::{
 const MAX_CONFLICT_RETRIES: usize = 3;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredMemoryAppend {
     value: NoteRevision,
     receipt: MutationReceiptToken,

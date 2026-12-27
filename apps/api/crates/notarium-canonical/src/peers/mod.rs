@@ -135,7 +135,12 @@ impl JobReadRegistry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 enum StoredJobPayloadV1 {
     Import { artifact: ArtifactId },
     Export { notes: Vec<NoteId>, encrypted: bool },
@@ -232,11 +237,13 @@ impl From<StoredJobStateV1> for JobState {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredContentJobV1 {
     id: JobId,
     kind: StoredJobPayloadV1,
     state: StoredJobStateV1,
     completed_units: u64,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     total_units: Option<u64>,
     lease: LeaseEpoch,
     artifacts: Vec<ArtifactId>,

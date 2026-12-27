@@ -35,12 +35,7 @@ pub trait StructuralSnapshot: Send + Sync {
     ) -> PortFuture<'a, Option<DenseNodeIter<'a>>>;
     /// Validate filter syntax and declared fields against the snapshot's schema
     /// without materializing the matching note set.
-    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
-        Box::pin(async move {
-            let _ = self.filter_notes(filter).await?;
-            Ok(())
-        })
-    }
+    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()>;
     fn outgoing(&self, node: DenseNodeId) -> DomainResult<DenseNodeIter<'_>>;
     fn incoming(&self, node: DenseNodeId) -> DomainResult<DenseNodeIter<'_>>;
     /// Compact visible note set matching `filter` that avoids `O(N)` node-vector

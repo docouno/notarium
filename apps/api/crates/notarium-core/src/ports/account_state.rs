@@ -34,11 +34,13 @@ pub struct DeleteContextSet {
     pub expected: ControlRevision,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContextScopeInfo {
     pub scope: ContextScope,
     pub revision: ControlRevision,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ContextEntry {
     Set(ContextSetId),
     Note(NoteRef),

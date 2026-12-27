@@ -974,6 +974,7 @@ pub struct UpdateSpaceSchema {
 
 /// Committed Space field schema revision summary.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpaceSchemaRevision {
     pub schema_revision: RevisionId,
     pub schema_note: NoteId,
@@ -4320,34 +4321,15 @@ impl StoredCommittedSchemaRevV1 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StoredExternalObsReceiptV1 {
-    pub result: StoredExternalObsOutcomeV1,
+    pub value: NoteRevision,
+    pub receipt: MutationReceiptToken,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
+    pub verified_plan: Option<ContentDigest>,
+    /// Generation and root identity of the binding that accepted the file.
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
+    pub vault_binding: Option<(ContentDigest, ContentDigest)>,
     #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub originating_grant: Option<notarium_core::ids::GrantId>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(
-    tag = "outcome",
-    content = "data",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub(crate) enum StoredExternalObsOutcomeV1 {
-    Committed {
-        value: NoteRevision,
-        receipt: MutationReceiptToken,
-        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-        verified_plan: Option<ContentDigest>,
-        /// Generation and root identity of the binding that accepted the file.
-        #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
-        vault_binding: Option<(ContentDigest, ContentDigest)>,
-    },
-    NoChange {
-        revision: RevisionId,
-    },
-    Conflict {
-        current: RevisionId,
-    },
 }
 
 #[cfg(test)]

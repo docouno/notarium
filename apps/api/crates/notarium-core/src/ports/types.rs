@@ -533,6 +533,7 @@ pub enum ChangeKind {
     Redact,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandSeqRange {
     pub first_seq: SpaceSeq,
     pub last_seq: SpaceSeq,
@@ -1718,7 +1719,12 @@ pub struct ViewRef {
     pub key: ViewKey,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum GroupKey {
     Value(ScalarValue),
     Absent,

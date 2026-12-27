@@ -22,8 +22,10 @@ use std::{
 
 /// The configurations that can change the output of a provider model.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderRuntimeEpochs {
     pub resource: NonZeroU64,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub credential: Option<NonZeroU64>,
 }
 
@@ -36,6 +38,7 @@ pub enum ProviderWireKind {
 
 /// Model capabilities are explicit; a compatible URL does not infer a dialect.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderModelSpec {
     pub id: ModelProfileId,
     pub wire_name: String,
@@ -46,6 +49,7 @@ pub struct ProviderModelSpec {
     pub tools: bool,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderModelKind {
     Completion,
     Embedding { dimension: u32 },
@@ -65,11 +69,15 @@ pub enum PreferenceModelKind {
     Embedding,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderLimits {
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub requests_per_minute: Option<u32>,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub tokens_per_minute: Option<u64>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CredentialInjection {
     pub header: String,
     pub prefix: String,
@@ -93,6 +101,7 @@ pub struct UpdateProviderCredential {
     pub disabled: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderCredentialInfo {
     pub id: CredentialId,
     pub name: String,
@@ -126,12 +135,14 @@ pub struct UpdateProviderResource {
     pub disabled: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderResourceInfo {
     pub id: ProviderResourceId,
     pub owner: PrincipalId,
     pub name: String,
     pub wire: ProviderWireKind,
     pub base_url: String,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub credential: Option<CredentialId>,
     /// Names only. Neither encrypted nor plaintext values are read back.
     pub secret_headers: Vec<String>,
@@ -140,6 +151,7 @@ pub struct ProviderResourceInfo {
     pub disabled: bool,
     pub consent_epoch: u64,
     pub revision: ControlRevision,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub default_model: Option<ModelProfileId>,
 }
 #[derive(Clone, Debug)]
@@ -150,6 +162,7 @@ pub struct PutProviderModel {
     pub default: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderModelInfo {
     pub resource: ProviderResourceId,
     pub model: ProviderModelSpec,
@@ -173,12 +186,14 @@ pub struct DeleteProviderCredential {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderAttachmentTarget {
     Personal { owner: PrincipalId, space: SpaceId },
     Space(SpaceId),
     Project(FolderRef),
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderDisclosure {
     pub classes: BTreeSet<DocClass>,
 }
@@ -228,6 +243,7 @@ pub enum ProviderAttachmentState {
     Revoked,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderAttachmentInfo {
     pub id: RequestId,
     pub resource: ProviderResourceId,
@@ -235,7 +251,9 @@ pub struct ProviderAttachmentInfo {
     pub disclosure: ProviderDisclosure,
     pub state: ProviderAttachmentState,
     pub resource_consent_epoch: u64,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub credential_consent_epoch: Option<u64>,
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub expires_at_ms: Option<i64>,
     pub revision: ControlRevision,
 }
@@ -266,15 +284,16 @@ pub struct NarrowProviderAuth {
     pub primary_project: Option<FolderRef>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProviderPreferenceScope {
     Personal,
     Space(SpaceId),
     Project(FolderRef),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetProviderPreference {
     pub scope: ProviderPreferenceScope,
-    #[serde(default)]
     pub kind: PreferenceModelKind,
     pub resource: ProviderResourceId,
     pub model: ModelProfileId,

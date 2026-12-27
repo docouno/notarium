@@ -60,6 +60,7 @@ mod test_support;
 pub use test_support::SyntheticNoteSpec;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangedNoteSummaryV1 {
     pub note_id: NoteId,
     pub revision: RevisionId,
@@ -94,7 +95,12 @@ impl StoredAwaitReasonV1 {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "mode", content = "data", rename_all = "snake_case")]
+#[serde(
+    tag = "mode",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum EffectBodyV1 {
     NoRelevantEffect,
     Notes { notes: Vec<ChangedNoteSummaryV1> },
@@ -102,6 +108,7 @@ pub enum EffectBodyV1 {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EffectEnvelopeV1 {
     pub version: u8,
     pub scope: HistoryScope,

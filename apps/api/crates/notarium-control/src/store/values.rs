@@ -80,25 +80,28 @@ fn parse_strict_json(source: &str) -> Result<Value, PortError> {
     Ok(val)
 }
 
-fn is_closed_subset(original: &Value, typed: &Value) -> bool {
+fn is_exact_json(original: &Value, typed: &Value) -> bool {
     match (original, typed) {
-        (Value::Object(orig), Value::Object(typ)) => orig
-            .iter()
-            .all(|(key, val)| typ.get(key).is_some_and(|tval| is_closed_subset(val, tval))),
+        (Value::Object(orig), Value::Object(typ)) => {
+            orig.len() == typ.len()
+                && orig
+                    .iter()
+                    .all(|(key, val)| typ.get(key).is_some_and(|tval| is_exact_json(val, tval)))
+        }
         (Value::Array(orig), Value::Array(typ)) => {
             orig.len() == typ.len()
                 && orig
                     .iter()
                     .zip(typ)
-                    .all(|(oval, tval)| is_closed_subset(oval, tval))
+                    .all(|(oval, tval)| is_exact_json(oval, tval))
         }
         (orig, typ) => orig == typ,
     }
 }
 
 /// Preserve the complete typed structure via a single strict text parse that
-/// rejects duplicate JSON object keys and unknown fields in persisted JSON,
-/// while keeping omitted `#[serde(default)]` fields forward-compatible.
+/// rejects duplicate JSON object keys, unknown fields, and omitted fields in
+/// persisted JSON.
 pub(crate) fn closed_json<T: DeserializeOwned + Serialize>(source: &str) -> Result<T, PortError> {
     if source.len() > 65536 {
         return Err(invalid(ValidationReason::InvalidLimit));
@@ -107,7 +110,7 @@ pub(crate) fn closed_json<T: DeserializeOwned + Serialize>(source: &str) -> Resu
     let value = T::deserialize(&original).map_err(|_| invalid(ValidationReason::InvalidState))?;
     let typed =
         serde_json::to_value(&value).map_err(|_| invalid(ValidationReason::InvalidState))?;
-    if !is_closed_subset(&original, &typed) {
+    if !is_exact_json(&original, &typed) {
         return Err(invalid(ValidationReason::InvalidState));
     }
     Ok(value)

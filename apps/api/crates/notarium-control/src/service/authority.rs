@@ -399,6 +399,52 @@ impl ControlService {
             InstanceSpaceState::Pending | InstanceSpaceState::None => Ok(None),
         }
     }
+    pub(super) async fn has_any_active_membership_in(
+        &self,
+        tx: &mut Transaction,
+        user: &UsersRow,
+        lock: bool,
+        selected: &std::collections::BTreeSet<SpaceId>,
+    ) -> Result<bool, PortError> {
+        if selected.is_empty() {
+            return Ok(false);
+        }
+        let ids: Vec<&str> = selected.iter().map(SpaceId::as_str).collect();
+        let row: Option<(i64,)> = match tx {
+            Transaction::Sqlite(conn) => {
+                let encoded = serde_json::to_string(&ids)
+                    .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                sqlx::query_as(
+                    "SELECT 1 FROM space_members m JOIN space_admission s ON s.space_id=m.space_id \
+                     WHERE m.user_id=$1 AND m.space_id IN (SELECT value FROM json_each($2)) \
+                     AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT 1",
+                )
+                .bind(&user.user_id)
+                .bind(&encoded)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(crate::error::database_not_committed)?
+            }
+            Transaction::Postgres(conn) => {
+                let sql = if lock {
+                    "SELECT CAST(1 AS BIGINT) FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id \
+                     WHERE m.user_id=$1 AND m.space_id = ANY($2::TEXT[]) \
+                     AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT 1 FOR SHARE OF m,s"
+                } else {
+                    "SELECT CAST(1 AS BIGINT) FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id \
+                     WHERE m.user_id=$1 AND m.space_id = ANY($2::TEXT[]) \
+                     AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT 1"
+                };
+                sqlx::query_as(sql)
+                    .bind(&user.user_id)
+                    .bind(&ids)
+                    .fetch_optional(&mut **conn)
+                    .await
+                    .map_err(crate::error::database_not_committed)?
+            }
+        };
+        Ok(row.is_some())
+    }
     pub(super) async fn active_space_grants(
         &self,
         tx: &mut Transaction,
@@ -418,39 +464,58 @@ impl ControlService {
                 tx,
                 (i64,),
                 fetch_optional,
-                "SELECT 1 FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' LIMIT 1 OFFSET $2",
-                "SELECT 1 FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' LIMIT 1 OFFSET $2";
+                "SELECT 1 FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT 1 OFFSET $2",
+                "SELECT CAST(1 AS BIGINT) FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.admission='active' AND s.state='active' ORDER BY m.space_id LIMIT 1 OFFSET $2";
                 &user.user_id,
                 i64::from(self.config.max_auth_spaces)
             )?;
             if overflow.is_some() {
                 return Err(invalid(ValidationReason::BudgetExceeded));
             }
-            for id in filter_ids {
-                let row = if lock {
-                    rows!(
-                        tx,
-                        (String, i64, i64),
-                        fetch_optional,
-                        "SELECT m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'",
-                        "SELECT m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active' FOR SHARE OF m,s";
-                        &user.user_id,
-                        id.as_str()
-                    )?
-                } else {
-                    rows!(
-                        tx,
-                        (String, i64, i64),
-                        fetch_optional,
-                        "SELECT m.role, s.admission_epoch, s.revision FROM space_members m JOIN space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'",
-                        "SELECT m.role, s.admission_epoch, s.revision FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id WHERE m.user_id=$1 AND m.space_id=$2 AND m.admission='active' AND s.state='active'";
-                        &user.user_id,
-                        id.as_str()
-                    )?
+            if !filter_ids.is_empty() {
+                let mut ids: Vec<&str> = filter_ids.iter().map(SpaceId::as_str).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let memberships: Vec<(String, String, i64, i64)> = match tx {
+                    Transaction::Sqlite(conn) => {
+                        let encoded = serde_json::to_string(&ids)
+                            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+                        sqlx::query_as(
+                            "SELECT m.space_id, m.role, s.admission_epoch, s.revision \
+                             FROM space_members m JOIN space_admission s ON s.space_id=m.space_id \
+                             WHERE m.user_id=$1 AND m.space_id IN (SELECT value FROM json_each($2)) \
+                             AND m.admission='active' AND s.state='active' ORDER BY m.space_id",
+                        )
+                        .bind(&user.user_id)
+                        .bind(&encoded)
+                        .fetch_all(&mut **conn)
+                        .await
+                        .map_err(crate::error::database_not_committed)?
+                    }
+                    Transaction::Postgres(conn) => {
+                        let sql = if lock {
+                            "SELECT m.space_id, m.role, s.admission_epoch, s.revision \
+                             FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id \
+                             WHERE m.user_id=$1 AND m.space_id = ANY($2::TEXT[]) \
+                             AND m.admission='active' AND s.state='active' ORDER BY m.space_id FOR SHARE OF m,s"
+                        } else {
+                            "SELECT m.space_id, m.role, s.admission_epoch, s.revision \
+                             FROM v1_control.space_members m JOIN v1_control.space_admission s ON s.space_id=m.space_id \
+                             WHERE m.user_id=$1 AND m.space_id = ANY($2::TEXT[]) \
+                             AND m.admission='active' AND s.state='active' ORDER BY m.space_id"
+                        };
+                        sqlx::query_as(sql)
+                            .bind(&user.user_id)
+                            .bind(&ids)
+                            .fetch_all(&mut **conn)
+                            .await
+                            .map_err(crate::error::database_not_committed)?
+                    }
                 };
-                if let Some((role_str, admission_epoch, revision)) = row {
-                    spaces.insert(id.clone(), membership_grant(&role_str)?);
-                    space_versions.insert(id.clone(), (admission_epoch as u64, revision as u64));
+                for (space_id, role_str, admission_epoch, revision) in memberships {
+                    let space_id = SpaceId::parse(&space_id)?;
+                    spaces.insert(space_id.clone(), membership_grant(&role_str)?);
+                    space_versions.insert(space_id, (admission_epoch as u64, revision as u64));
                 }
             }
         } else {

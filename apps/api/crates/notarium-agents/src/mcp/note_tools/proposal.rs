@@ -1617,6 +1617,7 @@ pub(super) async fn resolve_destination(
     base: Option<FolderId>,
     path: &str,
     class: DocClass,
+    mut observed_scopes: Option<&mut std::collections::BTreeSet<(Option<FolderId>, DocClass)>>,
 ) -> Result<(FolderSnapshot, String), PortError> {
     let confined_provider = provider
         .confine_scope(provider_scope.clone())
@@ -1627,6 +1628,9 @@ pub(super) async fn resolve_destination(
         corpus::resolve_nearest_live_folder(provider, &preflight_provider, base, path)
             .await
             .map_err(|err| provider.collapse_hidden(err))?;
+    if let Some(scopes) = observed_scopes.as_deref_mut() {
+        scopes.insert((visible_anchor.project.clone(), class));
+    }
     let tail_segments = super::segment_count(&tail)?;
     if usize::from(visible_anchor.depth) + usize::from(tail_segments) > MAX_FOLDER_DEPTH {
         corpus::record_folder_origin_checking_drift(
@@ -1656,6 +1660,9 @@ pub(super) async fn resolve_destination(
     // then re-check depth and project drift before authorizing direct write
     // against the caller's target write scope.
     let mut anchor = folder_base(owner, anchor_scope, &visible_anchor.reference.folder_id).await?;
+    if let Some(scopes) = observed_scopes.as_deref_mut() {
+        scopes.insert((anchor.project.clone(), class));
+    }
     let mut project_drifted = anchor.project != visible_anchor.project;
     let require_space_wide_for_drift = || -> Result<(), PortError> {
         if provider.is_in_app()
@@ -1696,19 +1703,104 @@ pub(super) async fn resolve_destination(
         )
         .await?;
     }
-    let before = provider.egress_checkpoint();
     let reconfinement = if provider.tool == ToolName::CreateNotes {
         corpus::ReadOnlyReconfinement::DeferredToBatchCut
     } else {
         corpus::ReadOnlyReconfinement::Immediate
     };
-    let live_folder = match corpus::authorize_folder_direct_write_with_witness(
+    let live_folder = authorize_destination_anchor(
+        owner,
+        provider,
+        write_scope,
+        &confined_provider,
+        &anchor,
+        class,
+        reconfinement,
+        space_wide_dest,
+        project_drifted,
+    )
+    .await?;
+    if live_folder.project != anchor.project {
+        project_drifted = true;
+        require_space_wide_for_drift()?;
+        // Re-read a complete FolderSnapshot so revision, path, depth, and
+        // ancestor revisions remain consistent with the moved project.
+        anchor = folder_base(owner, anchor_scope, &anchor.reference.folder_id).await?;
+        if let Some(scopes) = observed_scopes {
+            scopes.insert((anchor.project.clone(), class));
+        }
+        if usize::from(anchor.depth) + usize::from(tail_segments) > MAX_FOLDER_DEPTH {
+            corpus::record_folder_origin_checking_drift(
+                provider,
+                &confined_provider,
+                &anchor.reference,
+                anchor.project.as_ref(),
+            )
+            .await?;
+            corpus::witness_folder_project_change(provider, &confined_provider)
+                .map_err(|err| provider.collapse_hidden(err))?;
+            return Err(invalid(ValidationReason::InvalidPathComponent));
+        }
+        let _ = admit_destination_anchor_snapshot(
+            provider,
+            &confined_provider,
+            &anchor,
+            &tail,
+            class,
+            true,
+        )
+        .await?;
+        let rechecked = authorize_destination_anchor(
+            owner,
+            provider,
+            write_scope,
+            &confined_provider,
+            &anchor,
+            class,
+            reconfinement,
+            space_wide_dest,
+            true,
+        )
+        .await?;
+        if rechecked.project != anchor.project {
+            corpus::witness_folder_project_change(provider, &confined_provider)
+                .map_err(|err| provider.collapse_hidden(err))?;
+            return Err(DomainError::RevisionConflict {
+                current: anchor.revision,
+                lineage: None,
+            }
+            .into());
+        }
+    }
+    if project_drifted {
+        corpus::witness_folder_project_change(provider, &confined_provider)
+            .map_err(|err| provider.collapse_hidden(err))?;
+    } else if space_wide_dest {
+        corpus::witness_space_metadata(provider, &confined_provider)?;
+    }
+    Ok((anchor, tail))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_destination_anchor(
+    owner: &ToolCallContext<'_>,
+    provider: &ToolCallContext<'_>,
+    write_scope: &SpaceContext,
+    confined_provider: &SpaceContext,
+    current: &FolderSnapshot,
+    class: DocClass,
+    reconfinement: corpus::ReadOnlyReconfinement,
+    space_wide_dest: bool,
+    drifted: bool,
+) -> Result<notarium_core::ports::CatalogFolder, PortError> {
+    let before = provider.egress_checkpoint();
+    match corpus::authorize_folder_direct_write_with_witness(
         owner,
         write_scope,
-        Some((provider, &confined_provider)),
+        Some((provider, confined_provider)),
         corpus::FolderWriteCheck {
-            target: &anchor.reference,
-            expected_project: Some(anchor.project.as_ref()),
+            target: &current.reference,
+            expected_project: current.project.as_ref(),
             class,
             required_read: Some(class),
             reconfinement,
@@ -1716,9 +1808,9 @@ pub(super) async fn resolve_destination(
     )
     .await
     {
-        Ok(folder) => folder,
+        Ok(folder) => Ok(folder),
         Err(error) => {
-            if (space_wide_dest || project_drifted)
+            if (space_wide_dest || drifted)
                 && matches!(error, PortError::Domain(DomainError::SpaceReadOnly))
                 && !provider.egress_checkpoint().difference(&before).is_empty()
             {
@@ -1727,7 +1819,7 @@ pub(super) async fn resolve_destination(
                         .confine_scope(confined_provider.clone())
                         .await
                         .map_err(|e| provider.collapse_hidden(e))?;
-                    if project_drifted {
+                    if drifted {
                         corpus::witness_folder_project_change(provider, &fresh_dest)
                             .map_err(|e| provider.collapse_hidden(e))
                     } else {
@@ -1741,31 +1833,9 @@ pub(super) async fn resolve_destination(
                     return Err(err);
                 }
             }
-            return Err(error);
+            Err(error)
         }
-    };
-    if live_folder.project != anchor.project {
-        project_drifted = true;
-        require_space_wide_for_drift()?;
-        anchor.project = live_folder.project;
-        anchor.ancestor_folders = live_folder.ancestor_folders;
-        let _ = admit_destination_anchor_snapshot(
-            provider,
-            &confined_provider,
-            &anchor,
-            &tail,
-            class,
-            true,
-        )
-        .await?;
     }
-    if project_drifted {
-        corpus::witness_folder_project_change(provider, &confined_provider)
-            .map_err(|err| provider.collapse_hidden(err))?;
-    } else if space_wide_dest {
-        corpus::witness_space_metadata(provider, &confined_provider)?;
-    }
-    Ok((anchor, tail))
 }
 
 impl Destination {
@@ -1795,7 +1865,7 @@ impl Destination {
         if current.reference != self.anchor {
             return Err(invalid(ValidationReason::ScopeMismatch));
         }
-        corpus::authorize_folder_direct_write(call, scope, &self.anchor, class).await?;
+        corpus::authorize_active_folder_direct_write(call, scope, &self.anchor, class).await?;
         if current.revision != self.revision
             || current.project != self.project
             || current.path != self.path
@@ -1955,6 +2025,7 @@ pub(in crate::mcp) async fn preflight_move(
     owner_scope: &SpaceContext,
     class: DocClass,
     args: &Value,
+    observed_scopes: Option<&mut std::collections::BTreeSet<(Option<FolderId>, DocClass)>>,
 ) -> Result<(), PortError> {
     let input: MoveInput = decode(args.clone())?;
     let (base, path) = move_path(provider, provider_scope, clean_path(&input.to_folder)?).await?;
@@ -1967,6 +2038,7 @@ pub(in crate::mcp) async fn preflight_move(
         base,
         &path,
         class,
+        observed_scopes,
     )
     .await?;
     Ok(())
@@ -2117,7 +2189,7 @@ pub(in crate::mcp) async fn plan_proposal(
     arguments: Value,
     project: Option<super::ProjectRoute>,
     note_scope: Option<HistoryScope>,
-    binding_source: &HistoryScope,
+    dest_scopes: &mut Vec<(HistoryScope, DocClass, Option<FolderId>)>,
 ) -> Result<PreparedNoteAction, PortError> {
     Ok(match tool {
         ToolName::CreateNote | ToolName::CreateNotes => PreparedNoteAction::Create(
@@ -2127,7 +2199,6 @@ pub(in crate::mcp) async fn plan_proposal(
                 tool,
                 arguments,
                 project.ok_or_else(|| invalid(ValidationReason::InvalidState))?,
-                binding_source,
             )
             .await?,
         ),
@@ -2191,7 +2262,8 @@ pub(in crate::mcp) async fn plan_proposal(
                 .map_err(|err| provider.collapse_hidden(err))?;
             let (base, path) =
                 move_path(provider, &provider_scope, clean_path(&input.to_folder)?).await?;
-            let (anchor, tail) = resolve_destination(
+            let mut move_dest = std::collections::BTreeSet::new();
+            let resolved_dest = resolve_destination(
                 owner,
                 provider,
                 &scope,
@@ -2200,8 +2272,13 @@ pub(in crate::mcp) async fn plan_proposal(
                 base,
                 &path,
                 class,
+                Some(&mut move_dest),
             )
-            .await?;
+            .await;
+            for (project, dest_class) in move_dest {
+                dest_scopes.push((provider_scope.scope().clone(), dest_class, project));
+            }
+            let (anchor, tail) = resolved_dest?;
             if before.provenance.is_some_and(|meta| meta.folder_page) {
                 create::check_cover_destination_with_witness(
                     provider,

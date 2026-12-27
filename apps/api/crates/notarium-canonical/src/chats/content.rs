@@ -48,9 +48,10 @@ impl BodyFormat {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelTurn {
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     pub interruption: Option<CompletionFinish>,
     pub tool_calls: Vec<ProviderToolCall>,
 }
@@ -1925,8 +1926,7 @@ mod format_tests {
 
     #[test]
     fn stored_formats_match_transcript_decoding() {
-        let structured =
-            r#"{"text":"answer","tool_calls":[{"id":"call","name":"read","arguments":{}}]}"#;
+        let structured = r#"{"text":"answer","interruption":null,"tool_calls":[{"id":"call","name":"read","arguments":{}}]}"#;
         for kind in ["human", "model", "tool", "compaction"] {
             verify_chat_body(0, kind, Some("plain")).unwrap();
             assert_eq!(decode_turn(0, kind, "plain".into()).unwrap().text, "plain");
@@ -1944,6 +1944,14 @@ mod format_tests {
         verify_chat_body(0, "redacted", None).unwrap();
         assert!(verify_chat_body(1, "redacted", None).is_err());
         assert!(verify_chat_body(1, "model", Some(r#"{"text":"missing calls"}"#)).is_err());
+        assert!(
+            verify_chat_body(
+                1,
+                "model",
+                Some(r#"{"text":"missing interruption","tool_calls":[]}"#)
+            )
+            .is_err()
+        );
     }
 }
 

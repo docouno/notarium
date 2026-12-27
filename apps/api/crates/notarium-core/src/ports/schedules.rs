@@ -67,7 +67,6 @@ pub struct CreateSchedule {
     pub id: ScheduleId,
     pub definition: ScheduleDefinition,
     /// The exact current dependencies reviewed by the owner.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_skills: Vec<AbilityRef>,
     pub next_slot: Timestamp,
     pub paused: bool,
@@ -78,9 +77,9 @@ pub struct UpdateSchedule {
     pub schedule: ScheduleId,
     pub expected: ControlRevision,
     pub definition: ScheduleDefinition,
-    /// Omit during ordinary edits to retain the existing approval. An explicit
-    /// empty set approves a role with no dependencies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `None` (`null`) retains the existing approval during ordinary edits.
+    /// `Some(vec![])` explicitly approves a role with no dependencies.
+    #[serde(deserialize_with = "super::control::deserialize_required_option")]
     pub approved_skills: Option<Vec<AbilityRef>>,
     /// An overdue slot may be retained for catch-up. A replacement due must
     /// match the calendar, be unissued and be at or after the control clock.

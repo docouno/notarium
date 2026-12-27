@@ -817,6 +817,37 @@ async fn authorize_target(
         if let Some(targets) = observed_targets.as_deref_mut() {
             targets.insert((project.clone(), *class));
         }
+        let witness_scope_mismatch = |project_changed: bool| async move {
+            if call.is_in_app() {
+                // Drop the stale pre-move target witness recorded during planning
+                // so exact live witness verification never sees two projects for `note`,
+                // while preserving both source and live target class/origin witnesses.
+                if let Some(checkpoint) = plan_checkpoint {
+                    call.rollback_egress(checkpoint.clone());
+                }
+                let witness: Result<(), PortError> = async {
+                    corpus::record_note_origin_by_id(call, scope, source_id)
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
+                    corpus::record_note_origin_by_id(call, scope, note)
+                        .await
+                        .map_err(|err| call.collapse_hidden(err))?;
+                    if project_changed {
+                        corpus::witness_folder_project_change(call, scope)
+                            .map_err(|err| call.collapse_hidden(err))?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = witness {
+                    if let Some(checkpoint) = plan_checkpoint {
+                        call.rollback_uncommitted_hidden(checkpoint.clone(), &err);
+                    }
+                    return Err(err);
+                }
+            }
+            Err::<(), PortError>(invalid(ValidationReason::ScopeMismatch))
+        };
         let mut target_trashed = false;
         let live_scope = match corpus::note_in_space(call, scope, note).await {
             Ok(target_note) => {
@@ -827,36 +858,7 @@ async fn authorize_target(
                 if !allow_trashed_replay
                     && (target_note.facts.project != *project || target_note.facts.class != *class)
                 {
-                    if call.is_in_app() {
-                        // Drop the stale pre-move target witness recorded during planning
-                        // so exact live witness verification never sees two projects for `note`,
-                        // while preserving both source and live target class/origin witnesses.
-                        if let Some(checkpoint) = plan_checkpoint {
-                            call.rollback_egress(checkpoint.clone());
-                        }
-                        let project_changed = target_note.facts.project != *project;
-                        let witness: Result<(), PortError> = async {
-                            corpus::record_note_origin_by_id(call, scope, source_id)
-                                .await
-                                .map_err(|err| call.collapse_hidden(err))?;
-                            corpus::record_note_origin_by_id(call, scope, note)
-                                .await
-                                .map_err(|err| call.collapse_hidden(err))?;
-                            if project_changed {
-                                corpus::witness_folder_project_change(call, scope)
-                                    .map_err(|err| call.collapse_hidden(err))?;
-                            }
-                            Ok(())
-                        }
-                        .await;
-                        if let Err(err) = witness {
-                            if let Some(checkpoint) = plan_checkpoint {
-                                call.rollback_uncommitted_hidden(checkpoint.clone(), &err);
-                            }
-                            return Err(err);
-                        }
-                    }
-                    return Err(invalid(ValidationReason::ScopeMismatch));
+                    witness_scope_mismatch(target_note.facts.project != *project).await?;
                 }
                 if allow_trashed_replay && call.is_in_app() && target_note.facts.project != *project
                 {
@@ -933,22 +935,31 @@ async fn authorize_target(
             if title != Some(alias.title.as_str()) {
                 return Err(invalid(ValidationReason::SourceMismatch));
             }
+            let alias_project = current.metadata.current_project().map(|p| p.folder_id);
+            let alias_class = current.metadata.current_class();
             if target_trashed {
                 current.metadata.listing(scope.auth())?;
                 corpus::admit_note_metadata_write(call, scope, &current.metadata).await?;
+                if allow_trashed_replay && call.is_in_app() && alias_project != *project {
+                    corpus::witness_folder_project_change(call, scope)?;
+                }
             } else {
                 corpus::note_metadata(call, scope, &current.metadata).await?;
-                if allow_trashed_replay
-                    && call.is_in_app()
-                    && current.metadata.current_project().map(|p| p.folder_id) != *project
-                {
+                if !allow_trashed_replay && (alias_project != *project || alias_class != *class) {
+                    witness_scope_mismatch(alias_project != *project).await?;
+                }
+                if allow_trashed_replay && call.is_in_app() && alias_project != *project {
                     corpus::witness_folder_project_change(call, scope)?;
                 }
             }
-        } else if !target_trashed {
+        } else if !target_trashed && call.is_in_app() {
             let origin_project = corpus::record_note_origin_by_id(call, scope, note).await?;
-            if allow_trashed_replay && call.is_in_app() && origin_project != *project {
-                corpus::witness_folder_project_change(call, scope)?;
+            if origin_project != *project {
+                if allow_trashed_replay {
+                    corpus::witness_folder_project_change(call, scope)?;
+                } else {
+                    witness_scope_mismatch(true).await?;
+                }
             }
         }
         return Ok(Some(live_scope));

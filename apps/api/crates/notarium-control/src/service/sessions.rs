@@ -249,20 +249,34 @@ impl ControlService {
             user_read(tx, auth.principal().as_str()).await?
         };
         let credential = auth.credential().cloned().ok_or_else(denied)?;
-        let space_filter: Option<Vec<SpaceId>> = if !matches!(
-            provider_scope,
-            super::provider::selection::ProviderRevalidationScope::All
-        ) && !auth.spaces().is_empty()
-        {
-            let mut ids: Vec<SpaceId> = auth.spaces().keys().cloned().collect();
-            if let Some(primary) = auth.in_app_provider().map(|iap| &iap.primary_space)
-                && !ids.contains(primary)
-            {
-                ids.push(primary.clone());
+        let space_filter: Option<Vec<SpaceId>> = match provider_scope {
+            super::provider::selection::ProviderRevalidationScope::All => None,
+            super::provider::selection::ProviderRevalidationScope::PrimaryOnly => {
+                let mut ids = Vec::new();
+                if let Some(iap) = auth.in_app_provider() {
+                    ids.push(iap.primary_space.clone());
+                    if !auth.spaces().contains_key(&iap.primary_space) {
+                        ids.extend(auth.spaces().keys().cloned());
+                    }
+                }
+                Some(ids)
             }
-            Some(ids)
-        } else {
-            None
+            super::provider::selection::ProviderRevalidationScope::Spaces(targets) => {
+                let mut ids: Vec<SpaceId> = targets.to_vec();
+                if let Some(iap) = auth.in_app_provider() {
+                    if !ids.contains(&iap.primary_space) {
+                        ids.push(iap.primary_space.clone());
+                    }
+                    if !auth.spaces().contains_key(&iap.primary_space) {
+                        for id in auth.spaces().keys() {
+                            if !ids.contains(id) {
+                                ids.push(id.clone());
+                            }
+                        }
+                    }
+                }
+                Some(ids)
+            }
         };
         let current = self
             .credential_context(
@@ -483,7 +497,6 @@ impl ControlService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn credential_context(
         &self,
         tx: &mut Transaction,
@@ -572,34 +585,48 @@ impl ControlService {
                 ability_write,
                 selected_spaces,
             } => {
-                let effective_filter = if selected_spaces.is_none() {
-                    space_filter
-                } else {
-                    None
+                let filtered_selected: Option<Vec<SpaceId>> = match (space_filter, &selected_spaces)
+                {
+                    (Some(filter), Some(selected)) => Some(
+                        filter
+                            .iter()
+                            .filter(|id| selected.contains(*id))
+                            .cloned()
+                            .collect(),
+                    ),
+                    (Some(filter), None) => Some(filter.to_vec()),
+                    (None, Some(selected)) => Some(selected.iter().cloned().collect()),
+                    (None, None) => None,
                 };
                 let grants = self
-                    .active_space_grants(tx, current_user, lock, effective_filter)
+                    .active_space_grants(tx, current_user, lock, filtered_selected.as_deref())
                     .await?;
                 let mut spaces = grants.spaces;
                 let instance_space = grants.instance_space;
                 let narrowed = selected_spaces.is_some();
                 if let Some(selected) = selected_spaces {
                     spaces.retain(|id, _| selected.contains(id));
-                    if !spaces.is_empty()
-                        && let Some(inst) = &instance_space
+                    if let Some(inst) = &instance_space
                         && !spaces.contains_key(inst)
                     {
-                        spaces.insert(
-                            inst.clone(),
-                            SpaceGrant {
-                                role: SpaceRole::Viewer,
-                                read_classes: BTreeSet::from([
-                                    notarium_core::classes::DocClass::Skill,
-                                ]),
-                                write_classes: BTreeSet::new(),
-                                project_root: None,
-                            },
-                        );
+                        let include_inst = !spaces.is_empty()
+                            || (space_filter.is_none_or(|filter| filter.contains(inst))
+                                && self
+                                    .has_any_active_membership_in(tx, current_user, lock, &selected)
+                                    .await?);
+                        if include_inst {
+                            spaces.insert(
+                                inst.clone(),
+                                SpaceGrant {
+                                    role: SpaceRole::Viewer,
+                                    read_classes: BTreeSet::from([
+                                        notarium_core::classes::DocClass::Skill,
+                                    ]),
+                                    write_classes: BTreeSet::new(),
+                                    project_root: None,
+                                },
+                            );
+                        }
                     }
                 }
                 let auth = EngineAuthContext::for_bearer(
@@ -1117,22 +1144,56 @@ impl ControlService {
             token::digest(format!("notarium:logout-event:v1:{}", observed.session_id).as_bytes());
         let event = RequestId::from_bytes(event_digest[..16].try_into().expect("digest prefix"));
         let mut tx = self.store.write(budget.clone()).await?;
-        let enqueued = budget.run(async {
-            let current_user=user(tx.inner_mut(),&observed.user_id).await?;
-            let current=session(tx.inner_mut(),&observed.session_id).await?;
-            check_digest(&current.token_hash,&digest)?;
-            if current.revoked_at.is_none() {
-                let now=self.clock.now_ms()?;
-                live_session(&current,&current_user,now)?;
-                execute!(tx.inner_mut(),"UPDATE sessions SET revoked_at=$1 WHERE session_id=$2","UPDATE v1_control.sessions SET revoked_at=$1 WHERE session_id=$2";now,&current.session_id)?;
-                super::outbox::enqueue_at(tx.inner_mut(),event.clone(),RevocationSelector::Session(AuthSessionId::parse(&current.session_id)?),RevocationReason::Logout,next(current.auth_version)?.max(1),now).await?;
-                Ok(vec![event.clone()])
-            } else {
-                // A revoked credential can resume only its own exact logout.
-                rows!(tx.inner_mut(),RevocationEventsRow,fetch_optional,"SELECT * FROM revocation_events WHERE event_id=$1","SELECT * FROM v1_control.revocation_events WHERE event_id=$1";event.as_str())?.ok_or_else(denied)?;
-                Ok(Vec::new())
+        let enqueued = match budget
+            .run(
+                async {
+                    let current_user = user(tx.inner_mut(), &observed.user_id).await?;
+                    let current = session(tx.inner_mut(), &observed.session_id).await?;
+                    check_digest(&current.token_hash, &digest)?;
+                    if current.revoked_at.is_none() {
+                        let now = self.clock.now_ms()?;
+                        live_session(&current, &current_user, now)?;
+                        execute!(
+                            tx.inner_mut(),
+                            "UPDATE sessions SET revoked_at=$1 WHERE session_id=$2",
+                            "UPDATE v1_control.sessions SET revoked_at=$1 WHERE session_id=$2";
+                            now,
+                            &current.session_id
+                        )?;
+                        super::outbox::enqueue_at(
+                            tx.inner_mut(),
+                            event.clone(),
+                            RevocationSelector::Session(AuthSessionId::parse(&current.session_id)?),
+                            RevocationReason::Logout,
+                            next(current.auth_version)?.max(1),
+                            now,
+                        )
+                        .await?;
+                        Ok(vec![event.clone()])
+                    } else {
+                        // A revoked credential can resume only its own exact logout.
+                        rows!(
+                            tx.inner_mut(),
+                            RevocationEventsRow,
+                            fetch_optional,
+                            "SELECT * FROM revocation_events WHERE event_id=$1",
+                            "SELECT * FROM v1_control.revocation_events WHERE event_id=$1";
+                            event.as_str()
+                        )?
+                        .ok_or_else(denied)?;
+                        Ok(Vec::new())
+                    }
+                },
+                CommitEffect::NotCommitted,
+            )
+            .await
+        {
+            Ok(enqueued) => enqueued,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
             }
-        },CommitEffect::NotCommitted).await?;
+        };
         if enqueued.is_empty() {
             budget.rollback_tx(tx).await;
             let _ = self.flush_event(&budget, &event).await?;

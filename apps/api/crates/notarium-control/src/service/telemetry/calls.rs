@@ -493,12 +493,17 @@ impl ControlService {
         let wrote = match budget
             .run(
                 async {
+                    let provider_scope = if ctx.auth().is_external_principal() {
+                        super::super::provider::selection::ProviderRevalidationScope::All
+                    } else {
+                        super::super::provider::selection::ProviderRevalidationScope::PrimaryOnly
+                    };
                     let auth = self
                         .revalidate_with_keeper_scope(
                             tx.inner_mut(),
                             ctx.auth(),
                             keeper.as_ref(),
-                            super::super::provider::selection::ProviderRevalidationScope::PrimaryOnly,
+                            provider_scope,
                         )
                         .await?;
                     if ctx.auth().is_external_principal() {

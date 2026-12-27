@@ -17,23 +17,15 @@ use notarium_core::{
     DomainError,
     error::{PortError, ValidationReason},
     ids::*,
-    ports::AccountInfo,
+    ports::{control::*, telemetry::TelemetrySettings, *},
     receipt::AccountCommandIdentity,
 };
 use serde::{Deserialize, Serialize};
 
-fn deserialize_required<'de, T, D>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    T::deserialize(deserializer)
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
 pub(super) struct SavedResult<T> {
-    #[serde(deserialize_with = "deserialize_required")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required")]
     pub value: T,
     pub events: Vec<RequestId>,
 }
@@ -230,10 +222,80 @@ pub(crate) fn validate_command_operation_ref(
         reference.target,
         "create-schedule" | "update-schedule" | "delete-schedule"
     ) {
+        if reference.operation_id.is_some() {
+            return Err(invalid_state());
+        }
         row.check_schedule_receipt(reference.safe_result.ok_or_else(invalid_state)?)?;
         reference.committed()?;
+        return Ok(());
     }
     let Some((_, command)) = reference.binding()? else {
+        if reference.state != "committed" || reference.result_revision.is_none() {
+            return Err(invalid_state());
+        }
+        let result = reference.safe_result.ok_or_else(invalid_state)?;
+        match reference.target {
+            "set-account-disabled" => {
+                let _ = closed_json::<SavedResult<AccountInfo>>(result)?;
+            }
+            "update-episode" => {
+                let _ = closed_json::<SavedResult<EpisodeId>>(result)?;
+            }
+            "start-episode" => {
+                let _ = closed_json::<SavedResult<super::episodes::Started>>(result)?;
+            }
+            "put-context-set" => {
+                let _ = closed_json::<SavedResult<super::context_state::sets::SavedContextSetMeta>>(
+                    result,
+                )?;
+            }
+            "set-context-attachment" | "set-context-pin" | "set-context-order" => {
+                let _ = closed_json::<SavedResult<ContextScopeInfo>>(result)?;
+            }
+            "change-membership" => {
+                let _ = closed_json::<SavedResult<MembershipResult>>(result)?;
+            }
+            "telemetry-settings" => {
+                let _ = closed_json::<SavedResult<TelemetrySettings>>(result)?;
+            }
+            "set-ability-mute" => {
+                let _ = closed_json::<SavedResult<SetAbilityMute>>(result)?;
+            }
+            "bind-oidc" | "link-oidc" => {
+                let _ = closed_json::<SavedResult<OidcIdentity>>(result)?;
+            }
+            "create-provider-credential" | "update-provider-credential" => {
+                let _ = closed_json::<SavedResult<ProviderCredentialInfo>>(result)?;
+            }
+            "create-provider-resource" | "update-provider-resource" => {
+                let _ = closed_json::<SavedResult<ProviderResourceInfo>>(result)?;
+            }
+            "put-provider-model" => {
+                let _ = closed_json::<SavedResult<ProviderModelInfo>>(result)?;
+            }
+            "request-provider-attachment" | "approve-provider-attachment" => {
+                let _ = closed_json::<SavedResult<ProviderAttachmentInfo>>(result)?;
+            }
+            "revoke-provider-attachment" => {
+                let _ = closed_json::<
+                    SavedResult<super::provider::attachments::RevokedAttachmentReplay>,
+                >(result)?;
+            }
+            "set-provider-preference" => {
+                let _ = closed_json::<SavedResult<SetProviderPreference>>(result)?;
+            }
+            "delete-context-set"
+            | "set-favorite"
+            | "revoke-pat"
+            | "revoke-oauth-grant"
+            | "unlink-oidc"
+            | "delete-provider-credential"
+            | "delete-provider-resource"
+            | "delete-provider-model" => {
+                let _ = closed_json::<SavedResult<()>>(result)?;
+            }
+            _ => return Err(invalid_state()),
+        }
         return Ok(());
     };
     if let Some(payload) = payload {
@@ -297,7 +359,7 @@ impl Command {
             && row.expected == self.identity.expected.get() as i64
     }
 
-    pub async fn replay<T: serde::de::DeserializeOwned>(
+    pub async fn replay<T: serde::de::DeserializeOwned + Serialize>(
         &self,
         tx: &mut Transaction,
     ) -> Result<Option<(ControlRevision, SavedResult<T>)>, PortError> {
@@ -309,12 +371,11 @@ impl Command {
                 return Err(DomainError::IdempotencyKeyReused.into());
             }
             validate_command_operation_ref(&row, None)?;
-            let result = serde_json::from_str(
+            let result = closed_json::<SavedResult<T>>(
                 row.safe_result
                     .as_deref()
                     .ok_or_else(|| invalid(ValidationReason::InvalidState))?,
-            )
-            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+            )?;
             let revision = ControlRevision::new(
                 row.result_revision
                     .ok_or_else(|| invalid(ValidationReason::InvalidState))? as u64,

@@ -1208,6 +1208,10 @@ impl StructuralSnapshot for VanishingSnapshot {
         self.inner.enclosing_project(folder)
     }
 
+    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
+        self.inner.validate_filter(filter)
+    }
+
     fn filter_notes<'a>(
         &'a self,
         filter: &'a FieldFilterAstV1,
@@ -1260,12 +1264,16 @@ impl StructuralReadPort for VanishingProjection {
         placement: notarium_core::ports::NotePlacementFilter<'a>,
     ) -> PortFuture<'a, Vec<bool>> {
         Box::pin(async move {
+            let flags = self
+                .inner
+                .filter_live_visible(ctx, notes, placement)
+                .await?;
             if notes.contains(&self.vanished) && self.hold_second_note.swap(false, Ordering::SeqCst)
             {
                 self.second_note_started.notify_one();
                 self.resume.notified().await;
             }
-            self.inner.filter_live_visible(ctx, notes, placement).await
+            Ok(flags)
         })
     }
 

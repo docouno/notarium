@@ -802,16 +802,21 @@ pub(super) async fn open_collab_session_impl(
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCollabSessionV1 {
     note: NoteId,
     lease_epoch: LeaseEpoch,
     lineage_epoch: LineageEpoch,
     carrier_rev_id: RevisionId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     yrs_snapshot_blob: Option<Vec<u8>>,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     yrs_snapshot_digest: Option<ContentDigest>,
     room_state: String,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     owner_id: Option<String>,
     updated_seq: SpaceSeq,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     snapshot_coverage: Option<(LeaseEpoch, u64)>,
     carrier_dirty: bool,
 }

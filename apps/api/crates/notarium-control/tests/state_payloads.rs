@@ -151,10 +151,13 @@ async fn payloads(pg: bool) {
                 expires_at: 300_000,
                 claimed_schedule_revision: 0,
                 approved_skills: "[]".into(),
-                keeper_log_id: Some(
-                    notarium_control::service::schedule_log_id(&schedule_id, &owner, &space, None)
-                        .to_string(),
-                ),
+                keeper_log_id: notarium_control::service::schedule_log_id(
+                    &schedule_id,
+                    &owner,
+                    &space,
+                    None,
+                )
+                .to_string(),
                 keeper_project_folder_id: None,
                 reserved_next_slot: Some(reserved_next_slot),
                 status: "claimed".into(),
@@ -323,7 +326,7 @@ async fn payloads(pg: bool) {
             ),
         ));
     }
-    let mut missing_keeper_log = make_run(
+    let mut invalid_keeper_log = make_run(
         AgentRunId::from_bytes([36; 16]).to_string(),
         1_700_000_012_000,
         1_700_000_013_000,
@@ -332,11 +335,26 @@ async fn payloads(pg: bool) {
     if let TargetRecord::AgentScheduleRuns {
         ref mut keeper_log_id,
         ..
-    } = missing_keeper_log
+    } = invalid_keeper_log
     {
-        *keeper_log_id = None;
+        *keeper_log_id = String::new();
     }
-    cases.push(("missing keeper_log_id", vec![], missing_keeper_log));
+    cases.push(("empty keeper_log_id", vec![], invalid_keeper_log));
+    let wrong_space_history = serde_json::to_string(&HistoryScope {
+        space_id: SpaceId::from_bytes([99; 16]),
+        incarnation: HistoryIncarnation::from_bytes([1; 16]),
+    })
+    .unwrap();
+    cases.push((
+        "mismatched history_scope space_id",
+        vec![],
+        make_run(
+            AgentRunId::from_bytes([37; 16]).to_string(),
+            1_700_000_014_000,
+            1_700_000_015_000,
+            wrong_space_history,
+        ),
+    ));
     let mut accepted = vec![];
     for (i, (label, mut prefix, row)) in cases.into_iter().enumerate() {
         prefix.push(TargetRecord::Favorites {
@@ -354,8 +372,9 @@ async fn payloads(pg: bool) {
             .unwrap();
         import.append(&prefix).await.unwrap();
         if import.append(&[row]).await.is_ok() {
-            import.finish().await.unwrap();
-            accepted.push((i, label));
+            if import.finish().await.is_ok() {
+                accepted.push((i, label));
+            }
         } else {
             assert!(
                 import.finish().await.is_err(),

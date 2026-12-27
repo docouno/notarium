@@ -2078,9 +2078,9 @@ fn authorize_query(
     Ok(entry)
 }
 
-/// Untainted entry-folder visibility check for probes (`filter_live_visible`,
-/// `filter_live_visible`) that must not taint cross-space callers before a
-/// live note is confirmed visible.
+/// Untainted entry-folder visibility check for probes (`filter_live_visible`)
+/// that must not taint cross-space callers before a live note is confirmed
+/// visible.
 fn can_view_query_entry(
     permit: &LiveReadPermit,
     ctx: &SpaceContext,

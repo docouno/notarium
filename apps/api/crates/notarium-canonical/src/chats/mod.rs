@@ -83,12 +83,14 @@ struct StoredChatThreadV1 {
     space: SpaceId,
     kind: ChatThreadKind,
     owner: PrincipalId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     project_folder: Option<FolderId>,
     head: ThreadEntrySeq,
     revision: RevisionId,
     updated_seq: SpaceSeq,
     taint_mask: u32,
     title: String,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     active_run: Option<AgentRunId>,
 }
 
@@ -129,6 +131,7 @@ impl StoredCommittedChatThreadV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum StoredChatEntryKindV1 {
     Human,
     Model,
@@ -164,6 +167,7 @@ impl From<StoredChatEntryKindV1> for ChatEntryKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum StoredChatBodyV1 {
     Inline(String),
     Blob(ContentDigest),
@@ -191,22 +195,25 @@ impl From<StoredChatBodyV1> for ChatBody {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredChatEntryV1 {
     thread: ChatThreadId,
     seq: ThreadEntrySeq,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     parent: Option<ThreadEntrySeq>,
     is_chain_node: bool,
     depth: u32,
     ancestors: Vec<ThreadEntrySeq>,
     author: PrincipalId,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     run: Option<AgentRunId>,
     kind: StoredChatEntryKindV1,
     body: StoredChatBodyV1,
     tainted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     compacts_through: Option<ThreadEntrySeq>,
     referenced_notes: Vec<NoteRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     thread_revision: Option<RevisionId>,
 }
 
@@ -290,6 +297,7 @@ struct PendingChatInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum StoredConsumedPendingV1 {
     AlreadyConsumed,
     BranchChanged {
@@ -353,9 +361,11 @@ impl StoredCommittedConsumedPendingV1 {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredRedactedChatV1 {
     thread: ChatThreadId,
     entry: ThreadEntrySeq,
+    #[serde(deserialize_with = "notarium_core::ports::control::deserialize_required_option")]
     parent: Option<ThreadEntrySeq>,
     invalidated_contexts: Vec<ThreadEntrySeq>,
     thread_revision: RevisionId,
@@ -2551,7 +2561,16 @@ async fn compute_entry_egress_tx(
             .map_err(|err| crate::runtime::pg_read_error("pg_egress_anchor", err))?
             .flatten(),
         };
-        content::decode_egress_scope(anchor_raw.as_deref())?
+        let Some(raw) = anchor_raw else {
+            return Err(internal_not_committed(
+                "corrupt_egress_anchor",
+                format!(
+                    "inherited branch egress anchor {} missing or null",
+                    anchor_seq.get()
+                ),
+            ));
+        };
+        content::decode_egress_scope(Some(raw.as_str()))?
     } else {
         notarium_core::ports::BranchEgressScope::default()
     };

@@ -386,13 +386,6 @@ macro_rules! delegate_control_port_common {
         fn whoami(&self, ctx: AccountContext) -> PortFuture<'_, PrincipalInfo> {
             self.inner.whoami(ctx)
         }
-        fn list_spaces(
-            &self,
-            ctx: AccountContext,
-            page: ControlPageRequest,
-        ) -> PortFuture<'_, ControlPage<AccessibleSpace>> {
-            self.inner.list_spaces(ctx, page)
-        }
         fn list_projects(
             &self,
             ctx: AccountContext,
@@ -615,6 +608,13 @@ struct ProjectOnlySelectControl {
 
 impl ControlPort for ProjectOnlySelectControl {
     delegate_control_port_common!();
+    fn list_spaces(
+        &self,
+        ctx: AccountContext,
+        page: ControlPageRequest,
+    ) -> PortFuture<'_, ControlPage<AccessibleSpace>> {
+        self.inner.list_spaces(ctx, page)
+    }
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode> {
         self.inner.get_episode(ctx, episode)
     }
@@ -11435,8 +11435,8 @@ async fn batch_link_and_confinement_regressions(
     );
     assert_eq!(
         sk_trig_ctrl.select_calls.load(Ordering::SeqCst),
-        8,
-        "settle_batch_proposal_egress must reject revoked Skill trigger directly in O(S) calls"
+        7,
+        "settle_batch_proposal_egress must reject revoked Skill trigger directly in O(S) calls without redundant re-settlement"
     );
 
     // 19(a). `organize/links.rs::many` post-`render_batch` `DocClass` revocation on trashed
@@ -13378,6 +13378,7 @@ struct DelegatingControl {
     fail_next_bootstrap_auth: Arc<std::sync::atomic::AtomicBool>,
     strip_skill_on: Option<Arc<std::sync::atomic::AtomicBool>>,
     override_select_scope: Option<notarium_core::model::HistoryScope>,
+    list_spaces_calls: Arc<AtomicUsize>,
     select_calls: Arc<AtomicUsize>,
     get_episode_calls: Arc<AtomicUsize>,
     episode_project_hint_calls: Arc<AtomicUsize>,
@@ -13395,6 +13396,7 @@ impl DelegatingControl {
             fail_next_bootstrap_auth: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strip_skill_on: None,
             override_select_scope: None,
+            list_spaces_calls: Arc::new(AtomicUsize::new(0)),
             select_calls: Arc::new(AtomicUsize::new(0)),
             get_episode_calls: Arc::new(AtomicUsize::new(0)),
             episode_project_hint_calls: Arc::new(AtomicUsize::new(0)),
@@ -13406,6 +13408,14 @@ impl DelegatingControl {
 
 impl ControlPort for DelegatingControl {
     delegate_control_port_common!();
+    fn list_spaces(
+        &self,
+        ctx: AccountContext,
+        page: ControlPageRequest,
+    ) -> PortFuture<'_, ControlPage<AccessibleSpace>> {
+        self.list_spaces_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_spaces(ctx, page)
+    }
     fn get_episode(&self, ctx: AccountContext, episode: EpisodeId) -> PortFuture<'_, AgentEpisode> {
         self.get_episode_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.get_episode(ctx, episode)
@@ -15830,7 +15840,8 @@ async fn batch_os_and_journal_plan_regressions(
 
     // 35(b). O(S) `select_calls` and `locate_notes` dedup in `LinkMany` proposal with 6 colliding
     // `NoteId` items across 2 unique `from` IDs: assert exact `ResourceNotFound`, foreign
-    // `space_metadata` witness, external taint, `select_calls <= 5`, and `locate_notes == 4`
+    // `space_metadata` witness, external taint, `select_calls <= 6` (`S` in `needs_proposal` +
+    // `2*S` pre+post cross-Space cut in `settle_proposal_fatal_error`), and `locate_notes == 4`
     // (2 in `needs_proposal` + 2 in `plan_links` cache).
     let os_col_a = scoped_note(12, 61);
     let os_col_b = scoped_note(12, 62);
@@ -15916,7 +15927,7 @@ async fn batch_os_and_journal_plan_regressions(
         "all-colliding foreign LinkMany must commit external read taint"
     );
     assert!(
-        os_lm_ctrl.select_calls.load(Ordering::SeqCst) <= 5,
+        os_lm_ctrl.select_calls.load(Ordering::SeqCst) <= 6,
         "LinkMany colliding items must stay O(S), got {} select_calls",
         os_lm_ctrl.select_calls.load(Ordering::SeqCst)
     );
@@ -17386,10 +17397,11 @@ async fn multi_scope_drift_and_proposal_regressions(
     );
 
     // (3) `links/proposal.rs` `Ready`-item incarnation drift: plan a 2-Space `link_many`
-    //     proposal `[ready_personal, clean_valid_sh]`, pause while item 1 (`clean_valid_sh`)
-    //     reads its metadata (so item 0 `ready_personal` is already `ProposalLink::Ready(plan)`
-    //     with the original `plan.scope`), then arm `SwapSpaceIncarnationAfterN` so
-    //     `settle_batch_proposal_egress` sees a fresh incarnation for `case.scope` while
+    //     proposal `[clean_valid_sh, ready_personal]`, pause while item 1 (`ready_personal`)
+    //     reads its metadata (so item 0 `clean_valid_sh` is already `ProposalLink::Ready(plan)`
+    //     with the original `plan.scope = shared.scope()`), then arm `SwapSpaceIncarnationAfterN`
+    //     on the non-source `shared` Space so `check_personal_source` does not short-circuit and
+    //     `settle_batch_proposal_egress` sees a fresh incarnation for `shared` while
     //     `ProposalLink::Ready(plan)` still carries the old `plan.scope`:
     //     must reject with `ResourceNotFound` instead of returning `approvalRequired`.
     let ready_personal = scoped_note(13, 135);
@@ -17403,19 +17415,19 @@ async fn multi_scope_drift_and_proposal_regressions(
     let ready_inc_skip = Arc::new(AtomicUsize::new(usize::MAX));
     let mut ready_inc_del =
         DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
-    ready_inc_del.override_select_scope = Some(case.scope.scope().clone());
+    ready_inc_del.override_select_scope = Some(shared.scope().clone());
     let ready_inc_reg = make_settlement_reg(
         fixture,
         Arc::new(ready_inc_del),
         super::boundary_invariants::settlement_catalog(
             fixture,
             SettlementFault::SwapSpaceIncarnationAfterN {
-                space: space_id.clone(),
+                space: shared.scope().space_id.clone(),
                 skip: ready_inc_skip.clone(),
             },
         ),
     );
-    let (ri_arr, ri_rel) = reads.pause_note_metadata_for(clean_valid_sh.clone());
+    let (ri_arr, ri_rel) = reads.pause_note_metadata_for(ready_personal.clone());
     let mut ri_pending = Box::pin(ready_inc_reg.call_personal_tool_with_egress_for_test(
         McpInvocationContext {
             account: AccountContext::new(case.run(PROPOSAL), budget()),
@@ -17430,13 +17442,13 @@ async fn multi_scope_drift_and_proposal_regressions(
         "link_many",
         json!({
             "links": [
-                {"from": ready_personal, "relation": "references", "toTitle": "Ready Personal"},
                 {"from": clean_valid_sh, "relation": "references", "toTitle": "Ready Shared"},
+                {"from": ready_personal, "relation": "references", "toTitle": "Ready Personal"},
             ]
         }),
     ));
     tokio::select! {
-        res = &mut ri_pending => panic!("link_many finished before pause_note_metadata_for(clean_valid_sh): {:?}", res.err()),
+        res = &mut ri_pending => panic!("link_many finished before pause_note_metadata_for(ready_personal): {:?}", res.err()),
         arrived = ri_arr => { arrived.unwrap(); }
     }
     ready_inc_skip.store(0, Ordering::SeqCst);
@@ -17444,9 +17456,9 @@ async fn multi_scope_drift_and_proposal_regressions(
         .override_metadata_batch_hits
         .store(0, Ordering::SeqCst);
     *reads.override_metadata_batch_scope.lock().unwrap() = Some((
-        space_id.clone(),
-        ready_personal.clone(),
-        case.scope.scope().clone(),
+        shared.scope().space_id.clone(),
+        clean_valid_sh.clone(),
+        shared.scope().clone(),
     ));
     ri_rel.send(()).unwrap();
     let ri_out = ri_pending.await;
@@ -18437,12 +18449,14 @@ async fn replay_and_egress_consistency_regressions(
     assert!(pf_cs_pin_egress.is_empty());
 
     // `ability_tools.rs` records `(space_ctx, None, Some(hint.folder_id))` BEFORE
-    // `project_for_folder_in(call, &space_ctx, &hint)`: inject `BudgetExceeded` directly on
-    // `catalog.project(work)` inside `project_for_folder_in` (BEFORE `resolve_ability_target_scope`
-    // records any post-lookup scope) and narrow consent to `peer` on the settlement
-    // `select_provider` call (`flip_after_selects = Some(1)`, after `resolve_space_raw`'s
-    // `confined_space` select #0): wide run returns `BudgetExceeded`, narrowed run collapses
-    // to `ResourceNotFound` solely because `load_episode_for_ability` registered
+    // `project_for_folder_in(call, &space_ctx, &hint)`: inject `ProjectWrongFolder`
+    // directly on `catalog.project(work)` inside `project_for_folder_in` (triggering
+    // `InvalidState` at `session/address.rs` OUTSIDE `settle_project_lookup_error`,
+    // BEFORE `resolve_ability_target_scope` records any post-lookup scope) and narrow
+    // consent to `peer` on the settlement `select_provider` call
+    // (`flip_after_selects = Some(1)`, after `resolve_space_raw`'s `confined_space`
+    // select #0): wide run returns `InvalidState`, narrowed run collapses to
+    // `ResourceNotFound` solely because `load_episode_for_ability` registered
     // `(space_ctx, None, Some(hint.folder_id))`.
     for (narrow, tag) in [(false, 6u8), (true, 7u8)] {
         let sb_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -18458,8 +18472,9 @@ async fn replay_and_egress_consistency_regressions(
             pb_ctrl,
             super::boundary_invariants::settlement_catalog(
                 fixture,
-                SettlementFault::ProjectBudget {
+                SettlementFault::ProjectWrongFolder {
                     project: work.clone(),
+                    wrong: peer.clone(),
                     fired: sb_fired.clone(),
                 },
             ),
@@ -18491,10 +18506,10 @@ async fn replay_and_egress_consistency_regressions(
             )
             .await
             .err()
-            .expect("list_abilities ProjectBudget inside project_for_folder_in must fail");
+            .expect("list_abilities ProjectWrongFolder inside project_for_folder_in must fail");
         assert!(
             sb_fired.load(Ordering::SeqCst),
-            "ProjectBudget must fire during load_episode_for_ability project_for_folder_in"
+            "ProjectWrongFolder must fire during load_episode_for_ability project_for_folder_in"
         );
         if narrow {
             assert_eq!(pb_err, PortError::Domain(DomainError::ResourceNotFound));
@@ -18502,7 +18517,7 @@ async fn replay_and_egress_consistency_regressions(
         } else {
             assert_eq!(
                 pb_err,
-                PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded))
+                PortError::Domain(DomainError::validation(ValidationReason::InvalidState))
             );
         }
     }
@@ -18894,21 +18909,25 @@ async fn incarnation_destination_and_ability_regressions(
     // 1. Personal chat `binding.source` incarnation drift on direct write and
     //    foreign-Space `create_notes` proposal settlement.
     {
+        let inc_del =
+            DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+        let inc_selects = inc_del.select_calls.clone();
+        let inc_skip = Arc::new(AtomicUsize::new(0));
         let inc_reg = make_settlement_reg(
             fixture,
-            Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+            Arc::new(inc_del),
             super::boundary_invariants::settlement_catalog(
                 fixture,
                 SettlementFault::SwapSpaceIncarnationAfterN {
                     space: space_id.clone(),
-                    skip: Arc::new(AtomicUsize::new(1)),
+                    skip: inc_skip.clone(),
                 },
             ),
         );
         let (dir_err, _) = *inc_reg
             .call_personal_tool_with_egress_for_test(
                 McpInvocationContext {
-                    account: AccountContext::new(case.run(TAG_RUN), budget()),
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
                     target: EgressTarget::InAppProvider {
                         provider: foreign_prov.resource.id.clone(),
                         model: foreign_prov.model.clone(),
@@ -18935,10 +18954,52 @@ async fn incarnation_destination_and_ability_regressions(
             ),
             "expected HistoryIncarnationMismatch on stale personal direct write, got {dir_err:?}"
         );
+        assert_eq!(
+            inc_selects.load(Ordering::SeqCst),
+            0,
+            "check_personal_source must reject stale binding.source before calling control.select_provider"
+        );
+
+        // Positive control: without incarnation swap, the same foreign create_notes
+        // invocation with matching `PROPOSAL` active_run succeeds and stages a proposal.
+        let control_reg = make_settlement_reg(
+            fixture,
+            Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+            default_settlement_catalog(fixture),
+        );
+        let control_ok = control_reg
+            .call_personal_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 3),
+                },
+                binding.clone(),
+                "create_notes",
+                json!({
+                    "project": shared_work_handle,
+                    "notes": [{"title": "Foreign Batch Control Primary", "body": "Body"}]
+                }),
+            )
+            .await
+            .expect("positive control foreign create_notes proposal with matching PROPOSAL run must succeed");
+        assert_eq!(
+            control_ok.structured_content["outcome"],
+            json!("approvalRequired")
+        );
 
         let mut prop_del =
             DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+        let prop_selects = prop_del.select_calls.clone();
         prop_del.override_select_scope = Some(case.scope.scope().clone());
+        // Skip the two upfront `catalog.space(binding.source)` checks in `needs_proposal` and
+        // `personal_source` so the incarnation swap fires specifically at `verify_egress_batch_fresh`
+        // during foreign `create_notes` proposal settlement.
+        let prop_skip = Arc::new(AtomicUsize::new(2));
         let prop_reg = make_settlement_reg(
             fixture,
             Arc::new(prop_del),
@@ -18946,14 +19007,14 @@ async fn incarnation_destination_and_ability_regressions(
                 fixture,
                 SettlementFault::SwapSpaceIncarnationAfterN {
                     space: space_id.clone(),
-                    skip: Arc::new(AtomicUsize::new(2)),
+                    skip: prop_skip.clone(),
                 },
             ),
         );
         let (prop_err, prop_egress) = *prop_reg
             .call_personal_tool_with_egress_for_test(
                 McpInvocationContext {
-                    account: AccountContext::new(case.run(TAG_RUN), budget()),
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
                     target: EgressTarget::InAppProvider {
                         provider: foreign_prov.resource.id.clone(),
                         model: foreign_prov.model.clone(),
@@ -18975,6 +19036,11 @@ async fn incarnation_destination_and_ability_regressions(
         assert!(
             prop_egress.is_empty(),
             "stale binding.source proposal cut must roll back egress: {prop_egress:?}"
+        );
+        assert_eq!(prop_skip.load(Ordering::SeqCst), 0);
+        assert!(
+            prop_selects.load(Ordering::SeqCst) >= 2,
+            "incarnation swap must fire during proposal settlement after needs_proposal and personal_source"
         );
     }
 
@@ -19273,16 +19339,34 @@ async fn incarnation_destination_and_ability_regressions(
             )
             .await
             .expect("page 2 for explicit Space B must NOT fail on unrelated unavailable session project in Space A");
+        let p1_items = page1.structured_content["items"]
+            .as_array()
+            .expect("page 1 items array");
+        let p2_items = page2.structured_content["items"]
+            .as_array()
+            .expect("page 2 items array");
+        assert_eq!(p1_items.len(), 1);
+        assert_eq!(p2_items.len(), 1);
+        let mut seen_names = BTreeSet::new();
+        for item in p1_items.iter().chain(p2_items.iter()) {
+            assert_eq!(
+                item["spaceId"].as_str(),
+                Some(shared_space_id.as_str()),
+                "paginated ability must belong to Space B"
+            );
+            seen_names.insert(item["name"].as_str().expect("ability name").to_owned());
+        }
         assert!(
-            page2.structured_content["items"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty()),
-            "page 2 must return remaining abilities in Space B"
+            seen_names.len() == 2
+                && seen_names
+                    .iter()
+                    .all(|n| n.starts_with("cross-pag-skill-") || !n.is_empty()),
+            "page 1 and page 2 must return distinct abilities in Space B, got {seen_names:?}"
         );
     }
 
     // 4. `resolve_ability` must reject a statically unconsented foreign SpaceId before
-    //    probing `catalog.space(shared)`.
+    //    probing `control.list_spaces` (via `space_history_by_slug`) or `catalog.space(shared)`.
     {
         let mut restricted_spaces = case.run(TAG_RUN).spaces().clone();
         if let Some(grant) = restricted_spaces.get_mut(&shared_space_id) {
@@ -19300,9 +19384,12 @@ async fn incarnation_destination_and_ability_regressions(
             .unwrap();
         let shared_calls = Arc::new(AtomicUsize::new(0));
         let shared_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let static_del =
+            DelegatingControl::new(Arc::new(ControlPlane::new(foreign_prov.provider.clone())));
+        let static_list_spaces = static_del.list_spaces_calls.clone();
         let static_reg = make_settlement_reg(
             fixture,
-            Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+            Arc::new(static_del),
             super::boundary_invariants::settlement_catalog(
                 fixture,
                 SettlementFault::SpaceBudgetOnCall {
@@ -19341,6 +19428,11 @@ async fn incarnation_destination_and_ability_regressions(
             .expect("get_ability with unconsented foreign SpaceId must fail closed");
         assert_eq!(err, PortError::Domain(DomainError::ResourceNotFound));
         assert!(egress.is_empty());
+        assert_eq!(
+            static_list_spaces.load(Ordering::SeqCst),
+            0,
+            "static foreign SpaceId check in resolve_ability must reject before control.list_spaces"
+        );
         assert_eq!(
             shared_calls.load(Ordering::SeqCst),
             0,

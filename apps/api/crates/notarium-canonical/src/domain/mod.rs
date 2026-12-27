@@ -50,7 +50,7 @@ impl NoteWritePort for CanonicalStore {
         request: Mutation<CreateNote>,
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         let store = self.clone();
-        Box::pin(async move { notes::create_note_impl(&store, ctx, request).await })
+        Box::pin(async move { notes::create_note_impl(&store, ctx, request, None).await })
     }
 
     fn create_note_at(
@@ -102,7 +102,7 @@ impl NoteWritePort for CanonicalStore {
         Box::pin(async move {
             match request.input.disposition {
                 DeleteDisposition::Trash | DeleteDisposition::Restore => {
-                    notes::delete_note_impl(&store, ctx, request).await
+                    notes::delete_note_impl(&store, ctx, request, None).await
                 }
                 DeleteDisposition::Purge => purge::purge_note_impl(&store, ctx, request).await,
             }
@@ -124,7 +124,7 @@ impl NoteWritePort for CanonicalStore {
         request: Mutation<MoveNote>,
     ) -> PortFuture<'_, Committed<NoteRevision>> {
         let store = self.clone();
-        Box::pin(async move { notes::move_note_impl(&store, ctx, request).await })
+        Box::pin(async move { notes::move_note_impl(&store, ctx, request, None).await })
     }
 
     fn move_note_to(
@@ -236,7 +236,9 @@ impl NoteWritePort for CanonicalStore {
         request: Mutation<ExternalObservation>,
     ) -> PortFuture<'_, ExternalObservationResult> {
         let store = self.clone();
-        Box::pin(async move { notes::accept_external_observation_impl(&store, ctx, request).await })
+        Box::pin(async move {
+            notes::accept_external_observation_impl(&store, ctx, request, None).await
+        })
     }
 }
 

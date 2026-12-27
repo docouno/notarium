@@ -1627,7 +1627,11 @@ impl crate::CanonicalStore {
                 pretracked_guard,
             )
             .await?;
-        let decoded = rmp_serde::from_slice(&outcome.bytes).map_err(|err| {
+        let decoded = crate::codec::decode_msgpack_bounded(
+            &outcome.bytes,
+            crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+        )
+        .map_err(|err| {
             if is_idempotent {
                 unknown_commit_outcome("decode_writer_command_outcome", err.to_string())
             } else {
@@ -1675,7 +1679,11 @@ impl crate::CanonicalStore {
                 None,
             )
             .await?;
-        let decoded = rmp_serde::from_slice(&raw.bytes).map_err(|error| {
+        let decoded = crate::codec::decode_msgpack_bounded(
+            &raw.bytes,
+            crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+        )
+        .map_err(|error| {
             if replay_safe {
                 unknown_commit_outcome("decode_room_wal_outcome", error.to_string())
             } else {
@@ -1928,7 +1936,11 @@ impl crate::CanonicalStore {
         for raw_res in raw_items {
             match raw_res {
                 Ok(outcome) => {
-                    let val = rmp_serde::from_slice(&outcome.bytes).map_err(|err| {
+                    let val = crate::codec::decode_msgpack_bounded(
+                        &outcome.bytes,
+                        crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+                    )
+                    .map_err(|err| {
                         unknown_commit_outcome("decode_writer_batch_item_outcome", err.to_string())
                     })?;
                     if let Some(boxed) = outcome.delivery_taint {
@@ -4104,12 +4116,13 @@ async fn execute_single_item_in_savepoint(
 
 pub(crate) struct StoredReceiptRow {
     pub status: String,
+    pub canonical_seq: SpaceSeq,
     pub response_blob: Vec<u8>,
     pub pending_taint: notarium_core::auth::PendingTaint,
 }
 
-type MatchedReceiptRow = (SpaceRecord, String, Option<String>, Vec<u8>);
-type RawReceiptRow = (Vec<u8>, String, Option<String>, Vec<u8>, i64);
+type MatchedReceiptRow = (SpaceRecord, String, Option<String>, Vec<u8>, SpaceSeq);
+type RawReceiptRow = (Vec<u8>, String, i32, Option<String>, Vec<u8>, i64);
 
 pub(crate) async fn lookup_command_receipt_tx(
     #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] inner: &CanonicalInner,
@@ -4143,7 +4156,7 @@ async fn lookup_matching_command_receipt_tx(
     let raw: Option<RawReceiptRow> = match tx {
         BackendConn::Sqlite(conn) => {
             let row = sqlx::query(
-                "SELECT command_hash, status, response_payload_id, sanitized_envelope_msgpack, canonical_seq
+                "SELECT command_hash, status, envelope_version, response_payload_id, sanitized_envelope_msgpack, canonical_seq
                  FROM command_receipts
                  WHERE space_id = ? AND history_incarnation = ? AND actor_id = ? AND idempotency_key = ?",
             )
@@ -4158,6 +4171,7 @@ async fn lookup_matching_command_receipt_tx(
                 (
                     r.get("command_hash"),
                     r.get("status"),
+                    r.get::<i64, _>("envelope_version") as i32,
                     r.get("response_payload_id"),
                     r.get("sanitized_envelope_msgpack"),
                     r.get("canonical_seq"),
@@ -4166,7 +4180,7 @@ async fn lookup_matching_command_receipt_tx(
         }
         BackendConn::Postgres(conn) => {
             let row = sqlx::query(
-                "SELECT command_hash, status, response_payload_id, sanitized_envelope_msgpack, canonical_seq
+                "SELECT command_hash, status, envelope_version, response_payload_id, sanitized_envelope_msgpack, canonical_seq
                  FROM command_receipts
                  WHERE space_id = $1 AND history_incarnation = $2 AND actor_id = $3 AND idempotency_key = $4",
             )
@@ -4181,6 +4195,7 @@ async fn lookup_matching_command_receipt_tx(
                 (
                     r.get("command_hash"),
                     r.get("status"),
+                    r.get("envelope_version"),
                     r.get("response_payload_id"),
                     r.get("sanitized_envelope_msgpack"),
                     r.get("canonical_seq"),
@@ -4189,9 +4204,29 @@ async fn lookup_matching_command_receipt_tx(
         }
     };
 
-    let Some((hash_bytes, status, resp_payload_id, sanitized_blob, _canonical_seq)) = raw else {
+    let Some((
+        hash_bytes,
+        status,
+        envelope_version,
+        resp_payload_id,
+        sanitized_blob,
+        canonical_seq_raw,
+    )) = raw
+    else {
         return Ok(None);
     };
+    if envelope_version != 1 {
+        return Err(internal_not_committed(
+            "unsupported_receipt_envelope",
+            format!("unsupported command_receipts.envelope_version {envelope_version}"),
+        ));
+    }
+    let canonical_seq = u64::try_from(canonical_seq_raw)
+        .ok()
+        .and_then(|seq| SpaceSeq::new(seq).ok())
+        .ok_or_else(|| {
+            internal_not_committed("corrupt_receipt_seq", "invalid command_receipts seq")
+        })?;
     let arr: [u8; 32] = hash_bytes
         .try_into()
         .map_err(|_| internal_not_committed("corrupt_receipt_hash", "command_hash != 32B"))?;
@@ -4201,7 +4236,13 @@ async fn lookup_matching_command_receipt_tx(
         idemp.authorize_replay_mismatch_tx(tx, &srec).await?;
         return Err(DomainError::IdempotencyKeyReused.into());
     }
-    Ok(Some((srec, status, resp_payload_id, sanitized_blob)))
+    Ok(Some((
+        srec,
+        status,
+        resp_payload_id,
+        sanitized_blob,
+        canonical_seq,
+    )))
 }
 
 async fn lookup_active_command_receipt_tx(
@@ -4210,7 +4251,7 @@ async fn lookup_active_command_receipt_tx(
     idemp: &CommandIdentitySpec,
     committing: bool,
 ) -> Result<Option<StoredReceiptRow>, PortError> {
-    let Some((srec, status, resp_payload_id, sanitized_blob)) =
+    let Some((srec, status, resp_payload_id, sanitized_blob, canonical_seq)) =
         lookup_matching_command_receipt_tx(tx, scope, idemp, committing).await?
     else {
         return Ok(None);
@@ -4218,10 +4259,10 @@ async fn lookup_active_command_receipt_tx(
     let mut pending_taint = idemp.authorize_replay_match_tx(tx, &srec).await?;
     let require_detail = idemp.require_receipt_detail;
     let effective_blob = if let Some(pid) = resp_payload_id {
-        let detail_opt: Option<(i32, Option<Vec<u8>>)> = match tx {
+        let detail_opt: Option<(i32, String, Option<Vec<u8>>)> = match tx {
             BackendConn::Sqlite(conn) => {
                 let r = sqlx::query(
-                    "SELECT erased_by_purge, effect_msgpack FROM change_payloads
+                    "SELECT erased_by_purge, codec, effect_msgpack FROM change_payloads
                      WHERE space_id = ? AND payload_id = ?",
                 )
                 .bind(scope.space_id.as_str())
@@ -4232,13 +4273,14 @@ async fn lookup_active_command_receipt_tx(
                 r.map(|row| {
                     (
                         row.get::<i64, _>("erased_by_purge") as i32,
+                        row.get("codec"),
                         row.get("effect_msgpack"),
                     )
                 })
             }
             BackendConn::Postgres(conn) => {
                 let r = sqlx::query(
-                    "SELECT erased_by_purge, effect_msgpack FROM change_payloads
+                    "SELECT erased_by_purge, codec, effect_msgpack FROM change_payloads
                      WHERE space_id = $1 AND payload_id = $2",
                 )
                 .bind(scope.space_id.as_str())
@@ -4246,11 +4288,31 @@ async fn lookup_active_command_receipt_tx(
                 .fetch_optional(&mut **conn)
                 .await
                 .map_err(|err| crate::runtime::pg_read_error("pg_lookup_rcpt_pay", err))?;
-                r.map(|row| (row.get("erased_by_purge"), row.get("effect_msgpack")))
+                r.map(|row| {
+                    (
+                        row.get("erased_by_purge"),
+                        row.get("codec"),
+                        row.get("effect_msgpack"),
+                    )
+                })
             }
         };
         match detail_opt {
-            Some((0, Some(detail))) => detail,
+            Some((_, codec, _)) if codec != "receipt_detail_v1" => {
+                pending_taint.discard();
+                return Err(internal_not_committed(
+                    "corrupt_receipt_detail_codec",
+                    format!("unexpected receipt detail codec {codec}"),
+                ));
+            }
+            Some((0, _, Some(detail))) => detail,
+            Some((0, _, None)) => {
+                pending_taint.discard();
+                return Err(internal_not_committed(
+                    "corrupt_receipt_detail",
+                    "non-erased receipt detail missing payload",
+                ));
+            }
             _ if require_detail => {
                 pending_taint.discard();
                 return Err(DomainError::ResourceNotFound.into());
@@ -4274,6 +4336,7 @@ async fn lookup_active_command_receipt_tx(
 
     let mut receipt = StoredReceiptRow {
         status,
+        canonical_seq,
         response_blob: effective_blob,
         pending_taint: notarium_core::auth::PendingTaint::CLEAN,
     };

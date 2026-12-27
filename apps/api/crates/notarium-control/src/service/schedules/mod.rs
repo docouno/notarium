@@ -129,11 +129,7 @@ fn receipt(row: &AgentScheduleRunsRow) -> Result<ScheduleRunReceipt, PortError> 
         lease: LeaseEpoch::new(row.lease_epoch as u64)?,
         slot: timestamp(row.slot_utc_ms)?,
         reserved_next_slot: row.reserved_next_slot.map(timestamp).transpose()?,
-        keeper_log: row
-            .keeper_log_id
-            .as_deref()
-            .map(ChatThreadId::parse)
-            .transpose()?,
+        keeper_log: Some(ChatThreadId::parse(&row.keeper_log_id)?),
         claimed_revision: ControlRevision::new(row.claimed_schedule_revision as u64)?,
         status: match row.status.as_str() {
             "claimed" => ScheduleRunStatus::Claimed,
@@ -164,17 +160,14 @@ fn scoped_receipt(
         .as_deref()
         .map(FolderId::parse)
         .transpose()?;
-    // Already published snapshots can predate validation of the log binding
-    // at import. Never expose a log under a different historical project.
     if !schedule_scope_readable(auth, space, keeper_project.as_ref())
-        || value.keeper_log.as_ref().is_some_and(|log| {
-            *log != schedule_log_id(
+        || value.keeper_log.as_ref()
+            != Some(&schedule_log_id(
                 &value.schedule,
                 auth.principal().as_str(),
                 space,
                 keeper_project.as_ref(),
-            )
-        })
+            ))
     {
         value.keeper_log = None;
     }
@@ -366,7 +359,7 @@ impl ControlService {
                         let now = self.clock.now_ms()?;
                         if row.config_revision != observed.config_revision
                             || row.lease_epoch as u64 != lease.get()
-                            || row.keeper_log_id.as_deref() != Some(expected_log.as_str())
+                            || row.keeper_log_id != expected_log.as_str()
                             || row.keeper_project_folder_id.as_deref()
                                 != schedule_project.map(FolderId::as_str)
                             || row.expires_at <= now
@@ -705,7 +698,7 @@ impl ControlService {
         let scope = ScheduleScope::from(&info.definition);
         let project_folder = scope.project.map(|project| project.folder_id.clone());
         let log = schedule_log_id(id, &current.owner_id, &space, project_folder.as_ref());
-        if running.keeper_log_id.as_deref() != Some(log.as_str())
+        if running.keeper_log_id != log.as_str()
             || running.keeper_project_folder_id.as_deref()
                 != project_folder.as_ref().map(FolderId::as_str)
         {

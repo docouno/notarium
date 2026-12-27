@@ -273,7 +273,7 @@ impl ProviderService {
             self.control
                 .revalidate_for_search_indexing(tx, ctx.auth(), keeper)
                 .await?
-        } else if ctx.auth().in_app_provider().is_some() {
+        } else {
             let mut target_spaces: Vec<SpaceId> = Vec::new();
             let mut push_space = |space: &notarium_core::auth::Space| {
                 if space.kind != notarium_core::auth::SpaceKind::Instance
@@ -300,15 +300,6 @@ impl ProviderService {
             };
             self.control
                 .revalidate_with_keeper_scope(tx, ctx.auth(), keeper, scope)
-                .await?
-        } else {
-            self.control
-                .revalidate_with_keeper_scope(
-                    tx,
-                    ctx.auth(),
-                    keeper,
-                    selection::ProviderRevalidationScope::PrimaryOnly,
-                )
                 .await?
         };
         if auth.is_proposal_read() {

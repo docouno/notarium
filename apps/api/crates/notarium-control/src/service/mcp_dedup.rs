@@ -106,7 +106,7 @@ impl ControlService {
             .await?;
         let mut tx = self.store.write(budget.clone()).await?;
         let mut mutated = false;
-        let shared = budget
+        let shared = match budget
             .run(
                 async {
                     let auth = self
@@ -169,7 +169,14 @@ impl ControlService {
                 },
                 CommitEffect::NotCommitted,
             )
-            .await?;
+            .await
+        {
+            Ok(shared) => shared,
+            Err(err) => {
+                budget.rollback_tx(tx).await;
+                return Err(err);
+            }
+        };
         if mutated {
             budget.commit_tx(tx).await?;
         } else {

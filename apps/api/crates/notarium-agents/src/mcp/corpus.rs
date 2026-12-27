@@ -68,7 +68,8 @@ pub(super) async fn note_in_space_preflight(
 }
 
 pub(super) struct DeferredNoteCollision {
-    pub(super) foreign: std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
+    pub(super) foreign:
+        std::sync::Arc<std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>>,
     pub(super) known_notes: std::sync::Arc<
         [(
             notarium_core::model::HistoryScope,
@@ -187,7 +188,7 @@ pub(super) async fn locate_note_preflight_deferred(
     let error = invalid(ValidationReason::ScopeMismatch);
     if !call.is_in_app() {
         return Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
-            foreign: std::collections::BTreeMap::new(),
+            foreign: std::sync::Arc::new(std::collections::BTreeMap::new()),
             known_notes: std::sync::Arc::from([]),
             observed_histories: std::sync::Arc::from([]),
             error,
@@ -214,7 +215,7 @@ pub(super) async fn locate_note_preflight_deferred(
         .collect::<Vec<_>>()
         .into();
     Ok(PreflightNoteLocation::Collision(DeferredNoteCollision {
-        foreign,
+        foreign: std::sync::Arc::new(foreign),
         known_notes: known_notes.into(),
         observed_histories,
         error: witness_err.unwrap_or(error),
@@ -242,7 +243,7 @@ pub(super) async fn locate_note_preflight(
                     cp.clone(),
                     cp,
                     &known_scopes,
-                    collision.foreign,
+                    (*collision.foreign).clone(),
                     collision.error,
                 )
                 .await?;
@@ -1581,7 +1582,7 @@ pub(super) enum ReadOnlyReconfinement {
 
 pub(super) struct FolderWriteCheck<'a> {
     pub target: &'a FolderRef,
-    pub expected_project: Option<Option<&'a FolderId>>,
+    pub expected_project: Option<&'a FolderId>,
     pub class: DocClass,
     pub required_read: Option<DocClass>,
     pub reconfinement: ReadOnlyReconfinement,
@@ -1637,55 +1638,31 @@ pub(super) async fn reconfine_folder_readonly_witness(
     Ok(())
 }
 
-pub(super) async fn authorize_folder_direct_write(
-    call: &ToolCallContext<'_>,
-    scope: &SpaceContext,
-    target: &FolderRef,
-    class: DocClass,
-) -> Result<CatalogFolder, PortError> {
-    authorize_folder_direct_write_with_witness(
-        call,
-        scope,
-        None,
-        FolderWriteCheck {
-            target,
-            expected_project: None,
-            class,
-            required_read: Some(class),
-            reconfinement: ReadOnlyReconfinement::Immediate,
-        },
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn witness_folder_readonly_in_writable_space(
     witness_call: &ToolCallContext<'_>,
     witness_scope: &SpaceContext,
     write_scope: &SpaceContext,
-    space: &notarium_core::auth::Space,
     target: &FolderRef,
-    folder_project: Option<&FolderId>,
-    expected_project: Option<Option<&FolderId>>,
-    class: DocClass,
+    facts: &notarium_core::auth::ResourceFacts,
+    expected_project: Option<&FolderId>,
 ) -> Result<(), PortError> {
     if witness_call.is_in_app()
         && write_scope
             .auth()
-            .authorize_direct_class_write(space, class, false)
+            .authorize_direct_class_write(&facts.space, facts.class, false)
             .is_ok()
     {
         let origin = record_folder_origin_info(witness_call, witness_scope, target)
             .await
             .map_err(|err| witness_call.collapse_hidden(err))?;
-        let project_changed = expected_project.is_some_and(|expected| {
-            folder_project != expected
-                || origin
-                    .as_ref()
-                    .is_some_and(|info| info.project.as_ref() != expected)
-        }) || origin
-            .as_ref()
-            .is_some_and(|info| info.project.as_ref() != folder_project);
+        let folder_project = facts.project.as_ref();
+        let project_changed = folder_project != expected_project
+            || origin
+                .as_ref()
+                .is_some_and(|info| info.project.as_ref() != expected_project)
+            || origin
+                .as_ref()
+                .is_some_and(|info| info.project.as_ref() != folder_project);
         if project_changed {
             witness_folder_project_change(witness_call, witness_scope)
                 .map_err(|err| witness_call.collapse_hidden(err))?;
@@ -1984,11 +1961,9 @@ pub(super) async fn authorize_folder_direct_write_with_witness(
                 witness_call,
                 witness_scope,
                 write_scope,
-                &folder.space,
                 check.target,
-                folder.project.as_ref(),
+                &facts,
                 check.expected_project,
-                check.class,
             )
             .await
             {
@@ -2138,7 +2113,7 @@ pub(super) async fn authorize_nearest_folder_write(
         Some((call, read_scope)),
         FolderWriteCheck {
             target: &anchor.reference,
-            expected_project: Some(anchor.project.as_ref()),
+            expected_project: anchor.project.as_ref(),
             class,
             required_read: Some(class),
             reconfinement,

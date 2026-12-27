@@ -874,6 +874,15 @@ impl StructuralSnapshot for ProjectionSnapshot {
         })
     }
 
+    fn validate_filter<'a>(&'a self, filter: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
+        Box::pin(async move {
+            if !matches!(&filter.predicate, Predicate::All(items) if items.is_empty()) {
+                return Err(unavailable().into());
+            }
+            Ok(())
+        })
+    }
+
     fn filter_notes<'a>(
         &'a self,
         filter: &'a FieldFilterAstV1,

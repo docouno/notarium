@@ -118,12 +118,12 @@ enum ObservedProposalScope {
 }
 
 fn build_proposal_known_scopes<'a>(
-    source: &'a HistoryScope,
     observed: Option<&'a ObservedProposalScope>,
+    dest_scopes: &'a [(HistoryScope, DocClass, Option<FolderId>)],
     trigger_histories: &'a std::collections::BTreeSet<HistoryScope>,
 ) -> Vec<super::RejectedKnownScope<'a>> {
-    let mut scopes = Vec::with_capacity(2 + trigger_histories.len());
-    let mut covers_source = match observed {
+    let mut scopes = Vec::with_capacity(1 + dest_scopes.len() + trigger_histories.len());
+    match observed {
         Some(ObservedProposalScope::Boundary {
             history,
             class,
@@ -134,33 +134,52 @@ fn build_proposal_known_scopes<'a>(
                 class: *class,
                 project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
             });
-            history == source
         }
         Some(ObservedProposalScope::NoteFacts { history, facts }) => {
             scopes.push(super::RejectedKnownScope::NoteFacts { history, facts });
-            history == source
         }
-        None => false,
-    };
+        None => {}
+    }
+    for (history, class, project) in dest_scopes {
+        scopes.push(super::RejectedKnownScope::Boundary {
+            history,
+            class: Some(*class),
+            project: Some(super::RequiredProjectScope::from_option(project.as_ref())),
+        });
+    }
     for history in trigger_histories {
-        if history == source {
-            covers_source = true;
-        }
         scopes.push(super::RejectedKnownScope::SpaceOnly(history));
     }
-    if !covers_source {
-        scopes.push(super::RejectedKnownScope::SpaceOnly(source));
-    }
     scopes
+}
+
+async fn settle_preflight_collision(
+    call: &ToolCallContext<'_>,
+    checkpoint: notarium_core::ports::BranchEgressScope,
+    collision: corpus::DeferredNoteCollision,
+) -> Result<PortError, PortError> {
+    let known_scopes: Vec<super::RejectedKnownScope<'_>> = collision
+        .known_notes
+        .iter()
+        .map(|(history, facts)| super::RejectedKnownScope::NoteFacts { history, facts })
+        .collect();
+    call.settle_rejected_error_egress(
+        checkpoint.clone(),
+        checkpoint,
+        &known_scopes,
+        (*collision.foreign).clone(),
+        collision.error,
+    )
+    .await
 }
 
 async fn admit_proposal_targets(
     call: &ToolCallContext<'_>,
     planning: &ToolCallContext<'_>,
-    binding_source: &HistoryScope,
     args: &Value,
     touched_foreign: &mut std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
     observed_scope: &mut Option<ObservedProposalScope>,
+    dest_scopes: &mut Vec<(HistoryScope, DocClass, Option<FolderId>)>,
 ) -> Result<AdmittedProposalTarget, PortError> {
     let record_non_primary =
         |map: &mut std::collections::BTreeMap<SpaceId, super::ForeignSpaceWitnessKind>,
@@ -242,16 +261,21 @@ async fn admit_proposal_targets(
                         .map_err(|err| call.collapse_hidden(err))?;
                     return Err(invalid(ValidationReason::InvalidState));
                 }
-                if let Err(error) = note_tools::preflight_move(
+                let mut move_dest = std::collections::BTreeSet::new();
+                let preflight_res = note_tools::preflight_move(
                     call,
                     planning,
                     &scope,
                     &owner_scope,
                     owner_note.facts.class,
                     args,
+                    Some(&mut move_dest),
                 )
-                .await
-                {
+                .await;
+                for (project, class) in move_dest {
+                    dest_scopes.push((scope.scope().clone(), class, project));
+                }
+                if let Err(error) = preflight_res {
                     let witness_source = match &error {
                         PortError::Domain(DomainError::SpaceReadOnly) => owner_scope
                             .auth()
@@ -321,7 +345,7 @@ async fn admit_proposal_targets(
                 Some((call, &scope)),
                 corpus::FolderWriteCheck {
                     target: &project.folder,
-                    expected_project: Some(Some(&project.folder.folder_id)),
+                    expected_project: Some(&project.folder.folder_id),
                     class,
                     required_read,
                     reconfinement: corpus::ReadOnlyReconfinement::Immediate,
@@ -350,9 +374,7 @@ async fn admit_proposal_targets(
                 )
             })
             .await?;
-            binding_source
-                .check(user_scope.scope())
-                .map_err(|err| call.collapse_hidden(err.into()))?;
+            call.check_personal_source(user_scope.scope())?;
             *observed_scope = Some(ObservedProposalScope::Boundary {
                 history: user_scope.scope().clone(),
                 class: parsed.has_version_token().then_some(DocClass::AgentMemory),
@@ -451,14 +473,15 @@ pub(super) async fn prepare(
     }
     let checkpoint = call.egress_checkpoint();
     let mut observed_scope: Option<ObservedProposalScope> = None;
+    let mut dest_scopes: Vec<(HistoryScope, DocClass, Option<FolderId>)> = Vec::new();
     let admitted_target = match super::box_future(|| {
         admit_proposal_targets(
             call,
             &planning,
-            &binding.source,
             &args,
             &mut touched_foreign,
             &mut observed_scope,
+            &mut dest_scopes,
         )
     })
     .await
@@ -466,8 +489,8 @@ pub(super) async fn prepare(
         Ok(target) => target,
         Err(error) => {
             let known_scopes = build_proposal_known_scopes(
-                &binding.source,
                 observed_scope.as_ref(),
+                &dest_scopes,
                 &trigger_histories,
             );
             let settled = call
@@ -493,11 +516,11 @@ pub(super) async fn prepare(
         super::ForeignSpaceWitnessKind,
     > = std::collections::BTreeMap::new();
     let mut plan_observed_histories = std::collections::BTreeSet::<HistoryScope>::new();
+    let mut plan_already_settled = false;
     let draft_res: Result<Draft, PortError> = super::box_future(|| async {
         let action = match call.tool {
             ToolName::Link | ToolName::LinkMany => {
                 let link_ctx = organize::LinkProposalContext {
-                    binding_source: &binding.source,
                     trigger_foreign_spaces: &trigger_foreign_spaces,
                     trigger_histories: &trigger_histories,
                 };
@@ -509,6 +532,7 @@ pub(super) async fn prepare(
                         note_scope,
                         link_ctx,
                         &mut plan_observed_histories,
+                        &mut plan_already_settled,
                     )
                 })
                 .await?;
@@ -532,7 +556,7 @@ pub(super) async fn prepare(
                     args,
                     project,
                     note_scope,
-                    &binding.source,
+                    &mut dest_scopes,
                 )
             })
             .await
@@ -746,16 +770,16 @@ pub(super) async fn prepare(
     match draft_res {
         Ok(draft) => Ok(draft),
         Err(error) => {
+            if plan_already_settled {
+                return Err(error);
+            }
             for (space, kind) in extra_foreign_spaces {
                 super::merge_foreign_space(&mut touched_foreign, space, kind);
             }
             let mut all_histories = trigger_histories;
             all_histories.extend(plan_observed_histories);
-            let known_scopes = build_proposal_known_scopes(
-                &binding.source,
-                observed_scope.as_ref(),
-                &all_histories,
-            );
+            let known_scopes =
+                build_proposal_known_scopes(observed_scope.as_ref(), &dest_scopes, &all_histories);
             let settled = call
                 .settle_rejected_error_egress(
                     checkpoint,
@@ -1300,30 +1324,8 @@ pub(super) async fn needs_proposal(
                     }
                 }
                 Ok(corpus::PreflightNoteLocation::Collision(collision)) => {
-                    let mut known_scopes: Vec<super::RejectedKnownScope<'_>> = collision
-                        .known_notes
-                        .iter()
-                        .map(|(history, facts)| super::RejectedKnownScope::NoteFacts {
-                            history,
-                            facts,
-                        })
-                        .collect();
-                    if !collision
-                        .known_notes
-                        .iter()
-                        .any(|(history, _)| history == &binding.source)
-                    {
-                        known_scopes.push(super::RejectedKnownScope::SpaceOnly(&binding.source));
-                    }
-                    let settled = call
-                        .settle_rejected_error_egress(
-                            pre_needs_checkpoint.clone(),
-                            pre_needs_checkpoint,
-                            &known_scopes,
-                            collision.foreign,
-                            collision.error,
-                        )
-                        .await?;
+                    let settled =
+                        settle_preflight_collision(call, pre_needs_checkpoint, collision).await?;
                     return Err(settled);
                 }
                 Err(error) if matches!(error, PortError::Domain(DomainError::ResourceNotFound)) => {
@@ -1427,7 +1429,7 @@ pub(super) async fn needs_proposal(
                                 trigger_histories.insert(history.clone());
                             }
                         }
-                        for (space_id, kind) in &collision.foreign {
+                        for (space_id, kind) in &*collision.foreign {
                             super::merge_foreign_space(
                                 &mut trigger_foreign_spaces,
                                 space_id.clone(),
@@ -1453,30 +1455,8 @@ pub(super) async fn needs_proposal(
                 if call.auth.taint().is_tainted() || any_collision_touches_foreign_non_instance {
                     true
                 } else {
-                    let mut known_scopes: Vec<super::RejectedKnownScope<'_>> = collision
-                        .known_notes
-                        .iter()
-                        .map(|(history, facts)| super::RejectedKnownScope::NoteFacts {
-                            history,
-                            facts,
-                        })
-                        .collect();
-                    if !collision
-                        .known_notes
-                        .iter()
-                        .any(|(history, _)| history == &binding.source)
-                    {
-                        known_scopes.push(super::RejectedKnownScope::SpaceOnly(&binding.source));
-                    }
-                    let settled = call
-                        .settle_rejected_error_egress(
-                            pre_needs_checkpoint.clone(),
-                            pre_needs_checkpoint,
-                            &known_scopes,
-                            collision.foreign,
-                            collision.error,
-                        )
-                        .await?;
+                    let settled =
+                        settle_preflight_collision(call, pre_needs_checkpoint, collision).await?;
                     return Err(settled);
                 }
             } else {

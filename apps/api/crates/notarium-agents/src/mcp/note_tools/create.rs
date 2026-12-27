@@ -426,11 +426,9 @@ async fn project_placement(
                     witness_call,
                     &live_witness_scope,
                     &write_scope,
-                    &facts.space,
                     &project.reference,
-                    facts.project.as_ref(),
-                    Some(Some(&project.reference.folder_id)),
-                    DocClass::UserDoc,
+                    &facts,
+                    Some(&project.reference.folder_id),
                 )
                 .await
             };
@@ -959,9 +957,10 @@ async fn prepare_links_journaled(
     let mut link_target_scopes = BTreeSet::new();
     let mut link_target_notes = LinkTargetNotes::new();
     let mut created_meta_verified = false;
+    let mut refreshed_after_active_miss = false;
     let mut trashed_replay_targets: Vec<(NoteId, Option<FolderId>)> = Vec::new();
     let mut loop_err: Option<PortError> = None;
-    for link in &draft.draft.links {
+    for (link_idx, link) in draft.draft.links.iter().enumerate() {
         let scope = call.refresh_space(&placement.read_scope)?;
         let resolved: Result<LinkTarget, PortError> = async {
             match (link.to.as_deref(), link.to_title.as_deref()) {
@@ -979,14 +978,9 @@ async fn prepare_links_journaled(
                         .insert(planned_project.clone());
                     link_target_scopes.insert((planned_project.clone(), planned_class));
                     if replayed {
-                        let trashed_observed = match batch_metas.get(&note).map(|m| m.lifecycle()) {
-                            Some(Lifecycle::Trashed) => Some(
-                                batch_metas
-                                    .get(&note)
-                                    .ok_or(DomainError::ResourceNotFound)?
-                                    .clone(),
-                            ),
-                            Some(Lifecycle::Active) => {
+                        let observed = match batch_metas.get(&note).cloned() {
+                            Some(meta) if meta.lifecycle() == Lifecycle::Trashed => meta,
+                            Some(meta) if meta.lifecycle() == Lifecycle::Active => {
                                 match organize::resolve_target(
                                     call,
                                     None,
@@ -1013,26 +1007,57 @@ async fn prepare_links_journaled(
                                         return Ok(target);
                                     }
                                     Err(PortError::Domain(DomainError::ResourceNotFound)) => {
+                                        let ids_to_refresh: Vec<NoteId> =
+                                            if !refreshed_after_active_miss {
+                                                refreshed_after_active_miss = true;
+                                                let mut seen = BTreeSet::new();
+                                                draft.draft.links[link_idx..]
+                                                    .iter()
+                                                    .filter_map(|l| l.to.as_deref())
+                                                    .filter_map(|id| NoteId::parse(id).ok())
+                                                    .filter(|id| seen.insert(id.clone()))
+                                                    .collect()
+                                            } else {
+                                                vec![note.clone()]
+                                            };
                                         let mut refreshed = call
                                             .fetch_live_note_metadata_chunked(
                                                 &scope,
-                                                std::slice::from_ref(&note),
+                                                &ids_to_refresh,
                                             )
                                             .await?;
-                                        let observed = refreshed
-                                            .remove(&note)
-                                            .ok_or(DomainError::ResourceNotFound)?;
-                                        batch_metas.insert(note.clone(), observed.clone());
-                                        Some(observed)
+                                        for id in &ids_to_refresh {
+                                            if let Some(meta) = refreshed.remove(id) {
+                                                batch_metas.insert(id.clone(), meta);
+                                            } else {
+                                                batch_metas.remove(id);
+                                            }
+                                        }
+                                        batch_metas
+                                            .get(&note)
+                                            .cloned()
+                                            .ok_or(DomainError::ResourceNotFound)?
                                     }
                                     Err(error) => return Err(error),
                                 }
                             }
-                            Some(Lifecycle::Purged) | None => {
+                            _ => {
                                 return Err(DomainError::ResourceNotFound.into());
                             }
                         };
-                        let observed = trashed_observed.ok_or(DomainError::ResourceNotFound)?;
+                        if observed.lifecycle() != Lifecycle::Trashed
+                            || super::is_note_metadata_hidden(&observed, true)
+                        {
+                            return Err(DomainError::ResourceNotFound.into());
+                        }
+                        observed.listing(scope.auth())?;
+                        let observed_project = observed.current_project().map(|p| p.folder_id);
+                        link_target_notes
+                            .entry(note.clone())
+                            .or_default()
+                            .insert(observed_project.clone());
+                        link_target_scopes.insert((observed_project, observed.current_class()));
+                        corpus::admit_note_metadata_write(call, &scope, &observed).await?;
                         if !created_meta_verified {
                             let write_scope = if call.is_in_app() {
                                 call.refresh_space(&placement.write_scope)?
@@ -1067,19 +1092,6 @@ async fn prepare_links_journaled(
                             .await?;
                             created_meta_verified = true;
                         }
-                        if observed.lifecycle() != Lifecycle::Trashed
-                            || super::is_note_metadata_hidden(&observed, true)
-                        {
-                            return Err(DomainError::ResourceNotFound.into());
-                        }
-                        observed.listing(scope.auth())?;
-                        let observed_project = observed.current_project().map(|p| p.folder_id);
-                        link_target_notes
-                            .entry(note.clone())
-                            .or_default()
-                            .insert(observed_project.clone());
-                        link_target_scopes.insert((observed_project, observed.current_class()));
-                        corpus::admit_note_metadata_write(call, &scope, &observed).await?;
                         trashed_replay_targets.push((note.clone(), planned_project));
                         Ok(LinkTarget::Note(note))
                     } else {
@@ -1120,7 +1132,13 @@ async fn prepare_links_journaled(
     if loop_err.is_none() && stable.next().is_some() {
         loop_err = Some(invalid(ValidationReason::SourceMismatch));
     }
-    if !trashed_replay_targets.is_empty() && call.is_in_app() {
+    if !trashed_replay_targets.is_empty()
+        && call.is_in_app()
+        && !call.egress_overflowed()
+        && loop_err
+            .as_ref()
+            .is_none_or(notarium_core::auth::PendingTaint::commits_on_error)
+    {
         let trashed_res: Result<(), PortError> = async {
             let scope = call.refresh_space(&placement.read_scope)?;
             let mut preload_ids = BTreeSet::new();

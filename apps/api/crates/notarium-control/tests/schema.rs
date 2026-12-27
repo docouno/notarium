@@ -330,23 +330,33 @@ async fn both_dialects_have_the_same_schema_and_constraints() {
             .is_err(),
         "PostgreSQL must reject ability_write=1 on read PAT"
     );
-    let bad_run_sql = "INSERT INTO agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,keeper_log_id,keeper_project_folder_id,status,started_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at) VALUES ('run_bad','sch_check',10,1,$1,0,NULL,NULL,'fld_1','claimed',1,0,0,0,'{}',20)";
-    assert!(
-        sqlx::query(bad_run_sql)
-            .bind(&zero_hash[..])
-            .execute(&mut local)
-            .await
-            .is_err(),
-        "SQLite must reject keeper_project_folder_id without keeper_log_id"
-    );
-    assert!(
-        sqlx::query(bad_run_sql)
-            .bind(&zero_hash[..])
-            .execute(&mut cloud)
-            .await
-            .is_err(),
-        "PostgreSQL must reject keeper_project_folder_id without keeper_log_id"
-    );
+    for (label, bad_run_sql) in [
+        (
+            "NULL keeper_log_id with project",
+            "INSERT INTO agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,keeper_log_id,keeper_project_folder_id,status,started_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at) VALUES ('run_bad','sch_check',10,1,$1,0,NULL,NULL,'fld_1','claimed',1,0,0,0,'{}',20)",
+        ),
+        (
+            "NULL keeper_log_id without project",
+            "INSERT INTO agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,keeper_log_id,keeper_project_folder_id,status,started_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at) VALUES ('run_bad2','sch_check',11,1,$1,0,NULL,NULL,NULL,'claimed',1,0,0,0,'{}',20)",
+        ),
+    ] {
+        assert!(
+            sqlx::query(bad_run_sql)
+                .bind(&zero_hash[..])
+                .execute(&mut local)
+                .await
+                .is_err(),
+            "SQLite must reject {label}"
+        );
+        assert!(
+            sqlx::query(bad_run_sql)
+                .bind(&zero_hash[..])
+                .execute(&mut cloud)
+                .await
+                .is_err(),
+            "PostgreSQL must reject {label}"
+        );
+    }
     let ok_run_sql = "INSERT INTO agent_schedule_runs(run_id,schedule_id,slot_utc_ms,lease_epoch,claim_request_hash,claimed_schedule_revision,reserved_next_slot,keeper_log_id,keeper_project_folder_id,status,started_at,owner_auth_version,config_revision,admission_epoch,history_scope,expires_at) VALUES ('run_ok','sch_check',10,1,$1,0,NULL,'thr_1','fld_1','claimed',1,0,0,0,'{}',20)";
     sqlx::query(ok_run_sql)
         .bind(&zero_hash[..])

@@ -66,6 +66,7 @@ impl Partition<'_> {
             AgentScheduleRuns {
                 schedule_id,
                 slot_utc_ms,
+                history_scope,
                 keeper_log_id,
                 keeper_project_folder_id,
                 ..
@@ -79,7 +80,8 @@ impl Partition<'_> {
                         .check_run(
                             schedule_id,
                             *slot_utc_ms,
-                            keeper_log_id.as_deref(),
+                            history_scope,
+                            keeper_log_id,
                             keeper_project_folder_id.as_deref(),
                         )
                         .map_err(|_| invalid(ValidationReason::InvalidArchive))?;
@@ -256,7 +258,11 @@ mod tests {
                 ),
                 ("UPDATE agent_schedules SET next_slot_utc_ms=NULL", true),
                 (
-                    "UPDATE agent_schedule_runs SET keeper_log_id=NULL,keeper_project_folder_id=NULL",
+                    "UPDATE agent_schedule_runs SET keeper_log_id='legacyLog002'",
+                    false,
+                ),
+                (
+                    r#"UPDATE agent_schedule_runs SET history_scope='{"space_id":"legacySpace2","incarnation":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}'"#,
                     false,
                 ),
                 (
@@ -269,6 +275,100 @@ mod tests {
                     false,
                 ),
             ],
+        );
+    }
+
+    #[test]
+    fn schedule_run_guard_rejects_mismatched_space_log_and_project() {
+        let schedule = TargetRecord::AgentSchedules {
+            schedule_id: "legacySched1".into(),
+            owner_id: "legacyUser01".into(),
+            space_id: "legacySpace1".into(),
+            project_folder_id: Some("legacyProj02".into()),
+            title: "title".into(),
+            init_prompt: "prompt".into(),
+            cron_expr: "0 * * * * *".into(),
+            timezone: "UTC".into(),
+            approved_role: r#"{"identity":{"kind":"system","name":"audit"},"scope":"System","revision":"legacyRev001"}"#.into(),
+            approved_skills: "[]".into(),
+            paused_reason: Some("manual".into()),
+            write_class_mask: 1,
+            budgets: r#"{"max_steps":25,"max_tokens":100000,"timeout_ms":300000}"#.into(),
+            misfire_policy: "coalesce_latest".into(),
+            next_slot_utc_ms: Some(1_767_225_660_000),
+            deleted_at: None,
+            config_revision: 0,
+            revision: 1,
+            created_at: 0,
+            updated_at: 1_767_225_600_000,
+        };
+        let guard = ScheduleRunGuard::from_schedule(&schedule).unwrap();
+        let digest = blake3::derive_key(
+            "notarium-v1-keeper-log-scope",
+            b"legacySched1\0legacyUser01\0legacySpace1\x01legacyProj01",
+        );
+        let valid_log = ChatThreadId::from_bytes(digest[..16].try_into().unwrap());
+        let valid_history =
+            r#"{"space_id":"legacySpace1","incarnation":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"#;
+        let wrong_space_history =
+            r#"{"space_id":"legacySpace2","incarnation":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"#;
+
+        guard
+            .check_run(
+                "legacySched1",
+                1_767_225_600_000,
+                valid_history,
+                valid_log.as_str(),
+                Some("legacyProj01"),
+            )
+            .expect("matching schedule, history space, project and log must pass");
+        assert!(
+            guard
+                .check_run(
+                    "legacySched1",
+                    1_767_225_600_000,
+                    wrong_space_history,
+                    valid_log.as_str(),
+                    Some("legacyProj01"),
+                )
+                .is_err(),
+            "run history_scope from another Space must be rejected"
+        );
+        assert!(
+            guard
+                .check_run(
+                    "legacySched1",
+                    1_767_225_600_000,
+                    valid_history,
+                    "legacyLog002",
+                    Some("legacyProj01"),
+                )
+                .is_err(),
+            "mismatched keeper_log_id must be rejected"
+        );
+        assert!(
+            guard
+                .check_run(
+                    "legacySched1",
+                    1_767_225_600_000,
+                    valid_history,
+                    valid_log.as_str(),
+                    Some("legacyProj02"),
+                )
+                .is_err(),
+            "mismatched keeper_project_folder_id must be rejected"
+        );
+        assert!(
+            guard
+                .check_run(
+                    "legacySched1",
+                    1_767_225_600_000,
+                    valid_history,
+                    valid_log.as_str(),
+                    None,
+                )
+                .is_err(),
+            "dropping keeper_project_folder_id with project-derived log must be rejected"
         );
     }
 }

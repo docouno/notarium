@@ -410,18 +410,32 @@ impl ProviderService {
         };
         let hash = job.fingerprint()?;
         let scope_key = job.scope_key()?;
+        if job.scope.is_none() {
+            job.ctx.auth().authorize_human_management()?;
+            super::super::authority::require_unpinned_human(job.ctx.auth())?;
+        }
+        let parts = job.parts();
         let mut target_spaces: Vec<SpaceId> = Vec::new();
-        if job.ctx.auth().in_app_provider().is_some() {
-            if let Some(scope) = &job.scope {
-                target_spaces.push(scope.space_id.clone());
+        let mut push_target = |space_id: &SpaceId| {
+            if !job.ctx.auth().is_instance_space(space_id) && !target_spaces.contains(space_id) {
+                target_spaces.push(space_id.clone());
             }
-            for input in job.embedding_inputs() {
-                if let EmbeddingInput::Part(part) = input {
-                    let space_id = &part.provenance().reference().space_id;
-                    if !job.ctx.auth().is_instance_space(space_id)
-                        && !target_spaces.contains(space_id)
-                    {
-                        target_spaces.push(space_id.clone());
+        };
+        if let Some(scope) = &job.scope {
+            push_target(&scope.space_id);
+        }
+        if parts.len() <= MAX_PROVIDER_ORIGINS {
+            let mut seen_scope_ptrs = std::collections::HashSet::new();
+            for part in &parts {
+                if let Some(space_id) = part.origin().space_id() {
+                    push_target(space_id);
+                }
+                if let Some(scope) = part.egress_scope_arc()
+                    && seen_scope_ptrs.insert(std::sync::Arc::as_ptr(scope) as usize)
+                    && scope.witness_count() <= BranchEgressScope::MAX_WITNESSES
+                {
+                    for space_id in scope.spaces() {
+                        push_target(&space_id);
                     }
                 }
             }
@@ -511,7 +525,6 @@ impl ProviderService {
         } else {
             None
         };
-        let parts = job.parts();
         let (current, verified_spaces) = if primary.is_some() {
             if parts.len() > MAX_PROVIDER_ORIGINS {
                 return Err(invalid(ValidationReason::InvalidLimit));

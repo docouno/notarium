@@ -2644,6 +2644,9 @@ async fn search_after_embedder_idle_reloads_embedder_without_model_unavailable()
         fn enclosing_project<'a>(&'a self, _: &'a FolderId) -> PortFuture<'a, Option<FolderId>> {
             Box::pin(async { Ok(None) })
         }
+        fn validate_filter<'a>(&'a self, _: &'a FieldFilterAstV1) -> PortFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
         fn filter_notes<'a>(
             &'a self,
             _: &'a FieldFilterAstV1,
