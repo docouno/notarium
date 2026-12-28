@@ -179,7 +179,7 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
     .await;
 
     let (previous_model, summary_for_recheck) =
-        persist_summary(canonical, &scope, 30, first_scope).await;
+        persist_summary(canonical, &scope, 30, Some(project_a.clone()), first_scope).await;
     let classified_chat = |content| {
         ProviderMessage::Chat(
             ClassEgressFence::chat(content, scope.auth(), &selected.policy).unwrap(),
@@ -247,7 +247,8 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
         project: None,
         class: DocClass::UserDoc,
     });
-    let (_, mismatched_summary) = persist_summary(canonical, &scope, 33, mismatched_scope).await;
+    let (_, mismatched_summary) =
+        persist_summary(canonical, &scope, 33, None, mismatched_scope).await;
     let classified_project_a = |content| {
         ProviderMessage::Chat(
             ClassEgressFence::chat(content, scope.auth(), &selected_project_a.policy).unwrap(),
@@ -259,6 +260,18 @@ async fn moved_note_history(fixture: &RuntimeFixture) {
         &selected_project_a,
         23,
         classified_project_a(mismatched_summary),
+    )
+    .await;
+    // Positive pre-move control: while the disclosed note still lives in `project_a`,
+    // the project-A chat branch MUST succeed over the wire on `project_only(project_a)`.
+    send(
+        &local_project_a.provider,
+        &scope,
+        &selected_project_a,
+        &project_socket,
+        29,
+        classified_project_a(summary_for_recheck.clone()),
+        "Prior note summary.",
     )
     .await;
 
@@ -352,6 +365,7 @@ async fn persist_summary(
     canonical: &CanonicalStore,
     scope: &SpaceContext,
     tag: u8,
+    project_folder: Option<FolderId>,
     egress_delta: BranchEgressScope,
 ) -> (CanonicalChatContent, CanonicalChatContent) {
     let thread = ChatThreadId::from_bytes([tag; 16]);
@@ -367,7 +381,7 @@ async fn persist_summary(
                     kind: ChatThreadKind::SpaceGroup,
                     owner: scope.auth().principal().clone(),
                     title: "Note disclosure history".into(),
-                    project_folder: None,
+                    project_folder,
                 },
             ),
         )

@@ -2054,3 +2054,162 @@ async fn post_restore_unadmitted_space_allows_suspend_and_pg_drain_and_preserves
         fixtures.drop_pg_schema(&schema).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn folder_page_create_does_not_classify_as_superseding_prior_revision() {
+    use notarium_core::ports::CreateNote;
+
+    async fn verify(store: &CanonicalStore, seed: u8) {
+        let space = create_space(store, seed).await;
+        let (folder, _rev, existing) = folder_and_note(store, &space).await;
+        let projection = maintenance_ctx(ServicePurpose::Projection);
+        let held = store
+            .admit_projection_space(&projection, &space.scope)
+            .await
+            .unwrap();
+        let initial_cut = held.try_read().unwrap().head();
+        let ctx = owner_ctx(&space);
+
+        // Mutate the existing note so it enters the live supersession journal.
+        let edited = store
+            .delete_note(
+                ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: space.scope.clone(),
+                        actor: space.owner.clone(),
+                        key: CommandKey::from_bytes([
+                            seed, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                        ]),
+                        hash: ContentDigest::from_bytes([seed; 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: existing.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let edited_seq = edited.receipt.seq();
+        assert!(
+            !held
+                .try_read()
+                .unwrap()
+                .revision_unchanged_since(&existing, initial_cut)
+        );
+        assert!(
+            held.try_read()
+                .unwrap()
+                .revision_unchanged_since(&existing, edited_seq)
+        );
+
+        // Create a brand-new folder page (`folder_page: true`), which allocates
+        // two sequences (`created_seq = S`, `updated_seq = S + 1`). Because its
+        // sole note event is `op_kind='create'`, `NOTES_DELTA` must emit
+        // `supersedes_prior = false` and must NOT record `cover_note` as
+        // superseding a prior revision.
+        let cover_note = sample_note_id(seed.wrapping_add(50));
+        let created_cover = store
+            .create_note(
+                ctx.clone(),
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: space.scope.clone(),
+                        actor: space.owner.clone(),
+                        key: CommandKey::from_bytes([
+                            seed, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                        ]),
+                        hash: ContentDigest::from_bytes([seed.wrapping_add(1); 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: CreateNote {
+                        note: cover_note.clone(),
+                        parent: Some(folder.clone()),
+                        slug: "index".into(),
+                        class: DocClass::UserDoc,
+                        carrier: "# Folder Cover\nIntro".into(),
+                        folder_page: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let cover_seq = created_cover.receipt.seq();
+        assert!(cover_seq > edited_seq);
+        assert!(
+            held.try_read()
+                .unwrap()
+                .revision_unchanged_since(&cover_note, edited_seq),
+            "brand-new CreateNote(folder_page=true) must NOT be recorded as superseding a prior revision"
+        );
+        assert!(
+            !held
+                .try_read()
+                .unwrap()
+                .revision_unchanged_since(&existing, initial_cut)
+        );
+
+        // Positive control: a subsequent non-create mutation on the folder cover
+        // MUST record `supersedes_prior = true` so `revision_unchanged_since(cover, cover_seq)` flips to false.
+        let trashed_cover = store
+            .delete_note(
+                ctx,
+                Mutation {
+                    identity: CommandIdentity {
+                        scope: space.scope.clone(),
+                        actor: space.owner.clone(),
+                        key: CommandKey::from_bytes([
+                            seed, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+                        ]),
+                        hash: ContentDigest::from_bytes([seed.wrapping_add(2); 32]),
+                    },
+                    preconditions: Preconditions::default(),
+                    input: DeleteNote {
+                        note: cover_note.clone(),
+                        disposition: DeleteDisposition::Trash,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert!(trashed_cover.receipt.seq() > cover_seq);
+        assert!(
+            !held
+                .try_read()
+                .unwrap()
+                .revision_unchanged_since(&cover_note, cover_seq),
+            "subsequent non-create mutation on folder cover must mark prior revision superseded"
+        );
+    }
+
+    // SQLite
+    {
+        let root = TempDataRoot::new("folder-page-fence-sqlite");
+        let (store, rt) = CanonicalRuntime::open(CanonicalConfig::local_default(
+            sample_installation_id(103),
+            root.data_root(),
+        ))
+        .await
+        .unwrap();
+        verify(&store, 103).await;
+        rt.shutdown().await.unwrap();
+    }
+
+    // PostgreSQL + S3
+    {
+        let fixtures = StorageTestFixtures::load_required();
+        let schema = fixtures.fresh_pg_schema();
+        let (store, rt) = CanonicalRuntime::open(
+            fixtures
+                .open_pg_s3_config(sample_installation_id(104), &schema)
+                .await,
+        )
+        .await
+        .unwrap();
+        verify(&store, 104).await;
+        rt.shutdown().await.unwrap();
+        fixtures.drop_pg_schema(&schema).await;
+    }
+}

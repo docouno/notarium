@@ -5069,6 +5069,36 @@ fn nested_project_membership_and_disclosure_are_exact_but_selection_is_recursive
     let mut branch = BranchEgressScope::default();
     branch.record_note_metadata(&metadata);
     assert!(branch.folder_scopes.is_empty());
+    // Defensive check: `record_note_metadata` conservatively inserts Active
+    // `DocClass::Skill` notes into `disclosed_notes` instead of silently dropping
+    // them or adding `class_scopes(Skill)`.
+    let mut skill_placement = ordinary.clone();
+    skill_placement.class = DocClass::Skill;
+    skill_placement.note = Some(NoteId::from_bytes([0x51; 16]));
+    let skill_meta = ClassifiedMetadata::from_canonical(
+        NoteRef {
+            space_id: skill_placement.space.id.clone(),
+            note_id: NoteId::from_bytes([0x51; 16]),
+        },
+        RevisionId::from_bytes([0x52; 16]),
+        skill_placement,
+        Lifecycle::Active,
+        ContentDigest::from_bytes([0x53; 32]),
+    )
+    .unwrap();
+    let mut skill_branch = BranchEgressScope::default();
+    skill_branch.record_note_metadata(&skill_meta);
+    assert!(
+        skill_branch
+            .disclosed_notes
+            .contains(skill_meta.reference())
+    );
+    assert!(
+        !skill_branch
+            .class_scopes
+            .iter()
+            .any(|c| c.class == DocClass::Skill)
+    );
     branch.record_note_document(&history);
     assert!(
         branch

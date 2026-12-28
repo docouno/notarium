@@ -3,12 +3,12 @@
 use super::{
     boundary_invariants::{SettlementFault, settlement_catalog},
     project_tree::{change, owner, shared_history},
-    runtime_ability_cases::{LoopbackProvider, approve_disclosure, loopback_provider},
+    runtime_ability_cases::{LoopbackProvider, approve_disclosure, identity, loopback_provider},
     *,
 };
 use notarium_agents::mcp::PersonalToolInvocation;
 use notarium_core::{
-    auth::{ChatAudience, EngineAuthContext},
+    auth::{ChatAudience, EngineAuthContext, SpaceKind, SpaceLifecycle},
     classes::{DocClass, ProviderOrigin},
     error::ValidationReason,
     model::{FolderRef, Lifecycle, NoteRef},
@@ -17,6 +17,7 @@ use notarium_core::{
         ClassEgressScope, CreateNote, CreateNoteAt, DeleteDisposition, DeleteNote,
         FolderChangeEffects, FolderEgressScope, MarkProject, MoveFolder, MoveNote, NoteDestination,
         ProviderEgressRequest, RenameFolder, RenameProject, SetProjectArchived,
+        control::{AccountMutation, CreateSpace, SpaceLifecycleChange},
     },
     receipt::ChangeCursor,
 };
@@ -1923,7 +1924,8 @@ async fn exercise(pg: bool) {
     );
 
     // =========================================================================
-    // Scenario 9: CanonicalEffect::ChatInput vs ChatInputWithSpaces isolation.
+    // Scenario 9: CanonicalEffect::ChatInput vs ChatInputWithSpaces isolation
+    //             including live Space B revocation against simultaneous guards.
     // =========================================================================
     let ungranted_space = SpaceId::from_bytes([0xE5, 9, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
     let human_auth = fixture.human.auth().clone();
@@ -1952,6 +1954,170 @@ async fn exercise(pg: bool) {
     assert!(
         cross_fenced.is_err(),
         "pg={pg}: ChatInputWithSpaces([ungranted/revoked Space]) must fail closed"
+    );
+
+    // Live revocation isolation: create a granted Space C, acquire simultaneous
+    // live `ChatInput` (Space A) and `ChatInputWithSpaces([Space C])` guards,
+    // revoke Space C live via `change_space_lifecycle(Archived)`, and verify
+    // `append_chat` cancels on `ChatInputWithSpaces` while plain `ChatInput` succeeds.
+    let revocable_space_id =
+        SpaceId::from_bytes([0xE5, 9, 98, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let created_space_c = fixture
+        .control
+        .create_space(
+            fixture.human.clone(),
+            AccountMutation {
+                identity: identity(&fixture, &fixture.human, 98).await,
+                input: CreateSpace {
+                    id: revocable_space_id.clone(),
+                    kind: SpaceKind::Shared,
+                    name: "Revocable Space C".into(),
+                },
+            },
+        )
+        .await
+        .expect("creating revocable Space C must succeed");
+    let live_human_personal = owner(&fixture.control, personal.scope().clone()).await;
+    let thread_s9 = ChatThreadId::from_bytes([0xE5, 9, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    fixture
+        .canonical
+        .create_chat(
+            live_human_personal.clone(),
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: key(9, 10),
+                    hash: digest(9, 10),
+                },
+                preconditions: Preconditions::default(),
+                input: CreateChat {
+                    thread: thread_s9.clone(),
+                    kind: ChatThreadKind::Personal,
+                    owner: actor.clone(),
+                    title: "Scenario 9 live revocation".into(),
+                    project_folder: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let live_ctx_a = SpaceContext::new(
+        live_human_personal.auth().clone(),
+        personal.scope().clone(),
+        budget(),
+    )
+    .unwrap();
+    let live_ctx_ac = SpaceContext::new(
+        live_human_personal.auth().clone(),
+        personal.scope().clone(),
+        budget(),
+    )
+    .unwrap();
+    let live_guard_a = plane
+        .fence_canonical_effect(
+            live_human_personal.auth().clone(),
+            live_ctx_a,
+            CanonicalEffect::ChatInput,
+        )
+        .await
+        .expect("live ChatInput(Space A) guard must admit");
+    let live_guard_ac = plane
+        .fence_canonical_effect(
+            live_human_personal.auth().clone(),
+            live_ctx_ac,
+            CanonicalEffect::ChatInputWithSpaces(vec![revocable_space_id.clone()]),
+        )
+        .await
+        .expect("live ChatInputWithSpaces([Space C]) guard must admit while Space C is granted");
+    let mgmt_c = fixture
+        .control
+        .admit_space_management(
+            AccountContext::new(live_human_personal.auth().clone(), budget()),
+            created_space_c.value.history.clone(),
+        )
+        .await
+        .expect("owner must admit Space C management");
+    fixture
+        .control
+        .change_space_lifecycle(
+            mgmt_c,
+            SpaceLifecycleChange {
+                command: key(9, 11),
+                lifecycle: SpaceLifecycle::Archived,
+                expected: ControlRevision::new(0).unwrap(),
+            },
+        )
+        .await
+        .expect("archiving Space C must succeed and fire Space C revocation");
+    let revoked_append = fixture
+        .canonical
+        .append_chat(
+            live_guard_ac,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: key(9, 12),
+                    hash: digest(9, 12),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: thread_s9.clone(),
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Cross-space input after Space C revoke".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            revoked_append,
+            Err(notarium_core::error::PortError::Cancelled(_))
+        ),
+        "pg={pg}: ChatInputWithSpaces([Space C]) must cancel after Space C revocation, got {revoked_append:?}"
+    );
+    let surviving_append = fixture
+        .canonical
+        .append_chat(
+            live_guard_a,
+            Mutation {
+                identity: CommandIdentity {
+                    scope: personal.scope().clone(),
+                    actor: actor.clone(),
+                    key: key(9, 13),
+                    hash: digest(9, 13),
+                },
+                preconditions: Preconditions::default(),
+                input: AppendChat {
+                    thread: thread_s9,
+                    parent: ThreadEntrySeq::ZERO,
+                    kind: ChatEntryKind::Human,
+                    body: ChatInputBody::Text("Single-space input survives Space C revoke".into()),
+                    tool_calls: Vec::new(),
+                    compacts_through: None,
+                    egress_delta: None,
+                    interruption: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    tainted: false,
+                },
+            },
+        )
+        .await;
+    assert!(
+        surviving_append.is_ok(),
+        "pg={pg}: plain ChatInput(Space A) must still succeed after unrelated Space C revocation: {surviving_append:?}"
     );
 
     // =========================================================================

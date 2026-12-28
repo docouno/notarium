@@ -312,7 +312,7 @@ rollback that updates a cover leaves the assignment unchanged. Neither
 operation revises the project's descendant notes to record their assignment.
 
 Pagination binds an `EffectiveReadId` to the immutable base cut and exact overlay
-row/rank versions. `OpenRead` accepts the causal basis; `ContinueRead` uses that
+row/rank versions. `ReadRequest::Open` accepts the causal basis; `ReadRequest::Continue` uses that
 same effective read regardless of SDK receipt eviction or projector catch-up.
 New receipts start a new read. Retention expiry or missing versions returns
 `cursor_stale`; continuation never silently refreshes its overlay. Rows, counts

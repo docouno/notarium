@@ -470,6 +470,146 @@ async fn state_import(pg: bool) {
             },
         ),
         (
+            "legacy provider_call_log.principal",
+            TargetRecord::ProviderCallLog {
+                call_id: RequestId::from_bytes([87; 16]).to_string(),
+                owner_id: owner.clone(),
+                principal: "abcdefghijkl".into(),
+                run_id: None,
+                scope_id: space.to_string(),
+                intent_key: CommandKey::from_bytes([87; 16]).to_string(),
+                request_hash: vec![0u8; 32],
+                resource_id: res_id.clone(),
+                credential_id: None,
+                policy_epochs: "{}".into(),
+                participating_spaces: "[]".into(),
+                model_id: Some(ModelProfileId::from_bytes([87; 16]).to_string()),
+                reserved_tokens: 0,
+                bucket_keys: "[]".into(),
+                delivery_state: "intent".into(),
+                outcome: None,
+                usage_source: "estimated".into(),
+                input_tokens: None,
+                output_tokens: None,
+                diagnostic: None,
+                dispatch_owner: None,
+                created_at: 1,
+                settled_at: None,
+            },
+        ),
+        (
+            "legacy provider_call_log.participating_spaces",
+            TargetRecord::ProviderCallLog {
+                call_id: RequestId::from_bytes([88; 16]).to_string(),
+                owner_id: owner.clone(),
+                principal: owner.clone(),
+                run_id: None,
+                scope_id: space.to_string(),
+                intent_key: CommandKey::from_bytes([88; 16]).to_string(),
+                request_hash: vec![0u8; 32],
+                resource_id: res_id.clone(),
+                credential_id: None,
+                policy_epochs: "{}".into(),
+                participating_spaces: "[\"abcdefghijkl\"]".into(),
+                model_id: Some(ModelProfileId::from_bytes([88; 16]).to_string()),
+                reserved_tokens: 0,
+                bucket_keys: "[]".into(),
+                delivery_state: "intent".into(),
+                outcome: None,
+                usage_source: "estimated".into(),
+                input_tokens: None,
+                output_tokens: None,
+                diagnostic: None,
+                dispatch_owner: None,
+                created_at: 1,
+                settled_at: None,
+            },
+        ),
+        (
+            "duplicate provider_call_log.participating_spaces",
+            TargetRecord::ProviderCallLog {
+                call_id: RequestId::from_bytes([89; 16]).to_string(),
+                owner_id: owner.clone(),
+                principal: owner.clone(),
+                run_id: None,
+                scope_id: space.to_string(),
+                intent_key: CommandKey::from_bytes([89; 16]).to_string(),
+                request_hash: vec![0u8; 32],
+                resource_id: res_id.clone(),
+                credential_id: None,
+                policy_epochs: "{}".into(),
+                participating_spaces: serde_json::to_string(&[&space, &space]).unwrap(),
+                model_id: Some(ModelProfileId::from_bytes([89; 16]).to_string()),
+                reserved_tokens: 0,
+                bucket_keys: "[]".into(),
+                delivery_state: "intent".into(),
+                outcome: None,
+                usage_source: "estimated".into(),
+                input_tokens: None,
+                output_tokens: None,
+                diagnostic: None,
+                dispatch_owner: None,
+                created_at: 1,
+                settled_at: None,
+            },
+        ),
+        (
+            "malformed provider_call_log.participating_spaces",
+            TargetRecord::ProviderCallLog {
+                call_id: RequestId::from_bytes([90; 16]).to_string(),
+                owner_id: owner.clone(),
+                principal: owner.clone(),
+                run_id: None,
+                scope_id: space.to_string(),
+                intent_key: CommandKey::from_bytes([90; 16]).to_string(),
+                request_hash: vec![0u8; 32],
+                resource_id: res_id.clone(),
+                credential_id: None,
+                policy_epochs: "{}".into(),
+                participating_spaces: "not-json".into(),
+                model_id: Some(ModelProfileId::from_bytes([90; 16]).to_string()),
+                reserved_tokens: 0,
+                bucket_keys: "[]".into(),
+                delivery_state: "intent".into(),
+                outcome: None,
+                usage_source: "estimated".into(),
+                input_tokens: None,
+                output_tokens: None,
+                diagnostic: None,
+                dispatch_owner: None,
+                created_at: 1,
+                settled_at: None,
+            },
+        ),
+        (
+            "legacy provider_call_log.dispatch_owner",
+            TargetRecord::ProviderCallLog {
+                call_id: RequestId::from_bytes([91; 16]).to_string(),
+                owner_id: owner.clone(),
+                principal: owner.clone(),
+                run_id: None,
+                scope_id: space.to_string(),
+                intent_key: CommandKey::from_bytes([91; 16]).to_string(),
+                request_hash: vec![0u8; 32],
+                resource_id: res_id.clone(),
+                credential_id: None,
+                policy_epochs: "{}".into(),
+                participating_spaces: "[]".into(),
+                model_id: Some(ModelProfileId::from_bytes([91; 16]).to_string()),
+                reserved_tokens: 0,
+                bucket_keys: "[]".into(),
+                delivery_state: "sending".into(),
+                outcome: None,
+                usage_source: "estimated".into(),
+                input_tokens: None,
+                output_tokens: None,
+                diagnostic: None,
+                dispatch_owner: Some("abcdefghijkl".into()),
+                created_at: 1,
+                settled_at: None,
+            },
+        ),
+        (
             "legacy provider_preferences.model_id",
             TargetRecord::ProviderPreferences {
                 owner_id: owner.clone(),
@@ -559,19 +699,49 @@ async fn state_import(pg: bool) {
             .await,
         0
     );
+    let recoverable_call_id = RequestId::from_bytes([92; 16]).to_string();
+    let recoverable_buckets = serde_json::json!([
+        { "kind": "resource", "owner": res_id, "start": 0, "end": 60_000 },
+        { "kind": "space", "owner": space.to_string(), "start": 0, "end": 60_000 },
+    ])
+    .to_string();
     let mut revoked_plus_proj = f.store.begin_target_import(restore()).await.unwrap();
     revoked_plus_proj
         .append(&[
             provider_res(),
             space_att(83, "revoked"),
             project_att(84, "approved"),
+            TargetRecord::ProviderCallLog {
+                call_id: recoverable_call_id.clone(),
+                owner_id: owner.clone(),
+                principal: owner.clone(),
+                run_id: None,
+                scope_id: format!("space:{space}"),
+                intent_key: CommandKey::from_bytes([92; 16]).to_string(),
+                request_hash: vec![92; 32],
+                resource_id: res_id.clone(),
+                credential_id: None,
+                policy_epochs: "{}".into(),
+                participating_spaces: serde_json::to_string(&[&space]).unwrap(),
+                model_id: None,
+                reserved_tokens: 10,
+                bucket_keys: recoverable_buckets,
+                delivery_state: "sending".into(),
+                outcome: None,
+                usage_source: "unknown".into(),
+                input_tokens: None,
+                output_tokens: None,
+                diagnostic: None,
+                dispatch_owner: Some(RequestId::from_bytes([93; 16]).to_string()),
+                created_at: 1_000,
+                settled_at: None,
+            },
         ])
         .await
         .unwrap();
-    revoked_plus_proj
-        .finish()
-        .await
-        .expect("revoked space + approved project attachments must import cleanly");
+    revoked_plus_proj.finish().await.expect(
+        "revoked space + approved project attachments + valid unsettled call must import cleanly",
+    );
     assert_eq!(
         f.observer
             .count("SELECT count(*) FROM provider_attachments")
@@ -632,6 +802,22 @@ async fn state_import(pg: bool) {
         .await
         .expect("restored provider attachments must decode cleanly via public list_attachments");
     assert_eq!(attachments.items.len(), 2);
+    // Positive recovery control: the imported unsettled ProviderCallLog row with
+    // strict v1 IDs (`principal`, `participating_spaces`, `dispatch_owner`) must
+    // settle cleanly via `recover_calls` without stalling the cursor.
+    let recovered = provider
+        .recover_calls(
+            MaintenanceContext {
+                authority: ServiceAuthority::admit(ServicePurpose::ProviderRecovery),
+                budget: budget(),
+            },
+            ControlPageRequest::new(100, None).unwrap(),
+        )
+        .await
+        .expect("recover_calls must settle valid imported unsettled provider call cleanly");
+    assert_eq!(recovered.inspected, 1);
+    assert_eq!(recovered.settled, 1);
+    assert!(recovered.continuation.is_none());
     drop(provider);
     drop(service);
     f.close().await;

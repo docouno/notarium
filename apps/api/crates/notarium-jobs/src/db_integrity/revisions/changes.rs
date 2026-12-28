@@ -195,7 +195,8 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
             OR c.command_id IS NOT l.command_id
             OR c.first_seq IS NOT l.command_first_seq OR c.payload_id IS NOT l.payload_id
             OR (l.space_seq>1 AND p.command_last_seq IS NOT
-                CASE WHEN l.space_seq=l.command_first_seq THEN l.space_seq-1 ELSE l.command_last_seq END)
+                CASE WHEN l.space_seq=l.command_first_seq THEN l.space_seq-1 ELSE l.command_last_seq END),
+            c.command_kind,l.command_first_seq,l.command_last_seq
          FROM change_log l
          LEFT JOIN change_commands c INDEXED BY uq_change_commands_last_seq
            ON c.space_id=l.space_id AND c.history_incarnation=l.history_incarnation
@@ -210,6 +211,7 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
         }
         let entity_type = sqlite_text(row, 0)?;
         let op_kind = sqlite_text(row, 2)?;
+        let raw_effects = row.get::<_, i64>(6).map_err(sql_error)?;
         decode_change_event(
             entity_type,
             sqlite_text(row, 1)?,
@@ -219,10 +221,14 @@ pub(super) fn sqlite(db: &Connection, cancellation: &Cancellation) -> Result<(),
             sqlite_optional_text(row.get_ref(5).map_err(sql_error)?)?,
         )
         .map_err(|_| invalid_history())?;
-        validate_folder_effects_for_op(
+        validate_folder_effects_for_op(entity_type, op_kind, raw_effects)?;
+        validate_folder_command_effects(
+            sqlite_text(row, 8)?,
+            row.get::<_, i64>(9).map_err(sql_error)?,
+            row.get::<_, i64>(10).map_err(sql_error)?,
             entity_type,
             op_kind,
-            row.get::<_, i64>(6).map_err(sql_error)?,
+            raw_effects,
         )?;
     }
 
@@ -352,6 +358,18 @@ fn folder_command_effect_tag(command_kind: &str) -> Option<&'static [u8]> {
     }
 }
 
+fn folder_command_allows_nonzero_effects(command_kind: &str) -> bool {
+    matches!(
+        command_kind,
+        "move_folder"
+            | "rename_folder"
+            | "rename_project"
+            | "mark_project"
+            | "set_project_archived"
+            | "set_folder_lifecycle"
+    )
+}
+
 fn validate_folder_command_effects(
     command_kind: &str,
     first: i64,
@@ -361,7 +379,11 @@ fn validate_folder_command_effects(
     raw_effects: i64,
 ) -> Result<(), PortError> {
     if folder_command_effect_tag(command_kind).is_none() {
-        return Ok(());
+        return if raw_effects == 0 {
+            Ok(())
+        } else {
+            Err(invalid_history())
+        };
     }
     if first != last || entity_type != "folder" {
         return Err(invalid_history());
@@ -588,12 +610,22 @@ impl Partition<'_> {
                 if first != last {
                     return Err(invalid_history());
                 }
+                let seq_str = last.to_string();
+                let cmd_id = r.text(command)?;
                 self.domain_key(
                     "folder_command_effect",
-                    &[space, &last.to_string(), r.text(command)?],
+                    &[space, &seq_str, cmd_id],
                     tag,
                     REQUIRED,
                 );
+                if folder_command_allows_nonzero_effects(kind) {
+                    self.domain_key(
+                        "folder_nonzero_effect",
+                        &[space, &seq_str, cmd_id],
+                        b"",
+                        PRESENT,
+                    );
+                }
             }
             if let Some(payload) = payload {
                 let id = key(&[space, payload]);
@@ -608,65 +640,81 @@ impl Partition<'_> {
                     }
                 }
             }
-        } else if table == "change_log" && first == last {
+        } else if table == "change_log" {
             let entity_type = r.text(const { col("change_log", "entity_type") })?;
             if entity_type == "folder" {
                 let op_kind = r.text(const { col("change_log", "op_kind") })?;
-                let effects = validate_folder_effects_for_op(
-                    entity_type,
-                    op_kind,
-                    r.int(const { col("change_log", "folder_effects") })?,
-                )?;
-                let seq_str = last.to_string();
-                let cmd_id = r.text(command)?;
-                let mut record_tag = |tag: &'static [u8]| {
+                let raw_effects = r.int(const { col("change_log", "folder_effects") })?;
+                let effects = validate_folder_effects_for_op(entity_type, op_kind, raw_effects)?;
+                if raw_effects != 0 {
+                    if first != last {
+                        return Err(invalid_history());
+                    }
+                    let seq_str = last.to_string();
+                    let cmd_id = r.text(command)?;
                     self.domain_key(
-                        "folder_command_effect",
+                        "folder_nonzero_effect",
                         &[space, &seq_str, cmd_id],
-                        tag,
-                        PRESENT,
+                        b"",
+                        REQUIRED,
                     );
-                };
-                match op_kind {
-                    "create" if effects == notarium_core::ports::FolderChangeEffects::none() => {
-                        record_tag(b"create0");
-                    }
-                    "move"
-                        if effects.physical_path_changed && !effects.project_metadata_changed =>
-                    {
-                        record_tag(b"move_phys");
-                    }
-                    "rename" if !effects.project_boundary_changed => {
-                        if !effects.project_metadata_changed || effects.physical_path_changed {
-                            record_tag(b"rename");
+                }
+                if first == last {
+                    let seq_str = last.to_string();
+                    let cmd_id = r.text(command)?;
+                    let mut record_tag = |tag: &'static [u8]| {
+                        self.domain_key(
+                            "folder_command_effect",
+                            &[space, &seq_str, cmd_id],
+                            tag,
+                            PRESENT,
+                        );
+                    };
+                    match op_kind {
+                        "create"
+                            if effects == notarium_core::ports::FolderChangeEffects::none() =>
+                        {
+                            record_tag(b"create0");
                         }
-                        if effects.project_metadata_changed {
-                            record_tag(b"rename_meta");
+                        "move"
+                            if effects.physical_path_changed
+                                && !effects.project_metadata_changed =>
+                        {
+                            record_tag(b"move_phys");
                         }
+                        "rename" if !effects.project_boundary_changed => {
+                            if !effects.project_metadata_changed || effects.physical_path_changed {
+                                record_tag(b"rename");
+                            }
+                            if effects.project_metadata_changed {
+                                record_tag(b"rename_meta");
+                            }
+                        }
+                        "edit"
+                            if !effects.physical_path_changed
+                                && effects.project_boundary_changed
+                                && !effects.project_metadata_changed =>
+                        {
+                            record_tag(b"edit_boundary");
+                        }
+                        "edit"
+                            if !effects.physical_path_changed
+                                && !effects.project_boundary_changed
+                                && effects.project_metadata_changed =>
+                        {
+                            record_tag(b"edit_meta");
+                        }
+                        "edit" if effects == notarium_core::ports::FolderChangeEffects::none() => {
+                            record_tag(b"edit0");
+                        }
+                        "trash" | "restore"
+                            if effects.physical_path_changed
+                                && !effects.project_metadata_changed =>
+                        {
+                            record_tag(b"lifecycle_phys");
+                        }
+                        _ => {}
                     }
-                    "edit"
-                        if !effects.physical_path_changed
-                            && effects.project_boundary_changed
-                            && !effects.project_metadata_changed =>
-                    {
-                        record_tag(b"edit_boundary");
-                    }
-                    "edit"
-                        if !effects.physical_path_changed
-                            && !effects.project_boundary_changed
-                            && effects.project_metadata_changed =>
-                    {
-                        record_tag(b"edit_meta");
-                    }
-                    "edit" if effects == notarium_core::ports::FolderChangeEffects::none() => {
-                        record_tag(b"edit0");
-                    }
-                    "trash" | "restore"
-                        if effects.physical_path_changed && !effects.project_metadata_changed =>
-                    {
-                        record_tag(b"lifecycle_phys");
-                    }
-                    _ => {}
                 }
             }
         }
@@ -778,10 +826,40 @@ mod tests {
              DELETE FROM change_log WHERE space_seq=4;
              UPDATE spaces SET last_seq=3;
              UPDATE change_log SET command_last_seq=3, op_kind='rename', folder_effects=4 WHERE space_seq=3",
+            // Composite `create_note` (folder cover) and single-seq `rollback_agent_run`
+            // may only emit folder `edit` with `folder_effects = 0`.
+            "UPDATE change_commands SET command_kind='create_note' WHERE command_id='b';
+             UPDATE change_log SET op_kind='edit', folder_effects=2 WHERE space_seq=3",
+            "UPDATE change_commands SET command_kind='create_note' WHERE command_id='b';
+             UPDATE change_log SET op_kind='edit', folder_effects=4 WHERE space_seq=3",
+            "UPDATE change_commands SET first_seq=3, last_seq=3, command_kind='rollback_agent_run' WHERE command_id='b';
+             DELETE FROM change_log WHERE space_seq=4;
+             UPDATE spaces SET last_seq=3;
+             UPDATE change_log SET command_last_seq=3, op_kind='edit', folder_effects=2 WHERE space_seq=3",
+            "UPDATE change_commands SET first_seq=3, last_seq=3, command_kind='rollback_agent_run' WHERE command_id='b';
+             DELETE FROM change_log WHERE space_seq=4;
+             UPDATE spaces SET last_seq=3;
+             UPDATE change_log SET command_last_seq=3, op_kind='edit', folder_effects=4 WHERE space_seq=3",
         ] {
             db.execute_batch("SAVEPOINT change").unwrap();
             db.execute_batch(change).unwrap();
             assert!(check().is_err(), "{change}");
+            db.execute_batch("ROLLBACK TO change; RELEASE change")
+                .unwrap();
+        }
+        // Positive controls: `create_note` cover edit and empty `rollback_agent_run`
+        // with `folder_effects = 0` must remain valid.
+        for valid_change in [
+            "UPDATE change_commands SET command_kind='create_note' WHERE command_id='b';
+             UPDATE change_log SET op_kind='edit', folder_effects=0 WHERE space_seq=3",
+            "UPDATE change_commands SET first_seq=3, last_seq=3, command_kind='rollback_agent_run' WHERE command_id='b';
+             DELETE FROM change_log WHERE space_seq=4;
+             UPDATE spaces SET last_seq=3;
+             UPDATE change_log SET command_last_seq=3, op_kind='edit', folder_effects=0 WHERE space_seq=3",
+        ] {
+            db.execute_batch("SAVEPOINT change").unwrap();
+            db.execute_batch(valid_change).unwrap();
+            check().unwrap_or_else(|e| panic!("valid non-folder cover/rollback failed: {valid_change}: {e:?}"));
             db.execute_batch("ROLLBACK TO change; RELEASE change")
                 .unwrap();
         }
@@ -1314,6 +1392,7 @@ mod tests {
         check_pair("rename_project", "rename", 4).unwrap();
         check_pair("rename_project", "rename", 5).unwrap();
         check_pair("set_folder_write_lock", "edit", 0).unwrap();
+        check_pair("rollback_agent_run", "edit", 0).unwrap();
         for (cmd_kind, op, bad_effects) in [
             ("mark_project", "edit", 0),
             ("mark_project", "edit", 4),
@@ -1323,12 +1402,62 @@ mod tests {
             ("rename_project", "rename", 0),
             ("rename_project", "rename", 1),
             ("set_folder_write_lock", "edit", 2),
+            ("rollback_agent_run", "edit", 2),
+            ("rollback_agent_run", "edit", 4),
         ] {
             assert!(
                 check_pair(cmd_kind, op, bad_effects).is_err(),
                 "PG spool must reject forged ({cmd_kind}, {op}, {bad_effects})"
             );
         }
+        // Composite `create_note(folder_page=true)` (first=1, last=2): folder cover
+        // `edit` must allow `0` and reject non-zero masks `2` and `4`.
+        let check_cover_create = |effects: i64| {
+            Relations(BTreeMap::new()).verify(&Cancellation::default(), |keys| {
+                let mut cmd = vec![Null; 8];
+                cmd[0] = space.clone();
+                cmd[2] = Text("c_cover".into());
+                cmd[3] = Int(1);
+                cmd[4] = Int(2);
+                cmd[5] = Text("create_note".into());
+                keys.check_change("change_commands", &cmd)?;
+                let mut note_log = vec![Null; 15];
+                note_log[0] = space.clone();
+                note_log[1] = Int(1);
+                note_log[3] = Text("c_cover".into());
+                note_log[4] = Int(1);
+                note_log[5] = Int(2);
+                note_log[6] = Text("note".into());
+                note_log[7] = Text(NoteId::from_bytes([6; 16]).into());
+                note_log[8] = Text("create".into());
+                note_log[9] = rev_id.clone();
+                note_log[10] = Text("active".into());
+                note_log[14] = Int(0);
+                keys.check_change("change_log", &note_log)?;
+                let mut folder_log = vec![Null; 15];
+                folder_log[0] = space.clone();
+                folder_log[1] = Int(2);
+                folder_log[3] = Text("c_cover".into());
+                folder_log[4] = Int(1);
+                folder_log[5] = Int(2);
+                folder_log[6] = Text("folder".into());
+                folder_log[7] = folder_id.clone();
+                folder_log[8] = Text("edit".into());
+                folder_log[9] = rev_id.clone();
+                folder_log[10] = Text("active".into());
+                folder_log[14] = Int(effects);
+                keys.check_change("change_log", &folder_log)
+            })
+        };
+        check_cover_create(0).unwrap();
+        assert!(
+            check_cover_create(2).is_err(),
+            "PG spool must reject forged folder_effects=2 on composite create_note cover"
+        );
+        assert!(
+            check_cover_create(4).is_err(),
+            "PG spool must reject forged folder_effects=4 on composite create_note cover"
+        );
     }
 
     #[test]

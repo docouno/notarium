@@ -353,11 +353,24 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             )?;
         }
         TargetRecord::ProviderCallLog {
+            participating_spaces,
             delivery_state,
             settled_at,
             ..
-        } if (delivery_state == "settled") != settled_at.is_some() => {
-            return Err(invalid(ValidationReason::InvalidState));
+        } => {
+            if (delivery_state == "settled") != settled_at.is_some() {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            let spaces: Vec<SpaceId> = parse(participating_spaces)?;
+            if spaces.len() > notarium_core::ports::MAX_PROVIDER_SOURCE_SPACES {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for space in spaces {
+                if !seen.insert(space) {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
+            }
         }
         TargetRecord::ProviderPreferences {
             owner_id,

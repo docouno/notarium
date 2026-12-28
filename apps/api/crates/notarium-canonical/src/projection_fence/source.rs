@@ -212,14 +212,20 @@ pub(super) async fn seed(
 }
 
 // A board rank change emits a note event but can leave the text head
-// untouched. Only a new head (or removal) invalidates its prior revision.
+// untouched. Only a non-create head update (or purge) invalidates a prior
+// revision; multi-seq creates such as `create_note(folder_page=true)` emit a
+// single `op_kind='create'` note event with `created_seq < updated_seq` and
+// must NOT classify as superseding an existing revision.
 const NOTES_DELTA: &str = "WITH notes AS (
-    SELECT DISTINCT entity_id AS note_id FROM change_log
+    SELECT entity_id AS note_id,
+           MAX(CASE WHEN op_kind <> 'create' THEN 1 ELSE 0 END) AS has_non_create
+    FROM change_log
     WHERE space_id=$1 AND space_seq>$2 AND space_seq<=$3 AND entity_type='note'
+    GROUP BY entity_id
 )
 SELECT n.note_id, h.parent_folder_id, COALESCE(h.doc_class,'user-doc'),
        COALESCE(h.lifecycle_state,'purged'), COALESCE(h.memory_slot_kind = 'project', FALSE),
-       h.note_id IS NULL OR h.created_seq < h.updated_seq
+       h.note_id IS NULL OR n.has_non_create <> 0
 FROM notes n LEFT JOIN note_heads h ON h.space_id=$1 AND h.note_id=n.note_id
 WHERE h.note_id IS NULL OR h.updated_seq>$2";
 

@@ -291,7 +291,8 @@ committed mutations keep conservative post-admission `class_scopes` and
 post-error RPC settlement. `get_note` accepts an optional `space` selector for
 unambiguous lookup when the same `NoteId` appears across Spaces. Tool display
 text is rendered header-first (`noteId`, `spaceId`, `folderId`, `projectId`,
-`versionToken`, `nextCursor`, `abilitiesNextCursor`, `truncated`) before
+`versionToken`, `nextCursor`, `abilitiesNextCursor`, `truncated`, plus fixed-size
+atomic identifiers/tokens of nested `folderPage` and `activeRole`) before
 variable-length metadata (`path`, `title`, `degraded`, `nextAction`), content,
 or item tails so display truncation never severs atomic tokens or skips unseen
 paginated items.

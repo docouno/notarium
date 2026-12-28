@@ -1042,7 +1042,7 @@ target_tables! {
         cols("call_id,owner_id,principal,run_id,scope_id,intent_key,request_hash,resource_id,credential_id,policy_epochs,participating_spaces,model_id,reserved_tokens,bucket_keys,delivery_state,outcome,usage_source,input_tokens,output_tokens,diagnostic,dispatch_owner,created_at,settled_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23"): [
             call_id: String => id(RequestId),
             owner_id: String => id(PrincipalId),
-            principal: String => text,
+            principal: String => id(PrincipalId),
             run_id: Option<String> => opt_id(AgentRunId),
             scope_id: String => text,
             intent_key: String => id(CommandKey),
@@ -1060,7 +1060,7 @@ target_tables! {
             input_tokens: Option<i64> => num,
             output_tokens: Option<i64> => num,
             diagnostic: Option<String> => opt_text,
-            dispatch_owner: Option<String> => opt_text,
+            dispatch_owner: Option<String> => opt_id(RequestId),
             created_at: i64 => num,
             settled_at: Option<i64> => num,
         ]

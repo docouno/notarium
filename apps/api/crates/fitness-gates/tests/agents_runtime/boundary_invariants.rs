@@ -8620,8 +8620,8 @@ async fn exercise_ability_egress_step_4(
     actor: &PrincipalId,
     skill_human: &AccountContext,
 ) {
-    // 4. `AbilityErrorWitnesses`: `system_ability` and primary-Space `Skill` body witness
-    //    must survive post-read `BudgetExceeded` rollback.
+    // 4. `BranchEgressScope` error preservation: `system_ability` and primary-Space
+    //    `Skill` scope witnesses must survive post-read `BudgetExceeded` rollback.
     let sys_budget_registry = ToolRegistry::new(
         Arc::new(ControlPlane::new(local.provider.clone())),
         Arc::new(HookedCatalog {
@@ -10365,6 +10365,12 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
     assert_eq!(
         ext_batch.structured_content["results"][1]["ok"],
         json!(false)
+    );
+    assert_eq!(
+        ext_batch.structured_content["results"][1]["error"],
+        json!("path_conflict"),
+        "pg={pg}: batch item 1 must fail specifically on path_conflict after planning links, got {:?}",
+        ext_batch.structured_content["results"][1]
     );
     let ext_retry = local
         .registry

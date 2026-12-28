@@ -474,7 +474,7 @@ mod tests {
             // `\x01` expands 6x under JSON serialization (`\u0001`), keeping each
             // column <= 1 MiB while pushing serialized record size just above 8 MiB.
             policy_epochs: "\x01".repeat(1_048_576),
-            participating_spaces: "\x01".repeat(349_400),
+            participating_spaces: "[]".into(),
             model_id: None,
             reserved_tokens: 0,
             bucket_keys: String::new(),
@@ -483,7 +483,7 @@ mod tests {
             usage_source: "provider".into(),
             input_tokens: None,
             output_tokens: None,
-            diagnostic: None,
+            diagnostic: Some("\x01".repeat(349_400)),
             dispatch_owner: None,
             created_at: 1,
             settled_at: Some(2),

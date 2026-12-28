@@ -101,6 +101,22 @@ const TAIL_BODY_KEYS: &[&str] = &[
 
 const PAGINATED_LIST_KEYS: &[&str] = &["items", "notes", "abilities"];
 
+// Nested objects that pair fixed-size atomic identifiers/tokens with large
+// variable-length fields (`title`, `instructions`, `createWith`). Their atomic
+// subfields are hoisted into the header block so truncation never severs a
+// nested `versionToken` or `noteId` (e.g. `list_notes` `folderPage` or
+// `start_session` `activeRole`).
+const NESTED_HEADER_OBJECTS: &[(&str, &[&str])] = &[
+    (
+        "folderPage",
+        &["status", "noteId", "versionToken", "folderId"],
+    ),
+    (
+        "activeRole",
+        &["versionToken", "kind", "usedTokens", "skillsUnavailable"],
+    ),
+];
+
 /// Monotonic per-call side-effect state. Once a later stage advances the state,
 /// subsequent cache hits or replays can never downgrade it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -265,6 +281,29 @@ fn render_tool_display_parts(
         }
         if HEADER_KEYS.contains(&key.as_str()) {
             header.insert(key.clone(), value.clone());
+        } else if let Some((_, atomic_subkeys)) = NESTED_HEADER_OBJECTS
+            .iter()
+            .find(|(name, _)| *name == key.as_str())
+            && let Some(sub) = value.as_object()
+        {
+            let mut sub_header = Map::new();
+            let mut sub_body = Map::new();
+            for (sub_key, sub_val) in sub {
+                if atomic_subkeys.contains(&sub_key.as_str())
+                    && !sub_val.is_object()
+                    && !sub_val.is_array()
+                {
+                    sub_header.insert(sub_key.clone(), sub_val.clone());
+                } else {
+                    sub_body.insert(sub_key.clone(), sub_val.clone());
+                }
+            }
+            if !sub_header.is_empty() {
+                header.insert(key.clone(), Value::Object(sub_header));
+            }
+            if !sub_body.is_empty() {
+                meta_body.insert(key.clone(), Value::Object(sub_body));
+            }
         } else if TAIL_BODY_KEYS.contains(&key.as_str()) {
             tail_body.insert(key.clone(), value.clone());
         } else {
@@ -362,6 +401,8 @@ fn bounded_rendered_value(
         "spaceId",
         "projectId",
         "proposalId",
+        "folderPage",
+        "activeRole",
         "nextCursor",
         "abilitiesNextCursor",
         "outcome",
@@ -553,44 +594,48 @@ impl McpToolResult {
                 .iter()
                 .copied()
                 .find(|key| fields.get(*key).and_then(Value::as_array).is_some());
-            if let (Some(cursor_key), Some(list_key)) = (cursor_key, list_key) {
+            if let Some(list_key) = list_key {
                 let items = fields[list_key].as_array().expect("checked array above");
-                let candidate_value = |keep: usize| -> Value {
-                    let mut candidate = fields.clone();
-                    candidate.remove(cursor_key);
-                    candidate.insert("displayTruncated".into(), Value::Bool(true));
-                    candidate.insert(
-                        "omittedItems".into(),
-                        Value::from(items.len().saturating_sub(keep)),
-                    );
-                    candidate.insert(list_key.into(), Value::Array(items[..keep].to_vec()));
-                    Value::Object(candidate)
-                };
-                let mut lo = 0usize;
-                let mut hi = items.len();
-                let mut best: Option<String> = None;
-                while lo <= hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if let Ok(rendered) = render_tool_display(self.tool, &candidate_value(mid))
-                        && fits(&rendered)
-                    {
-                        best = Some(rendered);
-                        lo = mid + 1;
-                    } else if mid == 0 {
-                        break;
-                    } else {
-                        hi = mid - 1;
+                if cursor_key.is_some() || !items.is_empty() {
+                    let candidate_value = |keep: usize| -> Value {
+                        let mut candidate = fields.clone();
+                        if let Some(cursor_key) = cursor_key {
+                            candidate.remove(cursor_key);
+                        }
+                        candidate.insert("displayTruncated".into(), Value::Bool(true));
+                        candidate.insert(
+                            "omittedItems".into(),
+                            Value::from(items.len().saturating_sub(keep)),
+                        );
+                        candidate.insert(list_key.into(), Value::Array(items[..keep].to_vec()));
+                        Value::Object(candidate)
+                    };
+                    let mut lo = 0usize;
+                    let mut hi = items.len();
+                    let mut best: Option<String> = None;
+                    while lo <= hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if let Ok(rendered) = render_tool_display(self.tool, &candidate_value(mid))
+                            && fits(&rendered)
+                        {
+                            best = Some(rendered);
+                            lo = mid + 1;
+                        } else if mid == 0 {
+                            break;
+                        } else {
+                            hi = mid - 1;
+                        }
                     }
+                    if let Some(rendered) = best {
+                        return rendered;
+                    }
+                    return bounded_rendered_value(
+                        self.tool,
+                        &candidate_value(0),
+                        byte_cap,
+                        max_tokens,
+                    );
                 }
-                if let Some(rendered) = best {
-                    return rendered;
-                }
-                return bounded_rendered_value(
-                    self.tool,
-                    &candidate_value(0),
-                    byte_cap,
-                    max_tokens,
-                );
             }
         }
         bounded_rendered_value(self.tool, &self.display_value, byte_cap, max_tokens)
@@ -3041,6 +3086,108 @@ mod tests {
             "truncated start_session must strip abilitiesNextCursor: {bounded_session}"
         );
         assert!(bounded_session.contains("\"displayTruncated\": true"));
+
+        // `list_notes` with a 32 KiB+ H1 `folderPage.title` hitting `build(0)` at
+        // the 32 KiB byte cap must keep `folderPage.versionToken` and `folderPage.noteId`
+        // completely intact (never severed mid-token) and strip `nextCursor`.
+        let cover_token = "rev_0123456789abcdef0123456789abcdef";
+        let cover_note = "nt_fedcba9876543210fedcba9876543210";
+        let list_with_huge_cover = json!({
+            "spaceId": "sp_0123456789abcdef0123456789abcdef",
+            "folderId": "fld_0123456789abcdef0123456789abcdef",
+            "projectId": "fld_0123456789abcdef0123456789abcdef",
+            "path": "docs",
+            "total": 2,
+            "nextCursor": "cur_list_cover_next",
+            "folderPage": {
+                "status": "present",
+                "noteId": cover_note,
+                "versionToken": cover_token,
+                "title": "H".repeat(32_439),
+            },
+            "items": [
+                {
+                    "noteId": "nt_11111111111111111111111111111111",
+                    "versionToken": "rev_11111111111111111111111111111111",
+                    "title": "First",
+                },
+                {
+                    "noteId": "nt_22222222222222222222222222222222",
+                    "versionToken": "rev_22222222222222222222222222222222",
+                    "title": "Second",
+                },
+            ],
+            "folders": [],
+        });
+        let list_cover_result = McpToolResult::new(
+            ToolName::ListNotes,
+            list_with_huge_cover.clone(),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_cover = list_cover_result.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_cover.len() <= 32 * 1024);
+        assert!(!bounded_cover.contains("cur_list_cover_next"));
+        assert!(bounded_cover.contains("\"displayTruncated\": true"));
+        assert!(
+            bounded_cover.contains(cover_token),
+            "list_notes build(0) truncation must preserve intact folderPage.versionToken: {}",
+            &bounded_cover[..bounded_cover.len().min(800)]
+        );
+        assert!(bounded_cover.contains(cover_note));
+        // Tight token boundaries around `H` for `list_notes` with `folderPage` must
+        // never sever `folderPage.versionToken` mid-token.
+        let mut zero_candidate = list_with_huge_cover.as_object().unwrap().clone();
+        zero_candidate.remove("nextCursor");
+        zero_candidate.insert("displayTruncated".into(), Value::Bool(true));
+        zero_candidate.insert("omittedItems".into(), Value::from(2));
+        zero_candidate.insert("items".into(), Value::Array(Vec::new()));
+        let cover_parts =
+            render_tool_display_parts(ToolName::ListNotes, &Value::Object(zero_candidate)).unwrap();
+        let cover_h = completion_text_estimate(&cover_parts.header_prefix);
+        for budget in [cover_h - 1, cover_h, cover_h + 1, cover_h + 6] {
+            let out = list_cover_result.bounded_display(32 * 1024, budget);
+            assert!(completion_text_estimate(&out) <= budget);
+            assert!(
+                out.contains(cover_token),
+                "budget={budget}, cover_h={cover_h}: folderPage.versionToken severed: {out}"
+            );
+            assert!(out.contains(cover_note));
+        }
+
+        // `start_session` with a 36 KiB `activeRole.instructions` + `abilitiesNextCursor`
+        // must preserve intact `activeRole.versionToken` and strip `abilitiesNextCursor`.
+        let role_token = "rev_aaaa1111bbbb2222cccc3333dddd4444";
+        let session_huge_role = McpToolResult::new(
+            ToolName::StartSession,
+            json!({
+                "spaceId": "sp_0123456789abcdef0123456789abcdef",
+                "abilities": [{ "ref": "system:base", "name": "base" }],
+                "abilitiesNextCursor": "cur_role_abilities",
+                "activeRole": {
+                    "ref": "note:sp_0123456789abcdef0123456789abcdef:nt_0123456789abcdef0123456789abcdef",
+                    "versionToken": role_token,
+                    "kind": "role",
+                    "name": "architect",
+                    "description": "Long role",
+                    "instructions": "I".repeat(36 * 1024),
+                    "usedTokens": 120,
+                },
+            }),
+            None,
+            BranchEgressScope::default(),
+        )
+        .unwrap();
+        let bounded_role = session_huge_role.bounded_display(32 * 1024, 16_384);
+        assert!(bounded_role.len() <= 32 * 1024);
+        assert!(!bounded_role.contains("cur_role_abilities"));
+        assert!(bounded_role.contains("\"displayTruncated\": true"));
+        assert!(
+            bounded_role.contains(role_token),
+            "start_session truncation must preserve intact activeRole.versionToken: {}",
+            &bounded_role[..bounded_role.len().min(800)]
+        );
     }
 
     #[test]
