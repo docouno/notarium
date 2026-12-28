@@ -346,6 +346,9 @@ pub(super) async fn handle(
         resolved.ok_or_else(|| invalid(ValidationReason::InvalidState))?
     };
     let scope = call.confined_space(route.scope.clone()).await?;
+    if call.is_in_app() && !conditional {
+        precheck_receipt_memory_class_scope(call, &scope, &route.target).await?;
+    }
     let category = resolved.category.clone();
     let note = resolved.note.clone();
     let identity = call.command_identity(&route.scope, "append_memory", 0);
@@ -403,6 +406,55 @@ pub(super) async fn handle(
     }))
 }
 
+fn selection_admits_memory(
+    selection: &notarium_core::ports::ProviderSelection,
+    target: &MemoryTarget,
+) -> bool {
+    let target_allowed = match target {
+        MemoryTarget::User { .. } => selection.project_only.is_none(),
+        MemoryTarget::Project { folder } => selection
+            .project_only
+            .as_ref()
+            .is_none_or(|project| project == folder),
+    };
+    target_allowed
+        && selection
+            .policy
+            .allowed_classes
+            .contains(&DocClass::AgentMemory)
+}
+
+async fn precheck_receipt_memory_class_scope(
+    call: &ToolCallContext<'_>,
+    scope: &SpaceContext,
+    target: &MemoryTarget,
+) -> Result<(), PortError> {
+    let space_id = &scope.scope().space_id;
+    let can_read = scope
+        .auth()
+        .spaces()
+        .get(space_id)
+        .is_some_and(|grant| grant.read_classes.contains(&DocClass::AgentMemory));
+    if !can_read {
+        return Ok(());
+    }
+    let Some(selection) = call.provider_selection(scope).await? else {
+        return Ok(());
+    };
+    if !selection_admits_memory(&selection, target) {
+        return Ok(());
+    }
+    let project = match target {
+        MemoryTarget::User { .. } => None,
+        MemoryTarget::Project { folder } => Some(folder.folder_id.clone()),
+    };
+    call.record_class_scope(ClassEgressScope {
+        space_id: space_id.clone(),
+        project,
+        class: DocClass::AgentMemory,
+    })
+}
+
 async fn admit_receipt_metadata(
     call: &ToolCallContext<'_>,
     confined: &SpaceContext,
@@ -410,25 +462,11 @@ async fn admit_receipt_metadata(
     note: &NoteRef,
     committed: &Committed<MemoryAppendResult>,
 ) -> Result<(), PortError> {
-    let check_selection = |selection: &notarium_core::ports::ProviderSelection| -> bool {
-        let target_allowed = match target {
-            MemoryTarget::User { .. } => selection.project_only.is_none(),
-            MemoryTarget::Project { folder } => selection
-                .project_only
-                .as_ref()
-                .is_none_or(|project| project == folder),
-        };
-        target_allowed
-            && selection
-                .policy
-                .allowed_classes
-                .contains(&DocClass::AgentMemory)
-    };
     let selection = call
         .provider_selection(confined)
         .await?
         .ok_or(DomainError::AccessDenied)?;
-    if !check_selection(&selection) {
+    if !selection_admits_memory(&selection, target) {
         return Err(DomainError::AccessDenied.into());
     }
     let revision = &committed.value.revision.revision;
@@ -450,7 +488,7 @@ async fn admit_receipt_metadata(
         .provider_selection(&confined)
         .await?
         .ok_or(DomainError::AccessDenied)?;
-    if !check_selection(&selection) {
+    if !selection_admits_memory(&selection, target) {
         return Err(DomainError::AccessDenied.into());
     }
     if metadata.reference() != note

@@ -511,6 +511,13 @@ async fn route_inner(
                     if space_metadata_probed {
                         corpus::witness_space_metadata(call, &scope)?;
                     }
+                    if call.is_in_app() {
+                        call.record_class_scope(ClassEgressScope {
+                            space_id: route.scope.space_id.clone(),
+                            project: dest_project.cloned(),
+                            class,
+                        })?;
+                    }
                     let stripped_segments = segment_count(destination)?
                         .checked_sub(segment_count(&suffix)?)
                         .ok_or_else(|| invalid(ValidationReason::InvalidPathComponent))?;
@@ -945,6 +952,11 @@ async fn admit_destination_anchor(
         space_id: scope.scope().space_id.clone(),
         project: project.cloned(),
     })?;
+    call.record_class_scope(ClassEgressScope {
+        space_id: scope.scope().space_id.clone(),
+        project: project.cloned(),
+        class,
+    })?;
     Ok(())
 }
 
@@ -999,7 +1011,12 @@ pub(super) async fn admit_destination_anchor_for_replay(
                 .await?;
             call.record_folder_scope(FolderEgressScope {
                 space_id: scope.scope().space_id.clone(),
+                project: trashed.project.clone(),
+            })?;
+            call.record_class_scope(ClassEgressScope {
+                space_id: scope.scope().space_id.clone(),
                 project: trashed.project,
+                class,
             })?;
             Ok(())
         }

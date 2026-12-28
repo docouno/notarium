@@ -320,6 +320,14 @@ async fn admit_folder_snapshot(
         space_id: scope.scope().space_id.clone(),
         project: folder.project.clone(),
     })?;
+    if notarium_core::classes::project_path_requires_space_wide(
+        &scope.scope().space_id,
+        folder.project.as_ref(),
+        &folder.ancestor_folders,
+        scope.auth(),
+    ) {
+        call.record_space_metadata(&scope.scope().space_id)?;
+    }
     call.record_class_scope(ClassEgressScope {
         space_id: scope.scope().space_id.clone(),
         project: folder.project.clone(),
@@ -559,25 +567,15 @@ pub(super) async fn handle(
     {
         return Err(DomainError::ResourceNotFound.into());
     }
-    if replayed {
-        if let Some(addressed) = &route.addressed_project
-            && !scope.auth().can_access_project(space_id, addressed)
-        {
-            return Err(DomainError::ResourceNotFound.into());
-        }
-        if route.addressed_project.is_none()
-            || route.space_metadata_probed
-            || route.contains_project
-        {
-            authorize_space_wide_project_folder_op(call, &scope).await?;
-            call.record_space_metadata(space_id)?;
-        }
+    if replayed
+        && let Some(addressed) = &route.addressed_project
+        && !scope.auth().can_access_project(space_id, addressed)
+    {
+        return Err(DomainError::ResourceNotFound.into());
     }
     let target_is_project = route.is_project;
     let is_project_folder_op = matches!(name, ToolName::RenameFolder | ToolName::MoveFolder);
-    if name == ToolName::RenameProject
-        || (is_project_folder_op && (target_is_project || route.contains_project))
-    {
+    if route.requires_space_wide_post_write(name) {
         authorize_space_wide_project_folder_op(call, &scope).await?;
         call.record_space_metadata(space_id)?;
     }
@@ -624,6 +622,19 @@ pub(super) async fn handle(
                 Err(error) => return Err(error),
             }
         }
+    }
+    if in_app
+        && is_project_folder_op
+        && scope.auth().can_access_space_wide(space_id)
+        && call
+            .provider_selection(&scope)
+            .await?
+            .is_some_and(|sel| sel.project_only.is_none())
+    {
+        call.precheck_folder_scope_capacity(FolderEgressScope {
+            space_id: space_id.clone(),
+            project: None,
+        })?;
     }
     let identity = call.command_identity(&route.scope, name.name(), 0);
     let preconditions = Preconditions {

@@ -1225,7 +1225,11 @@ impl BranchEgressScope {
         {
             self.record_space_metadata(meta.reference().space_id.clone());
         }
-        if current.class != DocClass::Skill {
+        if current.class == DocClass::Skill {
+            if meta.lifecycle() == Lifecycle::Active {
+                self.disclosed_notes.insert(meta.reference().clone());
+            }
+        } else {
             self.class_scopes.insert(crate::ports::ClassEgressScope {
                 space_id: meta.reference().space_id.clone(),
                 project: current.project.clone(),

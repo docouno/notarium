@@ -290,9 +290,11 @@ committed mutations keep conservative post-admission `class_scopes` and
 `folder_scopes`, clear `disclosed_notes`, and commit admitted taint with zero
 post-error RPC settlement. `get_note` accepts an optional `space` selector for
 unambiguous lookup when the same `NoteId` appears across Spaces. Tool display
-text is rendered header-first (`noteId`, `spaceId`, `path`, `versionToken`,
-`nextCursor`, `truncated`) before variable-length content or item tails so
-display truncation never severs atomic tokens or skips unseen paginated items.
+text is rendered header-first (`noteId`, `spaceId`, `folderId`, `projectId`,
+`versionToken`, `nextCursor`, `abilitiesNextCursor`, `truncated`) before
+variable-length metadata (`path`, `title`, `degraded`, `nextAction`), content,
+or item tails so display truncation never severs atomic tokens or skips unseen
+paginated items.
 `DomainError::AuthenticationFailed` is excluded from
 `PendingTaint::commits_on_error`, and both `AgentRunSupervisor` and
 `KeeperTurn` abort immediately instead of returning a tool error reply to the

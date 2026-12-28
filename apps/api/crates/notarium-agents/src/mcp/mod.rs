@@ -213,15 +213,42 @@ pub struct ToolText {
     pub text: String,
 }
 
-fn render_tool_display(tool: ToolName, display: &Value) -> Result<String, PortError> {
+struct RenderedDisplayParts {
+    header_fields: Map<String, Value>,
+    header_prefix: String,
+    body: String,
+    full: String,
+}
+
+fn render_header_block(tool: ToolName, header: &Map<String, Value>) -> Result<String, PortError> {
     let mut text = format!("## {}\n\n", tool.name());
-    let Some(fields) = display.as_object() else {
-        let data = serde_json::to_string_pretty(display)
+    if !header.is_empty() {
+        let encoded = serde_json::to_string_pretty(&Value::Object(header.clone()))
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
         text.push_str("```json\n");
-        text.push_str(&data);
+        text.push_str(&encoded);
         text.push_str("\n```\n");
-        return Ok(text);
+    }
+    Ok(text)
+}
+
+fn render_tool_display_parts(
+    tool: ToolName,
+    display: &Value,
+) -> Result<RenderedDisplayParts, PortError> {
+    let Some(fields) = display.as_object() else {
+        let mut full = format!("## {}\n\n", tool.name());
+        let data = serde_json::to_string_pretty(display)
+            .map_err(|_| invalid(ValidationReason::InvalidState))?;
+        full.push_str("```json\n");
+        full.push_str(&data);
+        full.push_str("\n```\n");
+        return Ok(RenderedDisplayParts {
+            header_fields: Map::new(),
+            header_prefix: format!("## {}\n\n", tool.name()),
+            body: full.clone(),
+            full,
+        });
     };
 
     let mut header = Map::new();
@@ -245,52 +272,189 @@ fn render_tool_display(tool: ToolName, display: &Value) -> Result<String, PortEr
         }
     }
 
-    // Atomic metadata tokens always come first so truncation never severs
-    // `noteId`, `spaceId`, `path`, `versionToken`, `nextCursor`, or `nextAction`.
+    // Fixed-size atomic metadata tokens always come first so truncation never
+    // severs `noteId`, `spaceId`, `folderId`, `projectId`, `versionToken`,
+    // `nextCursor`, or `abilitiesNextCursor`.
     let has_header = !header.is_empty();
     let has_meta_body = !meta_body.is_empty();
-    if has_header {
-        let encoded = serde_json::to_string_pretty(&Value::Object(header))
-            .map_err(|_| invalid(ValidationReason::InvalidState))?;
-        text.push_str("```json\n");
-        text.push_str(&encoded);
-        text.push_str("\n```\n");
-    }
+    let header_prefix = render_header_block(tool, &header)?;
+    let mut body = String::new();
 
     if let Some(instructions) = top_instructions {
         if has_header {
-            text.push('\n');
+            body.push('\n');
         }
         for line in instructions.lines() {
-            text.push_str("    ");
-            text.push_str(line);
-            text.push('\n');
+            body.push_str("    ");
+            body.push_str(line);
+            body.push('\n');
         }
     }
 
     if has_meta_body {
         if has_header || top_instructions.is_some() {
-            text.push('\n');
+            body.push('\n');
         }
         let encoded = serde_json::to_string_pretty(&Value::Object(meta_body))
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
-        text.push_str("```json\n");
-        text.push_str(&encoded);
-        text.push_str("\n```\n");
+        body.push_str("```json\n");
+        body.push_str(&encoded);
+        body.push_str("\n```\n");
     }
 
     if !tail_body.is_empty() {
         if has_header || top_instructions.is_some() || has_meta_body {
-            text.push('\n');
+            body.push('\n');
         }
         let encoded = serde_json::to_string_pretty(&Value::Object(tail_body))
             .map_err(|_| invalid(ValidationReason::InvalidState))?;
-        text.push_str("```json\n");
-        text.push_str(&encoded);
-        text.push_str("\n```\n");
+        body.push_str("```json\n");
+        body.push_str(&encoded);
+        body.push_str("\n```\n");
     }
 
-    Ok(text)
+    let mut full = String::with_capacity(header_prefix.len() + body.len());
+    full.push_str(&header_prefix);
+    full.push_str(&body);
+
+    Ok(RenderedDisplayParts {
+        header_fields: header,
+        header_prefix,
+        body,
+        full,
+    })
+}
+
+fn render_tool_display(tool: ToolName, display: &Value) -> Result<String, PortError> {
+    Ok(render_tool_display_parts(tool, display)?.full)
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+fn bounded_rendered_value(
+    tool: ToolName,
+    display: &Value,
+    byte_cap: usize,
+    max_tokens: u64,
+) -> String {
+    const SUFFIX: &str = "\n…[truncated]";
+    // Highest-priority atomic tokens are kept last if an extreme micro-budget
+    // cannot even fit the entire header block.
+    const HEADER_PRIORITY: &[&str] = &[
+        "versionToken",
+        "revision",
+        "noteId",
+        "folderId",
+        "spaceId",
+        "projectId",
+        "proposalId",
+        "nextCursor",
+        "abilitiesNextCursor",
+        "outcome",
+        "status",
+        "applied",
+        "replayed",
+        "displayTruncated",
+        "omittedItems",
+        "truncated",
+        "hasMore",
+        "class",
+        "usedTokens",
+        "skillsUnavailable",
+        "outlineTruncated",
+        "viewRowsTruncated",
+        "unifiedPreviewTruncated",
+        "previewTruncated",
+    ];
+    if max_tokens == 0 || byte_cap == 0 {
+        return String::new();
+    }
+    let fits = |text: &str| text.len() <= byte_cap && completion_text_estimate(text) <= max_tokens;
+    let Ok(parts) = render_tool_display_parts(tool, display) else {
+        return String::new();
+    };
+    if fits(&parts.full) {
+        return parts.full;
+    }
+    if parts.header_fields.is_empty() {
+        return crate::completion::bounded_tool_text_within(&parts.full, byte_cap, max_tokens);
+    }
+    let mut header_with_suffix = String::with_capacity(parts.header_prefix.len() + SUFFIX.len());
+    header_with_suffix.push_str(&parts.header_prefix);
+    header_with_suffix.push_str(SUFFIX);
+    if fits(&header_with_suffix) {
+        let max_body_bytes = byte_cap.saturating_sub(parts.header_prefix.len() + SUFFIX.len());
+        let mut lo = 0usize;
+        let mut hi = floor_char_boundary(&parts.body, max_body_bytes);
+        let mut candidate = String::with_capacity(byte_cap.min(parts.full.len() + SUFFIX.len()));
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let mut cut = floor_char_boundary(&parts.body, mid);
+            if cut == lo {
+                cut = ceil_char_boundary(&parts.body, lo + 1);
+            }
+            candidate.clear();
+            candidate.push_str(&parts.header_prefix);
+            candidate.push_str(&parts.body[..cut]);
+            candidate.push_str(SUFFIX);
+            if fits(&candidate) {
+                lo = cut;
+            } else {
+                hi = floor_char_boundary(&parts.body, cut.saturating_sub(1));
+            }
+        }
+        let mut out = String::with_capacity(parts.header_prefix.len() + lo + SUFFIX.len());
+        out.push_str(&parts.header_prefix);
+        out.push_str(&parts.body[..lo]);
+        out.push_str(SUFFIX);
+        return out;
+    }
+    if fits(&parts.header_prefix) {
+        return parts.header_prefix;
+    }
+    // Budget is smaller than the full atomic header: drop whole lower-priority
+    // fields rather than slicing mid-token (e.g. half a `versionToken`).
+    let mut subset = parts.header_fields;
+    let mut drop_order: Vec<String> = subset
+        .keys()
+        .filter(|key| !HEADER_PRIORITY.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    for key in HEADER_PRIORITY.iter().rev() {
+        if subset.contains_key(*key) {
+            drop_order.push((*key).to_owned());
+        }
+    }
+    for key in drop_order {
+        subset.remove(&key);
+        if subset.is_empty() {
+            break;
+        }
+        if let Ok(rendered) = render_header_block(tool, &subset)
+            && fits(&rendered)
+        {
+            return rendered;
+        }
+    }
+    crate::completion::bounded_tool_text_within(
+        &format!("## {}", tool.name()),
+        byte_cap,
+        max_tokens,
+    )
 }
 
 impl McpToolResult {
@@ -370,9 +534,10 @@ impl McpToolResult {
     }
 
     /// Render this tool result inside the caller's byte and token budget.
-    /// Header metadata appears first so `versionToken`/`noteId`/`path` survive
-    /// truncation, and truncated paginated lists drop `nextCursor` rather than
-    /// advancing past omitted items.
+    /// Fixed-size atomic header tokens appear first and are budgeted separately
+    /// from the body/truncation suffix so `versionToken`/`noteId`/`spaceId` are
+    /// never severed mid-token, and truncated paginated lists drop `nextCursor`
+    /// / `abilitiesNextCursor` rather than advancing past omitted items.
     pub(crate) fn bounded_display(&self, max_bytes: usize, max_tokens: u64) -> String {
         let byte_cap = max_bytes.min(32 * 1024);
         let fits =
@@ -390,7 +555,7 @@ impl McpToolResult {
                 .find(|key| fields.get(*key).and_then(Value::as_array).is_some());
             if let (Some(cursor_key), Some(list_key)) = (cursor_key, list_key) {
                 let items = fields[list_key].as_array().expect("checked array above");
-                let build = |keep: usize| -> Option<String> {
+                let candidate_value = |keep: usize| -> Value {
                     let mut candidate = fields.clone();
                     candidate.remove(cursor_key);
                     candidate.insert("displayTruncated".into(), Value::Bool(true));
@@ -399,14 +564,14 @@ impl McpToolResult {
                         Value::from(items.len().saturating_sub(keep)),
                     );
                     candidate.insert(list_key.into(), Value::Array(items[..keep].to_vec()));
-                    render_tool_display(self.tool, &Value::Object(candidate)).ok()
+                    Value::Object(candidate)
                 };
                 let mut lo = 0usize;
                 let mut hi = items.len();
                 let mut best: Option<String> = None;
                 while lo <= hi {
                     let mid = lo + (hi - lo) / 2;
-                    if let Some(rendered) = build(mid)
+                    if let Ok(rendered) = render_tool_display(self.tool, &candidate_value(mid))
                         && fits(&rendered)
                     {
                         best = Some(rendered);
@@ -420,14 +585,15 @@ impl McpToolResult {
                 if let Some(rendered) = best {
                     return rendered;
                 }
-                if let Some(empty) = build(0) {
-                    return crate::completion::bounded_tool_text_within(
-                        &empty, max_bytes, max_tokens,
-                    );
-                }
+                return bounded_rendered_value(
+                    self.tool,
+                    &candidate_value(0),
+                    byte_cap,
+                    max_tokens,
+                );
             }
         }
-        crate::completion::bounded_tool_text_within(&self.content[0].text, max_bytes, max_tokens)
+        bounded_rendered_value(self.tool, &self.display_value, byte_cap, max_tokens)
     }
 }
 
@@ -1574,6 +1740,10 @@ impl<'a> ToolCallContext<'a> {
     }
 
     pub(super) fn mark_batch_item_outcome(&self, key: &CommandKey, replayed: bool) {
+        self.mark_batch_item_outcomes(&[key], replayed);
+    }
+
+    pub(super) fn mark_batch_item_outcomes(&self, keys: &[&CommandKey], replayed: bool) {
         if replayed {
             self.record_effect(ToolEffectState::ReplayedCommitted);
         } else {
@@ -1586,7 +1756,7 @@ impl<'a> ToolCallContext<'a> {
         self.tentative_plans
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|item| item != key);
+            .retain(|item| !keys.contains(&item));
     }
 
     pub(super) fn has_committed(&self) -> bool {
@@ -2289,7 +2459,31 @@ impl<'a> ToolCallContext<'a> {
         if !self.is_in_app() || delta.is_empty() {
             return Ok(());
         }
-        merge_delta_in_scope(&self.auth, &self.egress, &self.egress_overflowed, delta)
+        merge_delta_in_scope(
+            &self.auth,
+            &self.egress,
+            &self.egress_overflowed,
+            delta,
+            true,
+        )
+    }
+
+    pub(super) fn precheck_folder_scope_capacity(
+        &self,
+        scope: FolderEgressScope,
+    ) -> Result<(), PortError> {
+        if !self.is_in_app() {
+            return Ok(());
+        }
+        let mut delta = BranchEgressScope::default();
+        delta.insert_folder_scope(scope);
+        merge_delta_in_scope(
+            &self.auth,
+            &self.egress,
+            &self.egress_overflowed,
+            delta,
+            false,
+        )
     }
 
     pub(super) fn record_class_scope(&self, scope: ClassEgressScope) -> Result<(), PortError> {
@@ -2496,6 +2690,7 @@ fn merge_delta_in_scope(
     egress: &Mutex<EgressAccumulator>,
     egress_overflowed: &AtomicBool,
     delta: BranchEgressScope,
+    commit: bool,
 ) -> Result<(), PortError> {
     let is_foreign = |space: &SpaceId| {
         auth.pinned_write_space()
@@ -2603,8 +2798,10 @@ fn merge_delta_in_scope(
         return Err(invalid(ValidationReason::BudgetExceeded));
     }
 
-    guard.scope.merge_from(&delta);
-    guard.spaces.extend(delta_spaces);
+    if commit {
+        guard.scope.merge_from(&delta);
+        guard.spaces.extend(delta_spaces);
+    }
     Ok(())
 }
 
@@ -2774,6 +2971,49 @@ mod tests {
         );
         assert!(bounded_long_title.contains("nt_0123456789abcdef0123456789abcdef"));
         assert!(bounded_long_title.contains("sp_0123456789abcdef0123456789abcdef"));
+
+        // Exact header token boundaries (`H - 1`, `H`, `H + 1`, `H + 5`) on a
+        // realistic `get_note` payload must NEVER sever `versionToken` or IDs.
+        for project_id in [Value::Null, json!("fld_0123456789abcdef0123456789abcdef")] {
+            let payload = json!({
+                "noteId": "nt_0123456789abcdef0123456789abcdef",
+                "spaceId": "sp_0123456789abcdef0123456789abcdef",
+                "projectId": project_id,
+                "class": "user-doc",
+                "versionToken": "rev_fedcba9876543210fedcba9876543210",
+                "path": "guides/deep/architecture.md",
+                "title": "Architecture Guide",
+                "content": "Body paragraph. ".repeat(200),
+            });
+            let parts = render_tool_display_parts(ToolName::GetNote, &payload).unwrap();
+            let h = completion_text_estimate(&parts.header_prefix);
+            let res = McpToolResult::new(
+                ToolName::GetNote,
+                payload,
+                None,
+                BranchEgressScope::default(),
+            )
+            .unwrap();
+            for budget in [h - 1, h, h + 1, h + 6] {
+                let out = res.bounded_display(32 * 1024, budget);
+                assert!(
+                    completion_text_estimate(&out) <= budget,
+                    "budget={budget}, h={h}: exceeded token budget: {out}"
+                );
+                assert!(
+                    out.contains("rev_fedcba9876543210fedcba9876543210"),
+                    "budget={budget}, h={h}: versionToken severed: {out}"
+                );
+                assert!(
+                    out.contains("nt_0123456789abcdef0123456789abcdef"),
+                    "budget={budget}, h={h}: noteId severed: {out}"
+                );
+                assert!(
+                    out.contains("sp_0123456789abcdef0123456789abcdef"),
+                    "budget={budget}, h={h}: spaceId severed: {out}"
+                );
+            }
+        }
 
         // `start_session` uses `abilitiesNextCursor`, which must also be stripped
         // when the `abilities` array is truncated to fit budget.
@@ -2977,7 +3217,7 @@ mod tests {
                 space_id: sp.clone(),
                 project: None,
             });
-            merge_delta_in_scope(&run_auth, &egress, &overflowed, delta)
+            merge_delta_in_scope(&run_auth, &egress, &overflowed, delta, true)
                 .expect("up to 63 foreign Spaces + 1 pinned primary must fit");
             assert!(!overflowed.load(Ordering::Acquire));
         }
@@ -2987,8 +3227,8 @@ mod tests {
             space_id: foreign_spaces[MAX_PROVIDER_SOURCE_SPACES - 1].clone(),
             project: None,
         });
-        let err =
-            merge_delta_in_scope(&run_auth, &egress, &overflowed, overflow_delta).unwrap_err();
+        let err = merge_delta_in_scope(&run_auth, &egress, &overflowed, overflow_delta, true)
+            .unwrap_err();
         assert!(matches!(
             err,
             PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
@@ -3014,7 +3254,7 @@ mod tests {
                 space_id: primary.clone(),
                 note_id: NoteId::from_bytes(b),
             });
-            merge_delta_in_scope(&cap_auth, &cap_egress, &cap_overflow, d).unwrap();
+            merge_delta_in_scope(&cap_auth, &cap_egress, &cap_overflow, d, true).unwrap();
         }
         let mut d257 = BranchEgressScope::default();
         d257.insert_disclosed_note(NoteRef {
@@ -3022,7 +3262,7 @@ mod tests {
             note_id: NoteId::from_bytes([0x56; 16]),
         });
         assert_eq!(
-            merge_delta_in_scope(&cap_auth, &cap_egress, &cap_overflow, d257),
+            merge_delta_in_scope(&cap_auth, &cap_egress, &cap_overflow, d257, true),
             Err(invalid(ValidationReason::BudgetExceeded))
         );
         assert!(cap_overflow.load(Ordering::Acquire));

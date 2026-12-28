@@ -374,7 +374,11 @@ fn validate_folder_command_effects(
         "move_folder" => {
             op_kind == "move" && effects.physical_path_changed && !effects.project_metadata_changed
         }
-        "rename_folder" => op_kind == "rename" && !effects.project_boundary_changed,
+        "rename_folder" => {
+            op_kind == "rename"
+                && !effects.project_boundary_changed
+                && (!effects.project_metadata_changed || effects.physical_path_changed)
+        }
         "rename_project" => {
             op_kind == "rename"
                 && effects.project_metadata_changed
@@ -633,7 +637,9 @@ impl Partition<'_> {
                         record_tag(b"move_phys");
                     }
                     "rename" if !effects.project_boundary_changed => {
-                        record_tag(b"rename");
+                        if !effects.project_metadata_changed || effects.physical_path_changed {
+                            record_tag(b"rename");
+                        }
                         if effects.project_metadata_changed {
                             record_tag(b"rename_meta");
                         }
@@ -768,6 +774,10 @@ mod tests {
             "UPDATE change_log SET op_kind='rename', folder_effects=2 WHERE space_seq=3",
             "UPDATE change_log SET op_kind='edit', folder_effects=1 WHERE space_seq=3",
             "UPDATE change_log SET op_kind='edit', folder_effects=6 WHERE space_seq=3",
+            "UPDATE change_commands SET first_seq=3, last_seq=3, command_kind='rename_folder' WHERE command_id='b';
+             DELETE FROM change_log WHERE space_seq=4;
+             UPDATE spaces SET last_seq=3;
+             UPDATE change_log SET command_last_seq=3, op_kind='rename', folder_effects=4 WHERE space_seq=3",
         ] {
             db.execute_batch("SAVEPOINT change").unwrap();
             db.execute_batch(change).unwrap();
@@ -1298,6 +1308,9 @@ mod tests {
         check_pair("set_project_archived", "edit", 4).unwrap();
         check_pair("move_folder", "move", 1).unwrap();
         check_pair("move_folder", "move", 3).unwrap();
+        check_pair("rename_folder", "rename", 0).unwrap();
+        check_pair("rename_folder", "rename", 1).unwrap();
+        check_pair("rename_folder", "rename", 5).unwrap();
         check_pair("rename_project", "rename", 4).unwrap();
         check_pair("rename_project", "rename", 5).unwrap();
         check_pair("set_folder_write_lock", "edit", 0).unwrap();
@@ -1306,6 +1319,7 @@ mod tests {
             ("mark_project", "edit", 4),
             ("set_project_archived", "edit", 0),
             ("set_project_archived", "edit", 2),
+            ("rename_folder", "rename", 4),
             ("rename_project", "rename", 0),
             ("rename_project", "rename", 1),
             ("set_folder_write_lock", "edit", 2),

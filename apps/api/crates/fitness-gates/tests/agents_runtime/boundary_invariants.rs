@@ -9778,7 +9778,7 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
         &local,
         1,
         ProviderAttachmentTarget::Space(personal.scope().space_id.clone()),
-        BTreeSet::from([DocClass::UserDoc]),
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
     )
     .await;
     approve_disclosure(
@@ -9790,7 +9790,7 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
             owner: actor.clone(),
             space: personal.scope().space_id.clone(),
         },
-        BTreeSet::from([DocClass::UserDoc]),
+        BTreeSet::from([DocClass::UserDoc, DocClass::AgentMemory]),
     )
     .await;
 
@@ -10027,7 +10027,7 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
         .registry
         .call_tool_with_inherited_egress_for_test(
             McpInvocationContext {
-                account: AccountContext::new(direct_run_auth, budget()),
+                account: AccountContext::new(direct_run_auth.clone(), budget()),
                 target: EgressTarget::InAppProvider {
                     provider: local.resource.id.clone(),
                     model: local.model.clone(),
@@ -10066,6 +10066,337 @@ async fn exercise_egress_overflow_aborts_create_notes_and_chat_turn(pg: bool) {
             .last_seq,
         seq_before_direct,
         "pg={pg}: direct edit_note overflow must leave SpaceSeq unchanged"
+    );
+
+    // 1c. `remember_about_user` and `remember_about_project` WITHOUT `versionToken`
+    //     on a branch already at 512 `class_scopes` MUST fail pre-commit with
+    //     `BudgetExceeded` (SpaceSeq unchanged, zero orphaned memory writes).
+    for (idx, (tool, args)) in [
+        (
+            2u8,
+            (
+                "remember_about_user",
+                json!({ "category": "preferences", "observation": "Must never commit user memory." }),
+            ),
+        ),
+        (
+            3u8,
+            (
+                "remember_about_project",
+                json!({
+                    "project": proj_handle,
+                    "category": "decisions",
+                    "observation": "Must never commit project memory.",
+                }),
+            ),
+        ),
+    ] {
+        let mem_err = local
+            .registry
+            .call_tool_with_inherited_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(direct_run_auth.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xEA, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                Some(full_classes_scope.clone()),
+                tool,
+                args,
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("pg={pg}: {tool} without versionToken at 512 class_scopes must fail BudgetExceeded"));
+        assert!(
+            matches!(
+                mem_err.0,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "pg={pg}: {tool} without versionToken at 512 class_scopes must fail BudgetExceeded pre-commit, got {:?}",
+            mem_err.0
+        );
+        assert_eq!(
+            fixture
+                .canonical
+                .read_space(&personal.scope().space_id)
+                .await
+                .unwrap()
+                .last_seq,
+            seq_before_direct,
+            "pg={pg}: {tool} overflow must commit zero canonical writes"
+        );
+    }
+
+    // 1d. Cross-project `move_note` on a branch already at 512 `class_scopes`
+    //     (containing source `proj_id`, NOT destination `proj_b_id`) MUST fail
+    //     pre-commit with `BudgetExceeded` (SpaceSeq unchanged).
+    let move_note_err = local
+        .registry
+        .call_tool_with_inherited_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(direct_run_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: CommandKey::from_bytes([
+                    0xEA, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            Some(full_classes_scope.clone()),
+            "move_note",
+            json!({
+                "ref": edit_target,
+                "toFolder": "overflow-proj-b",
+            }),
+        )
+        .await
+        .err()
+        .expect("cross-project move_note overflowing 512 class_scopes must fail BudgetExceeded");
+    assert!(
+        matches!(
+            move_note_err.0,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::BudgetExceeded
+        ),
+        "pg={pg}: cross-project move_note at 512 class_scopes must fail BudgetExceeded pre-commit, got {:?}",
+        move_note_err.0
+    );
+    assert_eq!(
+        fixture
+            .canonical
+            .read_space(&personal.scope().space_id)
+            .await
+            .unwrap()
+            .last_seq,
+        seq_before_direct,
+        "pg={pg}: cross-project move_note overflow must commit zero canonical writes"
+    );
+
+    // 1e. `rename_folder` & `move_folder` on a branch at 256 `folder_scopes` without
+    //     `(space, None)` MUST fail pre-commit with `BudgetExceeded` (SpaceSeq unchanged).
+    let sub_docs_id = FolderId::from_bytes([0xE8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+    let sub_dest_id = FolderId::from_bytes([0xE8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4]);
+    for (fid, slug) in [(&sub_docs_id, "sub-docs"), (&sub_dest_id, "sub-dest")] {
+        fixture
+            .canonical
+            .create_folder(CreateFolderSpec {
+                scope: personal.scope().clone(),
+                active_epoch: personal_rec.active_epoch,
+                folder_id: fid.clone(),
+                parent: Some(proj_id.clone()),
+                slug: slug.into(),
+                display_name: slug.into(),
+                is_project: false,
+                project_slug: None,
+                actor: actor.clone(),
+                timestamp: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut full_folders_scope = BranchEgressScope::default();
+    full_folders_scope.insert_folder_scope(notarium_core::ports::FolderEgressScope {
+        space_id: personal.scope().space_id.clone(),
+        project: Some(proj_id.clone()),
+    });
+    for idx in 1u16..BranchEgressScope::MAX_FOLDER_SCOPES as u16 {
+        let mut fb = [0xE5u8; 16];
+        fb[14] = (idx >> 8) as u8;
+        fb[15] = (idx & 0xFF) as u8;
+        full_folders_scope.insert_folder_scope(notarium_core::ports::FolderEgressScope {
+            space_id: personal.scope().space_id.clone(),
+            project: Some(FolderId::from_bytes(fb)),
+        });
+    }
+    assert_eq!(
+        full_folders_scope.folder_scopes.len(),
+        BranchEgressScope::MAX_FOLDER_SCOPES
+    );
+    let seq_before_folder_ops = fixture
+        .canonical
+        .read_space(&personal.scope().space_id)
+        .await
+        .unwrap()
+        .last_seq;
+    let proj_ref = notarium_core::model::FolderRef {
+        space_id: personal.scope().space_id.clone(),
+        folder_id: proj_id.clone(),
+    };
+    for (idx, (tool, args)) in [
+        (
+            5u8,
+            (
+                "rename_folder",
+                json!({ "folder": "overflow-proj/sub-docs", "name": "sub-guides" }),
+            ),
+        ),
+        (
+            6u8,
+            (
+                "move_folder",
+                json!({ "folder": "overflow-proj/sub-docs", "toFolder": "overflow-proj/sub-dest" }),
+            ),
+        ),
+        (
+            7u8,
+            (
+                "rename_folder",
+                json!({ "project": proj_handle, "folder": "sub-docs", "name": "sub-guides-proj" }),
+            ),
+        ),
+    ] {
+        let folder_err = local
+            .registry
+            .call_tool_with_inherited_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(direct_run_auth.clone(), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: local.resource.id.clone(),
+                        model: local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: CommandKey::from_bytes([
+                        0xEA, idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                    ]),
+                },
+                Some(full_folders_scope.clone()),
+                tool,
+                args,
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| {
+                panic!("pg={pg}: {tool} (case {idx}) at 256 folder_scopes must fail BudgetExceeded")
+            });
+        assert!(
+            matches!(
+                folder_err.0,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::BudgetExceeded
+            ),
+            "pg={pg}: {tool} (case {idx}) at 256 folder_scopes must fail BudgetExceeded pre-commit, got {:?}",
+            folder_err.0
+        );
+        assert_eq!(
+            fixture
+                .canonical
+                .read_space(&personal.scope().space_id)
+                .await
+                .unwrap()
+                .last_seq,
+            seq_before_folder_ops,
+            "pg={pg}: {tool} (case {idx}) overflow must commit zero canonical writes"
+        );
+    }
+    // Positive control: a strictly project-confined chat (`primary_project: Some(proj_ref)`)
+    // operating inside its own already-recorded project MUST NOT require `(space, None)`
+    // and succeeds cleanly at 256 `folder_scopes`.
+    let confined_rename = local
+        .registry
+        .call_tool_with_inherited_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(direct_run_auth.clone(), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: local.resource.id.clone(),
+                    model: local.model.clone(),
+                    primary_project: Some(proj_ref),
+                },
+                request_key: CommandKey::from_bytes([
+                    0xEA, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            Some(full_folders_scope),
+            "rename_folder",
+            json!({ "folder": "sub-docs", "name": "sub-docs-confined" }),
+        )
+        .await
+        .expect("project-confined rename_folder inside already-recorded project must succeed");
+    assert_eq!(
+        confined_rename.structured_content["outcome"],
+        json!("applied")
+    );
+
+    // 1f. ExternalMcp `create_notes` batch `[ok, PathConflict with links + idempotencyKey]`:
+    //     item 0 committing must NOT clear item 1's tentative `create_link_targets` plan,
+    //     so retrying item 1 with a fixed `fileName` and the SAME `idempotencyKey` succeeds
+    //     instead of failing `IdempotencyKeyReused`.
+    let ext_batch = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEA, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_notes",
+            json!({
+                "project": proj_handle,
+                "notes": [
+                    {
+                        "title": "Batch Item Zero Ok",
+                        "body": "Valid item zero.",
+                    },
+                    {
+                        "title": "Batch Item One Colliding",
+                        "body": "Collides with target-a.md.",
+                        "fileName": "target-a.md",
+                        "idempotencyKey": "item1-retryable-after-conflict",
+                        "links": [{ "relation": "references", "to": edit_target }],
+                    },
+                ],
+            }),
+        )
+        .await
+        .expect("mixed ExternalMcp create_notes batch must return per-item results");
+    assert_eq!(
+        ext_batch.structured_content["results"][0]["ok"],
+        json!(true)
+    );
+    assert_eq!(
+        ext_batch.structured_content["results"][1]["ok"],
+        json!(false)
+    );
+    let ext_retry = local
+        .registry
+        .call_tool(
+            McpInvocationContext {
+                account: human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: CommandKey::from_bytes([
+                    0xEA, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+            },
+            "create_notes",
+            json!({
+                "project": proj_handle,
+                "notes": [
+                    {
+                        "title": "Batch Item One Fixed",
+                        "body": "Fixed filename with same idempotencyKey.",
+                        "fileName": "target-a-fixed.md",
+                        "idempotencyKey": "item1-retryable-after-conflict",
+                        "links": [{ "relation": "references", "to": edit_target }],
+                    },
+                ],
+            }),
+        )
+        .await
+        .expect("retrying uncommitted batch item with same idempotencyKey must not fail IdempotencyKeyReused");
+    assert_eq!(
+        ext_retry.structured_content["results"][0]["ok"],
+        json!(true),
+        "pg={pg}: fixed item 1 retry must succeed cleanly, got {:?}",
+        ext_retry.structured_content
     );
 
     // 2. Proposal `create_notes` must NOT swallow `egress_overflowed` into `Ok(ProposedCreates)`.

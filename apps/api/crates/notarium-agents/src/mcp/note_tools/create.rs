@@ -948,6 +948,7 @@ async fn execute(
     } else {
         None
     };
+    let is_batch = writer_error.is_some();
     let committed = if let Some(committed) = receipt {
         committed
     } else {
@@ -988,7 +989,19 @@ async fn execute(
         call.registry.engine.create_note_at(writer, write).await?
     };
     const LABEL: &str = "notarium.mcp.create-notes-batch.v1";
-    call.mark_write_outcome(committed.replayed);
+    if is_batch {
+        let project_key = ToolCallContext::journal_key(&call.request_key, "create_project");
+        let link_targets_key =
+            ToolCallContext::journal_key(&prepared.command.key, "create_link_targets");
+        let path_suffix_key =
+            ToolCallContext::journal_key(&prepared.command.key, "create_path_suffix");
+        call.mark_batch_item_outcomes(
+            &[&project_key, &link_targets_key, &path_suffix_key],
+            committed.replayed,
+        );
+    } else {
+        call.mark_write_outcome(committed.replayed);
+    }
     super::check_note_receipt(
         LABEL,
         placement.write_scope.scope(),
