@@ -377,7 +377,7 @@ impl ProviderService {
                 .is_ok_and(|c| c.space.kind == SpaceKind::Personal);
         let clock = self.control.clock.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate_inner(
+        self.mutate(
             ctx,
             command,
             super::super::authority::ManagerScope::TargetScoped,
@@ -526,7 +526,7 @@ impl ProviderService {
             .map_err(Clone::clone);
         let clock = self.control.clock.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate_inner(
+        self.mutate(
             ctx,
             command,
             super::super::authority::ManagerScope::Full,
@@ -650,7 +650,7 @@ impl ProviderService {
             .map_err(Clone::clone);
         ctx.budget = budget.context(ctx.budget.request.clone());
         let commit = self
-            .mutate_inner(
+            .mutate(
                 ctx,
                 command,
                 super::super::authority::ManagerScope::Full,

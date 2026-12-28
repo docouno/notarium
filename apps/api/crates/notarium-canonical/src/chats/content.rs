@@ -992,7 +992,7 @@ async fn load_egress_anchors_by_seq_tx(
                     internal_not_committed("encode_egress_anchor_seqs", error.to_string())
                 })?;
                 sqlx::query_scalar(
-                    "SELECT COALESCE(SUM(COALESCE(LENGTH(CAST(branch_egress_json AS BLOB)), 0)), 0)
+                    "SELECT COALESCE(SUM(COALESCE(OCTET_LENGTH(branch_egress_json), 0)), 0)
                      FROM chat_entries
                      WHERE space_id = ?1 AND thread_id = ?2
                        AND entry_seq IN (SELECT value FROM json_each(?3))",
@@ -1120,7 +1120,7 @@ async fn load_egress_anchors_for_space_tx(
                     sep.push_unseparated(")");
                 }
                 qb.push(
-                    ") SELECT COALESCE(SUM(COALESCE(LENGTH(CAST(e.branch_egress_json AS BLOB)), 0)), 0)
+                    ") SELECT COALESCE(SUM(COALESCE(OCTET_LENGTH(e.branch_egress_json), 0)), 0)
                      FROM pairs p
                      JOIN chat_entries e
                        ON e.space_id = ",
@@ -2072,147 +2072,17 @@ fn parse_proposal_meta(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn verify_cas_proposal_model_before_tx(
-    store: &CanonicalStore,
-    scope: &HistoryScope,
-    budget: Option<&CallBudget>,
-    thread: &ChatThreadId,
-    parent_opt: Option<ThreadEntrySeq>,
-    author: &PrincipalId,
-    run_opt: Option<&AgentRunId>,
-    call_id: &str,
-) -> Result<Option<(ThreadEntrySeq, ContentDigest)>, PortError> {
-    let Some(expected_run) = run_opt.map(AgentRunId::as_str) else {
-        return Ok(None);
-    };
-    type ProposalParentPreRow = (
-        Option<i64>,
-        String,
-        i32,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<Vec<u8>>,
-    );
-    let space_id = scope.space_id.clone();
-    let thread_cl = thread.clone();
-    let author_cl = author.as_str().to_owned();
-    let run_cl = expected_run.to_owned();
-    let cas_target: Option<(ThreadEntrySeq, ContentDigest)> = store
-        .with_read_tx_budget(budget, |tx| {
-            Box::pin(async move {
-                let mut cursor = parent_opt;
-                for _ in 0..MAX_TURN_CALLS {
-                    let Some(seq) = cursor else {
-                        return Ok(None);
-                    };
-                    let row: Option<ProposalParentPreRow> = match tx {
-                        BackendConn::Sqlite(conn) => sqlx::query_as(
-                            "SELECT parent_seq,
-                                    CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END,
-                                    body_format, author_id, agent_run_id, inline_text, payload_blake3
-                             FROM chat_entries
-                             WHERE space_id = ? AND thread_id = ? AND entry_seq = ?",
-                        )
-                        .bind(space_id.as_str())
-                        .bind(thread_cl.as_str())
-                        .bind(seq.get() as i64)
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            internal_not_committed("sqlite_proposal_model_pre", err.to_string())
-                        })?,
-                        BackendConn::Postgres(conn) => sqlx::query_as(
-                            "SELECT parent_seq,
-                                    CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END,
-                                    body_format, author_id, agent_run_id, inline_text, payload_blake3
-                             FROM chat_entries
-                             WHERE space_id = $1 AND thread_id = $2 AND entry_seq = $3",
-                        )
-                        .bind(space_id.as_str())
-                        .bind(thread_cl.as_str())
-                        .bind(seq.get() as i64)
-                        .fetch_optional(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            crate::runtime::pg_read_error("pg_proposal_model_pre", err)
-                        })?,
-                    };
-                    let Some((
-                        next_parent,
-                        kind,
-                        body_format,
-                        row_author,
-                        row_run,
-                        inline_text,
-                        payload_blake3,
-                    )) = row
-                    else {
-                        return Ok(None);
-                    };
-                    if row_author != author_cl || row_run.as_deref() != Some(run_cl.as_str()) {
-                        return Ok(None);
-                    }
-                    if kind == "model" && body_format == BodyFormat::Model.db() {
-                        if inline_text.is_some() {
-                            return Ok(None);
-                        }
-                        let Some(raw_digest) = payload_blake3 else {
-                            return Ok(None);
-                        };
-                        let bytes: [u8; 32] = raw_digest.try_into().map_err(|_| {
-                            internal_not_committed(
-                                "corrupt_proposal_model_digest",
-                                "payload_blake3 != 32B",
-                            )
-                        })?;
-                        return Ok(Some((seq, ContentDigest::from_bytes(bytes))));
-                    }
-                    if kind != "tool" {
-                        return Ok(None);
-                    }
-                    cursor = next_parent.map(queue::seq_from_db).transpose()?;
-                }
-                Ok(None)
-            })
-        })
-        .await?;
-    let Some((model_seq, digest)) = cas_target else {
-        return Ok(None);
-    };
-    let blob_bytes = store
-        .read_verified_blob_bounded(scope, digest, budget, MAX_TURN_BYTES as u64)
-        .await?;
-    let text = String::from_utf8(blob_bytes).map_err(|_| {
-        internal_not_committed("corrupt_proposal_model_utf8", "model blob is not UTF-8")
-    })?;
-    let turn = decode_model(&text)?;
-    if !turn
-        .tool_calls
-        .iter()
-        .any(|call| call.id.as_str() == call_id)
-    {
-        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-    }
-    Ok(Some((model_seq, digest)))
-}
+type ProposalModelRow = (ThreadEntrySeq, Option<String>, Option<Vec<u8>>);
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn find_proposal_model_entry_tx(
+async fn find_proposal_model_row_tx(
     tx: &mut BackendConn<'_>,
     space: &SpaceId,
     thread: &ChatThreadId,
     parent_opt: Option<ThreadEntrySeq>,
     author: &PrincipalId,
-    run_opt: Option<&AgentRunId>,
-    call_id: &str,
-    verified_model_blob: Option<(ThreadEntrySeq, ContentDigest)>,
-) -> Result<ThreadEntrySeq, PortError> {
-    let Some(expected_run) = run_opt.map(AgentRunId::as_str) else {
-        return Err(DomainError::validation(ValidationReason::InvalidState).into());
-    };
-    type ProposalParentRow = (
+    expected_run: &str,
+) -> Result<Option<ProposalModelRow>, PortError> {
+    type RawProposalParentRow = (
         Option<i64>,
         String,
         i32,
@@ -2224,9 +2094,9 @@ pub(super) async fn find_proposal_model_entry_tx(
     let mut cursor = parent_opt;
     for _ in 0..MAX_TURN_CALLS {
         let Some(seq) = cursor else {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            return Ok(None);
         };
-        let row: Option<ProposalParentRow> = match tx {
+        let row: Option<RawProposalParentRow> = match tx {
             BackendConn::Sqlite(conn) => sqlx::query_as(
                 "SELECT parent_seq,
                         CASE WHEN checkpoint_stale <> 0 THEN 'redacted' ELSE kind END,
@@ -2264,43 +2134,178 @@ pub(super) async fn find_proposal_model_entry_tx(
             payload_blake3,
         )) = row
         else {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            return Ok(None);
         };
         if row_author != author.as_str() || row_run.as_deref() != Some(expected_run) {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+            return Ok(None);
         }
         if kind == "model" && body_format == BodyFormat::Model.db() {
-            if let Some(inline) = inline_text {
-                let turn = decode_model(&inline)?;
-                if !turn
-                    .tool_calls
-                    .iter()
-                    .any(|call| call.id.as_str() == call_id)
+            return Ok(Some((seq, inline_text, payload_blake3)));
+        }
+        if kind != "tool" {
+            return Ok(None);
+        }
+        cursor = next_parent.map(queue::seq_from_db).transpose()?;
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify_cas_proposal_model_before_tx(
+    store: &CanonicalStore,
+    scope: &HistoryScope,
+    auth: &EngineAuthContext,
+    preconditions: &Preconditions,
+    budget: Option<&CallBudget>,
+    thread: &ChatThreadId,
+    parent: ThreadEntrySeq,
+    call_id: &str,
+    boundary: &crate::runtime::taint::BoundaryTaint,
+) -> Result<Option<(ThreadEntrySeq, ContentDigest)>, PortError> {
+    let notarium_core::auth::PrincipalKind::AgentRun(run) = auth.kind() else {
+        return Ok(None);
+    };
+    let parent_opt = (parent != ThreadEntrySeq::ZERO).then_some(parent);
+    let space_id = scope.space_id.clone();
+    let scope_cl = scope.clone();
+    let auth_cl = auth.clone();
+    let prec_rev = preconditions.revision.clone();
+    let thread_cl = thread.clone();
+    let run_cl = run.clone();
+    let store_cl = store.clone();
+    let pre: Option<(ThreadEntrySeq, ContentDigest, u32)> = store
+        .with_read_tx_budget(budget, |tx| {
+            Box::pin(async move {
+                let Ok(live_space) = load_space_record(tx, &space_id).await else {
+                    return Ok(None);
+                };
+                if live_space.scope != scope_cl
+                    || live_space.space.kind != notarium_core::auth::SpaceKind::Personal
+                    || super::authorize_chat_write_on_space(&auth_cl, &live_space.space).is_err()
                 {
-                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
+                    return Ok(None);
                 }
-            } else {
+                let Ok(th) = super::load_thread_head_tx(tx, &space_id, &thread_cl).await else {
+                    return Ok(None);
+                };
+                if th.kind != notarium_core::ports::ChatThreadKind::Personal {
+                    return Ok(None);
+                }
+                let Ok(thread_taint) = super::admit_thread(
+                    &auth_cl,
+                    &live_space.space,
+                    &th,
+                    super::ThreadAccessMode::Mutate,
+                ) else {
+                    return Ok(None);
+                };
+                let taint_bits = thread_taint.bits();
+                thread_taint.discard();
+                if queue::authorize_run_claim(&store_cl, &live_space, &th, &run_cl).is_err()
+                    || (th.active_run_id.is_some() && parent != th.head_leaf_seq)
+                    || prec_rev.as_ref().is_some_and(|exp| *exp != th.head_rev_id)
+                {
+                    return Ok(None);
+                }
+                let Some((seq, inline_text, payload_blake3)) = find_proposal_model_row_tx(
+                    tx,
+                    &space_id,
+                    &thread_cl,
+                    parent_opt,
+                    auth_cl.principal(),
+                    run_cl.as_str(),
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                if inline_text.is_some() {
+                    return Ok(None);
+                }
                 let Some(raw_digest) = payload_blake3 else {
-                    return Err(internal_not_committed(
-                        "corrupt_proposal_model_body",
-                        "model chat entry missing both inline_text and payload_blake3",
-                    ));
+                    return Ok(None);
                 };
                 let bytes: [u8; 32] = raw_digest.try_into().map_err(|_| {
                     internal_not_committed("corrupt_proposal_model_digest", "payload_blake3 != 32B")
                 })?;
-                if verified_model_blob != Some((seq, ContentDigest::from_bytes(bytes))) {
-                    return Err(DomainError::validation(ValidationReason::InvalidState).into());
-                }
-            }
-            return Ok(seq);
-        }
-        if kind != "tool" {
+                Ok(Some((seq, ContentDigest::from_bytes(bytes), taint_bits)))
+            })
+        })
+        .await?;
+    let Some((model_seq, digest, taint_bits)) = pre else {
+        return Ok(None);
+    };
+    boundary.stage_bits(taint_bits);
+    let blob_bytes = match store
+        .read_verified_blob_bounded(scope, digest, budget, MAX_TURN_BYTES as u64)
+        .await
+    {
+        Ok(bytes) => bytes,
+        // Defer concurrent redaction/retirement so `submit_with_replay` can
+        // replay an already-committed receipt or fail closed inside the tx.
+        Err(PortError::Domain(DomainError::ResourceNotFound)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let text = String::from_utf8(blob_bytes).map_err(|_| {
+        internal_not_committed("corrupt_proposal_model_utf8", "model blob is not UTF-8")
+    })?;
+    let turn = decode_model(&text)?;
+    if !turn
+        .tool_calls
+        .iter()
+        .any(|call| call.id.as_str() == call_id)
+    {
+        // Defer rejection to `find_proposal_model_entry_tx` inside
+        // `append_chat_tx` so idempotency, admission, taint, and error
+        // precedence match inline `ModelTurn`s exactly.
+        return Ok(None);
+    }
+    Ok(Some((model_seq, digest)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn find_proposal_model_entry_tx(
+    tx: &mut BackendConn<'_>,
+    space: &SpaceId,
+    thread: &ChatThreadId,
+    parent_opt: Option<ThreadEntrySeq>,
+    author: &PrincipalId,
+    run_opt: Option<&AgentRunId>,
+    call_id: &str,
+    verified_model_blob: Option<(ThreadEntrySeq, ContentDigest)>,
+) -> Result<ThreadEntrySeq, PortError> {
+    let Some(expected_run) = run_opt.map(AgentRunId::as_str) else {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    };
+    let Some((seq, inline_text, payload_blake3)) =
+        find_proposal_model_row_tx(tx, space, thread, parent_opt, author, expected_run).await?
+    else {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    };
+    if let Some(inline) = inline_text {
+        let turn = decode_model(&inline)?;
+        if !turn
+            .tool_calls
+            .iter()
+            .any(|call| call.id.as_str() == call_id)
+        {
             return Err(DomainError::validation(ValidationReason::InvalidState).into());
         }
-        cursor = next_parent.map(queue::seq_from_db).transpose()?;
+    } else {
+        let Some(raw_digest) = payload_blake3 else {
+            return Err(internal_not_committed(
+                "corrupt_proposal_model_body",
+                "model chat entry missing both inline_text and payload_blake3",
+            ));
+        };
+        let bytes: [u8; 32] = raw_digest.try_into().map_err(|_| {
+            internal_not_committed("corrupt_proposal_model_digest", "payload_blake3 != 32B")
+        })?;
+        if verified_model_blob != Some((seq, ContentDigest::from_bytes(bytes))) {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
     }
-    Err(DomainError::validation(ValidationReason::InvalidState).into())
+    Ok(seq)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -90,6 +90,22 @@ pub struct SearchDocumentTarget {
 }
 
 impl SearchIndexedNote {
+    fn apply_refreshed_placement(
+        &mut self,
+        head: &SearchHead,
+        original: Option<(ResourceFacts, Lifecycle)>,
+    ) -> Result<(), PortError> {
+        let is_head = self.document.revision() == &head.revision;
+        if !is_head && let Some((facts, lifecycle)) = original {
+            self.document.bind_original(facts, lifecycle)?;
+        }
+        self.remote_indexable &=
+            is_head && head.active && head.facts.project == self.enclosing_project;
+        self.document
+            .bind_current(head.facts.clone(), Lifecycle::Active)?;
+        Ok(())
+    }
+
     // A concurrent edit during CAS is not a purge. Keep the selected cut
     // and bind the newly historical revision to its original placement.
     async fn refresh_placement(
@@ -102,24 +118,23 @@ impl SearchIndexedNote {
         origins: &mut HistoricalFolderCache,
     ) -> Result<(), PortError> {
         let is_head = self.document.revision() == &head.revision;
-        if !is_head && let Some(origin) = deferred {
-            let (facts, lifecycle) = origin
-                .load(
-                    tx,
-                    space,
-                    live_folders,
-                    origins,
-                    self.document.class(),
-                    &self.note_id,
-                )
-                .await?;
-            self.document.bind_original(facts, lifecycle)?;
-        }
-        self.remote_indexable &=
-            is_head && head.active && head.facts.project == self.enclosing_project;
-        self.document
-            .bind_current(head.facts.clone(), Lifecycle::Active)?;
-        Ok(())
+        let original = if !is_head && let Some(origin) = deferred {
+            Some(
+                origin
+                    .load(
+                        tx,
+                        space,
+                        live_folders,
+                        origins,
+                        self.document.class(),
+                        &self.note_id,
+                    )
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.apply_refreshed_placement(head, original)
     }
 }
 
@@ -445,15 +460,20 @@ impl CanonicalStore {
                         if let Some((pending, _)) = &mut row {
                             if filter_cut.is_some() {
                                 refresh_overlay_fields(&mut pending.meta, schema.as_ref());
+                            } else {
+                                // Outside overlay hydration, `evaluated_fields` are unused;
+                                // free their allocation immediately to avoid retaining large
+                                // field keys across duplicate/batch entries.
+                                let _ = std::mem::take(&mut pending.meta.evaluated_fields);
                             }
-                            // Drop metadata fields not needed for search carrier hydration
-                            // before accumulating `slots` so duplicate/large metadata cannot
-                            // inflate memory ahead of byte-budget truncation. Keep `title`
+                            // Free metadata buffers not needed for search carrier hydration
+                            // before accumulating `slots` (using `take` rather than `clear`
+                            // so heap capacity is released immediately). Keep `title`
                             // because `SearchIndexedNote.title` feeds search cards and overlay hits.
                             pending.meta.raw_fields = None;
-                            pending.meta.diagnostics.clear();
-                            pending.meta.slug.clear();
-                            pending.meta.slug_fold.clear();
+                            let _ = std::mem::take(&mut pending.meta.diagnostics);
+                            let _ = std::mem::take(&mut pending.meta.slug);
+                            let _ = std::mem::take(&mut pending.meta.slug_fold);
                         }
                         let sz = row.as_ref().map_or(0, |(p, _)| p.meta.byte_size);
                         match byte_budget {
@@ -530,50 +550,90 @@ impl CanonicalStore {
             rows.push(item?);
         }
         drop(fetched);
-        tx_budget.remaining = deadline.remaining(&budget)?.min(Duration::from_millis(250));
-        self.with_read_tx_budget(Some(&tx_budget), |tx| {
-            Box::pin(async move {
-                let space = active_space(tx, &scope).await?;
-                let mut ids = Vec::new();
-                let mut seen = std::collections::BTreeSet::new();
-                for (key, row) in &rows {
-                    if row.is_some() && seen.insert(key.clone()) {
-                        ids.push(key.clone());
-                    }
+        let mut live_ids = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut checks = Vec::new();
+        for (idx, (key, row)) in rows.iter().enumerate() {
+            let Some(SearchTargetNote { note, deferred, .. }) = row else {
+                continue;
+            };
+            if seen.insert(key.clone()) {
+                live_ids.push(key.clone());
+            }
+            checks.push((
+                idx,
+                key.clone(),
+                note.document.revision().clone(),
+                note.document.class(),
+                deferred.clone(),
+            ));
+        }
+        if checks.is_empty() {
+            return Ok(rows);
+        }
+        // Retry only the short visibility read transaction when its 250 ms
+        // slice expires while the caller's overall deadline remains open, so
+        // callers never re-read already hydrated CAS blobs past the byte cap.
+        let (live, mut resolved_origins) = loop {
+            tx_budget.remaining = deadline.remaining(&budget)?.min(Duration::from_millis(250));
+            let scope_check = scope.clone();
+            let auth_check = auth.clone();
+            let ids_check = live_ids.clone();
+            let checks_in = checks.clone();
+            match self
+                .with_read_tx_budget(Some(&tx_budget), |tx| {
+                    Box::pin(async move {
+                        let space = active_space(tx, &scope_check).await?;
+                        let mut folders = FolderAncestryCache::default();
+                        let live = live_search_batch(tx, &space, &ids_check, &mut folders).await?;
+                        let mut origins = HistoricalFolderCache::default();
+                        let mut resolved = BTreeMap::new();
+                        for (idx, key, rev, class, deferred) in checks_in {
+                            let Some(head) = live.get(&key).filter(|head| {
+                                head.active && auth_check.can_view_resource(&head.facts).is_ok()
+                            }) else {
+                                continue;
+                            };
+                            if rev != head.revision
+                                && let Some(origin) = deferred
+                            {
+                                let loaded = origin
+                                    .load(tx, &space, &folders, &mut origins, class, &key)
+                                    .await?;
+                                resolved.insert(idx, loaded);
+                            }
+                        }
+                        Ok((live, resolved))
+                    })
+                })
+                .await
+            {
+                Ok(checked) => break checked,
+                Err(PortError::DeadlineExceeded(_)) if deadline.remaining(&budget).is_ok() => {
+                    continue;
                 }
-                let mut folders = FolderAncestryCache::default();
-                let live = live_search_batch(tx, &space, &ids, &mut folders).await?;
-                let mut origins = HistoricalFolderCache::default();
-                for (key, row) in &mut rows {
-                    let Some(SearchTargetNote { note, deferred, .. }) = row else {
-                        continue;
-                    };
-                    let Some(head) = live
-                        .get(key)
-                        .filter(|head| head.active && auth.can_view_resource(&head.facts).is_ok())
-                    else {
-                        *row = None;
-                        continue;
-                    };
-                    note.refresh_placement(
-                        tx,
-                        &space,
-                        &folders,
-                        head,
-                        deferred.as_ref(),
-                        &mut origins,
-                    )
-                    .await?;
-                    if note.document.revision() != &head.revision
-                        && note.document.metadata().can_view(&auth).is_err()
-                    {
-                        *row = None;
-                    }
-                }
-                Ok(rows)
-            })
-        })
-        .await
+                Err(err) => return Err(err),
+            }
+        };
+        for (idx, (key, row)) in rows.iter_mut().enumerate() {
+            let Some(SearchTargetNote { note, .. }) = row else {
+                continue;
+            };
+            let Some(head) = live
+                .get(key)
+                .filter(|head| head.active && auth.can_view_resource(&head.facts).is_ok())
+            else {
+                *row = None;
+                continue;
+            };
+            note.apply_refreshed_placement(head, resolved_origins.remove(&idx))?;
+            if note.document.revision() != &head.revision
+                && note.document.metadata().can_view(&auth).is_err()
+            {
+                *row = None;
+            }
+        }
+        Ok(rows)
     }
 
     /// Check whether a durable search cut still describes retained history.
@@ -770,8 +830,8 @@ impl CanonicalStore {
                         &visible,
                         |mut rev| {
                             rev.metadata.raw_fields = None;
-                            rev.metadata.evaluated_fields.clear();
-                            rev.metadata.diagnostics.clear();
+                            let _ = std::mem::take(&mut rev.metadata.evaluated_fields);
+                            let _ = std::mem::take(&mut rev.metadata.diagnostics);
                             rev
                         },
                     )
@@ -1119,6 +1179,12 @@ async fn load_exact_note(
             "expected note metadata",
         ));
     };
+    if meta.note_id != *note {
+        return Err(internal_not_committed(
+            "search_exact_revision",
+            "note revision identity does not match target",
+        ));
+    }
     if meta.doc_class == DocClass::EncryptedNote || meta.lifecycle != Lifecycle::Active {
         return Ok(None);
     }
@@ -1218,7 +1284,7 @@ async fn load_projected_search_rows(
         meta.slug = String::new();
         meta.slug_fold = String::new();
         meta.raw_fields = None;
-        meta.evaluated_fields.clear();
+        let _ = std::mem::take(&mut meta.evaluated_fields);
         meta.diagnostics = Vec::new();
         (
             meta,

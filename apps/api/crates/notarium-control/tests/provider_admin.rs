@@ -634,16 +634,31 @@ async fn administration(pg: bool) {
             "expected InvalidState on delete-provider-credential replay ({case_label}), got {del_tampered:?}"
         );
     }
-    // Tampering a revoking sibling (`update-provider-credential`) saved.events must also fail closed.
-    let upd_sql = if pg {
-        "UPDATE v1_control.control_commands SET safe_result=replace(safe_result, '\"events\":[', $1) WHERE target='update-provider-credential'"
+    // Tampering a revoking sibling (`update-provider-credential`) by replacing its
+    // single event ID with another valid v1 ID (preserving array length == 1) must
+    // still fail closed, proving exact deterministic event-ID validation rather than
+    // a mere length check.
+    let upd_select = if pg {
+        "SELECT safe_result FROM v1_control.control_commands WHERE target='update-provider-credential'"
     } else {
-        "UPDATE control_commands SET safe_result=replace(safe_result, '\"events\":[', $1) WHERE target='update-provider-credential'"
+        "SELECT safe_result FROM control_commands WHERE target='update-provider-credential'"
     };
-    let injected_prefix = format!("\"events\":[\"{bogus_v1_event}\",");
+    let mut upd_json: serde_json::Value =
+        serde_json::from_str(&fixture.observer.text(upd_select).await).unwrap();
+    assert_eq!(
+        upd_json["events"].as_array().map(Vec::len),
+        Some(1),
+        "update-provider-credential must store exactly one revocation event"
+    );
+    upd_json["events"] = serde_json::json!([bogus_v1_event.to_string()]);
+    let upd_sql = if pg {
+        "UPDATE v1_control.control_commands SET safe_result=$1 WHERE target='update-provider-credential'"
+    } else {
+        "UPDATE control_commands SET safe_result=$1 WHERE target='update-provider-credential'"
+    };
     fixture
         .observer
-        .execute_with_arg(upd_sql, &injected_prefix)
+        .execute_with_arg(upd_sql, &upd_json.to_string())
         .await;
     let upd_tampered = provider
         .update_credential(

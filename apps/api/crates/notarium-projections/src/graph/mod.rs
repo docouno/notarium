@@ -29,10 +29,12 @@ pub(crate) trait GraphAdjacency {
     fn note_id_str(&self, node: u32) -> Option<&str>;
     fn outgoing(&self, node: u32) -> impl Iterator<Item = u32> + Send + '_;
     fn incoming(&self, node: u32) -> impl Iterator<Item = u32> + Send + '_;
-    fn cluster_key(&self, node: u32) -> Option<ClusterKey<'_>>;
+    fn cluster_key(&self, node: u32) -> Option<ClusterKey>;
 
     fn cluster_members(&self, cluster: &ClusterId) -> DomainResult<Option<Bitmap>> {
-        let target = ClusterKey::from_borrowed(cluster);
+        let Some(target) = ClusterKey::try_from_id(cluster) else {
+            return Ok(None);
+        };
         let members = (0..self.node_count())
             .filter(|&node| self.cluster_key(node) == Some(target))
             .collect::<Bitmap>();
@@ -80,7 +82,7 @@ impl GraphAdjacency for IndexView {
         self.incoming(node)
     }
 
-    fn cluster_key(&self, node: u32) -> Option<ClusterKey<'_>> {
+    fn cluster_key(&self, node: u32) -> Option<ClusterKey> {
         self.cluster_key(node)
     }
 
@@ -130,9 +132,9 @@ impl GraphAdjacency for SettledGraph<'_> {
         self.index.incoming(node)
     }
 
-    fn cluster_key(&self, node: u32) -> Option<ClusterKey<'_>> {
+    fn cluster_key(&self, node: u32) -> Option<ClusterKey> {
         match self.settlement {
-            Some(settlement) => settlement.cluster(node).map(ClusterKey::from_borrowed),
+            Some(settlement) => settlement.cluster(node).and_then(ClusterKey::try_from_id),
             None => self.index.cluster_key(node),
         }
     }
@@ -196,11 +198,11 @@ impl GraphAdjacency for GraphBuild<'_> {
             .copied()
     }
 
-    fn cluster_key(&self, node: u32) -> Option<ClusterKey<'_>> {
+    fn cluster_key(&self, node: u32) -> Option<ClusterKey> {
         self.sections
             .clusters
             .get(node as usize)
-            .and_then(|entry| entry.as_ref().map(ClusterKey::from_borrowed))
+            .and_then(|entry| entry.as_ref().and_then(ClusterKey::try_from_id))
     }
 }
 
@@ -302,7 +304,7 @@ fn superclusters(
     hidden: u64,
     scan: &mut GraphScan<'_>,
 ) -> Result<GraphPlan, PortError> {
-    let mut cluster_slots = HashMap::<ClusterKey<'_>, usize>::new();
+    let mut cluster_slots = HashMap::<ClusterKey, usize>::new();
     let mut clusters: Vec<(ClusterId, Bitmap)> = Vec::new();
     let mut unclustered = 0u64;
     for dense in visible.iter() {

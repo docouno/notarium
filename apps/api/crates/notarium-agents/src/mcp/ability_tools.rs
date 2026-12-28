@@ -1900,28 +1900,34 @@ async fn list_with_project(
                             .pinned_write_space()
                             .is_some_and(|pin| pin != space_id)))
         };
+        enum RawStage2Space {
+            ById(SpaceId),
+            ByHistory(HistoryScope),
+        }
+        let mut explicit_raw: Option<RawStage2Space> = None;
+        let mut project_raw: Option<RawStage2Space> = None;
         let resolved_explicit_space = if let Some(sp) = args.space.as_deref() {
-            // Check cross-Space cursor compatibility BEFORE confining the
-            // target Space so an incompatible cursor never touches provider
-            // selection or records foreign witnesses for Space B.
-            let resolved_space = if let Ok(id) = SpaceId::parse(sp)
+            // Keep all Stage 2 cursor-compatibility checks strictly
+            // pre-confinement so incompatible selectors/cursors never touch
+            // catalog/provider state or record foreign witnesses.
+            if let Ok(id) = SpaceId::parse(sp)
                 && call.auth.spaces().contains_key(&id)
             {
                 if cross_space_mismatch(&id) {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                resolve_ability_space_by_id(call, &id, Some(&mut err_witnesses)).await?
+                explicit_raw = Some(RawStage2Space::ById(id.clone()));
+                Some(id)
             } else {
                 check_static_foreign_ability_space_id(call, sp)?;
                 let history = session::space_history_by_slug(call, sp).await?;
                 if cross_space_mismatch(&history.space_id) {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                confine_ability_space_history(call, history, Some(&mut err_witnesses)).await?
-            };
-            let space_id = resolved_space.scope().space_id.clone();
-            preloaded_explicit_space = Some(resolved_space);
-            Some(space_id)
+                let space_id = history.space_id.clone();
+                explicit_raw = Some(RawStage2Space::ByHistory(history));
+                Some(space_id)
+            }
         } else {
             None
         };
@@ -1975,41 +1981,20 @@ async fn list_with_project(
             has_project_target = true;
         } else if let Some(handle) = args.project.as_deref() {
             let (space_slug, _) = session::project_handle(handle)?;
-            let resolved_space = if let Some(explicit) = preloaded_explicit_space.as_ref()
+            if explicit_raw.is_some()
                 && args
                     .space
                     .as_deref()
                     .is_some_and(|sp| matches_space_slug_only(call, sp, space_slug))
             {
-                explicit.clone()
+                // Reuse the already resolved explicit Space after Stage 2 gates.
             } else {
                 let history = session::space_history_by_slug(call, space_slug).await?;
                 if cross_space_mismatch(&history.space_id) {
                     return Err(DomainError::ResourceNotFound.into());
                 }
-                confine_ability_space_history(call, history, Some(&mut err_witnesses)).await?
-            };
-            let space_id = resolved_space.scope().space_id.clone();
-            if cross_space_mismatch(&space_id) {
-                return Err(DomainError::ResourceNotFound.into());
+                project_raw = Some(RawStage2Space::ByHistory(history));
             }
-            if let Some(explicit) = preloaded_explicit_space.as_ref()
-                && explicit.scope().space_id == space_id
-                && let Err(err) = explicit.scope().check(resolved_space.scope())
-            {
-                let mut tmp_cache = std::collections::HashMap::new();
-                tmp_cache.insert(space_id.clone(), Some(resolved_space.clone()));
-                let settled = settle_foreign_incarnation_mismatch(
-                    call,
-                    &resolved_space,
-                    &mut tmp_cache,
-                    &mut err_witnesses,
-                    err.into(),
-                )
-                .await;
-                return Err(settled);
-            }
-            preloaded_project_space = Some(resolved_space);
             has_project_target = true;
         } else if let Some(space_id) = resolved_explicit_space.as_ref() {
             let grant_root = call
@@ -2079,6 +2064,51 @@ async fn list_with_project(
         }
         if has_project_target != saved.resolved_project.is_some() {
             return Err(invalid(ValidationReason::CursorScopeMismatch));
+        }
+        if let Some(raw) = explicit_raw {
+            preloaded_explicit_space = Some(match raw {
+                RawStage2Space::ById(id) => {
+                    resolve_ability_space_by_id(call, &id, Some(&mut err_witnesses)).await?
+                }
+                RawStage2Space::ByHistory(history) => {
+                    confine_ability_space_history(call, history, Some(&mut err_witnesses)).await?
+                }
+            });
+        }
+        if let Some(raw) = project_raw {
+            let resolved_space = match raw {
+                RawStage2Space::ById(id) => {
+                    resolve_ability_space_by_id(call, &id, Some(&mut err_witnesses)).await?
+                }
+                RawStage2Space::ByHistory(history) => {
+                    confine_ability_space_history(call, history, Some(&mut err_witnesses)).await?
+                }
+            };
+            if let Some(explicit) = preloaded_explicit_space.as_ref()
+                && explicit.scope().space_id == resolved_space.scope().space_id
+                && let Err(err) = explicit.scope().check(resolved_space.scope())
+            {
+                let mut tmp_cache = std::collections::HashMap::new();
+                tmp_cache.insert(
+                    resolved_space.scope().space_id.clone(),
+                    Some(resolved_space.clone()),
+                );
+                let settled = settle_foreign_incarnation_mismatch(
+                    call,
+                    &resolved_space,
+                    &mut tmp_cache,
+                    &mut err_witnesses,
+                    err.into(),
+                )
+                .await;
+                return Err(settled);
+            }
+            preloaded_project_space = Some(resolved_space);
+        } else if args.project.is_some()
+            && project_ref.is_none()
+            && let Some(explicit) = preloaded_explicit_space.as_ref()
+        {
+            preloaded_project_space = Some(explicit.clone());
         }
     }
     let system_only = args.scope == Some(ScopeFilter::System) && view == View::Authoring;

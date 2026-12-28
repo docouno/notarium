@@ -106,7 +106,7 @@ pub(super) async fn align_for_handoff(
         let active = active_plain(&target)?;
         // Isolated (degree-0) notes legitimately carry `None` cluster membership;
         // missing note identity across aligned cuts remains an error.
-        let inherited = |dense| -> Result<Option<crate::index::ClusterKey<'_>>, PortError> {
+        let inherited = |dense| -> Result<Option<crate::index::ClusterKey>, PortError> {
             let note = graph.note_id_str(dense).ok_or_else(invalid_cluster)?;
             let old = source.lookup_str(note).ok_or_else(invalid_cluster)?;
             Ok(source.cluster_key(old))

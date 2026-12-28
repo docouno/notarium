@@ -79,7 +79,7 @@ impl ScheduleRunGuard {
         }
         let project = keeper_project_folder_id.map(FolderId::parse).transpose()?;
         let expected = schedule_log_id(
-            &ScheduleId::parse(schedule_id)?,
+            &ScheduleId::parse_v1(schedule_id)?,
             &self.owner_id,
             &schedule_space,
             project.as_ref(),
@@ -365,11 +365,12 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             scope_id,
             model_kind,
             resource_id,
+            model_id,
             revision,
-            ..
         } => {
             PrincipalId::parse(owner_id)?;
             ProviderResourceId::parse_v1(resource_id)?;
+            notarium_core::ids::ModelProfileId::parse_v1(model_id)?;
             if !matches!(model_kind.as_str(), "completion" | "embedding") || *revision < 0 {
                 return Err(invalid(ValidationReason::InvalidState));
             }
@@ -461,7 +462,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             RequestId::parse_v1(request_id)?;
             PrincipalId::parse(principal)?;
             if let Some(agent) = agent {
-                AgentRunId::parse(agent)?;
+                AgentRunId::parse_v1(agent)?;
             }
             parse::<AgentOperation>(&serde_json::to_string(tool).expect("string"))?;
             parse::<AgentTransport>(&serde_json::to_string(transport).expect("string"))?;
@@ -524,7 +525,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             RequestId::parse_v1(retrieval_id)?;
             PrincipalId::parse(principal)?;
             if let Some(agent) = agent {
-                AgentRunId::parse(agent)?;
+                AgentRunId::parse_v1(agent)?;
             }
             if let Some(call) = call_id {
                 RequestId::parse_v1(call)?;
@@ -561,7 +562,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             note_refs,
             ..
         } => {
-            ContextSetId::parse(set_id)?;
+            ContextSetId::parse_v1(set_id)?;
             let notes: Vec<NoteRef> = parse(note_refs)?;
             if notes.len() > 200 || name.is_empty() || name.chars().count() > 128 {
                 return Err(invalid(ValidationReason::InvalidLimit));
@@ -575,7 +576,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             owner_id,
             ..
         } => {
-            ContextSetId::parse(set_id)?;
+            ContextSetId::parse_v1(set_id)?;
             scope(target_kind, target_id, target_space, owner_id)?;
         }
         TargetRecord::ContextScopePins {
@@ -597,7 +598,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             scope(target_kind, target_id, target_space, owner_id)?;
             match entry_kind.as_str() {
                 "set" => {
-                    ContextSetId::parse(entry_ref)?;
+                    ContextSetId::parse_v1(entry_ref)?;
                 }
                 "note" => {
                     canonical::<NoteRef>(entry_ref)?;

@@ -68,6 +68,8 @@ impl ControlOperationsRow {
     ) -> Result<(PendingLifecycle, Option<SpaceReceipt>), PortError> {
         let (pending, receipt) = self.decode_operation::<PendingLifecycle>("lifecycle")?;
         if pending.version != 1
+            || !pending.key.is_v1()
+            || !pending.event.is_v1()
             || pending.scope.space_id.as_str() != self.target_space
             || pending.lifecycle == SpaceLifecycle::Closing
             || pending.revision != next(pending.expected.get() as i64)?
@@ -77,6 +79,14 @@ impl ControlOperationsRow {
                 .as_ref()
                 .is_some_and(|result| !pending.matches_result(&result.0, &result.1))
         {
+            return Err(invalid(ValidationReason::InvalidState));
+        }
+        let command = Command::new(
+            pending.identity(),
+            "change-space-lifecycle",
+            (&pending.scope, pending.lifecycle),
+        )?;
+        if pending.event != command.revocation_event_id(0) {
             return Err(invalid(ValidationReason::InvalidState));
         }
         Ok((pending, receipt))

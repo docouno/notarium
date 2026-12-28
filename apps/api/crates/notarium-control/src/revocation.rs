@@ -391,6 +391,9 @@ impl CancellationRegistry {
         }
         let mut deduped = BTreeMap::new();
         for vs in selectors {
+            if !vs.selector.is_v1() {
+                return Err(DomainError::validation(ValidationReason::InvalidId).into());
+            }
             // Retain the lowest observed version if a caller passes the same
             // selector twice so revocation checks remain conservative.
             deduped
@@ -568,6 +571,9 @@ impl SessionRevocationPort for CancellationRegistry {
     ) -> PortFuture<'_, ()> {
         Box::pin(async move {
             ctx.authority.require(ServicePurpose::Revocation)?;
+            if !selector.is_v1() {
+                return Err(DomainError::validation(ValidationReason::InvalidId).into());
+            }
             if ctx.budget.cancellation.is_cancelled() {
                 return Err(revocation_cancelled());
             }

@@ -2463,6 +2463,7 @@ pub(crate) struct RevisionAccess {
 
 /// Only resolve the write-time placement if a selected head actually
 /// becomes historical between reading its metadata and loading the blob.
+#[derive(Clone)]
 pub(crate) struct DeferredOrigin {
     at: SpaceSeq,
     parent: FolderId,

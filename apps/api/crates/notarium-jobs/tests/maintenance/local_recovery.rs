@@ -159,6 +159,89 @@ async fn creation_receipts_must_match_the_archive_and_unpublished_installation()
         reject(bytes, ValidationReason::InvalidArchive).await;
     }
 
+    // Consistent legacy 12-char installation_id across BOTH manifest.json and
+    // control.sqlite (`v1_storage_epoch`) must be rejected by both `run_fsck`
+    // and `run_restore` before creating any target directory or journal.
+    let legacy_inst = "abcdefghijkl";
+    let legacy_bytes = {
+        let patched_control = change_sqlite_archive(&archive, &scratch.0, "control", |db| {
+            assert_eq!(
+                db.execute(
+                    "UPDATE v1_storage_epoch SET installation_id=?1 WHERE singleton=1",
+                    [legacy_inst],
+                )
+                .unwrap(),
+                1
+            );
+        });
+        let mut src = zip::ZipArchive::new(patched_control).unwrap();
+        let read_entry = |z: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str| {
+            let mut buf = Vec::new();
+            z.by_name(name).unwrap().read_to_end(&mut buf).unwrap();
+            buf
+        };
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&read_entry(&mut src, "manifest.json")).unwrap();
+        manifest["installation"] = serde_json::Value::String(legacy_inst.into());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .large_file(true);
+        let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in [
+            ("manifest.json", serde_json::to_vec(&manifest).unwrap()),
+            ("db/control", read_entry(&mut src, "db/control")),
+            ("db/canonical", read_entry(&mut src, "db/canonical")),
+            ("cas/index", read_entry(&mut src, "cas/index")),
+            ("cas/data", read_entry(&mut src, "cas/data")),
+        ] {
+            out.start_file(name, opts).unwrap();
+            out.write_all(&data).unwrap();
+        }
+        out.finish().unwrap()
+    };
+    let fsck_err = run_fsck(
+        authority(ServicePurpose::Fsck),
+        FsckInput::Archive(ArchiveInput::new(Cursor::new(legacy_bytes.get_ref().clone())).unwrap()),
+        &source.keyring(),
+        sqlite_backup_options(),
+    )
+    .await
+    .expect_err("run_fsck must reject archive with legacy 12-char installation_id");
+    assert!(
+        matches!(
+            fsck_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if matches!(
+                    diagnostic.reason,
+                    ValidationReason::InvalidId | ValidationReason::InvalidArchive
+                )
+        ),
+        "expected InvalidId/InvalidArchive from run_fsck on legacy installation_id, got {fsck_err:?}"
+    );
+    let restore_err = restore(
+        ArchiveInput::new(legacy_bytes).unwrap(),
+        &DataRoot::new(parent.join("target")),
+        RestoreKeyring::External(source.keyring()),
+    )
+    .await
+    .expect_err("run_restore must reject archive with legacy 12-char installation_id");
+    assert!(
+        matches!(
+            restore_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if matches!(
+                    diagnostic.reason,
+                    ValidationReason::InvalidId | ValidationReason::InvalidArchive
+                )
+        ),
+        "expected InvalidId/InvalidArchive from run_restore on legacy installation_id, got {restore_err:?}"
+    );
+    assert_eq!(
+        fs::read_dir(&parent).unwrap().count(),
+        0,
+        "legacy installation_id archive must fail BEFORE creating any restore directory/journal"
+    );
+
     for existing in [false, true] {
         let root = DataRoot::new(parent.join(if existing { "existing" } else { "absent" }));
         let keyring = if existing {

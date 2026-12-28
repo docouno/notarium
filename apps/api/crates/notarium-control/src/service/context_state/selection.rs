@@ -845,7 +845,7 @@ impl ControlService {
                         let mut parsed_homes: Vec<Option<SpaceId>> = Vec::with_capacity(batch_len);
                         for qrow in &batch {
                             if qrow.kind == "set" {
-                                let _set_id = ContextSetId::parse(&qrow.entity)?;
+                                let _set_id = ContextSetId::parse_v1(&qrow.entity)?;
                                 let home = SpaceId::parse(&qrow.set_home)?;
                                 if let Some(grant) = current.auth().spaces().get(&home)
                                     && !grant.read_classes.is_empty()
@@ -1005,7 +1005,7 @@ impl ControlService {
                         {
                             continue;
                         }
-                        ContextEntry::Set(ContextSetId::parse(&row.entity)?)
+                        ContextEntry::Set(ContextSetId::parse_v1(&row.entity)?)
                     }
                     "note" => {
                         let note = NoteRef {

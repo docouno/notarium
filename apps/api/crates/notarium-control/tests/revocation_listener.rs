@@ -608,7 +608,7 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
                 "event_id": &valid_v1_event_id,
                 "selector": &legacy_cred_selector,
                 "authority_version": 1u64,
-                "reason": "credential_revoked",
+                "reason": "credential_removed",
             }),
         ),
     ] {
@@ -639,6 +639,105 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
             &format!("{label} must record listener failure"),
         )
         .await;
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // 1b. Positive control: valid v1 CredentialId with `credential_removed`
+    //     must be accepted and cancel a registered listener without incrementing
+    //     `listener_failures`, while direct `register_sync`/`revoke` on a legacy
+    //     CredentialId must fail closed with `InvalidId`.
+    {
+        let valid_cred_selector = RevocationSelector::Credential(
+            notarium_core::ids::CredentialId::from_bytes([0x42; 16]),
+        );
+        let secondary = CancellationRegistry::new();
+        let legacy_reg_err = secondary.register_sync(
+            &maintenance_ctx(88),
+            vec![VersionedSelector {
+                selector: legacy_cred_selector.clone(),
+                observed_version: 0,
+            }],
+            Cancellation::default(),
+        );
+        assert!(
+            matches!(
+                legacy_reg_err,
+                Err(PortError::Domain(notarium_core::DomainError::ValidationFailed { ref diagnostic }))
+                    if diagnostic.reason == notarium_core::error::ValidationReason::InvalidId
+            ),
+            "register_sync must reject legacy CredentialId with InvalidId"
+        );
+        let legacy_rev_err = secondary
+            .revoke(
+                maintenance_ctx(89),
+                legacy_cred_selector.clone(),
+                1,
+                notarium_core::ports::RevocationReason::CredentialRemoved,
+            )
+            .await
+            .expect_err("revoke must reject legacy CredentialId with InvalidId");
+        assert!(
+            matches!(
+                legacy_rev_err,
+                PortError::Domain(notarium_core::DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == notarium_core::error::ValidationReason::InvalidId
+            ),
+            "expected InvalidId on legacy revoke, got {legacy_rev_err:?}"
+        );
+
+        let cred_cancel = Cancellation::default();
+        let _cred_lease = secondary
+            .register_sync(
+                &maintenance_ctx(90),
+                vec![VersionedSelector {
+                    selector: valid_cred_selector.clone(),
+                    observed_version: 0,
+                }],
+                cred_cancel.clone(),
+            )
+            .unwrap();
+        let shutdown = Cancellation::default();
+        let handle = spawn_pg_revocation_listener_with_fallback(
+            pool.clone(),
+            secondary.clone(),
+            shutdown.clone(),
+            Duration::from_secs(3600),
+        );
+        wait_for(
+            Duration::from_secs(5),
+            || async { !secondary.is_authority_lost() },
+            "v1 CredentialId positive control initial health",
+        )
+        .await;
+        let payload = serde_json::json!({
+            "version": 1,
+            "event_id": RequestId::from_bytes([0x43; 16]).to_string(),
+            "selector": &valid_cred_selector,
+            "authority_version": 1u64,
+            "reason": "credential_removed",
+        })
+        .to_string();
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(REVOCATION_PG_CHANNEL)
+            .bind(&payload)
+            .execute(&pool)
+            .await
+            .unwrap();
+        wait_for(
+            Duration::from_secs(5),
+            || async { cred_cancel.is_cancelled() },
+            "valid v1 CredentialId credential_removed NOTIFY must cancel lease",
+        )
+        .await;
+        assert_eq!(
+            secondary.listener_failures(),
+            0,
+            "valid v1 CredentialId credential_removed NOTIFY must not increment listener_failures"
+        );
         shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await

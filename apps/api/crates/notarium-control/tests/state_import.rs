@@ -410,6 +410,130 @@ async fn state_import(pg: bool) {
         "TargetImport must reject unreadable provider resource headers JSON"
     );
     drop(bad_import);
+    // Legacy non-v1 identifiers on v1-only tables (ProviderCallLog, ProviderPreferences,
+    // AgentSchedules, ContextSets) must be rejected at import time.
+    for (label, bad_record) in [
+        (
+            "legacy provider_call_log.call_id",
+            TargetRecord::ProviderCallLog {
+                call_id: "abcdefghijkl".into(),
+                owner_id: owner.clone(),
+                principal: owner.clone(),
+                run_id: None,
+                scope_id: space.to_string(),
+                intent_key: CommandKey::from_bytes([85; 16]).to_string(),
+                request_hash: vec![0u8; 32],
+                resource_id: res_id.clone(),
+                credential_id: None,
+                policy_epochs: "{}".into(),
+                participating_spaces: "[]".into(),
+                model_id: Some(ModelProfileId::from_bytes([85; 16]).to_string()),
+                reserved_tokens: 0,
+                bucket_keys: "[]".into(),
+                delivery_state: "intent".into(),
+                outcome: None,
+                usage_source: "estimated".into(),
+                input_tokens: None,
+                output_tokens: None,
+                diagnostic: None,
+                dispatch_owner: None,
+                created_at: 1,
+                settled_at: None,
+            },
+        ),
+        (
+            "legacy provider_call_log.intent_key",
+            TargetRecord::ProviderCallLog {
+                call_id: RequestId::from_bytes([86; 16]).to_string(),
+                owner_id: owner.clone(),
+                principal: owner.clone(),
+                run_id: None,
+                scope_id: space.to_string(),
+                intent_key: "abcdefghijkl".into(),
+                request_hash: vec![0u8; 32],
+                resource_id: res_id.clone(),
+                credential_id: None,
+                policy_epochs: "{}".into(),
+                participating_spaces: "[]".into(),
+                model_id: Some(ModelProfileId::from_bytes([86; 16]).to_string()),
+                reserved_tokens: 0,
+                bucket_keys: "[]".into(),
+                delivery_state: "intent".into(),
+                outcome: None,
+                usage_source: "estimated".into(),
+                input_tokens: None,
+                output_tokens: None,
+                diagnostic: None,
+                dispatch_owner: None,
+                created_at: 1,
+                settled_at: None,
+            },
+        ),
+        (
+            "legacy provider_preferences.model_id",
+            TargetRecord::ProviderPreferences {
+                owner_id: owner.clone(),
+                scope_kind: "account".into(),
+                scope_id: owner.clone(),
+                model_kind: "chat".into(),
+                resource_id: res_id.clone(),
+                model_id: "abcdefghijkl".into(),
+                revision: 1,
+            },
+        ),
+        (
+            "legacy agent_schedules.schedule_id",
+            TargetRecord::AgentSchedules {
+                schedule_id: "abcdefghijkl".into(),
+                owner_id: owner.clone(),
+                space_id: space.to_string(),
+                project_folder_id: None,
+                title: "Legacy Sched".into(),
+                init_prompt: "hi".into(),
+                config_revision: 1,
+                cron_expr: "0 * * * *".into(),
+                timezone: "UTC".into(),
+                approved_role: "{}".into(),
+                approved_skills: "[]".into(),
+                paused_reason: None,
+                write_class_mask: 0,
+                budgets: "{}".into(),
+                misfire_policy: "skip".into(),
+                next_slot_utc_ms: Some(1_000),
+                deleted_at: None,
+                revision: 1,
+                created_at: 1,
+                updated_at: 1,
+            },
+        ),
+        (
+            "legacy context_sets.set_id",
+            TargetRecord::ContextSets {
+                set_id: "abcdefghijkl".into(),
+                owner_id: owner.clone(),
+                home_space: space.to_string(),
+                name: "Legacy Set".into(),
+                note_refs: "[]".into(),
+                revision: 1,
+                created_at: 1,
+            },
+        ),
+    ] {
+        let mut legacy_import = f.store.begin_target_import(restore()).await.unwrap();
+        let err = legacy_import
+            .append(&[bad_record])
+            .await
+            .expect_err(&format!("TargetImport must reject {label}"));
+        assert!(
+            matches!(
+                err,
+                notarium_core::error::PortError::Domain(
+                    notarium_core::DomainError::ValidationFailed { .. }
+                )
+            ),
+            "expected ValidationFailed on {label}, got {err:?}"
+        );
+    }
     let mut mixed_import = f.store.begin_target_import(restore()).await.unwrap();
     mixed_import
         .append(&[

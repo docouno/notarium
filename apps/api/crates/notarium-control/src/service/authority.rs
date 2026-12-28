@@ -574,19 +574,37 @@ impl ControlService {
         &self,
         tx: &mut Transaction,
         user: &UsersRow,
+        event_id: Option<RequestId>,
         now: i64,
     ) -> Result<RequestId, PortError> {
         execute!(tx,"UPDATE sessions SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL","UPDATE v1_control.sessions SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL";now,&user.user_id)?;
         execute!(tx,"UPDATE pats SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL","UPDATE v1_control.pats SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL";now,&user.user_id)?;
         execute!(tx,"UPDATE oauth_grants SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL","UPDATE v1_control.oauth_grants SET revoked_at=$1 WHERE user_id=$2 AND revoked_at IS NULL";now,&user.user_id)?;
         execute!(tx,"UPDATE one_time_tokens SET used_at=$1 WHERE user_id=$2 AND used_at IS NULL","UPDATE v1_control.one_time_tokens SET used_at=$1 WHERE user_id=$2 AND used_at IS NULL";now,&user.user_id)?;
-        super::outbox::enqueue(
-            tx,
-            RevocationSelector::Principal(PrincipalId::parse(&user.user_id)?),
-            RevocationReason::PermissionChanged,
-            next(user.auth_version)?,
-            now,
-        )
-        .await
+        let selector = RevocationSelector::Principal(PrincipalId::parse(&user.user_id)?);
+        let version = next(user.auth_version)?;
+        match event_id {
+            Some(id) => {
+                super::outbox::enqueue_at(
+                    tx,
+                    id,
+                    selector,
+                    RevocationReason::PermissionChanged,
+                    version,
+                    now,
+                )
+                .await
+            }
+            None => {
+                super::outbox::enqueue(
+                    tx,
+                    selector,
+                    RevocationReason::PermissionChanged,
+                    version,
+                    now,
+                )
+                .await
+            }
+        }
     }
 }

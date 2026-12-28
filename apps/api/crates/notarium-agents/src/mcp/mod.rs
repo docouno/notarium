@@ -544,6 +544,7 @@ impl ToolRegistry {
             return Err(pre(invalid(ValidationReason::BudgetExceeded)));
         }
         let call_id = new_request_id().map_err(pre)?;
+        CommandKey::parse_v1(ctx.request_key.as_str()).map_err(|e| pre(e.into()))?;
         let caller_key = if matches!(target, EgressTarget::ExternalMcp) {
             args.get("idempotencyKey")
                 .and_then(Value::as_str)
@@ -2216,6 +2217,10 @@ impl<'a> ToolCallContext<'a> {
             SpaceId,
             std::collections::BTreeSet<notarium_core::ids::NoteId>,
         >::new();
+        let mut trashed_by_space = std::collections::BTreeMap::<
+            SpaceId,
+            std::collections::BTreeSet<notarium_core::ids::NoteId>,
+        >::new();
         let mut folders_by_space =
             std::collections::BTreeMap::<SpaceId, std::collections::BTreeSet<FolderId>>::new();
         let mut any_system_ability = false;
@@ -2258,6 +2263,12 @@ impl<'a> ToolCallContext<'a> {
                         .or_default()
                         .insert(meta.reference().note_id.clone());
                 }
+                RejectedKnownScope::TrashedNote { history, note_id } => {
+                    trashed_by_space
+                        .entry(history.space_id.clone())
+                        .or_default()
+                        .insert((*note_id).clone());
+                }
                 RejectedKnownScope::SpaceOnly(_)
                 | RejectedKnownScope::Boundary { .. }
                 | RejectedKnownScope::Classes { .. } => {}
@@ -2288,6 +2299,7 @@ impl<'a> ToolCallContext<'a> {
                             SpaceFreshCut {
                                 live: None,
                                 notes: std::collections::BTreeMap::new(),
+                                trashed_notes: std::collections::BTreeMap::new(),
                                 folders: std::collections::BTreeMap::new(),
                             },
                         );
@@ -2301,6 +2313,7 @@ impl<'a> ToolCallContext<'a> {
                         SpaceFreshCut {
                             live: None,
                             notes: std::collections::BTreeMap::new(),
+                            trashed_notes: std::collections::BTreeMap::new(),
                             folders: std::collections::BTreeMap::new(),
                         },
                     );
@@ -2325,18 +2338,46 @@ impl<'a> ToolCallContext<'a> {
                     Err(err) => return Err(err),
                 };
                 let mut live_notes = std::collections::BTreeMap::new();
+                let mut live_trashed_notes = std::collections::BTreeMap::new();
                 let mut live_folders = std::collections::BTreeMap::new();
                 if let Some(scope) = &live {
-                    if let Some(note_set) = notes_by_space.get(space_id)
-                        && !note_set.is_empty()
-                    {
+                    let want_active = notes_by_space.get(space_id);
+                    let want_trashed = trashed_by_space.get(space_id);
+                    let mut note_ids = std::collections::BTreeSet::new();
+                    if let Some(note_set) = want_active {
+                        note_ids.extend(note_set.iter().cloned());
+                    }
+                    if let Some(trashed_set) = want_trashed {
+                        note_ids.extend(trashed_set.iter().cloned());
+                    }
+                    if !note_ids.is_empty() {
                         spaces_with_async_reads.insert(space_id.clone());
-                        let ids: Vec<_> = note_set.iter().cloned().collect();
+                        let ids: Vec<_> = note_ids.into_iter().collect();
                         match self.fetch_live_note_metadata_chunked(scope, &ids).await {
                             Ok(metas) => {
                                 for (id, meta) in metas {
-                                    if !note_tools::is_note_metadata_hidden(&meta, false) {
-                                        live_notes.insert(id, meta);
+                                    if want_active.is_some_and(|set| set.contains(&id))
+                                        && !note_tools::is_note_metadata_hidden(&meta, false)
+                                    {
+                                        live_notes.insert(id.clone(), meta.clone());
+                                    }
+                                    if want_trashed.is_some_and(|set| set.contains(&id))
+                                        && !note_tools::is_note_metadata_hidden(&meta, true)
+                                        && meta.can_view(scope.auth()).is_ok()
+                                    {
+                                        match corpus::admit_note_metadata_write(self, scope, &meta)
+                                            .await
+                                        {
+                                            Ok(()) => {
+                                                live_trashed_notes.insert(id, meta);
+                                            }
+                                            Err(err) if is_history_incarnation_mismatch(&err) => {
+                                                incarnation_drifted = true;
+                                                break;
+                                            }
+                                            Err(err) if corpus::hidden(&err) => {}
+                                            Err(err) => return Err(err),
+                                        }
                                     }
                                 }
                             }
@@ -2370,6 +2411,7 @@ impl<'a> ToolCallContext<'a> {
                     }
                     live = None;
                     live_notes.clear();
+                    live_trashed_notes.clear();
                     live_folders.clear();
                 }
                 snapshots.insert(space_id.clone(), pre_snapshot);
@@ -2378,6 +2420,7 @@ impl<'a> ToolCallContext<'a> {
                     SpaceFreshCut {
                         live,
                         notes: live_notes,
+                        trashed_notes: live_trashed_notes,
                         folders: live_folders,
                     },
                 );
@@ -2507,8 +2550,9 @@ impl<'a> ToolCallContext<'a> {
         if folder_ids.is_empty() {
             return Ok(found);
         }
-        let account = AccountContext::new(scope.auth().with_preflight_taint(), self.budget());
         for chunk in folder_ids.chunks(FOLDER_DISCLOSURE_BATCH_CHUNK) {
+            self.check_open_budget()?;
+            let account = AccountContext::new(scope.auth().with_preflight_taint(), self.budget());
             let mut expected: std::collections::BTreeSet<FolderId> =
                 chunk.iter().cloned().collect();
             let refs: Vec<notarium_core::model::FolderRef> = expected
@@ -2521,7 +2565,7 @@ impl<'a> ToolCallContext<'a> {
             let proofs = self
                 .registry
                 .catalog
-                .folder_disclosures(account.clone(), refs)
+                .folder_disclosures(account, refs)
                 .await?;
             for proof in proofs {
                 let ProviderCurrentContent::Folder {
@@ -4375,6 +4419,10 @@ pub(super) enum RejectedKnownScope<'a> {
         history: &'a HistoryScope,
         meta: &'a notarium_core::classes::ClassifiedMetadata,
     },
+    TrashedNote {
+        history: &'a HistoryScope,
+        note_id: &'a notarium_core::ids::NoteId,
+    },
 }
 
 impl<'a> RejectedKnownScope<'a> {
@@ -4384,7 +4432,8 @@ impl<'a> RejectedKnownScope<'a> {
             | Self::Boundary { history, .. }
             | Self::Classes { history, .. }
             | Self::NoteFacts { history, .. }
-            | Self::NoteMetadata { history, .. } => history,
+            | Self::NoteMetadata { history, .. }
+            | Self::TrashedNote { history, .. } => history,
         }
     }
 
@@ -4426,6 +4475,7 @@ impl<'a> RejectedKnownScope<'a> {
             }
             Self::NoteFacts { facts, .. } => live.auth().can_view_resource(facts).is_ok(),
             Self::NoteMetadata { meta, .. } => meta.can_view(live.auth()).is_ok(),
+            Self::TrashedNote { .. } => true,
         }
     }
 }
@@ -4517,9 +4567,35 @@ pub(super) fn compact_space_context(scope: &SpaceContext) -> Result<SpaceContext
     SpaceContext::new(auth, scope.scope().clone(), scope.budget.clone()).map_err(Into::into)
 }
 
+pub(super) fn trashed_meta_allowed_under_scope(
+    scope: &SpaceContext,
+    meta: &ClassifiedMetadata,
+) -> bool {
+    if note_tools::is_note_metadata_hidden(meta, true) || meta.can_view(scope.auth()).is_err() {
+        return false;
+    }
+    let space_id = &scope.scope().space_id;
+    let Some(grant) = scope.auth().spaces().get(space_id) else {
+        return false;
+    };
+    if !grant.read_classes.contains(&meta.current_class())
+        || !grant.read_classes.contains(&meta.class())
+    {
+        return false;
+    }
+    match meta.current_project().map(|p| p.folder_id) {
+        Some(project) => scope.auth().can_access_project(space_id, &project),
+        None => scope.auth().can_access_space_wide(space_id),
+    }
+}
+
 struct SpaceFreshCut {
     live: Option<SpaceContext>,
     notes: std::collections::BTreeMap<
+        notarium_core::ids::NoteId,
+        notarium_core::classes::ClassifiedMetadata,
+    >,
+    trashed_notes: std::collections::BTreeMap<
         notarium_core::ids::NoteId,
         notarium_core::classes::ClassifiedMetadata,
     >,
@@ -4530,6 +4606,7 @@ impl SpaceFreshCut {
     fn clear(&mut self) {
         self.live = None;
         self.notes.clear();
+        self.trashed_notes.clear();
         self.folders.clear();
     }
 }
@@ -4554,6 +4631,137 @@ impl EgressBatchCut {
 
     fn space_live(&self, space_id: &SpaceId) -> Option<&SpaceContext> {
         self.spaces.get(space_id).and_then(|c| c.live.as_ref())
+    }
+
+    fn space_trashed_note_allowed(
+        &self,
+        history: &HistoryScope,
+        note_id: &notarium_core::ids::NoteId,
+    ) -> bool {
+        self.known_scope_allowed(&RejectedKnownScope::TrashedNote { history, note_id })
+    }
+
+    fn retain_allowed_egress(
+        &self,
+        call: &ToolCallContext<'_>,
+        mut delta: BranchEgressScope,
+    ) -> BranchEgressScope {
+        if !call.is_in_app() || delta.is_empty() {
+            return delta;
+        }
+        let project_allowed =
+            |auth: &EngineAuthContext, space_id: &SpaceId, proj: Option<&FolderId>| match proj {
+                Some(project) => auth.can_access_project(space_id, project),
+                None => auth.can_access_space_wide(space_id),
+            };
+        delta.notes.retain(|w| {
+            let space_id = &w.reference.space_id;
+            let Some(cut) = self.spaces.get(space_id) else {
+                return false;
+            };
+            let Some(live) = &cut.live else {
+                return false;
+            };
+            let auth = live.auth();
+            let Some(grant) = auth.spaces().get(space_id) else {
+                return false;
+            };
+            if !grant.read_classes.contains(&w.class) {
+                return false;
+            }
+            let is_keeper = matches!(auth.kind(), PrincipalKind::Keeper(_));
+            let keeper_skill_space_wide = is_keeper
+                && w.class == notarium_core::classes::DocClass::Skill
+                && w.project.is_none()
+                && !auth.readonly_abilities_in_project_only();
+            if is_keeper
+                && w.class == notarium_core::classes::DocClass::Skill
+                && !auth.readonly_abilities().contains(&w.reference)
+            {
+                return false;
+            }
+            if !keeper_skill_space_wide && !project_allowed(auth, space_id, w.project.as_ref()) {
+                return false;
+            }
+            cut.notes.get(&w.reference.note_id).is_some_and(|meta| {
+                meta.can_view(auth).is_ok()
+                    && meta.current_project().map(|p| p.folder_id) == w.project
+                    && meta.current_class() == w.class
+            })
+        });
+        delta.note_buckets.retain(|b| {
+            let Some(live) = self.space_live(&b.space_id) else {
+                return false;
+            };
+            let auth = live.auth();
+            let Some(grant) = auth.spaces().get(&b.space_id) else {
+                return false;
+            };
+            let is_keeper = matches!(auth.kind(), PrincipalKind::Keeper(_));
+            grant.read_classes.contains(&b.class)
+                && !(is_keeper && b.class == notarium_core::classes::DocClass::Skill)
+                && project_allowed(auth, &b.space_id, b.project.as_ref())
+        });
+        delta.folders.retain(|w| {
+            let space_id = &w.reference.space_id;
+            let Some(cut) = self.spaces.get(space_id) else {
+                return false;
+            };
+            let Some(live) = &cut.live else {
+                return false;
+            };
+            let auth = live.auth();
+            auth.spaces().contains_key(space_id)
+                && project_allowed(auth, space_id, w.project.as_ref())
+                && cut.folders.get(&w.reference.folder_id) == Some(&w.project)
+        });
+        delta.folder_buckets.retain(|b| {
+            let Some(live) = self.space_live(&b.space_id) else {
+                return false;
+            };
+            let auth = live.auth();
+            auth.spaces().contains_key(&b.space_id)
+                && project_allowed(auth, &b.space_id, b.project.as_ref())
+        });
+        delta.space_metadata.retain(|space_id| {
+            self.space_live(space_id).is_some_and(|live| {
+                live.auth().spaces().contains_key(space_id)
+                    && live.auth().can_access_space_wide(space_id)
+            })
+        });
+        delta.space_projects.retain(|space_id| {
+            self.space_live(space_id).is_some_and(|live| {
+                live.auth().spaces().contains_key(space_id)
+                    && live.auth().can_access_space_wide(space_id)
+            })
+        });
+        delta.skill_spaces.retain(|space_id| {
+            self.space_live(space_id).is_some_and(|live| {
+                let auth = live.auth();
+                !matches!(auth.kind(), PrincipalKind::Keeper(_))
+                    && auth.can_access_space_wide(space_id)
+                    && auth.spaces().get(space_id).is_some_and(|grant| {
+                        grant
+                            .read_classes
+                            .contains(&notarium_core::classes::DocClass::Skill)
+                    })
+            })
+        });
+        if delta.system_ability {
+            let ok = call.auth.can_view_any_system_ability()
+                && call.auth.pinned_write_space().is_some_and(|pin| {
+                    self.space_live(pin).is_some_and(|primary_live| {
+                        primary_live.auth().can_view_any_system_ability()
+                            && primary_live.auth().spaces().get(pin).is_some_and(|grant| {
+                                grant
+                                    .read_classes
+                                    .contains(&notarium_core::classes::DocClass::Skill)
+                            })
+                    })
+                });
+            delta.system_ability = ok;
+        }
+        delta
     }
 
     fn known_scope_allowed(&self, scope: &RejectedKnownScope<'_>) -> bool {
@@ -4592,6 +4800,14 @@ impl EgressBatchCut {
                     || live_meta.current_project() != meta.current_project()
                     || live_meta.current_class() != meta.current_class()
                 {
+                    return false;
+                }
+            }
+            RejectedKnownScope::TrashedNote { note_id, .. } => {
+                let Some(live_meta) = entry.trashed_notes.get(note_id) else {
+                    return false;
+                };
+                if !trashed_meta_allowed_under_scope(live, live_meta) {
                     return false;
                 }
             }

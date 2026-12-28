@@ -650,10 +650,12 @@ async fn seed_notes(
     seed_lease: &mut Option<SeedLease>,
 ) -> Result<(), IndexError> {
     let mut after = None;
+    let mut page_limit: u16 = 100;
     loop {
-        let page = note_page_raw(cx.services, &cx.handle.stop, cutoff, after, 100).await?;
+        let page = note_page_raw(cx.services, &cx.handle.stop, cutoff, after, page_limit).await?;
+        let returned = page.notes.len();
         let before = folders.len();
-        let mut prepared = Vec::with_capacity(page.notes.len());
+        let mut prepared = Vec::with_capacity(returned);
         for note in page.notes {
             let title = note.title;
             let parent = note.parent_folder_id;
@@ -694,6 +696,11 @@ async fn seed_notes(
         after = page.next_after;
         if after.is_none() {
             return Ok(());
+        }
+        if returned < usize::from(page_limit) {
+            page_limit = u16::try_from(returned).unwrap_or(100).max(1);
+        } else {
+            page_limit = page_limit.saturating_mul(2).min(100);
         }
     }
 }

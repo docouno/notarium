@@ -1758,9 +1758,11 @@ impl ProviderService {
         mut ctx: AccountContext,
         request: AccountMutation<SetProviderPreference>,
     ) -> Result<ControlCommit<SetProviderPreference>, PortError> {
+        let input = request.input;
+        ProviderResourceId::parse_v1(input.resource.as_str())?;
+        ModelProfileId::parse_v1(input.model.as_str())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         self.management(&ctx).await?;
-        let input = request.input;
         let target_space = match &input.scope {
             ProviderPreferenceScope::Personal => None,
             ProviderPreferenceScope::Space(space) => Some(space.clone()),
@@ -1778,14 +1780,12 @@ impl ProviderService {
             ),
         };
         let command = Command::new(request.identity, "set-provider-preference", &input)?;
-        ProviderResourceId::parse_v1(input.resource.as_str())?;
-        ModelProfileId::parse_v1(input.model.as_str())?;
         let auth = ctx.auth().clone();
         let auth_check = auth.clone();
         let expected_input = input.clone();
         let clock = self.control.clock.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate_inner(
+        self.mutate(
             ctx,
             command,
             super::super::authority::ManagerScope::Full,

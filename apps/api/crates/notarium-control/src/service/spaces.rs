@@ -483,16 +483,9 @@ impl ControlService {
                         .replay::<MembershipResult>(rtx.inner_mut())
                         .await?
                         .ok_or(DomainError::ResourceNotFound)?;
-                    let expected_event = membership_revocation_event_id(
-                        command.identity.owner.as_str(),
-                        command.identity.actor.as_str(),
-                        command.identity.key.as_str(),
-                        &command.hash,
-                    );
                     if saved.value.space != scope.space_id
                         || saved.value.member != request.member
                         || saved.value.role != request.role
-                        || saved.events.as_slice() != [expected_event]
                     {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
@@ -567,16 +560,9 @@ impl ControlService {
             let actor=accounts.iter().find(|user|user.user_id==ctx.auth().principal().as_str()).ok_or_else(denied)?;
             self.live_human(tx.inner_mut(),ctx.auth(),actor).await?;
             if let Some((revision,saved))=command.replay::<MembershipResult>(tx.inner_mut()).await? {
-                let expected_event = membership_revocation_event_id(
-                    command.identity.owner.as_str(),
-                    command.identity.actor.as_str(),
-                    command.identity.key.as_str(),
-                    &command.hash,
-                );
                 if saved.value.space != *space
                     || saved.value.member != request.member
                     || saved.value.role != request.role
-                    || saved.events.as_slice() != [expected_event]
                 {
                     return Err(invalid(ValidationReason::InvalidState));
                 }
@@ -608,12 +594,7 @@ impl ControlService {
                 }
             } else {execute!(tx.inner_mut(),"DELETE FROM space_members WHERE space_id=$1 AND user_id=$2","DELETE FROM v1_control.space_members WHERE space_id=$1 AND user_id=$2";space.as_str(),request.member.as_str())?;}
             execute!(tx.inner_mut(),"UPDATE space_admission SET revision=$1,admission_epoch=$2 WHERE space_id=$3","UPDATE v1_control.space_admission SET revision=$1,admission_epoch=$2 WHERE space_id=$3";revision,epoch,space.as_str())?;
-            let event_id = membership_revocation_event_id(
-                command.identity.owner.as_str(),
-                command.identity.actor.as_str(),
-                command.identity.key.as_str(),
-                &command.hash,
-            );
+            let event_id = command.revocation_event_id(0);
             let event=super::outbox::enqueue_at(tx.inner_mut(),event_id,RevocationSelector::Membership{space:space.clone(),principal:request.member.clone()},RevocationReason::PermissionChanged,epoch,now).await?;
             let revision=ControlRevision::new(revision as u64)?;
             let enqueued = vec![event.clone()];
@@ -634,26 +615,4 @@ impl ControlService {
             replayed,
         })
     }
-}
-
-pub(super) fn membership_revocation_event_id(
-    owner: &str,
-    actor: &str,
-    command_key: &str,
-    request_hash: &[u8],
-) -> RequestId {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"notarium.control.change-membership.revocation.v1\0");
-    hasher.update(&(owner.len() as u64).to_le_bytes());
-    hasher.update(owner.as_bytes());
-    hasher.update(&(actor.len() as u64).to_le_bytes());
-    hasher.update(actor.as_bytes());
-    hasher.update(&(command_key.len() as u64).to_le_bytes());
-    hasher.update(command_key.as_bytes());
-    hasher.update(&(request_hash.len() as u64).to_le_bytes());
-    hasher.update(request_hash);
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest.as_bytes()[..16]);
-    RequestId::from_bytes(bytes)
 }

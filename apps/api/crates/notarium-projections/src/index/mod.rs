@@ -648,28 +648,22 @@ impl Iterator for NeighborIter<'_> {
     }
 }
 
-/// Zero-allocation cluster key unifying 16-byte mmap cluster IDs and borrowed
+/// Zero-allocation 16-byte v1 cluster key unifying mmap cluster IDs and
 /// in-memory `ClusterId` values without heap allocation per node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum ClusterKey<'a> {
-    Bytes([u8; 16]),
-    Borrowed(&'a ClusterId),
-}
+pub(crate) struct ClusterKey([u8; 16]);
 
-impl<'a> ClusterKey<'a> {
-    pub(crate) fn from_borrowed(id: &'a ClusterId) -> Self {
-        if let Some(bytes) = decode_v1_cluster_bytes(id) {
-            Self::Bytes(bytes)
-        } else {
-            Self::Borrowed(id)
-        }
+impl ClusterKey {
+    pub(crate) fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn try_from_id(id: &ClusterId) -> Option<Self> {
+        decode_v1_cluster_bytes(id).map(Self)
     }
 
     pub(crate) fn into_cluster_id(self) -> ClusterId {
-        match self {
-            Self::Bytes(bytes) => ClusterId::from_bytes(bytes),
-            Self::Borrowed(id) => id.clone(),
-        }
+        ClusterId::from_bytes(self.0)
     }
 }
 
@@ -692,19 +686,19 @@ fn decode_v1_cluster_bytes(id: &ClusterId) -> Option<[u8; 16]> {
 }
 
 impl IndexView {
-    pub(crate) fn cluster_key(&self, index: u32) -> Option<ClusterKey<'_>> {
+    pub(crate) fn cluster_key(&self, index: u32) -> Option<ClusterKey> {
         if self.l0.deleted.contains(index) {
             return None;
         }
         if let Some(overridden) = self.l0.cluster_delta.get(&index) {
-            return overridden.as_ref().map(ClusterKey::from_borrowed);
+            return overridden.as_ref().and_then(ClusterKey::try_from_id);
         }
         match &self.l0.cluster_overlay {
             Some(ClusterOverlay::Resident(snapshot, _)) => {
-                snapshot.cluster(index).map(ClusterKey::from_borrowed)
+                snapshot.cluster(index).and_then(ClusterKey::try_from_id)
             }
             Some(ClusterOverlay::Deferred(_)) => None,
-            None => self.base.cluster_bytes(index).map(ClusterKey::Bytes),
+            None => self.base.cluster_bytes(index).map(ClusterKey::from_bytes),
         }
     }
 

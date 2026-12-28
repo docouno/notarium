@@ -45,6 +45,18 @@ pub(super) async fn pending(
         .collect()
 }
 
+pub(super) async fn has_event_id(tx: &mut Transaction, id: &RequestId) -> Result<bool, PortError> {
+    let found = rows!(
+        tx,
+        (i64,),
+        fetch_optional,
+        "SELECT 1 FROM revocation_events WHERE event_id=$1 LIMIT 1",
+        "SELECT 1::BIGINT FROM v1_control.revocation_events WHERE event_id=$1 LIMIT 1";
+        id.as_str()
+    )?;
+    Ok(found.is_some())
+}
+
 pub(super) async fn enqueue(
     tx: &mut Transaction,
     selector: RevocationSelector,

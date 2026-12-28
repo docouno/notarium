@@ -154,7 +154,7 @@ impl ControlService {
             expect_revision(&current,request.expected)?;
             if current.auth_version!=observed.auth_version || current.password_hash!=observed.password_hash {return Err(denied());}
             let now=self.clock.now_ms()?;
-            let event=self.revoke_principal(tx.inner_mut(),&current,now).await?;
+            let event=self.revoke_principal(tx.inner_mut(),&current,None,now).await?;
             current.revision=next(current.revision)?;
             current.auth_version=next(current.auth_version)?;
             execute!(tx.inner_mut(),"UPDATE users SET password_hash=$1,revision=$2,auth_version=$3 WHERE user_id=$4","UPDATE v1_control.users SET password_hash=$1,revision=$2,auth_version=$3 WHERE user_id=$4";&hash,current.revision,current.auth_version,&current.user_id)?;

@@ -312,11 +312,20 @@ pub(crate) fn validate_command_operation_ref(
             "set-account-disabled" => {
                 let saved = closed_json::<SavedResult<AccountInfo>>(result)?;
                 let changed = result_revision != row.expected;
+                let events_match = if changed {
+                    !saved.events.is_empty()
+                        && saved
+                            .events
+                            .iter()
+                            .enumerate()
+                            .all(|(idx, event)| *event == expected_event(idx))
+                } else {
+                    saved.events.is_empty()
+                };
                 if saved.value.id.as_str() != row.owner
                     || saved.value.revision.get() as i64 != result_revision
                     || (changed && result_revision != next(row.expected)?)
-                    || (changed && saved.events.is_empty())
-                    || (!changed && !saved.events.is_empty())
+                    || !events_match
                 {
                     return Err(invalid_state());
                 }
@@ -343,7 +352,9 @@ pub(crate) fn validate_command_operation_ref(
                 }
             }
             "set-context-attachment" | "set-context-pin" | "set-context-order" => {
-                require_monotonic()?;
+                if row.owner != row.actor || result_revision != next(row.expected)? {
+                    return Err(invalid_state());
+                }
                 let saved = closed_json::<SavedResult<ContextScopeInfo>>(result)?;
                 if !saved.events.is_empty() {
                     return Err(invalid_state());
@@ -354,13 +365,7 @@ pub(crate) fn validate_command_operation_ref(
                     return Err(invalid_state());
                 }
                 let saved = closed_json::<SavedResult<MembershipResult>>(result)?;
-                let expected = super::spaces::membership_revocation_event_id(
-                    &row.owner,
-                    &row.actor,
-                    &row.command_key,
-                    &row.request_hash,
-                );
-                if saved.events.as_slice() != [expected] {
+                if saved.events.as_slice() != [expected_event(0)] {
                     return Err(invalid_state());
                 }
             }
@@ -508,9 +513,15 @@ pub(crate) fn validate_command_operation_ref(
                 }
             }
             "revoke-pat" | "revoke-oauth-grant" => {
-                require_monotonic()?;
                 let saved = closed_json::<SavedResult<()>>(result)?;
-                if result_revision > row.expected && saved.events.is_empty() {
+                let valid = if result_revision == row.expected {
+                    saved.events.is_empty()
+                } else if result_revision == next(row.expected)? {
+                    saved.events.as_slice() == [expected_event(0)]
+                } else {
+                    false
+                };
+                if !valid {
                     return Err(invalid_state());
                 }
             }

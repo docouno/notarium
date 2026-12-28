@@ -167,19 +167,6 @@ enum StoredChatEntryKindV1 {
     Redacted,
 }
 
-impl StoredChatEntryKindV1 {
-    fn as_expected(&self) -> Option<crate::writer::replay::ExpectedChatKind> {
-        use crate::writer::replay::ExpectedChatKind;
-        match self {
-            Self::Human => Some(ExpectedChatKind::Human),
-            Self::Model => Some(ExpectedChatKind::Model),
-            Self::Tool { call_id } => Some(ExpectedChatKind::Tool(call_id.clone())),
-            Self::Compaction => Some(ExpectedChatKind::Compaction),
-            Self::Redacted => None,
-        }
-    }
-}
-
 impl From<&ChatEntryKind> for StoredChatEntryKindV1 {
     fn from(k: &ChatEntryKind) -> Self {
         match k {
@@ -326,6 +313,29 @@ impl StoredCommittedChatEntryV1 {
     }
 }
 
+fn verify_replayed_chat_entry(
+    entry: &StoredChatEntryV1,
+    idemp: &crate::writer::CommandIdentitySpec,
+) -> Result<(), PortError> {
+    let is_redacted_kind = matches!(entry.kind, StoredChatEntryKindV1::Redacted);
+    let is_redacted_body = matches!(entry.body, StoredChatBodyV1::Redacted);
+    let redaction_consistent = if is_redacted_kind {
+        is_redacted_body && entry.compacts_through.is_none() && entry.referenced_notes.is_empty()
+    } else {
+        !is_redacted_body && idemp.matches_chat_kind(&ChatEntryKind::from(entry.kind.clone()))
+    };
+    if !idemp.matches_chat_thread(&entry.thread)
+        || !idemp.matches_chat_appended_meta(entry.parent)
+        || entry.author != idemp.actor
+        || !redaction_consistent
+    {
+        return Err(crate::writer::replay::corrupt_replayed_target(
+            "replayed chat entry receipt does not match thread, parent, kind, redaction, or actor",
+        ));
+    }
+    Ok(())
+}
+
 impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedChatEntryV1 {
     fn verify_replayed(
         &self,
@@ -334,16 +344,7 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedChatEntryV1
         idemp: &crate::writer::CommandIdentitySpec,
     ) -> Result<(), PortError> {
         crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
-        if !idemp.matches_chat_thread(&self.value.thread)
-            || !idemp.matches_chat_appended_meta(self.value.parent)
-            || !idemp.matches_chat_kind(self.value.kind.as_expected().as_ref())
-            || self.value.author != idemp.actor
-        {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed chat entry receipt does not match thread, parent, kind, or actor",
-            ));
-        }
-        Ok(())
+        verify_replayed_chat_entry(&self.value, idemp)
     }
 }
 
@@ -434,14 +435,18 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedConsumedPen
                 "replayed pending chat receipt policy mismatch",
             ));
         }
-        if let StoredConsumedPendingV1::AppendedWithIntervention { entry, .. } = &self.value
-            && (!idemp.matches_chat_thread(&entry.thread)
-                || !idemp.matches_chat_appended_meta(entry.parent)
-                || entry.author != idemp.actor)
-        {
-            return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed consumed chat entry does not match target thread, parent, or actor",
-            ));
+        match &self.value {
+            StoredConsumedPendingV1::AppendedWithIntervention { entry, .. } => {
+                verify_replayed_chat_entry(entry, idemp)?;
+            }
+            StoredConsumedPendingV1::BranchChanged { current, .. } => {
+                if !idemp.matches_chat_leaf(*current) {
+                    return Err(crate::writer::replay::corrupt_replayed_target(
+                        "replayed branch-changed chat receipt does not match expected leaf",
+                    ));
+                }
+            }
+            StoredConsumedPendingV1::AlreadyConsumed => {}
         }
         Ok(())
     }
@@ -2143,17 +2148,10 @@ async fn append_chat_impl(
             fp.update(proposal.envelope.as_bytes());
         }
     }
-    let expected_kind = match &request.input.kind {
-        ChatEntryKind::Human => crate::writer::replay::ExpectedChatKind::Human,
-        ChatEntryKind::Model => crate::writer::replay::ExpectedChatKind::Model,
-        ChatEntryKind::Tool { call_id } => {
-            crate::writer::replay::ExpectedChatKind::Tool(call_id.clone())
-        }
-        ChatEntryKind::Compaction => crate::writer::replay::ExpectedChatKind::Compaction,
-        ChatEntryKind::Redacted => {
-            return Err(DomainError::validation(ValidationReason::InvalidState).into());
-        }
-    };
+    if request.input.kind == ChatEntryKind::Redacted {
+        return Err(DomainError::validation(ValidationReason::InvalidState).into());
+    }
+    let expected_kind = request.input.kind.clone();
     let boundary = crate::runtime::taint::BoundaryTaint::new();
     let idemp = derive_command_identity_spec(
         &ctx,
@@ -2267,25 +2265,31 @@ async fn append_chat_impl(
     crate::test_pause::pause().await;
 
     let verified_model_blob = if proposal.is_some()
+        && matches!(ctx.auth().kind(), PrincipalKind::AgentRun(_))
+        && space_rec.space.kind == SpaceKind::Personal
         && let ChatEntryKind::Tool { ref call_id } = request.input.kind
     {
-        let parent_opt =
-            (request.input.parent != ThreadEntrySeq::ZERO).then_some(request.input.parent);
-        let run_opt = extract_agent_run_from_auth(ctx.auth());
-        deadline
+        match deadline
             .prepare(&ctx.budget, || {
                 content::verify_cas_proposal_model_before_tx(
                     store,
                     &space_rec.scope,
+                    ctx.auth(),
+                    &request.preconditions,
                     Some(&ctx.budget),
                     &request.input.thread,
-                    parent_opt,
-                    ctx.auth().principal(),
-                    run_opt.as_ref(),
+                    request.input.parent,
                     call_id.as_str(),
+                    &boundary,
                 )
             })
-            .await?
+            .await
+        {
+            Ok(verified) => verified,
+            Err(err) => {
+                return boundary.finish_err_with_deadline(ctx.auth(), &deadline, &ctx.budget, err);
+            }
+        }
     } else {
         None
     };

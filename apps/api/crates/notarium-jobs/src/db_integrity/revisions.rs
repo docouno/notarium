@@ -270,7 +270,7 @@ pub(super) fn chat_entry(
 ) -> Result<(), PortError> {
     stored_ids(rev, author, run, None)?;
     if let Some(id) = tool {
-        CommandKey::parse(id).map_err(|_| invalid_history())?;
+        CommandKey::parse_v1(id).map_err(|_| invalid_history())?;
     }
     check_taint(live_mask, 0, tainted)
 }

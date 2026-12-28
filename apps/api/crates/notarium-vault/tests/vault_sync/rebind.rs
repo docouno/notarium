@@ -1087,7 +1087,7 @@ async fn dropped_bind_response_recovers_seamlessly_and_persists_selection() {
     assert_eq!(saved.root_identity, active_binding.root_identity);
     let pending_name = format!(
         "vault-selection-pending-{}.json",
-        fixture.scope.space_id.as_str()
+        blake3::hash(fixture.scope.space_id.as_str().as_bytes()).to_hex()
     );
     assert!(
         !fixture
@@ -1112,7 +1112,7 @@ async fn reconcile_saved_vault_heals_first_bind_and_deleted_prior_root_crash() {
         .join("vault-selection.json");
     let pending_path = fixture.roots.data_root().root().join(format!(
         "vault-selection-pending-{}.json",
-        fixture.scope.space_id.as_str()
+        blake3::hash(fixture.scope.space_id.as_str().as_bytes()).to_hex()
     ));
 
     // 1. First-bind crash: SQL committed binding A and per-Space pending file
@@ -1209,50 +1209,183 @@ async fn reconcile_saved_vault_heals_first_bind_and_deleted_prior_root_crash() {
         Some(saved_b.clone())
     );
 
-    // 3. Per-Space pending isolation: an unrelated Space's pending file must
-    //    NOT be clobbered or deleted when Space A reconciles or starts.
-    let other_space_pending = fixture.roots.data_root().root().join(format!(
-        "vault-selection-pending-{}.json",
-        notarium_core::ids::SpaceId::from_bytes([0xde; 16]).as_str()
-    ));
-    let sentinel = br#"{"generation":99,"sentinel":"other-space"}"#;
-    fs::write(&other_space_pending, sentinel).unwrap();
-
-    // Reopening with the recovered path B starts cleanly without replace_binding
-    // and leaves the other Space's pending intent intact.
-    let recovered_roots = Arc::new(
-        ValidatedRoots::open(fixture.roots.data_root(), Some(&healed_rebind.root)).unwrap(),
+    // 2b. A pending file whose embedded `selection.scope.space_id` does not
+    //     match the requested Space must fail closed with `InvalidData`.
+    let foreign_space_id = SpaceId::from_bytes([0xdc; 16]);
+    let mut wrong_space_sel = saved_b.clone();
+    wrong_space_sel.scope.space_id = foreign_space_id;
+    fs::write(
+        &pending_path,
+        serde_json::to_vec(&serde_json::json!({
+            "generation": binding_b.generation,
+            "selection": wrong_space_sel,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mismatch_err =
+        notarium_vault::sync::reconcile_saved_vault(&no_vault_roots, &fixture.store, &ctx)
+            .await
+            .expect_err("pending selection with mismatched space_id must fail closed");
+    assert!(
+        matches!(
+            mismatch_err,
+            notarium_vault::sync::VaultError::Journal(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidData
+        ),
+        "expected InvalidData on mismatched space_id in pending selection, got {mismatch_err:?}"
     );
-    let resumed = VaultSupervisor::start(
-        recovered_roots,
+    fs::remove_file(&pending_path).unwrap();
+
+    // 3. Per-Space pending isolation under a REAL rebind: create a second real
+    //    Space S2, place a pending file for S1, then perform a real
+    //    `replace_binding: true` rebind on S2 (which writes and removes S2's
+    //    own hashed pending file) and verify S1's pending file survives intact.
+    let space2_rec = fixture
+        .store
+        .create_space(notarium_canonical::CreateSpaceSpec {
+            space_id: SpaceId::from_bytes([0xdd; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0xde; 16]),
+            root_folder_id: FolderId::from_bytes([0xdf; 16]),
+            slug: "second-rebind-space".into(),
+            kind: notarium_core::auth::SpaceKind::Personal,
+            owner: principal(),
+            active_epoch: LeaseEpoch::new(1).unwrap(),
+            initial_last_seq: SpaceSeq::ZERO,
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let ctx_s2 = context(&space2_rec.scope);
+    let dir_s2_a = fixture.base.join("reconcile-s2-a");
+    let dir_s2_b = fixture.base.join("reconcile-s2-b");
+    fs::create_dir(&dir_s2_a).unwrap();
+    fs::create_dir(&dir_s2_b).unwrap();
+    let roots_s2_a =
+        Arc::new(ValidatedRoots::open(fixture.roots.data_root(), Some(&dir_s2_a)).unwrap());
+    let w_s2_a = VaultSupervisor::start(
+        roots_s2_a,
         fixture.store.clone(),
         VaultConfig {
-            context: ctx.clone(),
+            context: ctx_s2.clone(),
             owned_abilities: vec![],
             live_collaboration: None,
             replace_binding: false,
         },
     )
     .await
-    .expect("resuming healed vault B must succeed without replace_binding");
-    resumed.shutdown().await.unwrap();
-    assert_eq!(
-        fs::read(&other_space_pending).unwrap(),
-        sentinel,
-        "bind/start of one Space must never clobber or delete another Space's pending file"
-    );
+    .expect("initial bind of Space S2 must succeed");
+    w_s2_a.shutdown().await.unwrap();
 
-    // 4. `vault_binding_consistent` must honor cancellation and deadline budgets.
-    let cancelled_ctx = ctx;
-    cancelled_ctx.budget.cancellation.cancel();
-    let cancel_err = fixture
+    let s1_pending_sentinel = br#"{"generation":"sentinel","space":"s1"}"#;
+    fs::write(&pending_path, s1_pending_sentinel).unwrap();
+
+    let roots_s2_b =
+        Arc::new(ValidatedRoots::open(fixture.roots.data_root(), Some(&dir_s2_b)).unwrap());
+    let w_s2_b = VaultSupervisor::start(
+        roots_s2_b,
+        fixture.store.clone(),
+        VaultConfig {
+            context: ctx_s2.clone(),
+            owned_abilities: vec![],
+            live_collaboration: None,
+            replace_binding: true,
+        },
+    )
+    .await
+    .expect("real rebind of Space S2 must succeed");
+    w_s2_b.shutdown().await.unwrap();
+
+    let s2_pending_path = fixture.roots.data_root().root().join(format!(
+        "vault-selection-pending-{}.json",
+        blake3::hash(space2_rec.scope.space_id.as_str().as_bytes()).to_hex()
+    ));
+    assert!(
+        !s2_pending_path.exists(),
+        "S2 rebind must remove S2's own hashed pending file"
+    );
+    assert_eq!(
+        fs::read(&pending_path).unwrap(),
+        s1_pending_sentinel,
+        "real rebind of Space S2 must never clobber or delete Space S1's pending file"
+    );
+    fs::remove_file(&pending_path).unwrap();
+
+    // 4. `vault_binding_consistent` must honor mid-wait cancellation AND
+    //    deadline expiry while blocked behind an active writer transaction.
+    let (tx_entered_tx, tx_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (tx_release_tx, tx_release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_cell = std::sync::Mutex::new(Some(tx_entered_tx));
+    let release_cell = std::sync::Mutex::new(tx_release_rx);
+    let blocker_store = fixture.store.clone();
+    let blocker_ctx = ctx_s2.clone();
+    let blocker_binding = fixture
         .store
-        .vault_binding_consistent(&cancelled_ctx)
+        .vault_binding(&ctx_s2)
         .await
-        .expect_err("cancelled budget must interrupt vault_binding_consistent");
+        .unwrap()
+        .expect("S2 binding must exist");
+    let blocker = tokio::spawn(async move {
+        blocker_store
+            .bind_vault(
+                blocker_ctx,
+                ContentDigest::from_bytes([0xe1; 16].repeat(2).try_into().unwrap()),
+                ContentDigest::from_bytes([0xe2; 16].repeat(2).try_into().unwrap()),
+                Some(blocker_binding.generation),
+                Some(Box::new(move || {
+                    if let Some(tx) = entered_cell.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_cell.lock().unwrap().recv();
+                    Ok(())
+                })),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), tx_entered_rx)
+        .await
+        .expect("blocker bind_vault must enter write transaction")
+        .unwrap();
+
+    // (a) Mid-wait cancellation while blocked on the writer tx lock.
+    let mut cancel_ctx = ctx_s2.clone();
+    cancel_ctx.budget.cancellation = notarium_core::ports::Cancellation::default();
+    let cancel_trigger = cancel_ctx.budget.cancellation.clone();
+    let cancel_fut = fixture.store.vault_binding_consistent(&cancel_ctx);
+    let (cancel_res, ()) = tokio::join!(cancel_fut, async {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel_trigger.cancel();
+    });
+    let cancel_err = cancel_res
+        .expect_err("mid-wait cancellation must interrupt blocked vault_binding_consistent");
     assert!(
         matches!(cancel_err, PortError::Cancelled(_)),
-        "expected Cancelled from vault_binding_consistent, got {cancel_err:?}"
+        "expected Cancelled from blocked vault_binding_consistent, got {cancel_err:?}"
+    );
+
+    // (b) Deadline expiry while blocked on the writer tx lock.
+    let mut short_ctx = ctx_s2.clone();
+    short_ctx.budget.cancellation = notarium_core::ports::Cancellation::default();
+    short_ctx.budget.remaining = Duration::from_millis(80);
+    let deadline_err = fixture
+        .store
+        .vault_binding_consistent(&short_ctx)
+        .await
+        .expect_err("short deadline must interrupt blocked vault_binding_consistent");
+    assert!(
+        matches!(deadline_err, PortError::DeadlineExceeded(_)),
+        "expected DeadlineExceeded from blocked vault_binding_consistent, got {deadline_err:?}"
+    );
+
+    // Release blocker and confirm subsequent consistent read succeeds.
+    tx_release_tx.send(()).unwrap();
+    blocker.await.unwrap().unwrap();
+    assert!(
+        fixture
+            .store
+            .vault_binding_consistent(&ctx_s2)
+            .await
+            .unwrap()
+            .is_some()
     );
     fixture.runtime.shutdown().await.unwrap();
 }

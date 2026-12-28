@@ -52,7 +52,7 @@ impl ProviderService {
             .await?;
         let expected_id = input.id.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate_inner(
+        self.mutate(
             ctx,
             command,
             super::super::authority::ManagerScope::Full,
@@ -140,7 +140,7 @@ impl ProviderService {
         };
         let expected_id = input.id.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate_inner(ctx,command,super::super::authority::ManagerScope::Full,move |_, _, replayed: Option<&ProviderCredentialInfo>| {
+        self.mutate(ctx,command,super::super::authority::ManagerScope::Full,move |_, _, replayed: Option<&ProviderCredentialInfo>| {
             Box::pin(async move {
                 if let Some(saved) = replayed
                     && saved.id != expected_id
@@ -183,7 +183,7 @@ impl ProviderService {
             "delete-provider-credential",
             (&input.credential, input.expected),
         )?;
-        self.mutate(ctx,command,move |tx,owner,_| Box::pin(async move {
+        self.mutate(ctx,command,super::super::authority::ManagerScope::Full,|_, _, _| Box::pin(async { Ok(()) }),move |tx,owner,_| Box::pin(async move {
             let row=credential(tx,input.credential.as_str()).await?;owned(&owner.user_id,&row.owner_id)?;revision(row.revision,input.expected)?;
             let referenced=rows!(tx,(i64,),fetch_one,"SELECT count(*) FROM provider_resources WHERE credential_id=$1","SELECT count(*) FROM v1_control.provider_resources WHERE credential_id=$1";input.credential.as_str())?.0;
             if referenced!=0 {return Err(invalid(ValidationReason::InvalidState));}
@@ -300,7 +300,7 @@ impl ProviderService {
         )?;
         let expected_id = ProviderResourceId::parse_v1(&row.id)?;
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate_inner(
+        self.mutate(
             ctx,
             command,
             super::super::authority::ManagerScope::Full,
@@ -354,7 +354,7 @@ impl ProviderService {
         )?;
         let expected_id = resource_id.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        let committed = self.mutate_inner(ctx,command,super::super::authority::ManagerScope::Full,move |_, _, replayed: Option<&ProviderResourceInfo>| {
+        let committed = self.mutate(ctx,command,super::super::authority::ManagerScope::Full,move |_, _, replayed: Option<&ProviderResourceInfo>| {
             Box::pin(async move {
                 if let Some(saved) = replayed
                     && saved.id != expected_id
@@ -392,7 +392,7 @@ impl ProviderService {
             "delete-provider-resource",
             (&input.resource, input.expected),
         )?;
-        let committed = self.mutate(ctx,command,move |tx,owner,_|Box::pin(async move {
+        let committed = self.mutate(ctx,command,super::super::authority::ManagerScope::Full,|_, _, _| Box::pin(async { Ok(()) }),move |tx,owner,_|Box::pin(async move {
             let row=resource(tx,input.resource.as_str()).await?;owned(&owner.user_id,&row.owner_id)?;revision(row.revision,input.expected)?;
             execute!(tx,"DELETE FROM provider_preferences WHERE resource_id=$1","DELETE FROM v1_control.provider_preferences WHERE resource_id=$1";input.resource.as_str())?;
             execute!(tx,"DELETE FROM provider_attachments WHERE resource_id=$1","DELETE FROM v1_control.provider_attachments WHERE resource_id=$1";input.resource.as_str())?;
@@ -418,7 +418,7 @@ impl ProviderService {
             "put-provider-model",
             (&input.resource, input.expected, &input.model, input.default),
         )?;
-        self.mutate_inner(ctx,command,super::super::authority::ManagerScope::Full,move |_, _, replayed: Option<&ProviderModelInfo>| {
+        self.mutate(ctx,command,super::super::authority::ManagerScope::Full,move |_, _, replayed: Option<&ProviderModelInfo>| {
             Box::pin(async move {
                 if let Some(saved) = replayed
                     && (saved.resource != expected_resource || saved.model.id != expected_model)
@@ -455,7 +455,7 @@ impl ProviderService {
             "delete-provider-model",
             (&input.resource, &input.model, input.expected),
         )?;
-        self.mutate(ctx,command,move |tx,owner,_|Box::pin(async move {
+        self.mutate(ctx,command,super::super::authority::ManagerScope::Full,|_, _, _| Box::pin(async { Ok(()) }),move |tx,owner,_|Box::pin(async move {
             let resource=resource(tx,input.resource.as_str()).await?;owned(&owner.user_id,&resource.owner_id)?;revision(resource.revision,input.expected)?;
             model(tx,input.resource.as_str(),input.model.as_str()).await?;
             execute!(tx,"DELETE FROM provider_preferences WHERE resource_id=$1 AND model_id=$2","DELETE FROM v1_control.provider_preferences WHERE resource_id=$1 AND model_id=$2";input.resource.as_str(),input.model.as_str())?;

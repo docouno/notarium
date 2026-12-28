@@ -78,7 +78,7 @@ impl ControlService {
             let now=self.clock.now_ms()?;
             check_one_time(&one_time,&digest,request.purpose,now)?;
             if one_time.user_id!=current.user_id || (request.purpose==OneTimePurpose::Invite && current.password_hash.is_some()) {return Err(denied());}
-            let event=self.revoke_principal(tx.inner_mut(),&current,now).await?;
+            let event=self.revoke_principal(tx.inner_mut(),&current,None,now).await?;
             current.revision=next(current.revision)?;
             current.auth_version=next(current.auth_version)?;
             execute!(tx.inner_mut(),"UPDATE users SET password_hash=$1,revision=$2,auth_version=$3 WHERE user_id=$4","UPDATE v1_control.users SET password_hash=$1,revision=$2,auth_version=$3 WHERE user_id=$4";&hash,current.revision,current.auth_version,&current.user_id)?;

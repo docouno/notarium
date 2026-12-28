@@ -559,7 +559,7 @@ impl BaseIndexHandle {
         discard_path(&path)
     }
 
-    /// Remove any unleased checkpoint files (legacy or nonce-named) matching
+    /// Remove any unleased publication-nonce checkpoint files matching
     /// `seq` inside `directory` during startup recovery.
     pub(crate) fn discard_unleased_seq(directory: &Path, seq: SpaceSeq) -> Result<(), IndexError> {
         let _mutation = file_mutations();
@@ -579,7 +579,7 @@ impl BaseIndexHandle {
         Ok(())
     }
 
-    /// Clear any unpublished legacy or nonce-named checkpoint files for `seq`
+    /// Clear any unpublished publication-nonce checkpoint files for `seq`
     /// inside `directory`. Returns `false` if any live vnode still owns a file
     /// at that sequence.
     pub(crate) fn discard_unpublished_seq(

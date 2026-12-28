@@ -57,7 +57,10 @@ const MAX_FEED_DEFER: Duration = Duration::from_secs(1);
 const SELECTION: &str = "vault-selection.json";
 
 fn pending_selection_name(space_id: &notarium_core::ids::SpaceId) -> String {
-    format!("vault-selection-pending-{}.json", space_id.as_str())
+    format!(
+        "vault-selection-pending-{}.json",
+        crate::paths::digest(space_id.as_str().as_bytes()).to_hex()
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +126,13 @@ async fn reconcile_pending_selection_locked(
     // or cancelled bind after commit heals saved selection automatically without
     // interfering with pending intents of other Spaces.
     match read_record::<PendingSelection>(roots.private_dir(), &pending_name, MAX_ENTRY_BYTES) {
-        Ok(pending) if pending.selection.scope.space_id == *space_id => {
+        Ok(pending) => {
+            if pending.selection.scope.space_id != *space_id {
+                return Err(VaultError::Journal(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pending vault selection space mismatch",
+                )));
+            }
             if ctx.budget.cancellation.is_cancelled() || started.elapsed() >= ctx.budget.remaining {
                 return Err(VaultError::Stopped);
             }
@@ -134,6 +143,11 @@ async fn reconcile_pending_selection_locked(
             });
             if committed {
                 roots.verify_current()?;
+                if ctx.budget.cancellation.is_cancelled()
+                    || started.elapsed() >= ctx.budget.remaining
+                {
+                    return Err(VaultError::Stopped);
+                }
                 write_record(
                     roots.private_dir(),
                     SELECTION,
@@ -145,7 +159,6 @@ async fn reconcile_pending_selection_locked(
             }
             remove_pending_selection(roots, space_id);
         }
-        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(VaultError::Journal(error)),
     }

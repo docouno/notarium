@@ -152,31 +152,7 @@ impl ProviderService {
             .await?;
         budget.run(rtx.rollback(), CommitEffect::NotCommitted).await
     }
-    fn mutate<'a, T, F>(
-        &'a self,
-        ctx: AccountContext,
-        command: Command,
-        apply: F,
-    ) -> impl std::future::Future<Output = Result<ControlCommit<T>, PortError>> + Send + 'a
-    where
-        T: Serialize + DeserializeOwned + Send + Sync + 'static,
-        F: for<'tx> FnOnce(
-                &'tx mut Transaction,
-                &'tx UsersRow,
-                i64,
-            ) -> PortFuture<'tx, (T, Vec<(RevocationSelector, i64)>)>
-            + Send
-            + 'a,
-    {
-        self.mutate_inner(
-            ctx,
-            command,
-            ManagerScope::Full,
-            |_, _, _| Box::pin(async { Ok(()) }),
-            apply,
-        )
-    }
-    async fn mutate_inner<'a, T, A, F>(
+    async fn mutate<'a, T, A, F>(
         &'a self,
         ctx: AccountContext,
         command: Command,
@@ -214,6 +190,14 @@ impl ProviderService {
                         .await?;
                     if let Some((revision, saved)) = command.replay::<T>(tx.inner_mut()).await? {
                         authorize(tx.inner_mut(), &owner, Some(&saved.value)).await?;
+                        if super::outbox::has_event_id(
+                            tx.inner_mut(),
+                            &command.revocation_event_id(saved.events.len()),
+                        )
+                        .await?
+                        {
+                            return Err(invalid(ValidationReason::InvalidState));
+                        }
                         return Ok((revision, saved, Vec::new(), true));
                     }
                     authorize(tx.inner_mut(), &owner, None).await?;

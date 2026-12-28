@@ -127,14 +127,6 @@ pub(crate) enum VaultReplayCheck {
     ObservationOutcome,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum ExpectedChatKind {
-    Human,
-    Model,
-    Tool(notarium_core::ids::CommandKey),
-    Compaction,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) enum ReplayPolicy {
     Documents(Vec<ReplayResource>),
@@ -155,7 +147,7 @@ pub(crate) enum ReplayPolicy {
         expected_entry: Option<notarium_core::ids::ThreadEntrySeq>,
         expected_leaf: Option<notarium_core::ids::ThreadEntrySeq>,
         expected_mentions_agent: Option<bool>,
-        expected_kind: Option<ExpectedChatKind>,
+        expected_kind: Option<notarium_core::ports::ChatEntryKind>,
     },
     Job(
         Option<JobId>,
@@ -316,7 +308,7 @@ impl UnboundCommand {
         auth: &EngineAuthContext,
         thread: &ChatThreadId,
         expected_leaf: notarium_core::ids::ThreadEntrySeq,
-        expected_kind: ExpectedChatKind,
+        expected_kind: notarium_core::ports::ChatEntryKind,
         reads: Vec<NoteRef>,
         boundary: &BoundaryTaint,
     ) -> CommandIdentitySpec {
@@ -354,7 +346,7 @@ impl UnboundCommand {
                 expected_entry: None,
                 expected_leaf: Some(expected_leaf),
                 expected_mentions_agent: None,
-                expected_kind: None,
+                expected_kind: Some(notarium_core::ports::ChatEntryKind::Human),
             },
         )
     }
@@ -379,7 +371,7 @@ impl UnboundCommand {
                 expected_entry: None,
                 expected_leaf: Some(expected_leaf),
                 expected_mentions_agent: Some(mentions_agent),
-                expected_kind: Some(ExpectedChatKind::Human),
+                expected_kind: Some(notarium_core::ports::ChatEntryKind::Human),
             },
         )
     }
@@ -552,7 +544,7 @@ impl CommandIdentitySpec {
         )
     }
 
-    pub(crate) fn matches_chat_kind(&self, actual: Option<&ExpectedChatKind>) -> bool {
+    pub(crate) fn matches_chat_kind(&self, actual: &notarium_core::ports::ChatEntryKind) -> bool {
         let Some(authority) = self.authority.as_deref() else {
             return true;
         };
@@ -560,9 +552,26 @@ impl CommandIdentitySpec {
             ReplayPolicy::Chat {
                 expected_kind: Some(expected),
                 ..
-            } => actual.is_none_or(|kind| kind == expected),
+            } => actual == expected,
             ReplayPolicy::Chat {
                 expected_kind: None,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn matches_chat_leaf(&self, actual: notarium_core::ids::ThreadEntrySeq) -> bool {
+        let Some(authority) = self.authority.as_deref() else {
+            return true;
+        };
+        match &authority.policy {
+            ReplayPolicy::Chat {
+                expected_leaf: Some(expected),
+                ..
+            } => actual == *expected,
+            ReplayPolicy::Chat {
+                expected_leaf: None,
                 ..
             } => true,
             _ => false,
@@ -1258,6 +1267,32 @@ impl CommandIdentitySpec {
             }
             return Ok(());
         }
+        if let Some(ReplayAuthority {
+            policy: ReplayPolicy::ManageProject(expected_folder),
+            ..
+        }) = self.authority.as_deref()
+        {
+            let srec = load_space_record(tx, &scope.space_id).await?;
+            srec.scope.check(scope)?;
+            let stored: crate::domain::common::StoredCommittedFolderRevV1 =
+                crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
+            if stored.value.folder.space_id != srec.space.id
+                || stored.value.folder.folder_id != *expected_folder
+            {
+                return Err(corrupt_replayed_target(
+                    "replayed project command folder receipt mismatch",
+                ));
+            }
+            verify_folder_replay_revision_tx(
+                tx,
+                &srec.scope,
+                &stored.value.folder.folder_id,
+                &stored.value.revision,
+                canonical_seq,
+            )
+            .await?;
+            return Ok(());
+        }
         let Some(ReplayAuthority {
             auth,
             policy: ReplayPolicy::Documents(targets),
@@ -1327,6 +1362,14 @@ impl CommandIdentitySpec {
             if stored.value.contains_project && !auth.can_access_space_wide(&srec.space.id) {
                 return Err(DomainError::ResourceNotFound.into());
             }
+            verify_folder_replay_revision_tx(
+                tx,
+                &srec.scope,
+                &stored.value.folder.folder_id,
+                &stored.value.revision,
+                canonical_seq,
+            )
+            .await?;
         }
         if !has_placement {
             return Ok(());
@@ -1367,6 +1410,53 @@ impl CommandIdentitySpec {
         }
         Ok(())
     }
+}
+
+async fn verify_folder_replay_revision_tx(
+    tx: &mut BackendConn<'_>,
+    scope: &HistoryScope,
+    folder: &FolderId,
+    revision: &notarium_core::ids::RevisionId,
+    canonical_seq: SpaceSeq,
+) -> Result<(), PortError> {
+    let exists: Option<(i64,)> = match tx {
+        BackendConn::Sqlite(conn) => sqlx::query_as(
+            "SELECT 1 FROM revisions
+             WHERE space_id = ? AND history_incarnation = ? AND rev_id = ?
+               AND entity_type = 'folder' AND entity_key = ? AND visibility_seq = ?
+             LIMIT 1",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(scope.incarnation.as_bytes().as_slice())
+        .bind(revision.as_str())
+        .bind(folder.as_str())
+        .bind(canonical_seq.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| {
+            crate::codec::internal_not_committed("sqlite_verify_folder_replay_rev", err.to_string())
+        })?,
+        BackendConn::Postgres(conn) => sqlx::query_as(
+            "SELECT 1::BIGINT FROM revisions
+             WHERE space_id = $1 AND history_incarnation = $2 AND rev_id = $3
+               AND entity_type = 'folder' AND entity_key = $4 AND visibility_seq = $5
+             LIMIT 1",
+        )
+        .bind(scope.space_id.as_str())
+        .bind(scope.incarnation.as_bytes().as_slice())
+        .bind(revision.as_str())
+        .bind(folder.as_str())
+        .bind(canonical_seq.get() as i64)
+        .fetch_optional(&mut **conn)
+        .await
+        .map_err(|err| crate::runtime::pg_read_error("pg_verify_folder_replay_rev", err))?,
+    };
+    if exists.is_none() {
+        return Err(corrupt_replayed_target(
+            "replayed folder revision does not match historical revision at command sequence",
+        ));
+    }
+    Ok(())
 }
 
 async fn verify_placement_replay_revision_tx(

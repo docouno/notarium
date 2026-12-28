@@ -3479,9 +3479,116 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
     );
     conn.execute(
         "UPDATE change_payloads SET effect_msgpack = ?3 WHERE space_id = ?1 AND payload_id = ?2",
+        rusqlite::params![scope.space_id.as_str(), &tool_pid, tool_detail.clone()],
+    )
+    .unwrap();
+
+    // 6c. Separately tamper `parent` inside `tool_cmd`'s stored `append_chat`
+    //     receipt (from `ok_inline_prop.seq` to `human.value.seq`) so removing
+    //     `expected_leaf` on `ReplayPolicy::Chat` fails this test.
+    let mut bad_parent_val: serde_json::Value =
+        rmp_serde::from_slice(&tool_detail).expect("decode stored append_chat msgpack");
+    assert_eq!(
+        bad_parent_val["value"]["parent"].as_u64(),
+        Some(ok_inline_prop.seq.get())
+    );
+    bad_parent_val["value"]["parent"] = serde_json::json!(human.value.seq.get());
+    let bad_parent_bytes = rmp_serde::to_vec_named(&bad_parent_val).unwrap();
+    conn.execute(
+        "UPDATE change_payloads SET effect_msgpack = ?3 WHERE space_id = ?1 AND payload_id = ?2",
+        rusqlite::params![scope.space_id.as_str(), &tool_pid, bad_parent_bytes],
+    )
+    .unwrap();
+    let tampered_tool_parent_err = store
+        .append_chat(agent_ctx.clone(), tool_cmd.clone())
+        .await
+        .expect_err("append_chat replay with tampered parent must fail closed");
+    assert!(
+        matches!(tampered_tool_parent_err, PortError::Internal(_)),
+        "expected Internal on append_chat replay with tampered parent, got {tampered_tool_parent_err:?}"
+    );
+    conn.execute(
+        "UPDATE change_payloads SET effect_msgpack = ?3 WHERE space_id = ?1 AND payload_id = ?2",
+        rusqlite::params![scope.space_id.as_str(), &tool_pid, tool_detail.clone()],
+    )
+    .unwrap();
+
+    // 6d. Tampering stored `kind` to `Redacted` while leaving `Inline` body
+    //     intact must fail closed in `verify_replayed_chat_entry` (preventing
+    //     `Redacted` from bypassing kind/body consistency checks).
+    let tool_kind_val: serde_json::Value =
+        rmp_serde::from_slice(&tool_detail).expect("decode stored append_chat msgpack");
+    let mut bad_redacted_val = tool_kind_val;
+    bad_redacted_val["value"]["kind"] = serde_json::json!("Redacted");
+    let bad_redacted_bytes = rmp_serde::to_vec_named(&bad_redacted_val).unwrap();
+    conn.execute(
+        "UPDATE change_payloads SET effect_msgpack = ?3 WHERE space_id = ?1 AND payload_id = ?2",
+        rusqlite::params![scope.space_id.as_str(), &tool_pid, bad_redacted_bytes],
+    )
+    .unwrap();
+    let redacted_bypass_err = store
+        .append_chat(agent_ctx.clone(), tool_cmd.clone())
+        .await
+        .expect_err("append_chat replay with Redacted kind and Inline body must fail closed");
+    assert!(
+        matches!(redacted_bypass_err, PortError::Internal(_)),
+        "expected Internal on Redacted kind with Inline body, got {redacted_bypass_err:?}"
+    );
+    conn.execute(
+        "UPDATE change_payloads SET effect_msgpack = ?3 WHERE space_id = ?1 AND payload_id = ?2",
         rusqlite::params![scope.space_id.as_str(), &tool_pid, tool_detail],
     )
     .unwrap();
+
+    // 6e. Pre-tx >32 KiB CAS `ModelTurn` verification must gate on AgentRun
+    //     and admission before reading the CAS blob or staging thread taint:
+    //     a non-AgentRun caller with an orphan proposal call_id against the
+    //     CAS-backed ModelTurn must get `AccessDenied` (not `InvalidState`)
+    //     and keep clean taint.
+    let non_agent_ctx = SpaceContext::new(
+        ctx.auth().with_staged_taint(),
+        scope.clone(),
+        ctx.budget.clone(),
+    )
+    .unwrap();
+    let non_agent_err = store
+        .append_chat(
+            non_agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: cas_model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: CommandKey::from_bytes([0xde; 16]),
+                    },
+                    body: ChatInputBody::Text("non-agent cas proposal".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: Some("{\"ops\":[]}".into()),
+                    proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .expect_err("non-AgentRun proposal against CAS-backed ModelTurn must fail admission");
+    assert!(
+        matches!(
+            non_agent_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidAuthority
+        ),
+        "expected InvalidAuthority (not InvalidState) for non-AgentRun CAS proposal, got {non_agent_err:?}"
+    );
+    assert!(
+        !non_agent_ctx.auth().taint().has_external_read(),
+        "rejected non-AgentRun CAS proposal must not stage thread taint"
+    );
 
     // 7. Replaying `submit_user_chat_input` (`Appended`) when the stored
     //    `command_receipts` envelope has a tampered `author` or `parent` must

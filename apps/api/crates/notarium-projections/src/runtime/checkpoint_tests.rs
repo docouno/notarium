@@ -1581,6 +1581,64 @@ async fn invalid_checkpoint_nonce_is_forgotten_and_rebuilt_and_legacy_name_rejec
         Some(SpaceSeq::new(17).unwrap())
     );
 
+    // Direct negative checks against `mmap::publish` and `BaseIndexHandle::restore`:
+    // both must reject nonceless filenames and sequence-mismatched filenames even
+    // when bypassing `apply::open_checkpoint`.
+    {
+        let direct_scratch = Scratch::new();
+        let direct_dir = direct_scratch.root().root().join("direct-mmap-checks");
+        std::fs::create_dir_all(&direct_dir).unwrap();
+        let direct_scope = HistoryScope {
+            space_id: SpaceId::from_bytes([0x91; 16]),
+            incarnation: HistoryIncarnation::from_bytes([0x92; 16]),
+        };
+        let direct_gen = ProjectionGeneration::new(GENERATION).unwrap();
+        let seq17 = SpaceSeq::new(17).unwrap();
+        let identity = IndexIdentity {
+            generation: direct_gen,
+            scope: direct_scope,
+            seq: seq17,
+        };
+        let make_prepared = || {
+            FastIndexBuilder::default()
+                .prepare(identity.clone())
+                .unwrap()
+        };
+        for (label, filename) in [
+            ("nonceless filename", "fast_index_17.mmap"),
+            (
+                "mismatched sequence filename",
+                "fast_index_18_0123456789abcdef0123456789abcdef.mmap",
+            ),
+        ] {
+            let bad_path = direct_dir.join(filename);
+            let prepared = make_prepared();
+            let err = crate::mmap::publish(prepared, &bad_path, None, None)
+                .expect_err(&format!("mmap::publish must reject {label}"));
+            assert!(
+                matches!(err, crate::index::IndexError::Untrusted(_)),
+                "expected Untrusted from mmap::publish on {label}, got {err:?}"
+            );
+            let prepared2 = make_prepared();
+            std::fs::write(&bad_path, prepared2.bytes()).unwrap();
+            let restore_err = BaseIndexHandle::restore(
+                &bad_path,
+                identity.clone(),
+                crate::mmap::TrustedCheckpoint {
+                    size: prepared2.bytes().len() as u64,
+                    digest: [0u8; 32],
+                    abi: platform_abi(),
+                },
+                None,
+            )
+            .expect_err(&format!("BaseIndexHandle::restore must reject {label}"));
+            assert!(
+                matches!(restore_err, crate::index::IndexError::Untrusted(_)),
+                "expected Untrusted from BaseIndexHandle::restore on {label}, got {restore_err:?}"
+            );
+        }
+    }
+
     let scratch = Scratch::new();
     let root = scratch.root();
     let (canonical, canonical_runtime) = CanonicalRuntime::open(CanonicalConfig::local_default(
@@ -1732,6 +1790,36 @@ async fn invalid_checkpoint_nonce_is_forgotten_and_rebuilt_and_legacy_name_rejec
         restarted.shutdown().await.unwrap();
         current = rebuilt;
     }
+
+    // Legacy non-v1 ClusterId must be rejected by `DerivedStore::apply`.
+    let legacy_cluster = ClusterId::parse("abcdefghijkl").unwrap();
+    let wm = derived.watermarks(&scope.space_id).await.unwrap().unwrap();
+    let legacy_err = derived
+        .apply(&crate::derived::SpaceApply {
+            expected: Some(wm.projected_seq),
+            watermark: wm.clone(),
+            mutations: vec![crate::derived::DerivedMutation::UpsertCluster(
+                crate::derived::ProjectedCluster {
+                    space_id: scope.space_id.clone(),
+                    cluster_id: legacy_cluster,
+                    member_count: 1,
+                    anchor_note_id: note.value.note.clone(),
+                    members_roaring: Vec::new(),
+                    inter_edges_msgpack: Vec::new(),
+                    updated_seq: wm.graph_settled_seq,
+                },
+            )],
+        })
+        .await
+        .expect_err("DerivedStore::apply must reject legacy non-v1 ClusterId");
+    assert!(
+        matches!(
+            legacy_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidId
+        ),
+        "expected InvalidId for legacy ClusterId in DerivedStore::apply, got {legacy_err:?}"
+    );
 
     canonical_runtime.shutdown().await.unwrap();
 }

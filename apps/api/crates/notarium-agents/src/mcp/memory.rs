@@ -559,29 +559,206 @@ pub(super) async fn handle(
         }
     };
     if replayed {
-        let route_valid = match (name, &route.target) {
+        let replayed_project = match (name, &route.target) {
             (ToolName::RememberAboutUser, MemoryTarget::User { owner }) => {
-                args.user_target(call)
+                let valid = args
+                    .user_target(call)
                     .ok()
                     .is_some_and(|expected| expected == route.target)
-                    && owner == call.auth.principal()
-                    && call.auth.spaces().contains_key(&route.scope.space_id)
+                    && owner == call.auth.principal();
+                if !valid {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            None,
+                            invalid(ValidationReason::InvalidState),
+                        )
+                        .await);
+                }
+                None
             }
             (ToolName::RememberAboutProject, MemoryTarget::Project { folder }) => {
-                args.project.is_some()
-                    && folder.space_id == route.scope.space_id
-                    && call.auth.spaces().contains_key(&route.scope.space_id)
+                let Some(handle) = args.project.as_deref() else {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            None,
+                            invalid(ValidationReason::InvalidState),
+                        )
+                        .await);
+                };
+                let Ok((space_slug, project_slug)) = session::project_handle(handle) else {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            None,
+                            invalid(ValidationReason::InvalidState),
+                        )
+                        .await);
+                };
+                if folder.space_id != route.scope.space_id {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            None,
+                            invalid(ValidationReason::InvalidState),
+                        )
+                        .await);
+                }
+                Some((space_slug, project_slug, folder.clone()))
             }
-            _ => false,
+            _ => {
+                return Err(call
+                    .settle_pre_commit_error_delta(
+                        pre_commit,
+                        None,
+                        invalid(ValidationReason::InvalidState),
+                    )
+                    .await);
+            }
         };
-        if !route_valid {
+        if !call.auth.spaces().contains_key(&route.scope.space_id) {
             return Err(call
                 .settle_pre_commit_error_delta(
                     pre_commit,
                     None,
-                    invalid(ValidationReason::InvalidState),
+                    DomainError::ResourceNotFound.into(),
                 )
                 .await);
+        }
+        if let Some((space_slug, project_slug, folder)) = replayed_project {
+            if let Some(pin) = call.auth.pinned_write_space()
+                && pin != &route.scope.space_id
+            {
+                return Err(call
+                    .settle_pre_commit_error_delta(
+                        pre_commit,
+                        None,
+                        invalid(ValidationReason::InvalidState),
+                    )
+                    .await);
+            }
+            if let Err(err) = call
+                .auth
+                .authorize_memory_write_static(&route.scope.space_id, conditional)
+            {
+                let scope_check = if matches!(err, DomainError::SpaceReadOnly) {
+                    (&route.scope, None, None)
+                } else {
+                    (
+                        &route.scope,
+                        conditional.then_some(DocClass::AgentMemory),
+                        Some(super::RequiredProjectScope::Project(&folder.folder_id)),
+                    )
+                };
+                return Err(call
+                    .settle_pre_commit_error_delta(pre_commit, Some(scope_check), err.into())
+                    .await);
+            }
+            let required_project_scope = (
+                &route.scope,
+                conditional.then_some(DocClass::AgentMemory),
+                Some(super::RequiredProjectScope::Project(&folder.folder_id)),
+            );
+            // Verify that the journaled `(HistoryScope, FolderRef)` still binds
+            // to the caller's requested `(space_slug, project_slug)` before
+            // inspecting or writing so a corrupted journal entry cannot redirect
+            // an uncommitted write into another accessible project.
+            if call.auth.pinned_write_space().is_none() {
+                let live_space = match call
+                    .registry
+                    .catalog
+                    .space(call.budget(), route.scope.space_id.clone())
+                    .await
+                {
+                    Ok(space) => space,
+                    Err(err) => {
+                        return Err(call
+                            .settle_pre_commit_error_delta(
+                                pre_commit,
+                                Some(required_project_scope),
+                                err,
+                            )
+                            .await);
+                    }
+                };
+                if live_space.space.kind == notarium_core::auth::SpaceKind::Instance {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            None,
+                            DomainError::ResourceNotFound.into(),
+                        )
+                        .await);
+                }
+                if let Err(err) = route.scope.check(&live_space.history) {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            Some(required_project_scope),
+                            err.into(),
+                        )
+                        .await);
+                }
+                if notarium_syntax::unicode::lookup_key(&live_space.slug)
+                    != notarium_syntax::unicode::lookup_key(space_slug)
+                {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            None,
+                            invalid(ValidationReason::InvalidState),
+                        )
+                        .await);
+                }
+            }
+            let confined_check = match call.confined_space(route.scope.clone()).await {
+                Ok(scope) => scope,
+                Err(err) => {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            Some(required_project_scope),
+                            err,
+                        )
+                        .await);
+                }
+            };
+            let live_project = match project_slug {
+                Some(slug) => {
+                    call.registry
+                        .catalog
+                        .project_by_slug(confined_check.with_preflight_taint(), slug.to_owned())
+                        .await
+                }
+                None => {
+                    call.registry
+                        .catalog
+                        .root_project(confined_check.with_preflight_taint())
+                        .await
+                }
+            };
+            match live_project {
+                Ok(project) if project.folder == folder => {}
+                Ok(_) => {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            None,
+                            invalid(ValidationReason::InvalidState),
+                        )
+                        .await);
+                }
+                Err(err) => {
+                    return Err(call
+                        .settle_pre_commit_error_delta(
+                            pre_commit,
+                            Some(required_project_scope),
+                            err,
+                        )
+                        .await);
+                }
+            }
         }
     }
     let required_project = match &route.target {

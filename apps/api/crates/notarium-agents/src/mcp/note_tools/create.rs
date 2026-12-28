@@ -783,15 +783,25 @@ async fn trashed_target_snap_moved(
 
 async fn live_valid_trashed_replay_metas(
     call: &ToolCallContext<'_>,
-    space_id: &notarium_core::ids::SpaceId,
+    expected_scope: &notarium_core::model::HistoryScope,
     ids: &BTreeSet<NoteId>,
 ) -> Result<BTreeMap<NoteId, notarium_core::classes::ClassifiedMetadata>, PortError> {
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let scope = match super::super::session::space(call, space_id).await {
+    let collapse_incarnation = |err: &PortError| {
+        crate::mcp::is_history_incarnation_mismatch(err)
+            && call.is_in_app()
+            && !call.has_personal_source_mismatch()
+    };
+    if call.is_in_app() {
+        call.invalidate_provider_selection(&expected_scope.space_id);
+    }
+    let scope = match call.confined_space(expected_scope.clone()).await {
         Ok(scope) => scope,
-        Err(err) if corpus::hidden(&err) => return Ok(BTreeMap::new()),
+        Err(err) if collapse_incarnation(&err) || corpus::hidden(&err) => {
+            return Ok(BTreeMap::new());
+        }
         Err(err) => return Err(err),
     };
     let id_list: Vec<NoteId> = ids.iter().cloned().collect();
@@ -800,13 +810,17 @@ async fn live_valid_trashed_replay_metas(
         .await
     {
         Ok(metas) => metas,
-        Err(err) if corpus::hidden(&err) => return Ok(BTreeMap::new()),
+        Err(err) if collapse_incarnation(&err) || corpus::hidden(&err) => {
+            return Ok(BTreeMap::new());
+        }
         Err(err) => return Err(err),
     };
     let check_scope = if call.is_in_app() {
         match call.reconfine_post_write_keeping_caches(scope).await {
             Ok(reconfined) => reconfined,
-            Err(err) if corpus::hidden(&err) => return Ok(BTreeMap::new()),
+            Err(err) if collapse_incarnation(&err) || corpus::hidden(&err) => {
+                return Ok(BTreeMap::new());
+            }
             Err(err) => return Err(err),
         }
     } else {
@@ -826,33 +840,13 @@ async fn live_valid_trashed_replay_metas(
         if call.is_in_app() {
             match corpus::admit_note_metadata_write(call, &check_scope, live).await {
                 Ok(()) => {}
-                Err(err) if corpus::hidden(&err) => continue,
+                Err(err) if collapse_incarnation(&err) || corpus::hidden(&err) => continue,
                 Err(err) => return Err(err),
             }
         }
         valid.insert(id.clone(), live.clone());
     }
     Ok(valid)
-}
-
-fn trashed_meta_allowed_under_scope(
-    scope: &SpaceContext,
-    meta: &notarium_core::classes::ClassifiedMetadata,
-) -> bool {
-    if meta.listing(scope.auth()).is_err() {
-        return false;
-    }
-    let space_id = &scope.scope().space_id;
-    let Some(grant) = scope.auth().spaces().get(space_id) else {
-        return false;
-    };
-    if !grant.read_classes.contains(&meta.current_class()) {
-        return false;
-    }
-    match meta.current_project().map(|p| p.folder_id) {
-        Some(project) => scope.auth().can_access_project(space_id, &project),
-        None => scope.auth().can_access_space_wide(space_id),
-    }
 }
 
 fn has_user_doc_read_class(scope: &SpaceContext) -> bool {
@@ -2028,12 +2022,9 @@ async fn verify_committed_create_targets(
             && trashed_target_snap_moved(call, &live_read.scope().space_id, snap).await?
         {
             any_checked = true;
-            let valid = live_valid_trashed_replay_metas(
-                call,
-                &live_read.scope().space_id,
-                trashed_replay_targets,
-            )
-            .await?;
+            let valid =
+                live_valid_trashed_replay_metas(call, live_read.scope(), trashed_replay_targets)
+                    .await?;
             for id in trashed_replay_targets {
                 if !valid.contains_key(id) {
                     missing_ids.insert(id.clone());
@@ -2143,7 +2134,21 @@ async fn verify_committed_create_targets(
                 }
             }
             Err(err) if corpus::hidden(&err) => {
-                hidden_targets.push((target_id, current));
+                let is_trashed = current.lifecycle() == Lifecycle::Trashed
+                    || current.current_lifecycle() == Lifecycle::Trashed;
+                if is_trashed && current.can_view(query_scope.auth()).is_ok() {
+                    match corpus::admit_note_metadata_write(call, &query_scope, &current).await {
+                        Ok(()) => {
+                            hidden_targets.push((target_id, current));
+                        }
+                        Err(admit_err) if corpus::hidden(&admit_err) => {
+                            missing_ids.insert(target_id);
+                        }
+                        Err(admit_err) => return Err(admit_err),
+                    }
+                } else {
+                    missing_ids.insert(target_id);
+                }
             }
             Err(err) => return Err(err),
         }
@@ -2203,6 +2208,64 @@ async fn verify_committed_create_targets(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn settle_missing_committed_targets(
+    call: &ToolCallContext<'_>,
+    label: &'static str,
+    placement: &CreatePlacement,
+    pre_commit: &notarium_core::ports::BranchEgressScope,
+    space_metadata_probed: bool,
+    verified: VerifiedCreateTargets,
+    receipt_error: &impl Fn(PortError) -> PortError,
+) -> PortError {
+    if call.is_in_app() {
+        let wide_scope = verified.scope;
+        if verified.drifted
+            && let Err(err) = corpus::witness_folder_project_change(call, &wide_scope)
+        {
+            return receipt_error(err);
+        }
+        let space_id = &placement.project.scope.space_id;
+        let project_id = &placement.project.reference.folder_id;
+        let delta = call.egress_delta_since(pre_commit);
+        let local_allowed = has_user_doc_read_class(&wide_scope)
+            && link_targets_allowed(&wide_scope, &verified.surviving_target_scopes)
+            && (!space_metadata_probed || wide_scope.auth().can_access_space_wide(space_id))
+            && wide_scope.auth().can_access_project(space_id, project_id)
+            && crate::mcp::egress_allowed_under_scope(&wide_scope, &delta);
+        let allowed = if local_allowed && !delta.is_empty() {
+            let base_required = (
+                &placement.project.scope,
+                Some(DocClass::UserDoc),
+                Some(crate::mcp::RequiredProjectScope::Project(project_id)),
+            );
+            match Box::pin(call.egress_delta_live_allowed_with(
+                &delta,
+                Some(base_required),
+                |scope| {
+                    (!space_metadata_probed || scope.auth().can_access_space_wide(space_id))
+                        && link_targets_allowed(scope, &verified.surviving_target_scopes)
+                },
+            ))
+            .await
+            {
+                Ok(ok) => ok,
+                Err(err) => return receipt_error(err),
+            }
+        } else {
+            local_allowed
+        };
+        if allowed {
+            return super::finish_commit_receipt_error(
+                label,
+                !call.has_real_commit(),
+                DomainError::ResourceNotFound.into(),
+            );
+        }
+    }
+    receipt_error(DomainError::ResourceNotFound.into())
+}
+
 async fn result(
     call: &ToolCallContext<'_>,
     placement: &CreatePlacement,
@@ -2248,48 +2311,16 @@ async fn result(
     .await
     .map_err(receipt_error)?;
     if verified.missing_or_hidden {
-        if call.is_in_app() {
-            let wide_scope = verified.scope;
-            if verified.drifted {
-                corpus::witness_folder_project_change(call, &wide_scope).map_err(receipt_error)?;
-            }
-            let space_id = &placement.project.scope.space_id;
-            let delta = call.egress_delta_since(&pre_commit);
-            let allowed = has_user_doc_read_class(&wide_scope)
-                && link_targets_allowed(&wide_scope, &verified.surviving_target_scopes)
-                && (!draft.space_metadata_probed
-                    || wide_scope.auth().can_access_space_wide(space_id))
-                && wide_scope.auth().can_access_project(space_id, project_id)
-                && crate::mcp::egress_allowed_under_scope(&wide_scope, &delta)
-                && if !delta.is_empty() {
-                    let base_required = (
-                        &placement.project.scope,
-                        Some(DocClass::UserDoc),
-                        Some(crate::mcp::RequiredProjectScope::Project(project_id)),
-                    );
-                    Box::pin(call.egress_delta_live_allowed_with(
-                        &delta,
-                        Some(base_required),
-                        |scope| {
-                            (!draft.space_metadata_probed
-                                || scope.auth().can_access_space_wide(space_id))
-                                && link_targets_allowed(scope, &verified.surviving_target_scopes)
-                        },
-                    ))
-                    .await
-                    .map_err(receipt_error)?
-                } else {
-                    true
-                };
-            if allowed {
-                return Err(super::finish_commit_receipt_error(
-                    LABEL,
-                    !call.has_real_commit(),
-                    DomainError::ResourceNotFound.into(),
-                ));
-            }
-        }
-        return Err(receipt_error(DomainError::ResourceNotFound.into()));
+        return Err(settle_missing_committed_targets(
+            call,
+            LABEL,
+            placement,
+            &pre_commit,
+            draft.space_metadata_probed,
+            verified,
+            &receipt_error,
+        )
+        .await);
     }
     let targets_drifted = verified.drifted;
     let any_targets_checked = verified.any_checked;
@@ -2348,74 +2379,51 @@ async fn result(
         if !crate::mcp::egress_allowed_under_scope(&wide_scope, &delta) {
             return Err(receipt_error(DomainError::ResourceNotFound.into()));
         }
-        let mut trashed_seq_moved = false;
         let need_fresh_cut = if let Some(pre_snap) = &trashed_target_snap {
-            trashed_seq_moved =
+            let moved =
                 trashed_target_snap_moved(call, &placement.project.scope.space_id, pre_snap)
                     .await
                     .map_err(receipt_error)?;
-            any_targets_checked || trashed_seq_moved
+            any_targets_checked || moved
         } else {
             any_targets_checked
         };
-        let valid_trashed_metas = if trashed_seq_moved && !draft.trashed_replay_targets.is_empty() {
-            let valid = live_valid_trashed_replay_metas(
-                call,
-                &placement.project.scope.space_id,
-                &draft.trashed_replay_targets,
-            )
-            .await
-            .map_err(receipt_error)?;
-            if valid.len() != draft.trashed_replay_targets.len() {
-                return Err(receipt_error(DomainError::ResourceNotFound.into()));
-            }
-            Some(valid)
-        } else {
-            None
-        };
-        if need_fresh_cut {
+        if need_fresh_cut && (!delta.is_empty() || !draft.trashed_replay_targets.is_empty()) {
             let space_id = &placement.project.scope.space_id;
-            if !delta.is_empty() {
-                let base_required = (
-                    &placement.project.scope,
-                    Some(DocClass::UserDoc),
-                    Some(crate::mcp::RequiredProjectScope::Project(project_id)),
-                );
-                let allowed = Box::pin(call.egress_delta_live_allowed_with(
-                    &delta,
-                    Some(base_required),
-                    |scope| {
-                        (!draft.space_metadata_probed
-                            || scope.auth().can_access_space_wide(space_id))
-                            && link_targets_allowed(scope, &draft.link_target_scopes)
-                            && valid_trashed_metas.as_ref().is_none_or(|valid| {
-                                valid
-                                    .values()
-                                    .all(|meta| trashed_meta_allowed_under_scope(scope, meta))
-                            })
-                    },
-                ))
+            let base_required = (
+                &placement.project.scope,
+                Some(DocClass::UserDoc),
+                Some(crate::mcp::RequiredProjectScope::Project(project_id)),
+            );
+            let mut known_scopes = Vec::with_capacity(1 + draft.trashed_replay_targets.len());
+            known_scopes.push(crate::mcp::RejectedKnownScope::Boundary {
+                history: base_required.0,
+                class: base_required.1,
+                project: base_required.2,
+            });
+            for note_id in &draft.trashed_replay_targets {
+                known_scopes.push(crate::mcp::RejectedKnownScope::TrashedNote {
+                    history: &placement.project.scope,
+                    note_id,
+                });
+            }
+            let deltas: Vec<&notarium_core::ports::BranchEgressScope> = if delta.is_empty() {
+                Vec::new()
+            } else {
+                vec![&delta]
+            };
+            let cut = Box::pin(call.verify_egress_batch_fresh(&deltas, &[], &known_scopes))
                 .await
                 .map_err(receipt_error)?;
-                if !allowed {
-                    return Err(receipt_error(DomainError::ResourceNotFound.into()));
-                }
-            } else if let Some(valid) = &valid_trashed_metas {
-                let final_scope = call
-                    .reconfine_post_write_keeping_caches(wide_scope)
-                    .await
-                    .map_err(receipt_error)?;
-                if !has_user_doc_read_class(&final_scope)
-                    || !link_targets_allowed(&final_scope, &draft.link_target_scopes)
-                    || (draft.space_metadata_probed
-                        && !final_scope.auth().can_access_space_wide(space_id))
-                    || !final_scope.auth().can_access_project(space_id, project_id)
-                    || !valid
-                        .values()
-                        .all(|meta| trashed_meta_allowed_under_scope(&final_scope, meta))
-                {
-                    return Err(receipt_error(DomainError::ResourceNotFound.into()));
-                }
+            let allowed = cut.delta_allowed_with(call, &delta, Some(base_required), |scope| {
+                (!draft.space_metadata_probed || scope.auth().can_access_space_wide(space_id))
+                    && link_targets_allowed(scope, &draft.link_target_scopes)
+            }) && draft
+                .trashed_replay_targets
+                .iter()
+                .all(|id| cut.space_trashed_note_allowed(&placement.project.scope, id));
+            if !allowed {
+                return Err(receipt_error(DomainError::ResourceNotFound.into()));
             }
         }
     } else if !draft.trashed_replay_targets.is_empty()
@@ -2426,7 +2434,7 @@ async fn result(
     {
         let valid = live_valid_trashed_replay_metas(
             call,
-            &placement.project.scope.space_id,
+            &placement.project.scope,
             &draft.trashed_replay_targets,
         )
         .await
@@ -2516,24 +2524,117 @@ pub(super) async fn create_one(
     let (placement, draft) = match prepared_commit {
         Ok(ok) => ok,
         Err(error) => {
+            const LABEL: &str = "notarium.mcp.note-receipt.v1";
+            let finish_err = |err: PortError| {
+                if call.has_committed() {
+                    let err = if call.has_real_commit() {
+                        call.collapse_hidden(err)
+                    } else {
+                        err
+                    };
+                    super::finish_commit_receipt_error(LABEL, !call.has_real_commit(), err)
+                } else {
+                    err
+                }
+            };
             if !call.has_real_commit() {
-                if !failed_scope.trashed_replay_targets.is_empty()
-                    && notarium_core::auth::PendingTaint::commits_on_error(&error)
-                    && let Some((scope, _)) = placement_scope.as_ref()
-                    && let Some(pre_snap) = trashed_target_snap.as_ref()
-                {
-                    let moved =
+                if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
+                    call.rollback_egress(pre_commit);
+                    return Err(finish_err(error));
+                }
+                if call.egress_overflowed() {
+                    call.rollback_egress(pre_commit);
+                    return Err(finish_err(error));
+                }
+                if let Some((scope, project_id)) = placement_scope.as_ref() {
+                    let trashed_moved = if !failed_scope.trashed_replay_targets.is_empty()
+                        && let Some(pre_snap) = trashed_target_snap.as_ref()
+                    {
                         match trashed_target_snap_moved(call, &scope.space_id, pre_snap).await {
                             Ok(moved) => moved,
                             Err(err) => {
                                 call.rollback_egress(pre_commit);
-                                return Err(err);
+                                return Err(finish_err(call.collapse_hidden(err)));
                             }
+                        }
+                    } else {
+                        false
+                    };
+                    if call.is_in_app() {
+                        let delta = call.egress_delta_since(&pre_commit);
+                        let hidden_error = corpus::provider_hidden(&error);
+                        if !delta.is_empty() || !hidden_error || trashed_moved {
+                            let req_proj = if failed_scope.space_metadata_probed {
+                                crate::mcp::RequiredProjectScope::SpaceWide
+                            } else {
+                                crate::mcp::RequiredProjectScope::Project(project_id)
+                            };
+                            let base_required = (scope, Some(DocClass::UserDoc), Some(req_proj));
+                            let mut known_scopes =
+                                Vec::with_capacity(1 + failed_scope.trashed_replay_targets.len());
+                            known_scopes.push(crate::mcp::RejectedKnownScope::Boundary {
+                                history: base_required.0,
+                                class: base_required.1,
+                                project: base_required.2,
+                            });
+                            for note_id in &failed_scope.trashed_replay_targets {
+                                known_scopes.push(crate::mcp::RejectedKnownScope::TrashedNote {
+                                    history: scope,
+                                    note_id,
+                                });
+                            }
+                            let deltas: Vec<&notarium_core::ports::BranchEgressScope> =
+                                if delta.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![&delta]
+                                };
+                            match Box::pin(call.verify_egress_batch_fresh(
+                                &deltas,
+                                &[],
+                                &known_scopes,
+                            ))
+                            .await
+                            {
+                                Ok(cut) => {
+                                    let allowed = cut.delta_allowed_with(
+                                        call,
+                                        &delta,
+                                        Some(base_required),
+                                        |live| {
+                                            link_targets_allowed(
+                                                live,
+                                                &failed_scope.link_target_scopes,
+                                            )
+                                        },
+                                    ) && failed_scope
+                                        .trashed_replay_targets
+                                        .iter()
+                                        .all(|id| cut.space_trashed_note_allowed(scope, id));
+                                    if !allowed {
+                                        call.rollback_egress(pre_commit);
+                                        return Err(finish_err(
+                                            DomainError::ResourceNotFound.into(),
+                                        ));
+                                    }
+                                }
+                                Err(check_err) => {
+                                    call.rollback_egress(pre_commit);
+                                    return Err(finish_err(call.collapse_hidden(check_err)));
+                                }
+                            }
+                        }
+                        let settled = if hidden_error {
+                            call.collapse_hidden(error)
+                        } else {
+                            error
                         };
-                    if moved {
+                        return Err(finish_err(settled));
+                    }
+                    if trashed_moved {
                         let valid = match live_valid_trashed_replay_metas(
                             call,
-                            &scope.space_id,
+                            scope,
                             &failed_scope.trashed_replay_targets,
                         )
                         .await
@@ -2541,34 +2642,17 @@ pub(super) async fn create_one(
                             Ok(valid) => valid,
                             Err(err) => {
                                 call.rollback_egress(pre_commit);
-                                return Err(err);
+                                return Err(finish_err(err));
                             }
                         };
                         if valid.len() != failed_scope.trashed_replay_targets.len() {
                             call.rollback_egress(pre_commit);
-                            return Err(DomainError::ResourceNotFound.into());
+                            return Err(finish_err(DomainError::ResourceNotFound.into()));
                         }
                     }
                 }
-                if call.egress_overflowed() {
-                    call.rollback_egress(pre_commit);
-                } else if let Some((scope, project_id)) = placement_scope.as_ref() {
-                    let req_proj = if failed_scope.space_metadata_probed {
-                        crate::mcp::RequiredProjectScope::SpaceWide
-                    } else {
-                        crate::mcp::RequiredProjectScope::Project(project_id)
-                    };
-                    return Err(call
-                        .settle_pre_commit_error_delta_checked(
-                            pre_commit,
-                            Some((scope, Some(DocClass::UserDoc), Some(req_proj))),
-                            error,
-                            |live| link_targets_allowed(live, &failed_scope.link_target_scopes),
-                        )
-                        .await);
-                }
             }
-            return Err(error);
+            return Err(finish_err(error));
         }
     };
     Box::pin(result(
@@ -3035,7 +3119,16 @@ async fn render_created_batch(
         .await
         .map_err(receipt_error)?;
         if verified.missing_or_hidden {
-            return Err(receipt_error(DomainError::ResourceNotFound.into()));
+            return Err(settle_missing_committed_targets(
+                call,
+                LABEL,
+                placement,
+                pre_commit,
+                any_space_probe,
+                verified,
+                &receipt_error,
+            )
+            .await);
         }
         let targets_drifted = verified.drifted;
         let any_targets_checked = verified.any_checked;
@@ -3462,18 +3555,6 @@ pub(super) async fn create_many(
             Some(DocClass::UserDoc),
             Some(crate::mcp::RequiredProjectScope::Project(project_id)),
         );
-        // Revalidate trashed replay targets BEFORE the final
-        // `verify_egress_batch_fresh` cut so all item/batch/trashed decisions
-        // are evaluated against one unified live authorization snapshot.
-        let valid_trashed_metas = if trashed_seq_moved {
-            Some(
-                live_valid_trashed_replay_metas(call, space_id, &all_batch_trashed)
-                    .await
-                    .map_err(settle_err)?,
-            )
-        } else {
-            None
-        };
         let pre_delta = call.egress_delta_since(&pre_commit);
         let mut deltas: Vec<&notarium_core::ports::BranchEgressScope> = failed_items
             .iter()
@@ -3483,28 +3564,29 @@ pub(super) async fn create_many(
         if !pre_delta.is_empty() {
             deltas.push(&pre_delta);
         }
-        let base_known = crate::mcp::RejectedKnownScope::Boundary {
+        // Include all trashed replay targets inside `verify_egress_batch_fresh`
+        // so any concurrent purge during active-target reads triggers a retry
+        // and evaluates every active/trashed/item decision on one unified cut.
+        let mut known_scopes = Vec::with_capacity(1 + all_batch_trashed.len());
+        known_scopes.push(crate::mcp::RejectedKnownScope::Boundary {
             history: base_required.0,
             class: base_required.1,
             project: base_required.2,
-        };
-        let cut = Box::pin(call.verify_egress_batch_fresh(
-            &deltas,
-            &[],
-            std::slice::from_ref(&base_known),
-        ))
-        .await
-        .map_err(settle_err)?;
+        });
+        for note_id in &all_batch_trashed {
+            known_scopes.push(crate::mcp::RejectedKnownScope::TrashedNote {
+                history: &placement.project.scope,
+                note_id,
+            });
+        }
+        let cut = Box::pin(call.verify_egress_batch_fresh(&deltas, &[], &known_scopes))
+            .await
+            .map_err(settle_err)?;
         let Some(live_space_scope) = cut.space_live(space_id) else {
             return Err(settle_err(DomainError::ResourceNotFound.into()));
         };
-        let trashed_id_ok = |id: &NoteId| {
-            valid_trashed_metas.as_ref().is_none_or(|valid| {
-                valid
-                    .get(id)
-                    .is_some_and(|meta| trashed_meta_allowed_under_scope(live_space_scope, meta))
-            })
-        };
+        let trashed_id_ok =
+            |id: &NoteId| cut.space_trashed_note_allowed(&placement.project.scope, id);
         let succeeded_trashed_ok = succeeded_trashed_replay.iter().all(trashed_id_ok);
         if !cut.delta_allowed(call, &pre_delta, Some(base_required))
             || !succeeded_trashed_ok
@@ -3523,6 +3605,13 @@ pub(super) async fn create_many(
             if allowed {
                 call.merge_egress(item.egress).map_err(settle_err)?;
             } else {
+                // Preserve individually confirmed live witnesses (such as a
+                // surviving sibling link target) when collapsing the item
+                // error to ResourceNotFound.
+                let surviving = cut.retain_allowed_egress(call, item.egress);
+                if !surviving.is_empty() {
+                    call.merge_egress(surviving).map_err(settle_err)?;
+                }
                 results[item.index] = Some(json!({
                     "index": item.index,
                     "ok": false,
@@ -3531,13 +3620,10 @@ pub(super) async fn create_many(
             }
         }
     } else if trashed_seq_moved {
-        let valid_trashed_metas = live_valid_trashed_replay_metas(
-            call,
-            &placement.project.scope.space_id,
-            &all_batch_trashed,
-        )
-        .await
-        .map_err(settle_err)?;
+        let valid_trashed_metas =
+            live_valid_trashed_replay_metas(call, &placement.project.scope, &all_batch_trashed)
+                .await
+                .map_err(settle_err)?;
         if !succeeded_trashed_replay
             .iter()
             .all(|id| valid_trashed_metas.contains_key(id))

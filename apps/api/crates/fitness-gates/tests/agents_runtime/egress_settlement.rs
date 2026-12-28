@@ -470,13 +470,6 @@ macro_rules! delegate_control_port_common {
         ) -> PortFuture<'_, EngineAuthContext> {
             self.inner.narrow_auth_for_provider(ctx, request)
         }
-        fn lookup_mcp_dedup(
-            &self,
-            ctx: AccountContext,
-            key: McpDedupKey,
-        ) -> PortFuture<'_, Option<McpDedupHit>> {
-            self.inner.lookup_mcp_dedup(ctx, key)
-        }
         fn create_schedule(
             &self,
             ctx: AccountContext,
@@ -608,6 +601,13 @@ struct ProjectOnlySelectControl {
 
 impl ControlPort for ProjectOnlySelectControl {
     delegate_control_port_common!();
+    fn lookup_mcp_dedup(
+        &self,
+        ctx: AccountContext,
+        key: McpDedupKey,
+    ) -> PortFuture<'_, Option<McpDedupHit>> {
+        self.inner.lookup_mcp_dedup(ctx, key)
+    }
     fn list_spaces(
         &self,
         ctx: AccountContext,
@@ -13456,6 +13456,7 @@ struct DelegatingControl {
     episode_project_hint_calls: Arc<AtomicUsize>,
     recorded_dedup: Arc<std::sync::Mutex<Vec<McpDedupKey>>>,
     aborted_dedup: Arc<std::sync::Mutex<Vec<CommandKey>>>,
+    override_mcp_dedup_safe_result: std::sync::Mutex<Option<String>>,
 }
 
 impl DelegatingControl {
@@ -13476,12 +13477,28 @@ impl DelegatingControl {
             episode_project_hint_calls: Arc::new(AtomicUsize::new(0)),
             recorded_dedup: Arc::new(std::sync::Mutex::new(Vec::new())),
             aborted_dedup: Arc::new(std::sync::Mutex::new(Vec::new())),
+            override_mcp_dedup_safe_result: std::sync::Mutex::new(None),
         }
     }
 }
 
 impl ControlPort for DelegatingControl {
     delegate_control_port_common!();
+    fn lookup_mcp_dedup(
+        &self,
+        ctx: AccountContext,
+        key: McpDedupKey,
+    ) -> PortFuture<'_, Option<McpDedupHit>> {
+        let override_result = self.override_mcp_dedup_safe_result.lock().unwrap().take();
+        let fut = self.inner.lookup_mcp_dedup(ctx, key);
+        Box::pin(async move {
+            let mut hit = fut.await?;
+            if let (Some(h), Some(fake)) = (hit.as_mut(), override_result) {
+                h.safe_result = fake;
+            }
+            Ok(hit)
+        })
+    }
     fn list_spaces(
         &self,
         ctx: AccountContext,
@@ -20068,24 +20085,19 @@ async fn ability_fault_and_cursor_regressions(
             "transient foreign HistoryIncarnationMismatch must witness shared Space in skill_spaces: {inc_once_egress:?}"
         );
 
-        // 6b. Incompatible cross-Space `list_abilities` cursor (cursor issued for
-        //     primary Space, caller passes foreign `space = shared_slug`) must
-        //     fail closed BEFORE confining Space B (zero egress / zero taint even
-        //     when Space B would fail with `SpaceBudgetOnCall`).
-        let cross_calls = Arc::new(AtomicUsize::new(0));
-        let cross_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // 6b. Incompatible Stage 2 `list_abilities` cursors MUST fail closed
+        //     BEFORE confining Space B (`DelegatingControl.select_space_fault`
+        //     on B never fires, zero egress, clean caller taint):
+        //     (i)   cursor for Space A with explicit `space = B`;
+        //     (ii)  cursor for Space A with explicit `space = B` + `project = A/work`;
+        //     (iii) cursor for project in B with explicit `space = B` (no project).
+        let cross_del = Arc::new(DelegatingControl::new(Arc::new(ControlPlane::new(
+            foreign_prov.provider.clone(),
+        ))));
         let cross_reg = make_settlement_reg(
             fixture,
-            Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
-            super::boundary_invariants::settlement_catalog(
-                fixture,
-                SettlementFault::SpaceBudgetOnCall {
-                    space: shared_space_id.clone(),
-                    target_call: 0,
-                    calls: cross_calls.clone(),
-                    fired: cross_fired.clone(),
-                },
-            ),
+            cross_del.clone(),
+            Arc::new(fixture.canonical.clone()),
         );
         let page_a = cross_reg
             .call_tool_with_egress_for_test(
@@ -20106,7 +20118,7 @@ async fn ability_fault_and_cursor_regressions(
         let cursor_a = page_a.structured_content["nextCursor"]
             .as_str()
             .expect("primary Space list_abilities with limit=1 must yield nextCursor");
-        let (cross_err, cross_egress) = *cross_reg
+        let page_b_proj = cross_reg
             .call_tool_with_egress_for_test(
                 McpInvocationContext {
                     account: AccountContext::new(case.run(PROPOSAL), budget()),
@@ -20115,25 +20127,81 @@ async fn ability_fault_and_cursor_regressions(
                         model: foreign_prov.model.clone(),
                         primary_project: None,
                     },
-                    request_key: scoped_key(15, 228),
+                    request_key: scoped_key(15, 241),
                 },
                 "list_abilities",
-                json!({"space": shared_slug, "cursor": cursor_a, "limit": 1}),
+                json!({"project": shared_work_handle, "scope": "project", "limit": 1}),
             )
             .await
-            .err()
-            .expect("cross-Space cursor mismatch must fail closed");
-        assert_eq!(cross_err, PortError::Domain(DomainError::ResourceNotFound));
-        assert!(
-            cross_egress.is_empty(),
-            "incompatible cross-Space cursor must emit zero egress: {cross_egress:?}"
-        );
-        assert_eq!(
-            cross_calls.load(Ordering::SeqCst),
-            0,
-            "cross-Space cursor check must reject BEFORE probing Space B"
-        );
-        assert!(!cross_fired.load(Ordering::SeqCst));
+            .expect("initial project page on shared Space B must succeed");
+        let cursor_b_proj = page_b_proj.structured_content["nextCursor"].as_str();
+        let primary_work_handle = format!("{}/work", case.slug);
+        let mut stage2_cases = vec![
+            (
+                "space B with Space A cursor",
+                228u8,
+                json!({"space": shared_slug, "cursor": cursor_a, "limit": 1}),
+                PortError::Domain(DomainError::ResourceNotFound),
+            ),
+            (
+                "space B + project A/work with Space A cursor",
+                242u8,
+                json!({"space": shared_slug, "project": primary_work_handle, "cursor": cursor_a, "limit": 1}),
+                PortError::Domain(DomainError::ResourceNotFound),
+            ),
+        ];
+        if let Some(cur_bp) = cursor_b_proj {
+            stage2_cases.push((
+                "space B (no project) with Space B project cursor",
+                243u8,
+                json!({"space": shared_slug, "cursor": cur_bp, "limit": 1}),
+                PortError::Domain(DomainError::validation(
+                    ValidationReason::CursorScopeMismatch,
+                )),
+            ));
+        }
+        for (label, key_tag, req_args, expected_err) in stage2_cases {
+            *cross_del.select_space_fault.lock().unwrap() = Some((
+                shared_space_id.clone(),
+                ValidationReason::BudgetExceeded,
+                true,
+            ));
+            let caller_auth = case.run(PROPOSAL);
+            let (cross_err, cross_egress) = *cross_reg
+                .call_tool_with_egress_for_test(
+                    McpInvocationContext {
+                        account: AccountContext::new(caller_auth.clone(), budget()),
+                        target: EgressTarget::InAppProvider {
+                            provider: foreign_prov.resource.id.clone(),
+                            model: foreign_prov.model.clone(),
+                            primary_project: None,
+                        },
+                        request_key: scoped_key(15, key_tag),
+                    },
+                    "list_abilities",
+                    req_args,
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{label}: must fail closed"));
+            assert_eq!(
+                cross_err, expected_err,
+                "{label}: expected {expected_err:?}, got {cross_err:?}"
+            );
+            assert!(
+                cross_egress.is_empty(),
+                "{label}: incompatible Stage 2 cursor must emit zero egress: {cross_egress:?}"
+            );
+            assert!(
+                !caller_auth.taint().has_external_read(),
+                "{label}: incompatible Stage 2 cursor must leave caller taint clean"
+            );
+            assert!(
+                cross_del.select_space_fault.lock().unwrap().is_some(),
+                "{label}: Stage 2 rejection must occur BEFORE confining Space B (select_provider must not run on B)"
+            );
+            *cross_del.select_space_fault.lock().unwrap() = None;
+        }
 
         // 6c. Cold `Instance` Space `BudgetExceeded` on `list_abilities(scope=instance)`
         //     (`build_ability_scan_plan`) and bare NoteId `get_ability`
@@ -20508,6 +20576,211 @@ async fn create_replay_and_conflict_regressions(
             "purged trashed replay target in failed create_notes draft must collapse space_read_only to resource_not_found: {:?}",
             retry_batch_out.structured_content
         );
+
+        // (7d) `create_notes` PathConflict with two link targets [A, B] where B
+        //      is purged after write failure while A remains live must emit
+        //      `resource_not_found` for that item AND preserve A's confirmed
+        //      egress witness (while stripping B).
+        let bn_a = scoped_note(15, 78);
+        let bn_b = scoped_note(15, 79);
+        case.note(peer, bn_a.clone(), "bn-pc-tgt-a", DocClass::UserDoc)
+            .await;
+        case.note(peer, bn_b.clone(), "bn-pc-tgt-b", DocClass::UserDoc)
+            .await;
+        let (entered_bn, resume_bn) = fixture.projections.pause_before_note_write();
+        let bn_fut = case.local.registry.call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(case.run(PROPOSAL), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(15, 244),
+            },
+            "create_notes",
+            json!({
+                "project": work_handle,
+                "notes": [{
+                    "title": "Existing Conflict Slug",
+                    "fileName": "existing-conflict-slug",
+                    "body": "Batch Duplicate",
+                    "links": [
+                        {"relation": "references", "to": bn_a},
+                        {"relation": "references", "to": bn_b}
+                    ]
+                }]
+            }),
+        );
+        let (bn_res, ()) = tokio::join!(bn_fut, async {
+            tokio::time::timeout(budget().remaining, entered_bn)
+                .await
+                .unwrap()
+                .unwrap();
+            for (disp, k) in [
+                (DeleteDisposition::Trash, 245u8),
+                (DeleteDisposition::Purge, 246u8),
+            ] {
+                let mut del_b = mutation(
+                    &case.scope,
+                    DeleteNote {
+                        note: bn_b.clone(),
+                        disposition: disp,
+                    },
+                );
+                del_b.identity.key = scoped_key(15, k);
+                fixture
+                    .canonical
+                    .delete_note(case.scope.clone(), del_b)
+                    .await
+                    .unwrap();
+            }
+            resume_bn.send(()).unwrap();
+        });
+        let bn_out = bn_res.expect("create_notes PathConflict item returns structured result");
+        assert_eq!(bn_out.structured_content["results"][0]["ok"], json!(false));
+        assert_eq!(
+            bn_out.structured_content["results"][0]["error"],
+            json!("resource_not_found")
+        );
+        assert!(
+            bn_out
+                .egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == bn_a),
+            "create_notes PathConflict must preserve surviving live target A when B is purged: {:?}",
+            bn_out.egress
+        );
+        assert!(
+            !bn_out
+                .egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == bn_b),
+            "create_notes PathConflict must strip purged target B: {:?}",
+            bn_out.egress
+        );
+
+        // (7e) Late purge of trashed replay target T INSIDE `verify_egress_batch_fresh`
+        //      while active sibling target A is being re-read: `verify_egress_batch_fresh`
+        //      must include `TrashedNote(T)` in its retry cut and fail closed.
+        let live_sib_a = scoped_note(15, 80);
+        let late_sib_t = scoped_note(15, 81);
+        case.note(peer, live_sib_a.clone(), "sib-live-a", DocClass::UserDoc)
+            .await;
+        case.note(peer, late_sib_t.clone(), "sib-tr-t", DocClass::UserDoc)
+            .await;
+        let sib_args = json!({
+            "project": work_handle,
+            "title": "Sibling Active And Trashed",
+            "body": "Body",
+            "links": [
+                {"relation": "references", "to": live_sib_a},
+                {"relation": "references", "to": late_sib_t}
+            ]
+        });
+        let sib_ctx = McpInvocationContext {
+            account: AccountContext::new(case.run(PROPOSAL), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: scoped_key(15, 247),
+        };
+        let sib_created = case
+            .local
+            .registry
+            .call_tool_with_egress_for_test(sib_ctx.clone(), "create_note", sib_args.clone())
+            .await
+            .expect("initial create_note with [A, T] must succeed");
+        let sib_created_id =
+            NoteId::parse_v1(sib_created.structured_content["noteId"].as_str().unwrap()).unwrap();
+        let mut trash_sib_t = mutation(
+            &case.scope,
+            DeleteNote {
+                note: late_sib_t.clone(),
+                disposition: DeleteDisposition::Trash,
+            },
+        );
+        trash_sib_t.identity.key = scoped_key(15, 248);
+        fixture
+            .canonical
+            .delete_note(case.scope.clone(), trash_sib_t)
+            .await
+            .unwrap();
+        // Pause on `read_confined_note_receipt` (`Exact`), arm `pause_note_metadata_batch`
+        // for the immediately following `verify_egress_batch_fresh` batch fetch, then
+        // purge `T` inside `verify_egress_batch_fresh` before its post-read check!
+        let (entered_exact, resume_exact) =
+            fixture.projections.pause_note_metadata_for(sib_created_id);
+        let sib_fut =
+            case.local
+                .registry
+                .call_tool_with_egress_for_test(sib_ctx, "create_note", sib_args);
+        let (sib_res, ()) = tokio::join!(sib_fut, async {
+            tokio::time::timeout(budget().remaining, entered_exact)
+                .await
+                .unwrap()
+                .unwrap();
+            let (entered_fresh_batch, resume_fresh_batch) =
+                fixture.projections.pause_note_metadata_batch();
+            resume_exact.send(()).unwrap();
+            tokio::time::timeout(budget().remaining, entered_fresh_batch)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut purge_sib_t = mutation(
+                &case.scope,
+                DeleteNote {
+                    note: late_sib_t.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            );
+            purge_sib_t.identity.key = scoped_key(15, 249);
+            fixture
+                .canonical
+                .delete_note(case.scope.clone(), purge_sib_t)
+                .await
+                .unwrap();
+            resume_fresh_batch.send(()).unwrap();
+        });
+        let (sib_err, sib_egress) = *sib_res
+            .err()
+            .expect("purging trashed target T inside verify_egress_batch_fresh must fail closed");
+        assert_eq!(sib_err, PortError::Domain(DomainError::ResourceNotFound));
+        assert!(sib_egress.is_empty());
+
+        // (7f) `call_tool` must reject a legacy non-v1 `CommandKey` on entry.
+        let legacy_key_err = *case
+            .local
+            .registry
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: case.local.resource.id.clone(),
+                        model: case.local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: CommandKey::parse("abcdefghijkl").unwrap(),
+                },
+                "get_my_projects",
+                json!({}),
+            )
+            .await
+            .err()
+            .expect("legacy non-v1 CommandKey must be rejected by call_tool");
+        assert!(
+            matches!(
+                legacy_key_err.0,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::InvalidId
+            ),
+            "expected InvalidId for legacy CommandKey on call_tool, got {:?}",
+            legacy_key_err.0
+        );
     }
 }
 
@@ -20640,6 +20913,221 @@ async fn link_narrowing_and_hidden_source_regressions(case: &Case<'_>, peer: &Fo
                 .iter()
                 .any(|w| w.reference.note_id == lm_dst),
             "single link narrowed to target project at write fence must preserve confirmed live target witness: {single_egress:?}"
+        );
+
+        // 8b. `link_many` replay (`fail_nth_link_many_not_committed(1)`) when
+        //     the source note moves from `work` -> `peer` between attempt 1
+        //     (journaling `link_many` plan) and attempt 2, with real
+        //     `restrict_project_on_fence = true` narrowing to `peer` AND
+        //     `fail_link_many_item_domain = AccessDenied` (`provider_hidden`
+        //     must NOT be treated as `origin_only`).
+        let rep_src = scoped_note(15, 82);
+        let rep_dst = scoped_note(15, 83);
+        case.note(
+            &work_folder,
+            rep_src.clone(),
+            "lm-replay-move-src",
+            DocClass::UserDoc,
+        )
+        .await;
+        case.note(peer, rep_dst.clone(), "lm-replay-dst", DocClass::UserDoc)
+            .await;
+        let rep_args = json!({
+            "links": [{"from": rep_src, "relation": "references", "to": rep_dst}]
+        });
+        let rep_key = scoped_key(15, 250);
+        let rep_ctx = McpInvocationContext {
+            account: AccountContext::new(case.run(PROPOSAL), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: rep_key,
+        };
+        fixture.projections.fail_nth_link_many_not_committed(1);
+        let _ = case
+            .local
+            .registry
+            .call_tool_with_egress_for_test(rep_ctx.clone(), "link_many", rep_args.clone())
+            .await
+            .err()
+            .expect("attempt 1 must fail NotCommitted after journaling link_many plan");
+
+        // Move `rep_src` from `work` to `peer` so live project != journaled project.
+        let mut mv_src = mutation(
+            &case.scope,
+            notarium_core::ports::MoveNote {
+                note: rep_src.clone(),
+                parent: Some(peer.folder_id.clone()),
+                slug: "lm-replay-move-src".into(),
+            },
+        );
+        mv_src.identity.key = scoped_key(15, 251);
+        fixture
+            .canonical
+            .move_note(case.scope.clone(), mv_src)
+            .await
+            .unwrap();
+
+        let (po_rep_reg, po_rep_flip, _, rep_restrict_on_fence) =
+            registry_with_fault_flips(fixture, &case.local, peer.clone());
+        let (entered_rep, resume_rep) =
+            fixture.projections.pause_note_metadata_for(rep_dst.clone());
+        *fixture
+            .projections
+            .fail_link_many_item_domain
+            .lock()
+            .unwrap() = Some((0, DomainError::AccessDenied));
+        let rep_fut = po_rep_reg.call_tool_with_egress_for_test(rep_ctx, "link_many", rep_args);
+        let (rep_res, ()) = tokio::join!(rep_fut, async {
+            tokio::time::timeout(budget().remaining, entered_rep)
+                .await
+                .unwrap()
+                .unwrap();
+            po_rep_flip.store(true, Ordering::SeqCst);
+            rep_restrict_on_fence.store(true, Ordering::SeqCst);
+            resume_rep.send(()).unwrap();
+        });
+        let rep_out = rep_res.expect("replayed link_many returns structured per-item result");
+        assert_eq!(rep_out.structured_content["results"][0]["ok"], json!(false));
+        assert_eq!(
+            rep_out.structured_content["results"][0]["error"],
+            json!("resource_not_found")
+        );
+        assert!(
+            rep_out
+                .egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == rep_dst),
+            "replayed link_many narrowed on write fence must preserve live target witness: {:?}",
+            rep_out.egress
+        );
+        assert!(
+            rep_out.egress.folders.is_empty(),
+            "replayed link_many with AccessDenied (provider_hidden) item must not emit folder origin_only witness: {:?}",
+            rep_out.egress
+        );
+        // Clear any unconsumed injected item fault if write fence narrowed before `link_many` call.
+        *fixture
+            .projections
+            .fail_link_many_item_domain
+            .lock()
+            .unwrap() = None;
+
+        // 9. `memory.rs` `memory_route` replay regressions:
+        //    (9a) Revoked Space grant on replay must return `ResourceNotFound`
+        //         (never `InvalidState`).
+        //    (9b) Corrupted `mcp_dedup.safe_result` redirecting `work` -> `peer`
+        //         on replay must fail closed with `InvalidState` and write
+        //         NOTHING to `peer`'s memory note.
+        let mem_work_handle = format!("{}/work", case.slug);
+        let mem_args = json!({
+            "project": mem_work_handle,
+            "category": "route-bind",
+            "observation": "Must never redirect to peer."
+        });
+        let mem_pat = fixture.pat(BearerScope::Write, false).await;
+        let mem_key = scoped_key(15, 252);
+        let first_mem = case
+            .local
+            .registry
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: mem_pat.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: mem_key.clone(),
+                },
+                "remember_about_project",
+                mem_args.clone(),
+            )
+            .await
+            .expect("initial remember_about_project must succeed");
+        let work_mem_note = first_mem.structured_content["noteId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // (9a) Replay with Space grant removed -> ResourceNotFound (not InvalidState).
+        let mut stripped_grants = mem_pat.auth().spaces().clone();
+        stripped_grants.remove(&case.scope.scope().space_id);
+        let no_space_auth = mem_pat.auth().for_pat(stripped_grants).unwrap();
+        let (revoked_mem_err, _) = *case
+            .local
+            .registry
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(no_space_auth, budget()),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: mem_key.clone(),
+                },
+                "remember_about_project",
+                mem_args.clone(),
+            )
+            .await
+            .err()
+            .expect("replaying memory_route after Space grant revocation must fail");
+        assert_eq!(
+            revoked_mem_err,
+            PortError::Domain(DomainError::ResourceNotFound),
+            "revoked Space grant on memory_route replay must return ResourceNotFound (not InvalidState), got {revoked_mem_err:?}"
+        );
+
+        // (9b) Tamper `mcp_dedup.safe_result` to point `memory_route` at `peer`
+        //      instead of `work`; replay with `args.project = work` MUST fail
+        //      closed with `InvalidState` and leave `peer`'s memory note absent.
+        let tampered_route = serde_json::json!({
+            "scope": case.scope.scope(),
+            "target": { "Project": { "folder": peer } }
+        })
+        .to_string();
+        let tamper_del = Arc::new(DelegatingControl::new(Arc::new(ControlPlane::new(
+            case.local.provider.clone(),
+        ))));
+        *tamper_del.override_mcp_dedup_safe_result.lock().unwrap() = Some(tampered_route);
+        let tamper_reg =
+            make_settlement_reg(fixture, tamper_del, Arc::new(fixture.canonical.clone()));
+        let (redirect_err, _) = *tamper_reg
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: mem_pat.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: mem_key,
+                },
+                "remember_about_project",
+                mem_args,
+            )
+            .await
+            .err()
+            .expect("tampered memory_route redirecting work -> peer must fail closed");
+        assert!(
+            matches!(
+                redirect_err,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == ValidationReason::InvalidState
+            ),
+            "expected InvalidState on tampered memory_route redirect, got {redirect_err:?}"
+        );
+        // Confirm `peer` still has no memory note for category `route-bind`.
+        let peer_mem_snap = fixture
+            .canonical
+            .inspect_memory_target(
+                mem_pat,
+                notarium_core::ports::MemoryTarget::Project {
+                    folder: peer.clone(),
+                },
+                "route-bind".into(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            peer_mem_snap.resolved.note.note_id.as_str(),
+            work_mem_note.as_str()
+        );
+        assert!(
+            peer_mem_snap.revision.is_none(),
+            "tampered memory_route redirect must NOT have written any memory revision into peer: {peer_mem_snap:?}"
         );
     }
 }

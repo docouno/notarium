@@ -103,6 +103,13 @@ impl ProviderService {
                     } else {
                         None
                     };
+                    let last_valid = |last: &str| match kind {
+                        "credentials" => CredentialId::parse_v1(last).is_ok(),
+                        "resources" => ProviderResourceId::parse_v1(last).is_ok(),
+                        "models" => ModelProfileId::parse_v1(last).is_ok(),
+                        "attachments" => RequestId::parse_v1(last).is_ok(),
+                        _ => false,
+                    };
                     if old.as_ref().is_some_and(|old| {
                         old.version != 1
                             || old.owner != *ctx.auth().principal()
@@ -112,6 +119,7 @@ impl ProviderService {
                             || old.resource_revision != resource_revision
                             || old.last.is_empty()
                             || old.last.len() > 2048
+                            || !last_valid(&old.last)
                     }) {
                         return Err(invalid(ValidationReason::CursorStale));
                     }

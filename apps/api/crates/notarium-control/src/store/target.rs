@@ -75,23 +75,39 @@ macro_rules! impl_parse_brand {
     };
 }
 
+macro_rules! impl_parse_brand_v1 {
+    ($($ty:ty),* $(,)?) => {
+        $(impl ParseBrand for $ty {
+            fn check(value: &str) -> Result<(), PortError> {
+                <$ty>::parse_v1(value).map(|_| ()).map_err(Into::into)
+            }
+        })*
+    };
+}
+
 impl_parse_brand!(
-    InstallationId,
     PrincipalId,
     SpaceId,
+    KeyId,
+    FolderId,
+    NoteId,
+    ChatThreadId,
+    EpisodeId,
+);
+
+impl_parse_brand_v1!(
+    InstallationId,
     AuthSessionId,
     OAuthGrantId,
     OAuthFamilyId,
-    KeyId,
     CredentialId,
     ProviderResourceId,
     ModelProfileId,
-    FolderId,
     AgentRunId,
-    NoteId,
-    ChatThreadId,
     ScheduleId,
-    EpisodeId,
+    RequestId,
+    CommandKey,
+    ContextSetId,
 );
 
 macro_rules! check_col {
@@ -1037,12 +1053,12 @@ target_tables! {
     },
     ProviderCallLog (ProviderCallLogRow, "provider_call_log") {
         cols("call_id,owner_id,principal,run_id,scope_id,intent_key,request_hash,resource_id,credential_id,policy_epochs,participating_spaces,model_id,reserved_tokens,bucket_keys,delivery_state,outcome,usage_source,input_tokens,output_tokens,diagnostic,dispatch_owner,created_at,settled_at", "$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23"): [
-            call_id: String => text,
+            call_id: String => id(RequestId),
             owner_id: String => id(PrincipalId),
             principal: String => text,
             run_id: Option<String> => opt_id(AgentRunId),
             scope_id: String => text,
-            intent_key: String => text,
+            intent_key: String => id(CommandKey),
             request_hash: Vec<u8> => blob,
             resource_id: String => id(ProviderResourceId),
             credential_id: Option<String> => opt_id(CredentialId),

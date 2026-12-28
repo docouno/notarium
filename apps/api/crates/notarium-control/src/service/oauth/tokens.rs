@@ -95,7 +95,7 @@ async fn issue(
             offline_access: family.is_some(),
             ability_write: grant.ability_write == 1,
         },
-        grant: OAuthGrantId::parse(&grant.grant_id)?,
+        grant: OAuthGrantId::parse_v1(&grant.grant_id)?,
         family: family.cloned(),
     })
 }
@@ -105,7 +105,7 @@ async fn revoke_family(
     now: i64,
     reason: &str,
 ) -> Result<(Vec<RequestId>, Vec<RequestId>), PortError> {
-    let selector = RevocationSelector::OAuthFamily(OAuthFamilyId::parse(&row.family_id)?);
+    let selector = RevocationSelector::OAuthFamily(OAuthFamilyId::parse_v1(&row.family_id)?);
     let mut events = outbox::pending(tx, selector.clone()).await?;
     let mut enqueued = Vec::new();
     if row.revoked_at.is_none() {
@@ -193,7 +193,7 @@ impl OAuthService {
                 let (events, enqueued)=revoke_family(tx.inner_mut(),&family,now,"refresh_reuse").await?;
                 return Ok((None,events,enqueued));
             }
-            let family_id=OAuthFamilyId::parse(&family.family_id)?;
+            let family_id=OAuthFamilyId::parse_v1(&family.family_id)?;
             let tokens=issue(tx.inner_mut(),&grant,Some(&family_id),now).await?;
             let (successor,_)=token::parse(TokenKind::Refresh,tokens.refresh_token.as_ref().ok_or_else(invalid_grant)?.expose())?;
             let successor=successor.ok_or_else(invalid_grant)?;

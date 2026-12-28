@@ -2016,14 +2016,18 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
         Err(error) => {
             if call.is_in_app() && !call.has_real_commit() && corpus::provider_hidden(&error) {
                 let collapsed = call.collapse_hidden(error);
-                if let Ok(post_scope) = call.refresh_space(&scope) {
-                    return Err(Box::pin(settle_single_link_hidden_error(
-                        call, pre_commit, post_scope, &plan, collapsed,
-                    ))
-                    .await);
+                match call.refresh_space(&scope) {
+                    Ok(post_scope) => {
+                        return Err(Box::pin(settle_single_link_hidden_error(
+                            call, pre_commit, post_scope, &plan, collapsed,
+                        ))
+                        .await);
+                    }
+                    Err(refresh_err) => {
+                        call.rollback_egress(pre_commit);
+                        return Err(refresh_err);
+                    }
                 }
-                call.rollback_uncommitted_hidden(pre_commit, &collapsed);
-                return Err(collapsed);
             }
             return Err(Box::pin(call.settle_pre_write_writer_error_checked(
                 pre_commit,
@@ -3022,10 +3026,10 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                     }
                 }
                 let origin_only = |error: &DomainError| {
-                    requires_note_origin_only(error)
-                        || crate::mcp::is_destination_validation_error(&PortError::Domain(
-                            error.clone(),
-                        ))
+                    let port_err = PortError::Domain(error.clone());
+                    !corpus::provider_hidden(&port_err)
+                        && (requires_note_origin_only(error)
+                            || crate::mcp::is_destination_validation_error(&port_err))
                 };
                 let origins: BTreeSet<_> = active_failed
                     .iter()

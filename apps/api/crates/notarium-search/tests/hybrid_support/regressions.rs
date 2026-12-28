@@ -1500,6 +1500,10 @@ struct TruncatingAndSubdividingCarriers {
     overlay_budgets: std::sync::Mutex<Vec<u64>>,
     /// Extra simulated failure: force `BudgetExceeded` if `max_batch_bytes < threshold`.
     overlay_min_budget_for_ok: std::sync::atomic::AtomicU64,
+    /// When true, return `[None; targets.len()]` once from
+    /// `read_authorized_documents_for_search_bounded` to deterministically
+    /// force an in-request delivery retry.
+    fail_delivery_once: AtomicBool,
 }
 
 impl notarium_search::ports::SearchCarrierReadPort for TruncatingAndSubdividingCarriers {
@@ -1610,7 +1614,11 @@ impl notarium_search::ports::SearchCarrierReadPort for TruncatingAndSubdividingC
         max_batch_bytes: u64,
     ) -> PortFuture<'_, Vec<Option<Arc<notarium_core::classes::ClassifiedDocument>>>> {
         let canonical = self.canonical.clone();
+        let drop_once = self.fail_delivery_once.swap(false, Ordering::SeqCst);
         Box::pin(async move {
+            if drop_once {
+                return Ok(vec![None; targets.len()]);
+            }
             canonical
                 .read_authorized_documents_for_search_bounded(ctx, targets, max_batch_bytes)
                 .await
@@ -1697,6 +1705,7 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
         subdivide_overlay: AtomicBool::new(false),
         overlay_budgets: std::sync::Mutex::new(Vec::new()),
         overlay_min_budget_for_ok: std::sync::atomic::AtomicU64::new(0),
+        fail_delivery_once: AtomicBool::new(false),
     });
     let engine_root = DataRoot::new(root.root().join("batch-trunc-overlay"));
     fs::create_dir_all(engine_root.root()).unwrap();
@@ -1785,25 +1794,31 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
         "all 9 notes must be fetched in both lexical and DirtyNotes passes at subdivided batch size 1: {observed_lens:?}"
     );
 
-    // Verify lexical searchability AND direct VectorEpoch presence for EVERY
-    // single note ID independently of lexical matching.
-    let seed_ctx = context(&scope, &owner);
+    // Verify DIRECT `LexicalIndex::search` completeness (independent of vector
+    // candidate filling) AND direct `VectorEpoch` presence for EVERY note ID.
     let layout = Arc::new(SearchLayout::open(&engine_root, scope.clone()).unwrap());
+    let lex_manifest = layout.search_manifest().unwrap().unwrap();
+    let lexical_direct =
+        notarium_search::lexical::LexicalIndex::open(&layout.index_dir(&lex_manifest).unwrap())
+            .expect("open LexicalIndex directly");
+    let lexical_filter =
+        notarium_search::lexical::LexicalFilter::new(&view, None, None, [DocClass::UserDoc], false);
     let model = notarium_core::ids::ModelProfileId::from_bytes(*b"deterministic-v1");
-    let vec_epoch = notarium_search::vector::VectorEpoch::open(layout, model, 64).unwrap();
+    let vec_epoch =
+        notarium_search::vector::VectorEpoch::open(layout.clone(), model.clone(), 64).unwrap();
     let vec_snap = vec_epoch.snapshot();
     let classes = BTreeSet::from([DocClass::UserDoc]);
     let cancel = notarium_core::ports::Cancellation::default();
     for (expected_id, needle) in &batch_notes {
-        let hits = engine
-            .search(seed_ctx.clone(), query(needle))
-            .await
-            .unwrap()
-            .hits;
+        let lex_hits = lexical_direct
+            .search(needle, &lexical_filter, 16, 16, false)
+            .unwrap();
         assert!(
-            hits.iter()
-                .any(|h| h.card.document.provenance().reference().note_id == *expected_id),
-            "note {expected_id} ({needle}) must be lexically indexed after subdivision & truncation"
+            lex_hits.iter().any(|h| match &h.key {
+                notarium_search::lexical::HitKey::Note(id) => id == expected_id,
+                _ => false,
+            }),
+            "note {expected_id} ({needle}) must be directly present in LexicalIndex after subdivision & truncation: {lex_hits:?}"
         );
         let emb = notarium_search::embed::deterministic_embedding(needle, 64).unwrap();
         let qvec = notarium_search::vector::QuantizedVector::quantize(&emb).unwrap();
@@ -1831,9 +1846,106 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
         );
     }
 
+    // Separate pure prefix-truncation pass WITHOUT timeout (`fail_deadline_above = 0`,
+    // `max_index_prefix = 2`): confirm `returned < requested` happens on a 5-note
+    // batch and the entire tail is still indexed in both LexicalIndex and VectorEpoch.
+    carriers.observed_index_batch_lens.lock().unwrap().clear();
+    carriers.fail_deadline_above.store(0, Ordering::SeqCst);
+    carriers.max_index_prefix.store(2, Ordering::SeqCst);
+    let trunc_notes: Vec<(NoteId, String)> = (10u8..=14u8)
+        .map(|i| (sample_note_id(tag.wrapping_add(i)), format!("trunctok{i}")))
+        .collect();
+    let trunc_synthetic = trunc_notes
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, tok))| {
+            note(
+                id,
+                &folder,
+                &format!("Trunc{idx}"),
+                &format!("pureprefixtrunc{idx} {tok}"),
+            )
+        })
+        .collect();
+    let (trunc_batch, _) = store
+        .commit_synthetic_note_batch_for_test(&scope, lease, &owner, trunc_synthetic)
+        .await
+        .unwrap();
+    for (id, _) in &trunc_notes {
+        view.index(id.clone(), folder.clone());
+    }
+    view.advance(trunc_batch.last_seq);
+    *projection.snapshot.write().unwrap() = view.clone();
+    projection
+        .live
+        .write()
+        .unwrap()
+        .extend(trunc_notes.iter().map(|(id, _)| id.clone()));
+    let trunc_status =
+        crate::acknowledged_when(&store, &engine_root, &scope, trunc_batch.last_seq, |m| {
+            m.vector_seq == Some(trunc_batch.last_seq) && !m.embeddings_pending
+        })
+        .await;
+    assert_eq!(trunc_status.vector_seq, Some(trunc_batch.last_seq));
+    let trunc_lens = carriers.observed_index_batch_lens.lock().unwrap().clone();
+    assert!(
+        trunc_lens.iter().any(|&len| len > 2),
+        "pure prefix-truncation pass must issue a batch > 2 so returned (2) < requested: {trunc_lens:?}"
+    );
+    assert!(
+        trunc_lens.len() >= 4,
+        "truncated 5-note batch must resume fetching the remaining tail across lexical & vector passes: {trunc_lens:?}"
+    );
+    let trunc_lex_manifest = layout.search_manifest().unwrap().unwrap();
+    let lexical_after_trunc = notarium_search::lexical::LexicalIndex::open(
+        &layout.index_dir(&trunc_lex_manifest).unwrap(),
+    )
+    .unwrap();
+    let trunc_filter =
+        notarium_search::lexical::LexicalFilter::new(&view, None, None, [DocClass::UserDoc], false);
+    let vec_epoch_trunc = notarium_search::vector::VectorEpoch::open(layout, model, 64).unwrap();
+    let vec_snap_trunc = vec_epoch_trunc.snapshot();
+    for (expected_id, needle) in &trunc_notes {
+        let lex_hits = lexical_after_trunc
+            .search(needle, &trunc_filter, 16, 16, false)
+            .unwrap();
+        assert!(
+            lex_hits.iter().any(|h| match &h.key {
+                notarium_search::lexical::HitKey::Note(id) => id == expected_id,
+                _ => false,
+            }),
+            "tail note {expected_id} ({needle}) must be indexed in LexicalIndex after pure prefix truncation"
+        );
+        let emb = notarium_search::embed::deterministic_embedding(needle, 64).unwrap();
+        let qvec = notarium_search::vector::QuantizedVector::quantize(&emb).unwrap();
+        let only_this = BTreeSet::from([expected_id.clone()]);
+        let filter = notarium_search::vector::VectorFilter {
+            classes: &classes,
+            folders: None,
+            notes: Some(&only_this),
+            excluded: None,
+        };
+        let vres = vec_snap_trunc
+            .search(
+                &qvec,
+                &filter,
+                4,
+                notarium_search::vector::SearchBudget {
+                    cancellation: &cancel,
+                    deadline: std::time::Instant::now() + Duration::from_secs(5),
+                },
+            )
+            .unwrap();
+        assert!(
+            vres.hits.iter().any(|h| &h.metadata.note == expected_id),
+            "tail note {expected_id} ({needle}) must be embedded in VectorEpoch after pure prefix truncation"
+        );
+    }
+
     // Now test `load_overlay` cumulative 16 MiB byte budget tracking across
-    // `DeadlineExceeded` subdivided requests using a fresh Space paused behind
-    // `HeldPages` so two newly committed notes are fetched strictly via overlay.
+    // `DeadlineExceeded` subdivided requests AND across an in-request delivery
+    // retry (`query/mod.rs` carrying `aligned.overlay_budget_remaining`) using
+    // a fresh Space paused behind `HeldPages`.
     let paused_root = DataRoot::new(root.root().join("overlay-subdivide"));
     fs::create_dir_all(paused_root.root()).unwrap();
     let paused_carriers = Arc::new(TruncatingAndSubdividingCarriers {
@@ -1844,6 +1956,7 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
         subdivide_overlay: AtomicBool::new(true),
         overlay_budgets: std::sync::Mutex::new(Vec::new()),
         overlay_min_budget_for_ok: std::sync::atomic::AtomicU64::new(0),
+        fail_delivery_once: AtomicBool::new(false),
     });
     let mut paused_deps = SearchDependencies::new(store.clone(), projection.clone());
     paused_deps.carriers = paused_carriers.clone();
@@ -1873,7 +1986,7 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
             &ov_scope,
             lease,
             &ov_owner,
-            vec![note(&ov_base_note, &ov_folder, "Base", "ovbase")],
+            vec![note(&ov_base_note, &ov_folder, "Base", "ovbase ovneedle")],
         )
         .await
         .unwrap();
@@ -1946,7 +2059,7 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
         .search(ov_ctx.clone(), q.clone())
         .await
         .expect("subdivided overlay read within 16 MiB cumulative budget must succeed");
-    assert_eq!(ov_page.hits.len(), 2);
+    assert_eq!(ov_page.hits.len(), 3);
     let budgets = paused_carriers.overlay_budgets.lock().unwrap().clone();
     // Call 0: len=2 -> DeadlineExceeded with full 16 MiB
     // Call 1: len=1 -> Ok with full 16 MiB (returns ~4105 bytes)
@@ -1963,6 +2076,38 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
         CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES - ov1_expected_bytes,
         "second subdivided overlay call must receive exact MAX_OVERLAY_HYDRATE_BYTES - content_bytes(): {budgets:?}"
     );
+
+    // Deterministic in-request delivery retry: drop the base note once during
+    // delivery (`fail_delivery_once`) so a SINGLE `search` call re-hydrates
+    // the overlay and MUST carry `aligned.overlay_budget_remaining` instead of
+    // resetting back to 16 MiB.
+    paused_carriers.overlay_budgets.lock().unwrap().clear();
+    paused_carriers
+        .subdivide_overlay
+        .store(false, Ordering::SeqCst);
+    paused_carriers
+        .fail_delivery_once
+        .store(true, Ordering::SeqCst);
+    let retry_page = paused_engine
+        .search(ov_ctx.clone(), q.clone())
+        .await
+        .expect("single search with in-request delivery retry must succeed");
+    assert_eq!(retry_page.hits.len(), 3);
+    let retry_budgets = paused_carriers.overlay_budgets.lock().unwrap().clone();
+    assert_eq!(
+        retry_budgets.len(),
+        2,
+        "single search with delivery drop must issue initial overlay load + 1 in-request retry load: {retry_budgets:?}"
+    );
+    assert_eq!(retry_budgets[0], CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES);
+    assert_eq!(
+        retry_budgets[1],
+        CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES - (ov1_expected_bytes * 2),
+        "in-request overlay retry must carry remaining budget (never reset to 16 MiB): {retry_budgets:?}"
+    );
+    paused_carriers
+        .subdivide_overlay
+        .store(true, Ordering::SeqCst);
 
     // Setting the failure threshold to `budgets[2] + 1` proves that exact byte
     // accounting (not a looser threshold) trips `BudgetExceeded`, causing

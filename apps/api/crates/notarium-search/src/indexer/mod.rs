@@ -2298,11 +2298,12 @@ async fn catch_up_to(
 ) -> Result<bool, IndexError> {
     let mut after = disk.cursor();
     let mut tail = Vec::new();
+    let mut page_limit: u16 = 100;
     loop {
         let request = ChangeRead::Log {
             after: after.clone(),
             through: target.after,
-            limit: PageLimit::new(100)?,
+            limit: PageLimit::new(page_limit)?,
         };
         let ChangeReadResult::Log(page) = cx
             .services
@@ -2333,6 +2334,44 @@ async fn catch_up_to(
             if update::requires_scrub(lexical, &complete).await? {
                 return Ok(true);
             }
+            let distinct_commands = complete.first().map(|c| c.command_range.last_seq)
+                != complete.last().map(|c| c.command_range.last_seq);
+            let committed = disk.cursor();
+            let updated = update::apply(
+                cx,
+                disk,
+                lexical,
+                publisher,
+                ChangeCursor {
+                    scope: target.scope.clone(),
+                    after: page.safe_ack_end,
+                },
+                complete.clone(),
+                reopening,
+            )
+            .await;
+            if matches!(
+                updated,
+                Err(IndexError::Lexical(LexicalError::WriterUnavailable))
+            ) && cx.cut_needs_scrub(&committed, true).await?
+            {
+                return Ok(true);
+            }
+            if matches!(
+                updated,
+                Err(IndexError::Port(PortError::DeadlineExceeded(_)))
+            ) {
+                if distinct_commands && page_limit > 1 {
+                    page_limit = (page_limit / 2).max(1);
+                    after = disk.cursor();
+                    tail.clear();
+                    continue;
+                }
+                // An indivisible command batch exceeded the single-attempt
+                // incremental deadline; fall back to paginated full seeding.
+                return Ok(true);
+            }
+            updated?;
             if let Some(bg_dirty) = dirty.as_deref_mut() {
                 use notarium_core::ports::{ChangeKind, EntityId};
                 for change in &complete {
@@ -2353,28 +2392,9 @@ async fn catch_up_to(
                     }
                 }
             }
-            let committed = disk.cursor();
-            let updated = update::apply(
-                cx,
-                disk,
-                lexical,
-                publisher,
-                ChangeCursor {
-                    scope: target.scope.clone(),
-                    after: page.safe_ack_end,
-                },
-                complete,
-                reopening,
-            )
-            .await;
-            if matches!(
-                updated,
-                Err(IndexError::Lexical(LexicalError::WriterUnavailable))
-            ) && cx.cut_needs_scrub(&committed, true).await?
-            {
-                return Ok(true);
+            if page_limit < 100 {
+                page_limit = (page_limit.saturating_mul(2)).min(100);
             }
-            updated?;
         }
         after = page.next;
         if page.complete {

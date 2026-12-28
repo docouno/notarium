@@ -2348,6 +2348,166 @@ async fn replaying_membership_change_receipt_does_not_refence_active_work(pg: bo
         0
     );
 
+    // No-op `set-account-disabled` when a prior principal revocation is still
+    // pending in the outbox must succeed and flush the pending event, while a
+    // corrupted replay claiming non-empty command-owned events on an unchanged
+    // account revision must fail closed with `InvalidState`.
+    let second_rev = service
+        .account(actor.clone(), second.account.id.clone())
+        .await
+        .unwrap()
+        .revision;
+    fixture.revoker.fail.store(true, Ordering::SeqCst);
+    unknown(
+        service
+            .set_disabled(
+                actor.clone(),
+                AccountMutation {
+                    identity: command(&owner.id, &second.account.id, 97, second_rev),
+                    input: SetAccountDisabled {
+                        account: second.account.id.clone(),
+                        disabled: true,
+                    },
+                },
+            )
+            .await,
+    );
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT count(*) FROM revocation_events WHERE delivered_at IS NULL")
+            .await,
+        1
+    );
+    let disabled_rev = service
+        .account(actor.clone(), second.account.id.clone())
+        .await
+        .unwrap()
+        .revision;
+    assert!(disabled_rev > second_rev);
+    fixture.revoker.fail.store(false, Ordering::SeqCst);
+    let noop_disable_cmd = AccountMutation {
+        identity: command(&owner.id, &second.account.id, 98, disabled_rev),
+        input: SetAccountDisabled {
+            account: second.account.id.clone(),
+            disabled: true,
+        },
+    };
+    let noop_commit = service
+        .set_disabled(actor.clone(), noop_disable_cmd.clone())
+        .await
+        .expect(
+            "no-op set-account-disabled with pending principal revocation must succeed and flush",
+        );
+    assert_eq!(noop_commit.revision, disabled_rev);
+    assert_eq!(
+        fixture
+            .observer
+            .count("SELECT count(*) FROM revocation_events WHERE delivered_at IS NULL")
+            .await,
+        0,
+        "no-op set-account-disabled must deliver the pending principal revocation"
+    );
+    let bogus_ev = RequestId::from_bytes([0xde; 16]);
+    let tamper_noop_sql = if pg {
+        "UPDATE v1_control.control_commands SET safe_result=$1 WHERE target='set-account-disabled' AND result_revision=expected"
+    } else {
+        "UPDATE control_commands SET safe_result=$1 WHERE target='set-account-disabled' AND result_revision=expected"
+    };
+    fixture
+        .observer
+        .execute_with_arg(
+            tamper_noop_sql,
+            &format!("{{\"value\":null,\"events\":[\"{bogus_ev}\"]}}"),
+        )
+        .await;
+    let noop_tampered = service
+        .set_disabled(actor.clone(), noop_disable_cmd)
+        .await
+        .expect_err(
+            "no-op set-account-disabled replay with non-empty saved events must fail closed",
+        );
+    assert!(
+        matches!(
+            noop_tampered,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState
+        ),
+        "expected InvalidState on tampered no-op set-account-disabled replay, got {noop_tampered:?}"
+    );
+
+    // `set-context-pin` replay must require `result_revision == next(expected)`.
+    let personal_space_id = owner.personal_space.clone().expect("personal space");
+    let personal_space = service
+        .list_spaces(actor.clone(), ControlPageRequest::new(50, None).unwrap())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|s| s.space.id == personal_space_id)
+        .expect("owner personal space must be listed")
+        .space;
+    let pin_note_ref = NoteRef {
+        space_id: personal_space_id.clone(),
+        note_id: NoteId::from_bytes([99; 16]),
+    };
+    fixture.catalog.note_entries.lock().unwrap().insert(
+        (personal_space_id.clone(), pin_note_ref.note_id.clone()),
+        CatalogNote {
+            reference: pin_note_ref.clone(),
+            lifecycle: Lifecycle::Active,
+            facts: ResourceFacts {
+                space: personal_space,
+                class: DocClass::UserDoc,
+                project: None,
+                ancestor_folders: Vec::new(),
+                space_ability: false,
+                folder_write_locked: false,
+                note: None,
+            },
+            fixed_memory: false,
+        },
+    );
+    let pin_owner_rev = service
+        .account(actor.clone(), owner.id.clone())
+        .await
+        .unwrap()
+        .revision;
+    let pin_cmd = AccountMutation {
+        identity: command(&owner.id, &owner.id, 99, pin_owner_rev),
+        input: SetContextPin {
+            scope: ContextScope::Personal,
+            expected: ControlRevision::ZERO,
+            note: pin_note_ref,
+            pinned: true,
+        },
+    };
+    let pinned = service
+        .set_context_pin(actor.clone(), pin_cmd.clone())
+        .await
+        .expect("initial set_context_pin must succeed");
+    assert_eq!(pinned.revision.get(), pin_owner_rev.get() + 1);
+    let tamper_pin_sql = if pg {
+        "UPDATE v1_control.control_commands SET result_revision=expected WHERE target='set-context-pin'"
+    } else {
+        "UPDATE control_commands SET result_revision=expected WHERE target='set-context-pin'"
+    };
+    fixture.observer.execute(tamper_pin_sql).await;
+    let pin_tampered = service
+        .set_context_pin(actor.clone(), pin_cmd)
+        .await
+        .expect_err(
+            "set-context-pin replay with stale result_revision == expected must fail closed",
+        );
+    assert!(
+        matches!(
+            pin_tampered,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState
+        ),
+        "expected InvalidState on set-context-pin replay stale result_revision, got {pin_tampered:?}"
+    );
+
     // Explicitly project-pinned callers must be rejected from space management
     // and from global/instance ability mutes even when targeting an unpinned Space.
     let personal_space = owner.personal_space.clone().expect("personal space");

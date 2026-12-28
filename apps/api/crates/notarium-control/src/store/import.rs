@@ -189,14 +189,14 @@ impl ControlStore {
             .run(
                 async {
                     match tx.inner_mut() {
-                        Transaction::Sqlite(tx) => sqlx::query_as::<_, (i64, String)>(
-                            "SELECT epoch_version,state FROM v1_storage_epoch WHERE singleton=1",
+                        Transaction::Sqlite(tx) => sqlx::query_as::<_, (i64, String, String)>(
+                            "SELECT epoch_version,installation_id,state FROM v1_storage_epoch WHERE singleton=1",
                         )
                         .fetch_optional(&mut **tx)
                         .await
                         .map_err(database),
-                        Transaction::Postgres(tx) => sqlx::query_as::<_, (i64, String)>(
-                            "SELECT epoch_version,state FROM v1_control.v1_storage_epoch WHERE singleton=1 FOR UPDATE",
+                        Transaction::Postgres(tx) => sqlx::query_as::<_, (i64, String, String)>(
+                            "SELECT epoch_version,installation_id,state FROM v1_control.v1_storage_epoch WHERE singleton=1 FOR UPDATE",
                         )
                         .fetch_optional(&mut **tx)
                         .await
@@ -206,11 +206,11 @@ impl ControlStore {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        if epoch
-            .as_ref()
-            .is_some_and(|(version, state)| *version != 1 || state != "migrating")
-        {
-            return Err(invalid(ValidationReason::InvalidState));
+        if let Some((version, installation_id, state)) = &epoch {
+            if *version != 1 || state != "migrating" {
+                return Err(invalid(ValidationReason::InvalidState));
+            }
+            InstallationId::parse_v1(installation_id)?;
         }
         budget.check(CommitEffect::NotCommitted)?;
         Ok(TargetImport {

@@ -4381,6 +4381,43 @@ async fn lookup_active_command_receipt_tx(
     else {
         return Ok(None);
     };
+    if status == "completed" {
+        let incomplete_purge: bool = match tx {
+            BackendConn::Sqlite(conn) => {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT EXISTS (SELECT 1 FROM pending_purges
+                     WHERE space_id = ? AND phase <> 'completed'
+                       AND history_incarnation = ? AND actor_id = ? AND idempotency_key = ?)",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
+                .bind(idemp.actor.as_str())
+                .bind(idemp.command_key.as_str())
+                .fetch_one(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_check_rcpt_pending_purge", err.to_string())
+                })? != 0
+            }
+            BackendConn::Postgres(conn) => sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pending_purges
+                 WHERE space_id = $1 AND phase <> 'completed'
+                   AND history_incarnation = $2 AND actor_id = $3 AND idempotency_key = $4)",
+            )
+            .bind(scope.space_id.as_str())
+            .bind(scope.incarnation.as_bytes().as_slice())
+            .bind(idemp.actor.as_str())
+            .bind(idemp.command_key.as_str())
+            .fetch_one(&mut **conn)
+            .await
+            .map_err(|err| crate::runtime::pg_read_error("pg_check_rcpt_pending_purge", err))?,
+        };
+        if incomplete_purge {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "completed command receipt still has an incomplete pending purge",
+            ));
+        }
+    }
     let mut pending_taint = idemp.authorize_replay_match_tx(tx, &srec).await?;
     let require_detail = idemp.require_receipt_detail;
     let effective_blob = if let Some(pid) = resp_payload_id {

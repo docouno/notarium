@@ -35,22 +35,32 @@ impl ControlCommandsRow {
     pub(in crate::service) fn check_schedule_receipt(&self, raw: &str) -> Result<(), PortError> {
         let saved: SavedResult<Option<SavedScheduleReceipt>> =
             crate::store::values::closed_json(raw)?;
+        let expected_event = crate::service::commands::command_revocation_event_id(
+            &self.owner,
+            &self.actor,
+            &self.command_key,
+            &self.request_hash,
+            &self.target,
+            0,
+        );
         let receipt = match (self.target.as_str(), saved.value, saved.events.as_slice()) {
-            ("delete-schedule", None, [_]) => return Ok(()),
+            ("delete-schedule", None, [event]) if *event == expected_event => return Ok(()),
             ("create-schedule", Some(value), [])
                 if value.next_slot.is_some() && value.revision == value.config_revision =>
             {
                 value
             }
-            ("update-schedule", Some(value), [_])
-                if value.config_revision > ControlRevision::ZERO
+            ("update-schedule", Some(value), [event])
+                if *event == expected_event
+                    && value.config_revision > ControlRevision::ZERO
                     && value.config_revision <= value.revision =>
             {
                 value
             }
             _ => return Err(invalid(ValidationReason::InvalidState)),
         };
-        if receipt.owner.as_str() != self.owner
+        if !receipt.id.is_v1()
+            || receipt.owner.as_str() != self.owner
             || !matches!(
                 receipt.paused_reason,
                 None | Some(SchedulePauseReason::Manual)
@@ -127,6 +137,11 @@ impl ControlService {
         change: Change,
     ) -> PortFuture<'a, ControlCommit<Option<AgentSchedule>>> {
         Box::pin(async move {
+            match &change {
+                Change::Create(input) => ScheduleId::parse_v1(input.id.as_str())?,
+                Change::Update(input) => ScheduleId::parse_v1(input.schedule.as_str())?,
+                Change::Delete(input) => ScheduleId::parse_v1(input.schedule.as_str())?,
+            };
             ctx.auth().authorize_human_management()?;
             command.require(ctx.auth().principal(), ctx.auth().principal())?;
             let budget = OperationBudget::new(ctx.budget.clone());
@@ -537,7 +552,19 @@ impl ControlService {
             let revision = next(owner.revision)?;
             execute!(tx.inner_mut(),"UPDATE users SET revision=$1 WHERE user_id=$2","UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&owner.user_id)?;
             let mut events = Vec::new();
-            if let Some(schedule_version) = revoke {events.push(super::super::outbox::enqueue(tx.inner_mut(),RevocationSelector::Schedule(id.clone()),RevocationReason::PermissionChanged,schedule_version,now).await?);}
+            if let Some(schedule_version) = revoke {
+                events.push(
+                    super::super::outbox::enqueue_at(
+                        tx.inner_mut(),
+                        command.revocation_event_id(0),
+                        RevocationSelector::Schedule(id.clone()),
+                        RevocationReason::PermissionChanged,
+                        schedule_version,
+                        now,
+                    )
+                    .await?,
+                );
+            }
             let revision = ControlRevision::new(revision as u64)?;
             let saved_receipt = committed_schedule.as_ref().map(|info| SavedScheduleReceipt {
                 id: info.id.clone(),
