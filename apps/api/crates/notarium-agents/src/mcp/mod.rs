@@ -615,6 +615,7 @@ impl ToolRegistry {
             check_ability_writes: std::sync::atomic::AtomicBool::new(tool.ability_write()),
             confirmed_proposal: false,
             personal_source: personal.as_ref().map(|binding| binding.source.clone()),
+            personal_source_mismatch: std::sync::atomic::AtomicBool::new(false),
         };
         let has_episode = episode.is_some();
         self.telemetry
@@ -1155,18 +1156,25 @@ struct ToolCallContext<'a> {
     check_ability_writes: std::sync::atomic::AtomicBool,
     confirmed_proposal: bool,
     personal_source: Option<HistoryScope>,
+    personal_source_mismatch: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> ToolCallContext<'a> {
     pub(super) fn check_personal_source(&self, scope: &HistoryScope) -> Result<(), PortError> {
         if let Some(source) = &self.personal_source
             && source.space_id == scope.space_id
+            && let Err(err) = source.check(scope)
         {
-            source
-                .check(scope)
-                .map_err(|err| self.collapse_hidden(err.into()))?;
+            self.personal_source_mismatch
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err(self.collapse_hidden(err.into()));
         }
         Ok(())
+    }
+
+    pub(super) fn has_personal_source_mismatch(&self) -> bool {
+        self.personal_source_mismatch
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(super) fn is_in_app(&self) -> bool {
@@ -1448,6 +1456,7 @@ impl<'a> ToolCallContext<'a> {
             ),
             confirmed_proposal: false,
             personal_source: None,
+            personal_source_mismatch: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1485,6 +1494,7 @@ impl<'a> ToolCallContext<'a> {
             check_ability_writes: std::sync::atomic::AtomicBool::new(tool.ability_write()),
             confirmed_proposal: true,
             personal_source: None,
+            personal_source_mismatch: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -2456,8 +2466,8 @@ impl<'a> ToolCallContext<'a> {
         if ids.is_empty() {
             return Ok(found);
         }
-        let read_scope = scope.with_preflight_taint();
         for chunk in ids.chunks(NOTE_METADATA_BATCH_CHUNK) {
+            let read_scope = self.refresh_space(scope)?.with_preflight_taint();
             let requests = chunk
                 .iter()
                 .map(|note| notarium_core::ports::GetNote {
@@ -2469,7 +2479,7 @@ impl<'a> ToolCallContext<'a> {
             let metas = self
                 .registry
                 .engine
-                .get_note_metadata_batch(read_scope.clone(), requests)
+                .get_note_metadata_batch(read_scope, requests)
                 .await?;
             if metas.len() != chunk.len() {
                 return Err(invalid(ValidationReason::SourceMismatch));
@@ -2614,7 +2624,7 @@ impl<'a> ToolCallContext<'a> {
     /// `ResourceNotFound` on revocation, narrowing, or note/folder drift, and
     /// rolling back unconditionally on verification errors such as
     /// `SourceMismatch`).
-    async fn settle_pre_write_writer_error_checked(
+    pub(super) async fn settle_pre_write_writer_error_checked(
         &self,
         checkpoint: BranchEgressScope,
         scope: &HistoryScope,

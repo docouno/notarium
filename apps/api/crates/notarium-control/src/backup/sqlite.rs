@@ -140,7 +140,7 @@ impl SqliteCut {
             .map_err(|_| failure())?;
         if schema != TARGET_SCHEMA_VERSION
             || state != "ready"
-            || InstallationId::parse(&installation)? != expected.installation
+            || InstallationId::parse_v1(&installation)? != expected.installation
         {
             return Err(failure());
         }

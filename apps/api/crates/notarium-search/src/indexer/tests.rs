@@ -17,7 +17,7 @@ fn targeted_batch(repairs: &mut RepairTurns, sweep: &FullSweep, now: Instant) ->
     let Some(update::EmbedBatchMode::DirtyNotes(ids)) = repairs.next_batch(sweep, now) else {
         panic!("expected targeted repair")
     };
-    repairs.finish_targeted(ids.clone(), &HashSet::new(), ids.last().cloned());
+    repairs.finish_targeted(ids.clone(), &HashSet::new(), ids.last().cloned(), None);
     ids
 }
 
@@ -1507,6 +1507,7 @@ async fn full_sweep_completion_preserves_resweep_when_remote_folders_changed() {
             was_full_sweep: true,
             last_attempted: None,
             selected: Vec::new(),
+            dirty_max_batch: None,
             retry_notes: Vec::new(),
             provider_backoff: None,
         }))

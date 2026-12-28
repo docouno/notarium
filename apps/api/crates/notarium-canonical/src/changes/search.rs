@@ -419,6 +419,7 @@ impl CanonicalStore {
 
                     let mut origins = HistoricalFolderCache::default();
                     let mut slots = Vec::with_capacity(targets.len());
+                    let mut acc_bytes = 0u64;
                     for target in targets {
                         let mut row = if !live_visible.contains_key(&target.note_id) {
                             None
@@ -441,45 +442,42 @@ impl CanonicalStore {
                             )
                             .await?
                         };
-                        if filter_cut.is_some()
-                            && let Some((pending, _)) = &mut row
-                        {
-                            refresh_overlay_fields(&mut pending.meta, schema.as_ref());
+                        if let Some((pending, _)) = &mut row {
+                            if filter_cut.is_some() {
+                                refresh_overlay_fields(&mut pending.meta, schema.as_ref());
+                            }
+                            // Drop metadata fields not needed for search carrier hydration
+                            // before accumulating `slots` so duplicate/large metadata cannot
+                            // inflate memory ahead of byte-budget truncation. Keep `title`
+                            // because `SearchIndexedNote.title` feeds search cards and overlay hits.
+                            pending.meta.raw_fields = None;
+                            pending.meta.diagnostics.clear();
+                            pending.meta.slug.clear();
+                            pending.meta.slug_fold.clear();
                         }
+                        let sz = row.as_ref().map_or(0, |(p, _)| p.meta.byte_size);
+                        match byte_budget {
+                            SearchBatchByteBudget::TruncatePrefix(limit_bytes) => {
+                                if !slots.is_empty() && acc_bytes.saturating_add(sz) > limit_bytes {
+                                    break;
+                                }
+                            }
+                            SearchBatchByteBudget::StrictReject(limit_bytes) => {
+                                if acc_bytes.saturating_add(sz) > limit_bytes {
+                                    return Err(DomainError::validation(
+                                        ValidationReason::BudgetExceeded,
+                                    )
+                                    .into());
+                                }
+                            }
+                        }
+                        acc_bytes = acc_bytes.saturating_add(sz);
                         slots.push((target.note_id, row));
                     }
                     Ok(slots)
                 })
             })
             .await?;
-        let pending = match byte_budget {
-            SearchBatchByteBudget::TruncatePrefix(limit_bytes) => {
-                let mut bounded = Vec::with_capacity(pending.len());
-                let mut acc_bytes = 0u64;
-                for (key, row) in pending {
-                    let sz = row.as_ref().map_or(0, |(p, _)| p.meta.byte_size);
-                    if !bounded.is_empty() && acc_bytes.saturating_add(sz) > limit_bytes {
-                        break;
-                    }
-                    acc_bytes = acc_bytes.saturating_add(sz);
-                    bounded.push((key, row));
-                }
-                bounded
-            }
-            SearchBatchByteBudget::StrictReject(limit_bytes) => {
-                let mut total_bytes = 0u64;
-                for (_, row) in &pending {
-                    let sz = row.as_ref().map_or(0, |(p, _)| p.meta.byte_size);
-                    total_bytes = total_bytes.saturating_add(sz);
-                    if total_bytes > limit_bytes {
-                        return Err(
-                            DomainError::validation(ValidationReason::BudgetExceeded).into()
-                        );
-                    }
-                }
-                pending
-            }
-        };
         use futures_util::stream::{self, StreamExt};
         const BLOB_FETCH_CONCURRENCY: usize = 8;
         const MAX_INFLIGHT_BLOB_KIB: u32 = 16 * 1024;
@@ -971,6 +969,9 @@ impl CanonicalStore {
         pending: PendingNote,
     ) -> Result<Option<SearchIndexedNote>, PortError> {
         let expected_size = pending.meta.byte_size;
+        if expected_size > notarium_core::document::MAX_BLOB_BYTES as u64 {
+            return Err(DomainError::validation(ValidationReason::BudgetExceeded).into());
+        }
         let bytes = match self
             .read_verified_blob_bounded(scope, pending.digest, Some(budget), expected_size)
             .await
@@ -1085,10 +1086,12 @@ async fn load_exact_note(
 ) -> Result<Option<(PendingNote, String)>, PortError> {
     let note = &target.note_id;
     let revision = target.revision.clone();
-    const SQL: &str = "SELECT metadata_msgpack, visibility_seq, actor_id FROM revisions
+    const SQL: &str =
+        "SELECT metadata_msgpack, visibility_seq, actor_id, content_blake3 FROM revisions
         WHERE space_id = $1 AND rev_id = $2 AND entity_type = 'note' AND entity_key = $3
           AND history_incarnation = $4";
-    let row: Option<(Vec<u8>, i64, String)> = match tx {
+    type ExactNoteRow = (Vec<u8>, i64, String, Option<Vec<u8>>);
+    let row: Option<ExactNoteRow> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(SQL)
             .bind(space.scope.space_id.as_str())
             .bind(revision.as_str())
@@ -1106,7 +1109,7 @@ async fn load_exact_note(
             .await
             .map_err(|err| pg_read_error("pg_search_exact", err))?,
     };
-    let Some((bytes, visibility, actor)) = row else {
+    let Some((bytes, visibility, actor, content_blake3)) = row else {
         return Ok(None);
     };
     let RevisionMetadataPayload::Note(meta) = RevisionMetadataEnvelope::decode(&bytes)?.payload
@@ -1125,6 +1128,12 @@ async fn load_exact_note(
             "active note is missing its carrier",
         )
     })?;
+    if content_blake3.as_deref() != Some(digest.as_bytes().as_slice()) {
+        return Err(internal_not_committed(
+            "search_exact_revision",
+            "note metadata digest does not match revisions.content_blake3",
+        ));
+    }
     let recorded_at = i64_to_space_seq(visibility)?;
     // A rank-only receipt may select text older than the structural cut.
     // Overlay planning excludes folder changes from that cut to the receipt.

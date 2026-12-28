@@ -123,10 +123,18 @@ pub enum ReadyState {
     V1Ready,
 }
 
+fn deserialize_v1_installation_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<InstallationId, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    InstallationId::parse_v1(&raw).map_err(serde::de::Error::custom)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EpochManifestV1 {
     pub epoch_version: u32,
+    #[serde(deserialize_with = "deserialize_v1_installation_id")]
     pub installation_id: InstallationId,
     pub state: ReadyState,
     #[serde(deserialize_with = "crate::ports::control::deserialize_required_option")]
@@ -257,10 +265,18 @@ pub fn classify(facts: &StorageEpochFacts) -> EpochClassification {
         .chain(canonical.map(|m| &m.installation_id))
         .chain(migration.map(|m| &m.installation_id))
         .chain(facts.keyring.present());
-    if let Some(first) = identities.next()
-        && identities.any(|other| first != other)
-    {
-        return corrupt(R::InstallationMismatch);
+    if let Some(first) = identities.next() {
+        if !first.is_v1() {
+            return corrupt(R::UnreadableOrInvalid);
+        }
+        for other in identities {
+            if !other.is_v1() {
+                return corrupt(R::UnreadableOrInvalid);
+            }
+            if first != other {
+                return corrupt(R::InstallationMismatch);
+            }
+        }
     }
     if facts.key_rows_exist && facts.keyring.missing() {
         return corrupt(R::MissingKeyring);

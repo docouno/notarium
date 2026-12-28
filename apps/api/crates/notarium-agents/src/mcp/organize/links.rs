@@ -1759,6 +1759,99 @@ async fn render_batch(
     Ok(false)
 }
 
+async fn settle_single_link_hidden_error(
+    call: &ToolCallContext<'_>,
+    pre_commit: BranchEgressScope,
+    post_scope: SpaceContext,
+    plan: &LinkPlan,
+    collapsed: PortError,
+) -> PortError {
+    let confirmed_target_witness = if call.is_in_app()
+        && let Target::Stable { note, .. } = &plan.target
+    {
+        let delta = call.egress_delta_since(&pre_commit);
+        let space_id = &post_scope.scope().space_id;
+        let had_space_metadata = delta.space_metadata.contains(space_id);
+        let had_space_projects = delta.space_projects.contains(space_id);
+        delta
+            .notes
+            .iter()
+            .rev()
+            .find(|w| w.reference.note_id == *note)
+            .map(|w| {
+                (
+                    w.project.clone(),
+                    w.class,
+                    had_space_metadata,
+                    had_space_projects,
+                )
+            })
+    } else {
+        None
+    };
+    call.rollback_uncommitted_hidden(pre_commit, &collapsed);
+    // If target `T` was already admitted during hydration and remains live,
+    // visible, and unchanged after `S` vanished or access narrowed to `T`'s
+    // project at the write fence, preserve its confirmed egress witness (and
+    // any still-authorized Space-wide witnesses) on `commits_on_error`.
+    if let Some((confirmed_project, confirmed_class, had_space_metadata, had_space_projects)) =
+        confirmed_target_witness
+        && notarium_core::auth::PendingTaint::commits_on_error(&collapsed)
+        && let Target::Stable { note, .. } = &plan.target
+    {
+        let pre_confined = match call.confine_post_write_scope(post_scope).await {
+            Ok(scope) => scope,
+            Err(err) if corpus::hidden(&err) => return collapsed,
+            Err(err) => return err,
+        };
+        let metas = match call
+            .fetch_live_note_metadata_chunked(&pre_confined, std::slice::from_ref(note))
+            .await
+        {
+            Ok(metas) => metas,
+            Err(err) if corpus::hidden(&err) => return collapsed,
+            Err(err) => return err,
+        };
+        let post_confined = match call.confine_post_write_scope(pre_confined).await {
+            Ok(scope) => scope,
+            Err(err) if corpus::hidden(&err) => return collapsed,
+            Err(err) => return err,
+        };
+        let space_id = &post_confined.scope().space_id;
+        let space_wide_ok = (!had_space_metadata && !had_space_projects)
+            || post_confined.auth().can_access_space_wide(space_id);
+        if space_wide_ok
+            && let Some(meta) = metas.get(note).filter(|meta| {
+                !is_note_metadata_hidden(meta, false)
+                    && meta.can_view(post_confined.auth()).is_ok()
+                    && post_confined
+                        .auth()
+                        .spaces()
+                        .get(space_id)
+                        .is_some_and(|grant| grant.read_classes.contains(&meta.current_class()))
+                    && meta.current_project().map(|p| p.folder_id) == confirmed_project
+                    && meta.current_class() == confirmed_class
+            })
+        {
+            if let Err(err) = corpus::note_metadata(call, &post_confined, meta).await {
+                if !corpus::hidden(&err) {
+                    return err;
+                }
+            } else {
+                if had_space_metadata && let Err(err) = call.record_space_metadata_witness(space_id)
+                {
+                    return err;
+                }
+                if had_space_projects && let Err(err) = call.record_space_projects_witness(space_id)
+                {
+                    return err;
+                }
+            }
+        }
+    }
+    collapsed
+}
+
 async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Value, PortError> {
     let pre_commit = call.egress_checkpoint();
     let mut observed_scope: Option<ObservedLinkScope> = None;
@@ -1882,17 +1975,67 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
         }
     };
     let identity = call.command_identity(&plan.scope, "link", 0);
-    let writer = call
-        .settled_corpus_writer_checked(
-            scope,
-            pre_commit.clone(),
-            Some(plan.source_class),
-            Some(super::super::RequiredProjectScope::from_option(
-                plan.source_project.as_ref(),
-            )),
-            |live| plan_allowed_post_write(live, &plan),
-        )
-        .await?;
+    let required_project =
+        super::super::RequiredProjectScope::from_option(plan.source_project.as_ref());
+    let writer = match call.corpus_writer(scope.clone()).await {
+        Ok(writer) => {
+            if call.is_in_app() {
+                let space_id = &scope.scope().space_id;
+                let grant = writer.auth().spaces().get(space_id);
+                let class_ok = grant.is_some_and(|g| g.read_classes.contains(&plan.source_class));
+                let project_ok = match required_project {
+                    super::super::RequiredProjectScope::Project(project) => {
+                        writer.auth().can_access_project(space_id, project)
+                    }
+                    super::super::RequiredProjectScope::SpaceWide => {
+                        writer.auth().can_access_space_wide(space_id)
+                    }
+                };
+                let delta = call.egress_delta_since(&pre_commit);
+                if !class_ok
+                    || !project_ok
+                    || !plan_allowed_post_write(&writer, &plan)
+                    || !crate::mcp::egress_allowed_under_scope(&writer, &delta)
+                {
+                    if call.has_real_commit() {
+                        return Err(DomainError::ResourceNotFound.into());
+                    }
+                    let post_scope = call.post_write_scope(&writer)?;
+                    return Err(Box::pin(settle_single_link_hidden_error(
+                        call,
+                        pre_commit,
+                        post_scope,
+                        &plan,
+                        DomainError::ResourceNotFound.into(),
+                    ))
+                    .await);
+                }
+            }
+            writer
+        }
+        Err(error) => {
+            if call.is_in_app() && !call.has_real_commit() && corpus::provider_hidden(&error) {
+                let collapsed = call.collapse_hidden(error);
+                if let Ok(post_scope) = call.refresh_space(&scope) {
+                    return Err(Box::pin(settle_single_link_hidden_error(
+                        call, pre_commit, post_scope, &plan, collapsed,
+                    ))
+                    .await);
+                }
+                call.rollback_uncommitted_hidden(pre_commit, &collapsed);
+                return Err(collapsed);
+            }
+            return Err(Box::pin(call.settle_pre_write_writer_error_checked(
+                pre_commit,
+                scope.scope(),
+                Some(plan.source_class),
+                Some(required_project),
+                error,
+                |live| plan_allowed_post_write(live, &plan),
+            ))
+            .await);
+        }
+    };
     let post_scope = call.post_write_scope(&writer)?;
     let committed = match if let Some(digest) = proof {
         call.registry
@@ -1913,90 +2056,10 @@ async fn single(call: &mut ToolCallContext<'_>, input: LinkInput) -> Result<Valu
         Err(error) => {
             if corpus::provider_hidden(&error) {
                 let collapsed = call.collapse_hidden(error);
-                let confirmed_target_witness = if call.is_in_app()
-                    && let Target::Stable { note, .. } = &plan.target
-                {
-                    let delta = call.egress_delta_since(&pre_commit);
-                    let space_id = &post_scope.scope().space_id;
-                    let had_space_metadata = delta.space_metadata.contains(space_id);
-                    let had_space_projects = delta.space_projects.contains(space_id);
-                    delta
-                        .notes
-                        .iter()
-                        .rev()
-                        .find(|w| w.reference.note_id == *note)
-                        .map(|w| {
-                            (
-                                w.project.clone(),
-                                w.class,
-                                had_space_metadata,
-                                had_space_projects,
-                            )
-                        })
-                } else {
-                    None
-                };
-                call.rollback_uncommitted_hidden(pre_commit, &collapsed);
-                // If target `T` was already admitted during hydration and remains
-                // live, visible, and unchanged after `S` vanished before write,
-                // preserve its confirmed egress witness (and any Space-wide
-                // project-change witnesses) on `commits_on_error`.
-                if let Some((
-                    confirmed_project,
-                    confirmed_class,
-                    had_space_metadata,
-                    had_space_projects,
-                )) = confirmed_target_witness
-                    && notarium_core::auth::PendingTaint::commits_on_error(&collapsed)
-                    && let Target::Stable { note, .. } = &plan.target
-                {
-                    let pre_confined = match call.confine_post_write_scope(post_scope).await {
-                        Ok(scope) => scope,
-                        Err(err) if corpus::hidden(&err) => return Err(collapsed),
-                        Err(err) => return Err(err),
-                    };
-                    let metas = match call
-                        .fetch_live_note_metadata_chunked(&pre_confined, std::slice::from_ref(note))
-                        .await
-                    {
-                        Ok(metas) => metas,
-                        Err(err) if corpus::hidden(&err) => return Err(collapsed),
-                        Err(err) => return Err(err),
-                    };
-                    let post_confined = match call.confine_post_write_scope(pre_confined).await {
-                        Ok(scope) => scope,
-                        Err(err) if corpus::hidden(&err) => return Err(collapsed),
-                        Err(err) => return Err(err),
-                    };
-                    let space_id = &post_confined.scope().space_id;
-                    let space_wide_ok = (!had_space_metadata && !had_space_projects)
-                        || post_confined.auth().can_access_space_wide(space_id);
-                    if space_wide_ok
-                        && let Some(meta) = metas.get(note).filter(|meta| {
-                            !is_note_metadata_hidden(meta, false)
-                                && meta.can_view(post_confined.auth()).is_ok()
-                                && post_confined.auth().spaces().get(space_id).is_some_and(
-                                    |grant| grant.read_classes.contains(&meta.current_class()),
-                                )
-                                && meta.current_project().map(|p| p.folder_id) == confirmed_project
-                                && meta.current_class() == confirmed_class
-                        })
-                    {
-                        if let Err(err) = corpus::note_metadata(call, &post_confined, meta).await {
-                            if !corpus::hidden(&err) {
-                                return Err(err);
-                            }
-                        } else {
-                            if had_space_metadata {
-                                call.record_space_metadata_witness(space_id)?;
-                            }
-                            if had_space_projects {
-                                call.record_space_projects_witness(space_id)?;
-                            }
-                        }
-                    }
-                }
-                return Err(collapsed);
+                return Err(Box::pin(settle_single_link_hidden_error(
+                    call, pre_commit, post_scope, &plan, collapsed,
+                ))
+                .await);
             }
             if !PendingTaint::commits_on_error(&error) {
                 if !call.has_real_commit() {
@@ -3314,6 +3377,7 @@ async fn many(call: &mut ToolCallContext<'_>, inputs: Vec<LinkInput>) -> Result<
                         }
                     }
                     if admitted
+                        && !hidden_err
                         && (prepared.plan.source_drifted
                             || source_container_drifted
                             || ((origin_only(&error)

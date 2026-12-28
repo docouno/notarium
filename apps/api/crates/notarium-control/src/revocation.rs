@@ -47,6 +47,7 @@ const PG_LISTENER_OP_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PgRevocationNotify {
+    pub version: u8,
     pub event_id: String,
     pub selector: RevocationSelector,
     pub authority_version: AuthorityVersion,
@@ -929,16 +930,19 @@ pub fn spawn_pg_revocation_listener_with_fallback(
                             Ok(Some(notification)) => {
                                 match serde_json::from_str::<PgRevocationNotify>(notification.payload()) {
                                     Ok(payload) => {
+                                        if payload.version != 1
+                                            || payload.authority_version < 1
+                                            || !payload.selector.is_v1()
+                                        {
+                                            registry.record_listener_failure();
+                                            registry.mark_authority_lost();
+                                            break;
+                                        }
                                         let Ok(request) = RequestId::parse_v1(&payload.event_id) else {
                                             registry.record_listener_failure();
                                             registry.mark_authority_lost();
                                             break;
                                         };
-                                        if payload.authority_version < 1 {
-                                            registry.record_listener_failure();
-                                            registry.mark_authority_lost();
-                                            break;
-                                        }
                                         if seen_events.contains(&payload.event_id) {
                                             continue;
                                         }
@@ -1177,7 +1181,7 @@ async fn poll_pg_events(
                 registry.record_listener_failure();
                 return Err(());
             };
-            if envelope.version != 1 {
+            if envelope.version != 1 || !envelope.selector.is_v1() {
                 registry.record_listener_failure();
                 return Err(());
             }

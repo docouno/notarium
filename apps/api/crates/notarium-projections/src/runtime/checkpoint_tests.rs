@@ -999,7 +999,8 @@ async fn exercise_purge_publication(
             },
         ),
     ] {
-        drop(FastIndexBuilder::default().publish(file, identity).unwrap());
+        let prepared = FastIndexBuilder::default().prepare(identity).unwrap();
+        std::fs::write(file, prepared.bytes()).unwrap();
     }
     #[cfg(unix)]
     let symlink = {
@@ -1591,37 +1592,69 @@ async fn invalid_checkpoint_nonce_is_forgotten_and_rebuilt_and_legacy_name_rejec
     let context = owner(&canonical).await;
     let scope = context.scope();
     let note = create(&canonical, &context, "nonce-heal", "# Nonce Heal".into()).await;
-    let seq = note.receipt.seq();
+    let seq_p = note.receipt.seq();
     let generation = ProjectionGeneration::new(GENERATION).unwrap();
     let derived = DerivedStore::open_sqlite(&root, generation).await.unwrap();
     let runtime = start(&canonical, &derived, &root).await;
     let engine = runtime.engine();
     engine
-        .wait_for_projected(scope, seq, &budget())
+        .wait_for_projected(scope, seq_p, &budget())
         .await
         .unwrap();
+    let published = engine.published_cut(scope).unwrap();
+    assert_eq!(published.watermark.snapshot_seq, seq_p);
     let cache = engine.cache_identity.clone();
-    let original = derived
+    let checkpoint_p = derived
         .trusted_checkpoint(
             scope,
-            seq,
+            seq_p,
             u32::from(FORMAT_VERSION),
             &platform_abi(),
             &cache,
         )
         .await
         .unwrap()
-        .expect("checkpoint must be registered after initial projection");
-    assert_eq!(original.file_nonce.len(), 32);
+        .expect("checkpoint at P must be registered after initial projection");
+    assert_eq!(checkpoint_p.file_nonce.len(), 32);
     runtime.shutdown().await.unwrap();
 
-    let mut current = original;
-    for bad_nonce in [
+    // Advance projection to Q > P via `apply::command` while keeping
+    // `watermark.snapshot_seq == P < Q == watermark.projected_seq` so the first
+    // restart deterministically exercises the `snapshot_seq < projected_seq`
+    // recovery path (forgetting corrupt checkpoint P and rebuilding at Q).
+    let note2 = create(
+        &canonical,
+        &context,
+        "nonce-heal-q",
+        "# Nonce Heal Q".into(),
+    )
+    .await;
+    let seq_q = note2.receipt.seq();
+    assert!(seq_q > seq_p);
+    let applied = apply::command(
+        &engine,
+        &published,
+        CommandSeqRange::new(seq_q, seq_q).unwrap(),
+        &Cancellation::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.cut.watermark.snapshot_seq, seq_p);
+    assert_eq!(applied.cut.watermark.projected_seq, seq_q);
+    drop(applied);
+    drop(published);
+    drop(engine);
+
+    let mut current = checkpoint_p;
+    for (idx, bad_nonce) in [
         "",
         "short",
         "GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG",
         "0123456789ABCDEF0123456789ABCDEF",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         derived.forget_checkpoint(&current).await.unwrap();
         let mut corrupt = current.clone();
         corrupt.file_nonce = bad_nonce.to_owned();
@@ -1630,13 +1663,13 @@ async fn invalid_checkpoint_nonce_is_forgotten_and_rebuilt_and_legacy_name_rejec
         let restarted = start(&canonical, &derived, &root).await;
         let engine = restarted.engine();
         engine
-            .wait_for_projected(scope, seq, &budget())
+            .wait_for_projected(scope, seq_q, &budget())
             .await
             .unwrap();
         let rebuilt = derived
             .trusted_checkpoint(
                 scope,
-                seq,
+                seq_q,
                 u32::from(FORMAT_VERSION),
                 &platform_abi(),
                 &cache,
@@ -1646,6 +1679,10 @@ async fn invalid_checkpoint_nonce_is_forgotten_and_rebuilt_and_legacy_name_rejec
             .expect(
                 "restarted projection must forget corrupt nonce and register a fresh checkpoint",
             );
+        assert_eq!(
+            rebuilt.seq, seq_q,
+            "rebuilt checkpoint must be registered at projected_seq Q"
+        );
         assert_eq!(
             rebuilt.file_nonce.len(),
             32,
@@ -1659,15 +1696,39 @@ async fn invalid_checkpoint_nonce_is_forgotten_and_rebuilt_and_legacy_name_rejec
             "rebuilt checkpoint nonce must be lowercase hex: {:?}",
             rebuilt.file_nonce
         );
+        if idx == 0 {
+            assert!(
+                derived
+                    .trusted_checkpoint(
+                        scope,
+                        seq_p,
+                        u32::from(FORMAT_VERSION),
+                        &platform_abi(),
+                        &cache,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "corrupt checkpoint at P (snapshot_seq < projected_seq) must be forgotten after rebuild"
+            );
+        }
+        let expected_path = root
+            .space_fast_index_dir(generation, &scope.space_id)
+            .join(format!(
+                "fast_index_{}_{}.mmap",
+                seq_q.get(),
+                rebuilt.file_nonce
+            ));
         assert!(
-            find_checkpoint_file(&root, generation, &scope.space_id, seq).is_some(),
-            "rebuilt nonced checkpoint file must exist on disk"
+            expected_path.exists(),
+            "rebuilt checkpoint file at exact rebuilt.file_nonce must exist: {expected_path:?}"
         );
         let snapshot = engine
             .acquire_snapshot(context.clone(), CausalBasis::Await(Default::default()))
             .await
             .unwrap();
         assert!(snapshot.lookup(&note.value.note).unwrap().is_some());
+        assert!(snapshot.lookup(&note2.value.note).unwrap().is_some());
         restarted.shutdown().await.unwrap();
         current = rebuilt;
     }

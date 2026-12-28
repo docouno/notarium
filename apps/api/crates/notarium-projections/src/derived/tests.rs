@@ -882,7 +882,7 @@ async fn test_storage(store: &DerivedStore) {
         format_version: 1,
         platform_abi: "test".to_owned(),
         publication_id: "test".to_owned(),
-        file_nonce: String::new(),
+        file_nonce: "0123456789abcdef0123456789abcdef".to_owned(),
         size_bytes: 23,
         digest: ContentDigest::from_bytes([42; 32]),
         graph_seq: SpaceSeq::ZERO,

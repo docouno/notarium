@@ -337,16 +337,21 @@ impl CanonicalStore {
         let deadline = CommandDeadline::start(&ctx.budget, "vault_binding_consistent");
         deadline.remaining(&ctx.budget)?;
         let ctx_cl = ctx.clone();
-        self.with_write_tx_for_space(Some(ctx.scope().space_id.clone()), |tx| {
-            Box::pin(async move {
-                let space = lock_and_load_space_outer_tx(tx, &ctx_cl.scope().space_id, false)
-                    .await?
-                    .ok_or(DomainError::ResourceNotFound)?;
-                check_actor(ctx_cl.auth(), ctx_cl.scope(), &space)?;
-                active_binding_tx(tx, &space.scope, ctx_cl.auth()).await
+        deadline
+            .prepare(&ctx.budget, || {
+                self.with_write_tx_for_space(Some(ctx.scope().space_id.clone()), |tx| {
+                    Box::pin(async move {
+                        deadline.remaining(&ctx_cl.budget)?;
+                        let space =
+                            lock_and_load_space_outer_tx(tx, &ctx_cl.scope().space_id, false)
+                                .await?
+                                .ok_or(DomainError::ResourceNotFound)?;
+                        check_actor(ctx_cl.auth(), ctx_cl.scope(), &space)?;
+                        active_binding_tx(tx, &space.scope, ctx_cl.auth()).await
+                    })
+                })
             })
-        })
-        .await
+            .await
     }
 
     /// Establish a binding on first use or explicitly replace the currently

@@ -3075,7 +3075,9 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
         );
     }
 
-    // 3. Proposal referencing a call_id NOT in parent ModelTurn.tool_calls must fail.
+    // 3. Proposal referencing a call_id NOT in parent ModelTurn.tool_calls must fail
+    //    (with a valid proposed_effect + tainted so prepare passes and reaches
+    //    `find_proposal_model_entry_tx`), while the declared `valid_call` succeeds.
     let bad_prop_err = store
         .append_chat(
             agent_ctx.clone(),
@@ -3086,17 +3088,17 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
                     thread: thread.clone(),
                     parent: model.seq,
                     kind: ChatEntryKind::Tool {
-                        call_id: other_call,
+                        call_id: other_call.clone(),
                     },
                     body: ChatInputBody::Text("proposed".into()),
                     tool_calls: Vec::new(),
                     interruption: None,
                     compacts_through: None,
                     proposed_diff: Some("{\"ops\":[]}".into()),
-                    proposed_effect: None,
+                    proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
                     referenced_notes: Vec::new(),
                     egress_delta: None,
-                    tainted: false,
+                    tainted: true,
                 },
             ),
         )
@@ -3105,15 +3107,12 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
     assert!(
         matches!(
             bad_prop_err,
-            PortError::Domain(DomainError::ValidationFailed { .. })
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
         ),
-        "expected ValidationFailed for orphan proposal call_id, got {bad_prop_err:?}"
+        "expected ValidationFailed(InvalidState) for orphan proposal call_id, got {bad_prop_err:?}"
     );
-
-    // Commit a valid Tool entry with an expanded egress anchor.
-    let mut child_scope = parent_scope.clone();
-    child_scope.space_projects.insert(scope.space_id.clone());
-    let tool = store
+    let ok_inline_prop = store
         .append_chat(
             agent_ctx.clone(),
             next_mutation(
@@ -3123,22 +3122,172 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
                     thread: thread.clone(),
                     parent: model.seq,
                     kind: ChatEntryKind::Tool {
-                        call_id: valid_call,
+                        call_id: valid_call.clone(),
                     },
-                    body: ChatInputBody::Text("tool output".into()),
+                    body: ChatInputBody::Text("proposed valid".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: Some("{\"ops\":[]}".into()),
+                    proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .expect("proposal referencing declared inline ModelTurn call_id must succeed")
+        .value;
+
+    // Commit a valid Tool entry with an expanded egress anchor, followed by a
+    // Model entry with `egress_delta: None` that indirectly inherits the Tool's anchor.
+    let mut child_scope = parent_scope.clone();
+    child_scope.space_projects.insert(scope.space_id.clone());
+    let tool_cmd = next_mutation(
+        &scope,
+        &owner,
+        AppendChat {
+            thread: thread.clone(),
+            parent: ok_inline_prop.seq,
+            kind: ChatEntryKind::Tool {
+                call_id: valid_call,
+            },
+            body: ChatInputBody::Text("tool output".into()),
+            tool_calls: Vec::new(),
+            interruption: None,
+            compacts_through: None,
+            proposed_diff: None,
+            proposed_effect: None,
+            referenced_notes: Vec::new(),
+            egress_delta: Some(child_scope),
+            tainted: false,
+        },
+    );
+    let tool = store
+        .append_chat(agent_ctx.clone(), tool_cmd.clone())
+        .await
+        .unwrap()
+        .value;
+    let inherited_model = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: tool.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("inherited follow-up".into()),
                     tool_calls: Vec::new(),
                     interruption: None,
                     compacts_through: None,
                     proposed_diff: None,
                     proposed_effect: None,
                     referenced_notes: Vec::new(),
-                    egress_delta: Some(child_scope),
+                    egress_delta: None,
                     tainted: false,
                 },
             ),
         )
         .await
         .unwrap()
+        .value;
+
+    // 3b. CAS-backed ModelTurn (>32 KiB body stored out-of-line in CAS,
+    //     inline_text IS NULL): proposal call_id verification must still reject
+    //     an undeclared call_id and accept the declared call_id.
+    let cas_valid_call = CommandKey::from_bytes([0xba; 16]);
+    let cas_model = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: inherited_model.seq,
+                    kind: ChatEntryKind::Model,
+                    body: ChatInputBody::Text("m".repeat(40 * 1024)),
+                    tool_calls: vec![ProviderToolCall {
+                        id: ProviderToolCallId::new(cas_valid_call.to_string()).unwrap(),
+                        name: "create_note".into(),
+                        arguments: BTreeMap::new(),
+                    }],
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: None,
+                    proposed_effect: None,
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: false,
+                },
+            ),
+        )
+        .await
+        .expect("large >32 KiB CAS-backed ModelTurn must commit")
+        .value;
+    let cas_bad_err = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: cas_model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: other_call,
+                    },
+                    body: ChatInputBody::Text("cas orphan proposal".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: Some("{\"ops\":[]}".into()),
+                    proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .expect_err("proposal call_id absent from CAS-backed ModelTurn.tool_calls must fail");
+    assert!(
+        matches!(
+            cas_bad_err,
+            PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                if diagnostic.reason == ValidationReason::InvalidState
+        ),
+        "expected ValidationFailed(InvalidState) for CAS-backed orphan proposal call_id, got {cas_bad_err:?}"
+    );
+    let cas_ok_prop = store
+        .append_chat(
+            agent_ctx.clone(),
+            next_mutation(
+                &scope,
+                &owner,
+                AppendChat {
+                    thread: thread.clone(),
+                    parent: cas_model.seq,
+                    kind: ChatEntryKind::Tool {
+                        call_id: cas_valid_call,
+                    },
+                    body: ChatInputBody::Text("cas valid proposal".into()),
+                    tool_calls: Vec::new(),
+                    interruption: None,
+                    compacts_through: None,
+                    proposed_diff: Some("{\"ops\":[]}".into()),
+                    proposed_effect: Some(notarium_core::ports::ConfirmedEffectKind::CreateNote),
+                    referenced_notes: Vec::new(),
+                    egress_delta: None,
+                    tainted: true,
+                },
+            ),
+        )
+        .await
+        .expect("proposal referencing declared CAS-backed ModelTurn call_id must succeed")
         .value;
 
     let db_path = root.data_root().canonical();
@@ -3207,7 +3356,8 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
     .unwrap();
 
     // 6. Tampering child's own `branch_egress_json` to drop parent's `space_metadata` witness
-    //    must fail closed (`!child.contains_all(parent)`).
+    //    must fail closed (`!child.contains_all(parent)`) BOTH when reading `tool.seq`
+    //    directly AND when reading `inherited_model.seq` which only indirectly inherits `tool`.
     let orig_tool_json: String = conn
         .query_row(
             "SELECT branch_egress_json FROM chat_entries WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
@@ -3215,14 +3365,16 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
             |r| r.get(0),
         )
         .unwrap();
-    let empty_anchor = serde_json::to_string(&BranchEgressScope::default()).unwrap();
+    let mut non_monotone = BranchEgressScope::default();
+    non_monotone.space_projects.insert(scope.space_id.clone());
+    let non_monotone_json = serde_json::to_string(&non_monotone).unwrap();
     conn.execute(
         "UPDATE chat_entries SET branch_egress_json = ?4 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
         rusqlite::params![
             scope.space_id.as_str(),
             thread.as_str(),
             tool.seq.get() as i64,
-            empty_anchor
+            non_monotone_json
         ],
     )
     .unwrap();
@@ -3241,6 +3393,21 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
         matches!(dropped_parent_err, PortError::Internal(_)),
         "expected Internal when child anchor drops parent witness, got {dropped_parent_err:?}"
     );
+    let indirect_err = store
+        .read_chat_contents(
+            ctx.clone(),
+            ChatContentRead {
+                thread: thread.clone(),
+                leaf: inherited_model.seq,
+                entries: vec![inherited_model.seq],
+            },
+        )
+        .await
+        .expect_err("indirectly inherited anchor dropping ancestor witness must fail closed");
+    assert!(
+        matches!(indirect_err, PortError::Internal(_)),
+        "expected Internal when indirectly inherited anchor drops parent witness, got {indirect_err:?}"
+    );
     conn.execute(
         "UPDATE chat_entries SET branch_egress_json = ?4 WHERE space_id = ?1 AND thread_id = ?2 AND entry_seq = ?3",
         rusqlite::params![
@@ -3249,6 +3416,70 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
             tool.seq.get() as i64,
             orig_tool_json
         ],
+    )
+    .unwrap();
+
+    // 6b. Replaying `append_chat` for `tool_cmd` must succeed intact and fail
+    //     closed with `Internal` if its stored receipt has a tampered `call_id`
+    //     (`ReplayPolicy::Chat` now pins `expected_leaf` + `expected_kind`).
+    let intact_tool_replay = store
+        .append_chat(agent_ctx.clone(), tool_cmd.clone())
+        .await
+        .expect("intact append_chat replay must succeed");
+    assert!(intact_tool_replay.replayed);
+    assert_eq!(intact_tool_replay.value.seq, tool.seq);
+    let tampered_call = CommandKey::from_bytes([0xcc; 16]);
+    let tool_call_str = match &tool_cmd.input.kind {
+        ChatEntryKind::Tool { call_id } => call_id.as_str().to_owned(),
+        _ => unreachable!(),
+    };
+    assert_eq!(tool_call_str.len(), tampered_call.as_str().len());
+    let (tool_pid, _tool_sanitized): (Option<String>, Vec<u8>) = conn
+        .query_row(
+            "SELECT response_payload_id, sanitized_envelope_msgpack
+             FROM command_receipts WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![scope.space_id.as_str(), tool_cmd.identity.key.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let tool_pid = tool_pid.expect("append_chat receipt must have response_payload_id");
+    let tool_detail: Vec<u8> = conn
+        .query_row(
+            "SELECT effect_msgpack FROM change_payloads WHERE space_id = ?1 AND payload_id = ?2",
+            rusqlite::params![scope.space_id.as_str(), &tool_pid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let swap_call = |mut buf: Vec<u8>| -> Vec<u8> {
+        let needle = tool_call_str.as_bytes();
+        let repl = tampered_call.as_str().as_bytes();
+        let pos = buf
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("expected tool call_id in stored append_chat change_payloads detail");
+        buf[pos..pos + needle.len()].copy_from_slice(repl);
+        buf
+    };
+    conn.execute(
+        "UPDATE change_payloads SET effect_msgpack = ?3 WHERE space_id = ?1 AND payload_id = ?2",
+        rusqlite::params![
+            scope.space_id.as_str(),
+            &tool_pid,
+            swap_call(tool_detail.clone())
+        ],
+    )
+    .unwrap();
+    let tampered_call_err = store
+        .append_chat(agent_ctx.clone(), tool_cmd.clone())
+        .await
+        .expect_err("append_chat replay with tampered Tool call_id must fail closed");
+    assert!(
+        matches!(tampered_call_err, PortError::Internal(_)),
+        "expected Internal on append_chat replay with tampered Tool call_id, got {tampered_call_err:?}"
+    );
+    conn.execute(
+        "UPDATE change_payloads SET effect_msgpack = ?3 WHERE space_id = ?1 AND payload_id = ?2",
+        rusqlite::params![scope.space_id.as_str(), &tool_pid, tool_detail],
     )
     .unwrap();
 
@@ -3356,7 +3587,7 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
         },
         id: PendingInputId::from_bytes([0xba; 16]),
         thread: thread.clone(),
-        expected_leaf: tool.seq,
+        expected_leaf: cas_ok_prop.seq,
         body: "follow up".into(),
         mentions_agent: false,
     };
@@ -3383,7 +3614,7 @@ async fn chat_anchor_invariants_v1_tool_calls_and_appended_replay_guards() {
         b'e',
         b'n',
         b't',
-        tool.seq.get() as u8,
+        cas_ok_prop.seq.get() as u8,
     ];
     let parent_repl = [
         b'\xa6',

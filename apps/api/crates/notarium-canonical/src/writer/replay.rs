@@ -106,9 +106,9 @@ pub(crate) enum ReplayResource {
     Read(NoteId),
     View(NoteId),
     Create(NoteId, Option<FolderId>, DocClass),
-    CreateAt(NoteId, DocClass),
+    CreateAt(NoteId, Option<FolderId>, DocClass),
     Move(NoteId, Option<FolderId>),
-    MoveAt(NoteId),
+    MoveAt(NoteId, Option<FolderId>),
     SpaceWideWrite,
     EnsureFolder(FolderId),
     WriteFolder(Option<FolderId>),
@@ -125,6 +125,14 @@ pub(crate) enum VaultReplayCheck {
     },
     /// Room-intercepted observation whose binding is stored in the committed outcome.
     ObservationOutcome,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ExpectedChatKind {
+    Human,
+    Model,
+    Tool(notarium_core::ids::CommandKey),
+    Compaction,
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +155,7 @@ pub(crate) enum ReplayPolicy {
         expected_entry: Option<notarium_core::ids::ThreadEntrySeq>,
         expected_leaf: Option<notarium_core::ids::ThreadEntrySeq>,
         expected_mentions_agent: Option<bool>,
+        expected_kind: Option<ExpectedChatKind>,
     },
     Job(
         Option<JobId>,
@@ -232,11 +241,16 @@ impl UnboundCommand {
         self,
         auth: &EngineAuthContext,
         note: &NoteId,
+        parent: Option<&FolderId>,
         class: DocClass,
     ) -> CommandIdentitySpec {
         self.with_policy(
             auth,
-            ReplayPolicy::Documents(vec![ReplayResource::CreateAt(note.clone(), class)]),
+            ReplayPolicy::Documents(vec![ReplayResource::CreateAt(
+                note.clone(),
+                parent.cloned(),
+                class,
+            )]),
         )
     }
 
@@ -256,10 +270,11 @@ impl UnboundCommand {
         self,
         auth: &EngineAuthContext,
         note: &NoteId,
+        parent: Option<&FolderId>,
     ) -> CommandIdentitySpec {
         self.with_policy(
             auth,
-            ReplayPolicy::Documents(vec![ReplayResource::MoveAt(note.clone())]),
+            ReplayPolicy::Documents(vec![ReplayResource::MoveAt(note.clone(), parent.cloned())]),
         )
     }
 
@@ -291,6 +306,55 @@ impl UnboundCommand {
                 expected_entry: None,
                 expected_leaf: None,
                 expected_mentions_agent: None,
+                expected_kind: None,
+            },
+        )
+    }
+
+    pub(crate) fn for_chat_append(
+        self,
+        auth: &EngineAuthContext,
+        thread: &ChatThreadId,
+        expected_leaf: notarium_core::ids::ThreadEntrySeq,
+        expected_kind: ExpectedChatKind,
+        reads: Vec<NoteRef>,
+        boundary: &BoundaryTaint,
+    ) -> CommandIdentitySpec {
+        self.with_policy(
+            auth,
+            ReplayPolicy::Chat {
+                thread: thread.clone(),
+                reads,
+                boundary: boundary.clone(),
+                creating: false,
+                expected_input: None,
+                expected_entry: None,
+                expected_leaf: Some(expected_leaf),
+                expected_mentions_agent: None,
+                expected_kind: Some(expected_kind),
+            },
+        )
+    }
+
+    pub(crate) fn for_chat_consume(
+        self,
+        auth: &EngineAuthContext,
+        thread: &ChatThreadId,
+        expected_leaf: notarium_core::ids::ThreadEntrySeq,
+        boundary: &BoundaryTaint,
+    ) -> CommandIdentitySpec {
+        self.with_policy(
+            auth,
+            ReplayPolicy::Chat {
+                thread: thread.clone(),
+                reads: Vec::new(),
+                boundary: boundary.clone(),
+                creating: false,
+                expected_input: None,
+                expected_entry: None,
+                expected_leaf: Some(expected_leaf),
+                expected_mentions_agent: None,
+                expected_kind: None,
             },
         )
     }
@@ -315,6 +379,7 @@ impl UnboundCommand {
                 expected_entry: None,
                 expected_leaf: Some(expected_leaf),
                 expected_mentions_agent: Some(mentions_agent),
+                expected_kind: Some(ExpectedChatKind::Human),
             },
         )
     }
@@ -337,6 +402,7 @@ impl UnboundCommand {
                 expected_entry: Some(entry),
                 expected_leaf: None,
                 expected_mentions_agent: None,
+                expected_kind: None,
             },
         )
     }
@@ -358,6 +424,7 @@ impl UnboundCommand {
                 expected_entry: None,
                 expected_leaf: None,
                 expected_mentions_agent: None,
+                expected_kind: None,
             },
         )
     }
@@ -393,9 +460,9 @@ impl CommandIdentitySpec {
                     | ReplayResource::WriteUnpurged(n)
                     | ReplayResource::WriteUnpurgedClass(n, _)
                     | ReplayResource::Create(n, ..)
-                    | ReplayResource::CreateAt(n, _)
+                    | ReplayResource::CreateAt(n, ..)
                     | ReplayResource::Move(n, ..)
-                    | ReplayResource::MoveAt(n)
+                    | ReplayResource::MoveAt(n, ..)
                     | ReplayResource::View(n) => Some(n),
                     _ => None,
                 });
@@ -461,7 +528,9 @@ impl CommandIdentitySpec {
             ReplayPolicy::Documents(targets) | ReplayPolicy::Vault(targets, _) => {
                 let explicit = targets.iter().find_map(|t| match t {
                     ReplayResource::Create(_, Some(expected), _)
-                    | ReplayResource::Move(_, Some(expected)) => Some(expected),
+                    | ReplayResource::CreateAt(_, Some(expected), _)
+                    | ReplayResource::Move(_, Some(expected))
+                    | ReplayResource::MoveAt(_, Some(expected)) => Some(expected),
                     _ => None,
                 });
                 explicit.is_none_or(|expected| expected == parent)
@@ -481,6 +550,23 @@ impl CommandIdentitySpec {
                 ..
             } if expected == thread
         )
+    }
+
+    pub(crate) fn matches_chat_kind(&self, actual: Option<&ExpectedChatKind>) -> bool {
+        let Some(authority) = self.authority.as_deref() else {
+            return true;
+        };
+        match &authority.policy {
+            ReplayPolicy::Chat {
+                expected_kind: Some(expected),
+                ..
+            } => actual.is_none_or(|kind| kind == expected),
+            ReplayPolicy::Chat {
+                expected_kind: None,
+                ..
+            } => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn matches_chat_appended_meta(
@@ -1109,10 +1195,11 @@ impl CommandIdentitySpec {
             let matched: Option<(i64,)> = match tx {
                 BackendConn::Sqlite(conn) => sqlx::query_as(
                     "SELECT 1 FROM revisions
-                     WHERE space_id = ? AND rev_id = ? AND entity_type = 'note'
-                       AND entity_key = ? AND visibility_seq = ?",
+                     WHERE space_id = ? AND history_incarnation = ? AND rev_id = ?
+                       AND entity_type = 'note' AND entity_key = ? AND visibility_seq = ?",
                 )
                 .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
                 .bind(stored.value.revision.as_str())
                 .bind(stored.value.note.as_str())
                 .bind(canonical_seq.get() as i64)
@@ -1126,10 +1213,11 @@ impl CommandIdentitySpec {
                 })?,
                 BackendConn::Postgres(conn) => sqlx::query_as(
                     "SELECT 1::BIGINT FROM revisions
-                     WHERE space_id = $1 AND rev_id = $2 AND entity_type = 'note'
-                       AND entity_key = $3 AND visibility_seq = $4",
+                     WHERE space_id = $1 AND history_incarnation = $2 AND rev_id = $3
+                       AND entity_type = 'note' AND entity_key = $4 AND visibility_seq = $5",
                 )
                 .bind(scope.space_id.as_str())
+                .bind(scope.incarnation.as_bytes().as_slice())
                 .bind(stored.value.revision.as_str())
                 .bind(stored.value.note.as_str())
                 .bind(canonical_seq.get() as i64)
@@ -1180,7 +1268,7 @@ impl CommandIdentitySpec {
         };
         let has_placement = targets
             .iter()
-            .any(|t| matches!(t, ReplayResource::CreateAt(..) | ReplayResource::MoveAt(_)));
+            .any(|t| matches!(t, ReplayResource::CreateAt(..) | ReplayResource::MoveAt(..)));
         let has_ensured = targets
             .iter()
             .any(|t| matches!(t, ReplayResource::EnsureFolder(_)));
@@ -1247,17 +1335,24 @@ impl CommandIdentitySpec {
             crate::codec::decode_msgpack_bounded(response_blob, 16 * 1024)?;
         let parent = &stored.value.parent;
         for target in targets {
-            let (note, class, slot) = match target {
-                ReplayResource::CreateAt(note, orig_class) => (note, *orig_class, None),
-                ReplayResource::MoveAt(note) => {
+            let (note, expected_parent, class, slot) = match target {
+                ReplayResource::CreateAt(note, exp_parent, orig_class) => {
+                    (note, exp_parent.as_ref(), *orig_class, None)
+                }
+                ReplayResource::MoveAt(note, exp_parent) => {
                     let Some(head) = load_note_head_row_opt_tx(tx, &srec.space.id, note).await?
                     else {
                         return Err(DomainError::ResourceNotFound.into());
                     };
-                    (note, head.doc_class, head.memory_slot)
+                    (note, exp_parent.as_ref(), head.doc_class, head.memory_slot)
                 }
                 _ => continue,
             };
+            if expected_parent.is_some_and(|exp| exp != parent) {
+                return Err(corrupt_replayed_target(
+                    "replayed note placement parent does not match explicit destination",
+                ));
+            }
             verify_placement_replay_revision_tx(
                 tx,
                 &srec.scope,
@@ -1496,7 +1591,7 @@ fn authorize_static_resources(
                 auth.folder_mutation_class(&space.id)?;
             }
             ReplayResource::Create(_, _, class)
-            | ReplayResource::CreateAt(_, class)
+            | ReplayResource::CreateAt(_, _, class)
             | ReplayResource::WriteUnpurgedClass(_, class) => {
                 if matches!(auth.kind(), notarium_core::auth::PrincipalKind::Keeper(_))
                     && *class == DocClass::Skill
@@ -1510,7 +1605,7 @@ fn authorize_static_resources(
             | ReplayResource::Read(_)
             | ReplayResource::View(_)
             | ReplayResource::Move(..)
-            | ReplayResource::MoveAt(_)
+            | ReplayResource::MoveAt(..)
             | ReplayResource::ReadLinkFolder(..) => {}
         }
     }
@@ -1563,9 +1658,9 @@ async fn authorize_resource(
         | ReplayResource::WriteUnpurged(note)
         | ReplayResource::WriteUnpurgedClass(note, _)
         | ReplayResource::Create(note, ..)
-        | ReplayResource::CreateAt(note, _)
+        | ReplayResource::CreateAt(note, ..)
         | ReplayResource::Move(note, ..)
-        | ReplayResource::MoveAt(note) => note,
+        | ReplayResource::MoveAt(note, ..) => note,
     };
     if matches!(
         target,
@@ -1575,7 +1670,7 @@ async fn authorize_resource(
             | ReplayResource::Create(..)
             | ReplayResource::CreateAt(..)
             | ReplayResource::Move(..)
-            | ReplayResource::MoveAt(_)
+            | ReplayResource::MoveAt(..)
     ) && crate::runtime::is_note_purge_fenced_tx(tx, &srec.space.id, note.as_str()).await?
     {
         return Err(DomainError::ResourceNotFound.into());
@@ -1586,7 +1681,7 @@ async fn authorize_resource(
     let ancestry =
         load_folder_ancestry_tx(tx, &srec.space.id, &head.parent_folder_id, false).await?;
     let orig_create_ancestry = match target {
-        ReplayResource::CreateAt(_, orig_class) if *orig_class != head.doc_class => {
+        ReplayResource::CreateAt(_, _, orig_class) if *orig_class != head.doc_class => {
             Some((*orig_class, ancestry.clone()))
         }
         _ => None,
@@ -1651,7 +1746,9 @@ fn destination(
 ) -> Option<(Option<&FolderId>, DocClass)> {
     match target {
         ReplayResource::Create(_, parent, class) => Some((parent.as_ref(), *class)),
+        ReplayResource::CreateAt(_, Some(parent), class) => Some((Some(parent), *class)),
         ReplayResource::Move(_, parent) => Some((parent.as_ref(), current?)),
+        ReplayResource::MoveAt(_, Some(parent)) => Some((Some(parent), current?)),
         _ => None,
     }
 }
@@ -1670,7 +1767,7 @@ fn authorize_head(
             | ReplayResource::Create(..)
             | ReplayResource::CreateAt(..)
             | ReplayResource::Move(..)
-            | ReplayResource::MoveAt(_)
+            | ReplayResource::MoveAt(..)
     ) && lifecycle == notarium_core::model::Lifecycle::Purged
     {
         return Err(DomainError::ResourceNotFound.into());

@@ -40,9 +40,16 @@ pub enum SourceScope {
     Folder,
 }
 
+fn deserialize_v1_folder_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<FolderId, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    FolderId::parse_v1(&raw).map_err(serde::de::Error::custom)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SourceFolder {
-    Id(FolderId),
+    Id(#[serde(deserialize_with = "deserialize_v1_folder_id")] FolderId),
     Path(String),
 }
 

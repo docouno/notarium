@@ -5,7 +5,6 @@ use crate::{
     layout::{FolderDictionary, FolderOrd, SearchLayout},
     lexical::{SeedLease, Update},
     model::{Embedder, IndexNote, NoteIndexOutcome, NotePreparation},
-    ports::SearchIndexedNote,
     vector::{
         MutableOperation, QuantizedVector, StagedNoteSegments, VectorChunk, VectorError,
         VectorSnapshot,
@@ -152,23 +151,31 @@ pub(super) async fn apply(
     let mut missing_or_denied = Vec::new();
     let mut staged_notes: Option<SeedLease> = None;
     let mut saved_folder_count = old_folder_count;
+    let note_clock = crate::engine::Clock::new(&cx.budget())?;
+    let mut max_batch = 200usize;
     let mut offset = 0usize;
     while offset < active.len() {
-        let slice = &active[offset..(offset + 200).min(active.len())];
-        let fetched = build::selected_notes(cx.services, cx.budget(), &cutoff, slice).await?;
+        let slice = &active[offset..(offset + max_batch).min(active.len())];
+        let fetched =
+            build::selected_notes(cx.services, &note_clock, &cutoff, slice, &mut max_batch).await?;
         let step = fetched.len();
         let mut batch_notes = Vec::with_capacity(step);
         for (id, carrier) in fetched {
-            if let Some(row) = carrier
-                && let Some(content) = build::prepare_note(cx, &row)
-            {
-                let folder = disk.folders.get_or_insert_shared(&row.parent_folder_id)?;
-                updated_note_ids.push(row.note_id.clone());
-                batch_notes.push(PreparedNote {
-                    row,
-                    content,
-                    folder,
-                });
+            if let Some(row) = carrier {
+                let note_id = row.note_id;
+                let parent_folder_id = row.parent_folder_id;
+                let title = row.title;
+                if let Some(content) = build::prepare_note(cx, row.document) {
+                    let folder = disk.folders.get_or_insert_shared(&parent_folder_id)?;
+                    updated_note_ids.push(note_id);
+                    batch_notes.push(PreparedNote {
+                        title,
+                        content,
+                        folder,
+                    });
+                } else {
+                    missing_or_denied.push(id);
+                }
             } else {
                 missing_or_denied.push(id);
             }
@@ -188,7 +195,7 @@ pub(super) async fn apply(
                     .iter()
                     .map(|note| Update::Note {
                         content: &note.content,
-                        title: &note.row.title,
+                        title: &note.title,
                         folder: note.folder,
                     })
                     .collect();
@@ -384,6 +391,7 @@ pub(super) enum EmbedBatchOutcome {
         was_full_sweep: bool,
         last_attempted: Option<NoteId>,
         selected: Vec<NoteId>,
+        dirty_max_batch: Option<std::num::NonZeroU16>,
         retry_notes: Vec<NoteId>,
         provider_backoff: Option<Duration>,
     },
@@ -418,32 +426,43 @@ pub(super) async fn run_embed_batch(
         }
     }
 
-    let (was_full_sweep, mut next_sweep_after, fetched_dirty_len, items) = match &mode {
-        EmbedBatchMode::DirtyNotes(ids) => {
-            let rows = build::selected_notes(&services, new_budget(&cancel), &cutoff, ids).await?;
-            let fetched_len = rows.len();
-            if fetched_len > ids.len() {
-                return Err(IndexError::Inconsistent);
+    let (was_full_sweep, mut next_sweep_after, fetched_dirty_len, dirty_max_batch, items) =
+        match &mode {
+            EmbedBatchMode::DirtyNotes(ids) => {
+                let clock = crate::engine::Clock::new(&new_budget(&cancel))?;
+                let mut max_batch = ids.len().max(1);
+                let rows =
+                    build::selected_notes(&services, &clock, &cutoff, ids, &mut max_batch).await?;
+                let fetched_len = rows.len();
+                if fetched_len > ids.len() {
+                    return Err(IndexError::Inconsistent);
+                }
+                let narrowed = (max_batch < ids.len())
+                    .then(|| {
+                        u16::try_from(max_batch)
+                            .ok()
+                            .and_then(std::num::NonZeroU16::new)
+                    })
+                    .flatten();
+                (false, None, fetched_len, narrowed, rows)
             }
-            (false, None, fetched_len, rows)
-        }
-        EmbedBatchMode::FullSweep { after } => {
-            let page = build::note_page_raw(
-                &services,
-                &cancel,
-                &cutoff,
-                after.clone(),
-                REPAIR_CARRIER_PAGE as u16,
-            )
-            .await?;
-            let rows = page
-                .notes
-                .into_iter()
-                .map(|note| (note.note_id.clone(), Some(note)))
-                .collect();
-            (true, page.next_after, 0, rows)
-        }
-    };
+            EmbedBatchMode::FullSweep { after } => {
+                let page = build::note_page_raw(
+                    &services,
+                    &cancel,
+                    &cutoff,
+                    after.clone(),
+                    REPAIR_CARRIER_PAGE as u16,
+                )
+                .await?;
+                let rows = page
+                    .notes
+                    .into_iter()
+                    .map(|note| (note.note_id.clone(), Some(note)))
+                    .collect();
+                (true, page.next_after, 0, None, rows)
+            }
+        };
 
     let priority = if was_full_sweep {
         Priority::BulkImportBackfill
@@ -625,13 +644,14 @@ pub(super) async fn run_embed_batch(
             }
             EmbedBatchMode::FullSweep { .. } => Vec::new(),
         },
+        dirty_max_batch,
         retry_notes,
         provider_backoff,
     })
 }
 
 struct PreparedNote {
-    row: SearchIndexedNote,
+    title: String,
     content: SearchContent,
     folder: FolderOrd,
 }

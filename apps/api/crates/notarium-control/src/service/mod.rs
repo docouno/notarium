@@ -5,6 +5,8 @@ mod auth_port;
 mod authority;
 mod canonical_effects;
 mod commands;
+#[cfg(test)]
+pub(crate) use commands::command_revocation_event_id;
 pub(crate) use commands::validate_command_operation_ref;
 mod context_state;
 mod control_port;

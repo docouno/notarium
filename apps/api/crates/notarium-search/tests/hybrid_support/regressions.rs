@@ -1488,10 +1488,12 @@ async fn concurrent_trash_during_search_and_recall_skips_vanished_notes(
 
 struct TruncatingAndSubdividingCarriers {
     canonical: Arc<CanonicalStore>,
-    /// When `notes.len() > 2`, inject `DeadlineExceeded(NotCommitted)` once per unique call size.
+    /// When `notes.len() > threshold`, inject `DeadlineExceeded(NotCommitted)`.
     fail_deadline_above: std::sync::atomic::AtomicUsize,
     /// Cap returned prefix length from `read_note_documents_at_cutoff` (0 = uncapped).
     max_index_prefix: std::sync::atomic::AtomicUsize,
+    /// Observed request batch lengths passed to `read_note_documents_at_cutoff`.
+    observed_index_batch_lens: std::sync::Mutex<Vec<usize>>,
     /// When `targets.len() > 1`, inject `DeadlineExceeded(NotCommitted)` in overlay reads.
     subdivide_overlay: AtomicBool,
     /// Observed `max_batch_bytes` values passed to `read_note_revisions_for_overlay`.
@@ -1529,6 +1531,10 @@ impl notarium_search::ports::SearchCarrierReadPort for TruncatingAndSubdividingC
         notes: Vec<NoteId>,
     ) -> PortFuture<'_, Vec<(NoteId, Option<notarium_search::ports::SearchIndexedNote>)>> {
         let canonical = self.canonical.clone();
+        self.observed_index_batch_lens
+            .lock()
+            .unwrap()
+            .push(notes.len());
         let deadline_above = self.fail_deadline_above.load(Ordering::SeqCst);
         let max_prefix = self.max_index_prefix.load(Ordering::SeqCst);
         Box::pin(async move {
@@ -1661,23 +1667,33 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
         .unwrap()
         .scope;
 
-    let n1 = sample_note_id(tag);
-    let n2 = sample_note_id(tag + 1);
-    let n3 = sample_note_id(tag + 2);
-    let seed_ctx = context(&scope, &owner);
-    // Start with an empty Space so our 3-note batch arrives via incremental update
-    // (`selected_notes` + `EmbedBatchMode::DirtyNotes`), exercising BOTH
-    // DeadlineExceeded subdivision AND 1-note byte-prefix truncation.
+    // Seed an initial baseline note and wait for full initial seed completion
+    // BEFORE committing the 9-note batch so every note in the batch is
+    // guaranteed to go through incremental `selected_notes` + `EmbedBatchMode::DirtyNotes`
+    // (exercising sticky timeout subdivision across `> limit=8` AND 1-note prefix truncation).
+    let base_note = sample_note_id(tag);
+    let (seed_batch, _) = store
+        .commit_synthetic_note_batch_for_test(
+            &scope,
+            lease,
+            &owner,
+            vec![note(&base_note, &folder, "Baseline", "seedbaseline")],
+        )
+        .await
+        .unwrap();
     let mut view = View::new(scope.clone(), folder.clone());
+    view.index(base_note.clone(), folder.clone());
+    view.advance(seed_batch.last_seq);
     let projection = Arc::new(Projection {
         store: store.clone(),
         snapshot: RwLock::new(view.clone()),
-        live: RwLock::new(BTreeSet::new()),
+        live: RwLock::new(BTreeSet::from([base_note])),
     });
     let carriers = Arc::new(TruncatingAndSubdividingCarriers {
         canonical: store.clone(),
-        fail_deadline_above: std::sync::atomic::AtomicUsize::new(2),
-        max_index_prefix: std::sync::atomic::AtomicUsize::new(1),
+        fail_deadline_above: std::sync::atomic::AtomicUsize::new(0),
+        max_index_prefix: std::sync::atomic::AtomicUsize::new(0),
+        observed_index_batch_lens: std::sync::Mutex::new(Vec::new()),
         subdivide_overlay: AtomicBool::new(false),
         overlay_budgets: std::sync::Mutex::new(Vec::new()),
         overlay_min_budget_for_ok: std::sync::atomic::AtomicU64::new(0),
@@ -1694,40 +1710,91 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
         deps,
     );
     engine.start_space(scope.clone()).unwrap();
+    let seeded_status =
+        crate::acknowledged_when(&store, &engine_root, &scope, seed_batch.last_seq, |m| {
+            m.vector_seq == Some(seed_batch.last_seq) && !m.embeddings_pending
+        })
+        .await;
+    assert_eq!(seeded_status.vector_seq, Some(seed_batch.last_seq));
+    assert!(!seeded_status.embeddings_pending);
 
+    // Enable timeout subdivision (>4) + 1-note prefix truncation and commit 9 notes
+    // (strictly > default window batch size 8).
+    carriers.observed_index_batch_lens.lock().unwrap().clear();
+    carriers.fail_deadline_above.store(4, Ordering::SeqCst);
+    carriers.max_index_prefix.store(1, Ordering::SeqCst);
+    let batch_notes: Vec<(NoteId, String)> = (1u8..=9u8)
+        .map(|i| (sample_note_id(tag.wrapping_add(i)), format!("uniquetok{i}")))
+        .collect();
+    let synthetic = batch_notes
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, tok))| {
+            note(
+                id,
+                &folder,
+                &format!("Doc{idx}"),
+                &format!("batchtruncation{idx} {tok}"),
+            )
+        })
+        .collect();
     let (batch, _) = store
-        .commit_synthetic_note_batch_for_test(
-            &scope,
-            lease,
-            &owner,
-            vec![
-                note(&n1, &folder, "First", "batchtruncationone uniqueone"),
-                note(&n2, &folder, "Second", "batchtruncationtwo uniquetwo"),
-                note(&n3, &folder, "Third", "batchtruncationthree uniquethree"),
-            ],
-        )
+        .commit_synthetic_note_batch_for_test(&scope, lease, &owner, synthetic)
         .await
         .unwrap();
-    view.index(n1.clone(), folder.clone());
-    view.index(n2.clone(), folder.clone());
-    view.index(n3.clone(), folder.clone());
+    for (id, _) in &batch_notes {
+        view.index(id.clone(), folder.clone());
+    }
     view.advance(batch.last_seq);
     *projection.snapshot.write().unwrap() = view.clone();
     projection
         .live
         .write()
         .unwrap()
-        .extend([n1.clone(), n2.clone(), n3.clone()]);
+        .extend(batch_notes.iter().map(|(id, _)| id.clone()));
 
-    let status = acknowledged(&store, &engine_root, &scope, batch.last_seq).await;
+    let status = crate::acknowledged_when(&store, &engine_root, &scope, batch.last_seq, |m| {
+        m.vector_seq == Some(batch.last_seq) && !m.embeddings_pending
+    })
+    .await;
     assert_eq!(
         status.vector_seq,
         Some(batch.last_seq),
-        "all 3 dirty notes must be vector-embedded despite 1-note prefix truncation"
+        "all 9 dirty notes must be vector-embedded despite >4 timeout subdivision & 1-note prefix truncation"
     );
-    // Every single note must be lexically searchable AND present in vector hits
-    // (proving neither selected_notes subdivision nor DirtyNotes prefix dropped any tail note).
-    for (needle, expected_id) in [("uniqueone", &n1), ("uniquetwo", &n2), ("uniquethree", &n3)] {
+    assert!(
+        !status.embeddings_pending,
+        "embedding repair must finish cleanly for all 9 notes"
+    );
+    let observed_lens = carriers.observed_index_batch_lens.lock().unwrap().clone();
+    let oversized_probes = observed_lens.iter().filter(|&&len| len > 4).count();
+    assert!(
+        oversized_probes >= 2,
+        "expected oversized probes (>4) triggering DeadlineExceeded subdivision: {observed_lens:?}"
+    );
+    // Both independent passes (lexical window + vector DirtyNotes) subdivide
+    // once (9 -> 8 -> 1) and keep max_batch sticky across every remaining note,
+    // so total oversized (>4) probes must stay bounded to <= 4 instead of
+    // re-probing 8/7/6/5 on every tail step.
+    assert!(
+        oversized_probes <= 4,
+        "sticky max_batch across lexical and DirtyNotes passes must not re-probe >4 after subdividing: {observed_lens:?}"
+    );
+    assert!(
+        observed_lens.iter().filter(|&&len| len == 1).count() >= 18,
+        "all 9 notes must be fetched in both lexical and DirtyNotes passes at subdivided batch size 1: {observed_lens:?}"
+    );
+
+    // Verify lexical searchability AND direct VectorEpoch presence for EVERY
+    // single note ID independently of lexical matching.
+    let seed_ctx = context(&scope, &owner);
+    let layout = Arc::new(SearchLayout::open(&engine_root, scope.clone()).unwrap());
+    let model = notarium_core::ids::ModelProfileId::from_bytes(*b"deterministic-v1");
+    let vec_epoch = notarium_search::vector::VectorEpoch::open(layout, model, 64).unwrap();
+    let vec_snap = vec_epoch.snapshot();
+    let classes = BTreeSet::from([DocClass::UserDoc]);
+    let cancel = notarium_core::ports::Cancellation::default();
+    for (expected_id, needle) in &batch_notes {
         let hits = engine
             .search(seed_ctx.clone(), query(needle))
             .await
@@ -1736,7 +1803,31 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
         assert!(
             hits.iter()
                 .any(|h| h.card.document.provenance().reference().note_id == *expected_id),
-            "note {expected_id} ({needle}) must not be skipped after timeout subdivision / prefix truncation"
+            "note {expected_id} ({needle}) must be lexically indexed after subdivision & truncation"
+        );
+        let emb = notarium_search::embed::deterministic_embedding(needle, 64).unwrap();
+        let qvec = notarium_search::vector::QuantizedVector::quantize(&emb).unwrap();
+        let only_this = BTreeSet::from([expected_id.clone()]);
+        let filter = notarium_search::vector::VectorFilter {
+            classes: &classes,
+            folders: None,
+            notes: Some(&only_this),
+            excluded: None,
+        };
+        let vres = vec_snap
+            .search(
+                &qvec,
+                &filter,
+                4,
+                notarium_search::vector::SearchBudget {
+                    cancellation: &cancel,
+                    deadline: std::time::Instant::now() + Duration::from_secs(5),
+                },
+            )
+            .unwrap();
+        assert!(
+            vres.hits.iter().any(|h| &h.metadata.note == expected_id),
+            "note {expected_id} ({needle}) must have an embedded vector in VectorEpoch independent of lexical hits"
         );
     }
 
@@ -1749,6 +1840,7 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
         canonical: store.clone(),
         fail_deadline_above: std::sync::atomic::AtomicUsize::new(0),
         max_index_prefix: std::sync::atomic::AtomicUsize::new(0),
+        observed_index_batch_lens: std::sync::Mutex::new(Vec::new()),
         subdivide_overlay: AtomicBool::new(true),
         overlay_budgets: std::sync::Mutex::new(Vec::new()),
         overlay_min_budget_for_ok: std::sync::atomic::AtomicU64::new(0),
@@ -1806,6 +1898,8 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
 
     let ov1 = sample_note_id(ov_tag + 1);
     let ov2 = sample_note_id(ov_tag + 2);
+    let ov1_carrier = format!("ovneedle {}", "a".repeat(4096));
+    let ov1_expected_bytes = ov1_carrier.len() as u64;
     let c1 = store
         .create_note(
             ov_ctx.clone(),
@@ -1817,7 +1911,7 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
                     parent: Some(ov_folder.clone()),
                     slug: "ov1".into(),
                     class: DocClass::UserDoc,
-                    carrier: format!("ovneedle {}", "a".repeat(4096)),
+                    carrier: ov1_carrier,
                 },
             ),
         )
@@ -1864,17 +1958,19 @@ async fn search_batch_truncation_timeout_subdivision_and_overlay_cumulative_cap(
     );
     assert_eq!(budgets[0], CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES);
     assert_eq!(budgets[1], CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES);
-    assert!(
-        budgets[2] < budgets[1],
-        "second subdivided overlay call must receive strictly reduced cumulative byte budget: {budgets:?}"
+    assert_eq!(
+        budgets[2],
+        CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES - ov1_expected_bytes,
+        "second subdivided overlay call must receive exact MAX_OVERLAY_HYDRATE_BYTES - content_bytes(): {budgets:?}"
     );
 
-    // If the reduced budget on call 2 trips `BudgetExceeded`, `receipt_overlay`
-    // must decline the oversized overlay (`Ok(None)`) and fall back to waiting
-    // on the held indexer (hitting `DeadlineExceeded` instead of serving the overlay).
+    // Setting the failure threshold to `budgets[2] + 1` proves that exact byte
+    // accounting (not a looser threshold) trips `BudgetExceeded`, causing
+    // `receipt_overlay` to decline the oversized overlay (`Ok(None)`) and fall
+    // back to waiting on the held indexer (`DeadlineExceeded`).
     paused_carriers
         .overlay_min_budget_for_ok
-        .store(CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES, Ordering::SeqCst);
+        .store(budgets[2] + 1, Ordering::SeqCst);
     let mut short_ctx = ov_ctx;
     short_ctx.budget.remaining = Duration::from_millis(250);
     let cap_err = paused_engine

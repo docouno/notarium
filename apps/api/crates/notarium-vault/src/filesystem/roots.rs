@@ -149,7 +149,7 @@ pub(super) const STORAGE_FILES: &[&str] = &[
 
 impl StorageLayout {
     fn open(private: &Dir) -> io::Result<Self> {
-        let dir = open_or_create_private_dir(private, OsStr::new("v1"))?;
+        let (dir, _) = open_or_create_private_dir(private, OsStr::new("v1"))?;
         platform::verify_storage_dir(&dir)?;
         Self::verify_files(&dir)?;
         let identity = platform::directory_identity(&dir)?;
@@ -180,43 +180,95 @@ impl StorageLayout {
     }
 }
 
-pub(super) fn open_or_create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
-    open_or_create_private_dir_with_created(parent, name).map(|(dir, _)| dir)
-}
-
-pub(super) fn open_or_create_private_dir_with_created(
-    parent: &Dir,
-    name: &OsStr,
-) -> io::Result<(Dir, bool)> {
+pub(super) fn open_or_create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<(Dir, bool)> {
     let (dir, created) = match open_child_dir(parent, name) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let created = match platform::create_private_dir(parent, name) {
-                Ok(()) => true,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-                Err(error) => return Err(error),
-            };
-            if let Err(error) = sync_dir(parent) {
-                if created {
-                    let _ = parent.remove_dir(name);
-                }
-                return Err(error);
-            }
-            let dir = match open_child_dir(parent, name) {
+            // Stage under a unique private name, verify mode + mount + identity
+            // BEFORE publishing via `rename_no_replace` so an attacker cannot
+            // swap the target name between `mkdir` and open/verify/cleanup.
+            let stage_name =
+                OsString::from(format!(".dir-stage-{}", super::random_digest()?.to_hex()));
+            platform::create_private_dir(parent, &stage_name)?;
+            let stage_dir = match open_child_dir(parent, &stage_name) {
                 Ok(dir) => dir,
                 Err(error) => {
-                    if created {
-                        let _ = parent.remove_dir(name);
-                    }
+                    let _ = parent.remove_dir(&stage_name);
                     return Err(error);
                 }
             };
-            (dir, created)
+            let stage_id = match platform::require_same_mount(parent, &stage_dir)
+                .and_then(|()| platform::verify_private_dir(&stage_dir))
+                .and_then(|()| platform::directory_identity(&stage_dir))
+            {
+                Ok(identity) => identity,
+                Err(error) => {
+                    drop(stage_dir);
+                    let _ = parent.remove_dir(&stage_name);
+                    return Err(error);
+                }
+            };
+            match platform::rename_no_replace(parent, &stage_name, name) {
+                Ok(()) => {
+                    if let Err(error) = sync_dir(parent) {
+                        drop(stage_dir);
+                        let _ = remove_verified_empty_dir(parent, name, stage_id);
+                        return Err(error);
+                    }
+                    (stage_dir, true)
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    drop(stage_dir);
+                    let _ = remove_verified_empty_dir(parent, &stage_name, stage_id);
+                    (open_child_dir(parent, name)?, false)
+                }
+                Err(error) => {
+                    drop(stage_dir);
+                    let _ = remove_verified_empty_dir(parent, &stage_name, stage_id);
+                    return Err(error);
+                }
+            }
         }
         Ok(dir) => (dir, false),
         Err(error) => return Err(error),
     };
     platform::require_same_mount(parent, &dir)?;
     Ok((dir, created))
+}
+
+/// Removes `name` inside `parent` only after moving it to a unique private
+/// cleanup name and confirming the moved directory still has `expected_id`.
+/// If another directory was swapped into `name` in the race window, restores
+/// it without deleting it.
+pub(super) fn remove_verified_empty_dir(
+    parent: &Dir,
+    name: &OsStr,
+    expected_id: FileIdentity,
+) -> io::Result<bool> {
+    let current = platform::open_child_dir(parent, name)?;
+    platform::require_same_mount(parent, &current)?;
+    if platform::directory_identity(&current)? != expected_id {
+        return Ok(false);
+    }
+    drop(current);
+    let trash_name = OsString::from(format!(".dir-cleanup-{}", super::random_digest()?.to_hex()));
+    platform::rename_no_replace(parent, name, &trash_name)?;
+    let moved = match platform::open_child_dir(parent, &trash_name) {
+        Ok(dir) => dir,
+        Err(error) => {
+            let _ = platform::rename_no_replace(parent, &trash_name, name);
+            return Err(error);
+        }
+    };
+    let same = platform::require_same_mount(parent, &moved).is_ok()
+        && platform::directory_identity(&moved).ok() == Some(expected_id);
+    drop(moved);
+    if !same {
+        let _ = platform::rename_no_replace(parent, &trash_name, name);
+        return Ok(false);
+    }
+    parent.remove_dir(&trash_name)?;
+    let _ = sync_dir(parent);
+    Ok(true)
 }
 
 pub(super) struct WalkedPath {

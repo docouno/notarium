@@ -621,20 +621,29 @@ impl SearchEngine {
                 (notes, vectors.hits) = retry
                     .take()
                     .ok_or_else(|| invalid(ValidationReason::CursorStale))?;
-                // Refresh the placement of the same receipt revisions. Keep
-                // the mask over older indexed versions, including erased rows.
+                // Refresh the placement of the same receipt revisions. Release
+                // old overlay bodies before re-reading to bound peak memory,
+                // keeping the mask over older indexed versions (including
+                // erased rows) and carrying the remaining hydration byte budget.
                 if !aligned.overlay.is_empty() {
-                    let targets = aligned
-                        .overlay
-                        .iter()
-                        .filter_map(|(id, row)| {
-                            Some((id.clone(), row.as_ref()?.document.revision().clone()))
-                        })
-                        .collect();
-                    let fresh = self
-                        .load_overlay(&ctx, clock, aligned.base_cut.projected_seq, targets)
-                        .await?;
-                    aligned.overlay.extend(fresh);
+                    let mut targets = Vec::new();
+                    for (id, slot) in &mut aligned.overlay {
+                        if let Some(row) = slot.take() {
+                            targets.push((id.clone(), row.document.revision().clone()));
+                        }
+                    }
+                    if !targets.is_empty() {
+                        let fresh = self
+                            .load_overlay(
+                                &ctx,
+                                clock,
+                                aligned.base_cut.projected_seq,
+                                targets,
+                                &mut aligned.overlay_budget_remaining,
+                            )
+                            .await?;
+                        aligned.overlay.extend(fresh);
+                    }
                 }
                 admission = hydrate::NoteAdmission {
                     placement,

@@ -1892,7 +1892,21 @@ async fn sqlite_search_batch_byte_budget_cas_size_and_missing_change_payload_fai
 
     // 4. Missing `change_payloads` row for a non-null `change_commands.payload_id`
     //    in `(after, head]` (`after > 0`) must fail closed on `subscribe` /
-    //    `durable_notice` instead of silently hiding it.
+    //    Reconfigure broadcast capacity to 1, subscribe BEFORE committing 2 notes
+    //    (triggering `RecvError::Lagged`), and delete `change_payloads` before
+    //    `sub.next()` so SQLite deterministically enters `durable_notice` instead
+    //    of returning an in-memory broadcast notice.
+    store.reconfigure_broadcast_capacity_for_test(1);
+    let mut sub = store
+        .subscribe(
+            maintenance_ctx(ServicePurpose::Projection),
+            ChangeCursor {
+                scope: space.scope.clone(),
+                after: committed.last_seq,
+            },
+        )
+        .await
+        .expect("subscribe before second commit must succeed");
     let second_note = note_id_seq(0x88, 2);
     let (second_committed, _) = store
         .commit_synthetic_note_batch_for_test(
@@ -1900,13 +1914,32 @@ async fn sqlite_search_batch_byte_budget_cas_size_and_missing_change_payload_fai
             space.active_epoch,
             &owner,
             vec![SyntheticNoteSpec {
-                note_id: second_note,
+                note_id: second_note.clone(),
                 parent_folder: None,
                 slug: "second-note".into(),
                 title: "Second".into(),
                 doc_class: DocClass::UserDoc,
                 lifecycle: Lifecycle::Active,
                 carrier: "# Second".into(),
+                fields: BTreeMap::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    let third_note = note_id_seq(0x88, 3);
+    let _ = store
+        .commit_synthetic_note_batch_for_test(
+            &space.scope,
+            space.active_epoch,
+            &owner,
+            vec![SyntheticNoteSpec {
+                note_id: third_note,
+                parent_folder: None,
+                slug: "third-note".into(),
+                title: "Third".into(),
+                doc_class: DocClass::UserDoc,
+                lifecycle: Lifecycle::Active,
+                carrier: "# Third".into(),
                 fields: BTreeMap::new(),
             }],
         )
@@ -1926,27 +1959,56 @@ async fn sqlite_search_batch_byte_budget_cas_size_and_missing_change_payload_fai
         deleted >= 1,
         "expected change_payloads row for second note commit"
     );
-    drop(raw);
 
-    let sub_err = match store
-        .subscribe(
-            maintenance_ctx(ServicePurpose::Projection),
-            ChangeCursor {
-                scope: space.scope.clone(),
-                after: committed.last_seq,
-            },
-        )
+    let sub_err = sub
+        .next()
         .await
-    {
-        Ok(mut sub) => sub
-            .next()
-            .await
-            .expect_err("missing change_payloads row must fail closed in durable_notice"),
-        Err(err) => err,
-    };
+        .expect_err("missing change_payloads row must fail closed in durable_notice");
     assert!(
         matches!(sub_err, PortError::Internal(_)),
-        "expected Internal on missing change_payloads row, got {sub_err:?}"
+        "expected Internal on missing change_payloads row in durable_notice, got {sub_err:?}"
+    );
+
+    // 3. `load_exact_note` (`read_note_revisions_for_overlay`) must fail closed
+    //    when `revisions.content_blake3` disagrees with `meta.content_digest`.
+    let rev_row: (String, Vec<u8>) = sqlx::query_as(
+        "SELECT rev_id, content_blake3 FROM revisions
+         WHERE space_id = ? AND entity_type = 'note' AND entity_key = ?
+         LIMIT 1",
+    )
+    .bind(space.scope.space_id.as_str())
+    .bind(second_note.as_str())
+    .fetch_one(&mut raw)
+    .await
+    .unwrap();
+    let rev_id = notarium_core::ids::RevisionId::parse(&rev_row.0).unwrap();
+    let mut bad_digest = rev_row.1.clone();
+    bad_digest[0] ^= 0xff;
+    sqlx::query(
+        "UPDATE revisions SET content_blake3 = ?
+         WHERE space_id = ? AND rev_id = ?",
+    )
+    .bind(&bad_digest)
+    .bind(space.scope.space_id.as_str())
+    .bind(rev_id.as_str())
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    drop(raw);
+
+    let overlay_err = store
+        .read_note_revisions_for_overlay(
+            &search_ctx.authority,
+            human_ctx,
+            committed.last_seq,
+            vec![(second_note, rev_id)],
+            CanonicalStore::MAX_OVERLAY_HYDRATE_BYTES,
+        )
+        .await
+        .expect_err("content_blake3 mismatch in load_exact_note must fail closed");
+    assert!(
+        matches!(overlay_err, PortError::Internal(_)),
+        "expected Internal on revisions.content_blake3 mismatch, got {overlay_err:?}"
     );
     runtime.shutdown().await.expect("shutdown sqlite");
 }

@@ -147,14 +147,37 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedChatThreadV
     }
 }
 
+fn deserialize_v1_command_key<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<CommandKey, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    CommandKey::parse_v1(&raw).map_err(serde::de::Error::custom)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum StoredChatEntryKindV1 {
     Human,
     Model,
-    Tool { call_id: CommandKey },
+    Tool {
+        #[serde(deserialize_with = "deserialize_v1_command_key")]
+        call_id: CommandKey,
+    },
     Compaction,
     Redacted,
+}
+
+impl StoredChatEntryKindV1 {
+    fn as_expected(&self) -> Option<crate::writer::replay::ExpectedChatKind> {
+        use crate::writer::replay::ExpectedChatKind;
+        match self {
+            Self::Human => Some(ExpectedChatKind::Human),
+            Self::Model => Some(ExpectedChatKind::Model),
+            Self::Tool { call_id } => Some(ExpectedChatKind::Tool(call_id.clone())),
+            Self::Compaction => Some(ExpectedChatKind::Compaction),
+            Self::Redacted => None,
+        }
+    }
 }
 
 impl From<&ChatEntryKind> for StoredChatEntryKindV1 {
@@ -313,10 +336,11 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedChatEntryV1
         crate::writer::replay::verify_receipt_token(&self.receipt, scope, canonical_seq)?;
         if !idemp.matches_chat_thread(&self.value.thread)
             || !idemp.matches_chat_appended_meta(self.value.parent)
+            || !idemp.matches_chat_kind(self.value.kind.as_expected().as_ref())
             || self.value.author != idemp.actor
         {
             return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed chat entry receipt does not match thread, parent, or actor",
+                "replayed chat entry receipt does not match thread, parent, kind, or actor",
             ));
         }
         Ok(())
@@ -411,10 +435,12 @@ impl crate::writer::replay::VerifyReplayedOutcome for StoredCommittedConsumedPen
             ));
         }
         if let StoredConsumedPendingV1::AppendedWithIntervention { entry, .. } = &self.value
-            && !idemp.matches_chat_thread(&entry.thread)
+            && (!idemp.matches_chat_thread(&entry.thread)
+                || !idemp.matches_chat_appended_meta(entry.parent)
+                || entry.author != idemp.actor)
         {
             return Err(crate::writer::replay::corrupt_replayed_target(
-                "replayed consumed chat entry does not match target thread",
+                "replayed consumed chat entry does not match target thread, parent, or actor",
             ));
         }
         Ok(())
@@ -2117,6 +2143,17 @@ async fn append_chat_impl(
             fp.update(proposal.envelope.as_bytes());
         }
     }
+    let expected_kind = match &request.input.kind {
+        ChatEntryKind::Human => crate::writer::replay::ExpectedChatKind::Human,
+        ChatEntryKind::Model => crate::writer::replay::ExpectedChatKind::Model,
+        ChatEntryKind::Tool { call_id } => {
+            crate::writer::replay::ExpectedChatKind::Tool(call_id.clone())
+        }
+        ChatEntryKind::Compaction => crate::writer::replay::ExpectedChatKind::Compaction,
+        ChatEntryKind::Redacted => {
+            return Err(DomainError::validation(ValidationReason::InvalidState).into());
+        }
+    };
     let boundary = crate::runtime::taint::BoundaryTaint::new();
     let idemp = derive_command_identity_spec(
         &ctx,
@@ -2126,9 +2163,11 @@ async fn append_chat_impl(
     )
     .with_preconditions(&request.preconditions)
     .with_chat_body(&request.input.body, &request.input.referenced_notes)
-    .for_chat(
+    .for_chat_append(
         ctx.auth(),
         &request.input.thread,
+        request.input.parent,
+        expected_kind,
         request.input.referenced_notes.clone(),
         &boundary,
     );
@@ -2227,6 +2266,30 @@ async fn append_chat_impl(
     #[cfg(feature = "test-support")]
     crate::test_pause::pause().await;
 
+    let verified_model_blob = if proposal.is_some()
+        && let ChatEntryKind::Tool { ref call_id } = request.input.kind
+    {
+        let parent_opt =
+            (request.input.parent != ThreadEntrySeq::ZERO).then_some(request.input.parent);
+        let run_opt = extract_agent_run_from_auth(ctx.auth());
+        deadline
+            .prepare(&ctx.budget, || {
+                content::verify_cas_proposal_model_before_tx(
+                    store,
+                    &space_rec.scope,
+                    Some(&ctx.budget),
+                    &request.input.thread,
+                    parent_opt,
+                    ctx.auth().principal(),
+                    run_opt.as_ref(),
+                    call_id.as_str(),
+                )
+            })
+            .await?
+    } else {
+        None
+    };
+
     let scope = space_rec.scope.clone();
     let active_epoch = space_rec.active_epoch;
     let auth = ctx.auth().clone();
@@ -2256,6 +2319,7 @@ async fn append_chat_impl(
                         input,
                         format,
                         proposal,
+                        verified_model_blob,
                         staged: large_text,
                         receipt_kind: UserInputReceipt::Standalone,
                         boundary: tx_boundary,
@@ -2287,6 +2351,7 @@ struct AppendChatWrite {
     input: AppendChat,
     format: content::BodyFormat,
     proposal: Option<content::PreparedProposal>,
+    verified_model_blob: Option<(ThreadEntrySeq, ContentDigest)>,
     staged: Option<StagedBlobTicket>,
     receipt_kind: UserInputReceipt,
     boundary: crate::runtime::taint::BoundaryTaint,
@@ -2732,6 +2797,7 @@ async fn append_chat_tx(
         input,
         format,
         proposal,
+        verified_model_blob,
         staged,
         receipt_kind,
         boundary,
@@ -2843,6 +2909,7 @@ async fn append_chat_tx(
             auth.principal(),
             run_opt.as_ref(),
             call_id.as_str(),
+            verified_model_blob,
         )
         .await
         {
@@ -3679,7 +3746,12 @@ async fn consume_chat_input_impl(
     let idemp =
         derive_command_identity_spec(&ctx, &request.identity, "consume_chat_input", fp.as_bytes())
             .with_preconditions(&request.preconditions)
-            .for_chat(ctx.auth(), &request.input.thread, Vec::new(), &boundary);
+            .for_chat_consume(
+                ctx.auth(),
+                &request.input.thread,
+                request.input.current_leaf,
+                &boundary,
+            );
 
     let replayed = match deadline
         .prepare(&ctx.budget, || {

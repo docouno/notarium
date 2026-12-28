@@ -55,7 +55,10 @@ const PAGE: u16 = 64;
 const POLL: Duration = Duration::from_millis(250);
 const MAX_FEED_DEFER: Duration = Duration::from_secs(1);
 const SELECTION: &str = "vault-selection.json";
-const PENDING_SELECTION: &str = "vault-selection-pending.json";
+
+fn pending_selection_name(space_id: &notarium_core::ids::SpaceId) -> String {
+    format!("vault-selection-pending-{}.json", space_id.as_str())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,8 +67,9 @@ struct PendingSelection {
     selection: SavedVault,
 }
 
-fn remove_pending_selection(roots: &ValidatedRoots) {
-    if roots.private_dir().remove_file(PENDING_SELECTION).is_ok() {
+fn remove_pending_selection(roots: &ValidatedRoots, space_id: &notarium_core::ids::SpaceId) {
+    let name = pending_selection_name(space_id);
+    if roots.private_dir().remove_file(&name).is_ok() {
         let _ = sync_dir(roots.private_dir());
     }
 }
@@ -109,13 +113,20 @@ async fn reconcile_pending_selection_locked(
     store: &CanonicalStore,
     ctx: &SpaceContext,
 ) -> Result<(Option<VaultBinding>, Option<SavedVault>), VaultError> {
+    let started = std::time::Instant::now();
     let mut existing_saved = saved_vault(roots)?;
     let existing = store.vault_binding_consistent(ctx).await?;
-    // Reconcile any interrupted bind/rebind intent against the active SQL
-    // binding behind the writer barrier so a crash, dropped response, or
-    // cancelled bind after commit heals saved selection automatically.
-    match read_record::<PendingSelection>(roots.private_dir(), PENDING_SELECTION, MAX_ENTRY_BYTES) {
-        Ok(pending) if pending.selection.scope.space_id == ctx.scope().space_id => {
+    let space_id = &ctx.scope().space_id;
+    let pending_name = pending_selection_name(space_id);
+    // Reconcile any interrupted bind/rebind intent for this Space against the
+    // active SQL binding behind the writer barrier so a crash, dropped response,
+    // or cancelled bind after commit heals saved selection automatically without
+    // interfering with pending intents of other Spaces.
+    match read_record::<PendingSelection>(roots.private_dir(), &pending_name, MAX_ENTRY_BYTES) {
+        Ok(pending) if pending.selection.scope.space_id == *space_id => {
+            if ctx.budget.cancellation.is_cancelled() || started.elapsed() >= ctx.budget.remaining {
+                return Err(VaultError::Stopped);
+            }
             let committed = existing.as_ref().is_some_and(|binding| {
                 binding.generation == pending.generation
                     && binding.scope == pending.selection.scope
@@ -132,7 +143,7 @@ async fn reconcile_pending_selection_locked(
                 .map_err(VaultError::Journal)?;
                 existing_saved = Some(pending.selection);
             }
-            remove_pending_selection(roots);
+            remove_pending_selection(roots, space_id);
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -525,6 +536,7 @@ impl<'a> Worker<'a> {
                 binding.clone()
             }
             previous => {
+                let pending_name = pending_selection_name(&config.context.scope().space_id);
                 let wrote_pending = if existing_saved.as_ref() != Some(&selection) {
                     let pending = PendingSelection {
                         generation: target_generation,
@@ -532,7 +544,7 @@ impl<'a> Worker<'a> {
                     };
                     if let Err(error) = write_record(
                         roots.private_dir(),
-                        PENDING_SELECTION,
+                        &pending_name,
                         &pending,
                         MAX_ENTRY_BYTES,
                     ) {
@@ -546,7 +558,7 @@ impl<'a> Worker<'a> {
                 };
                 if let Err(error) = roots.verify_current() {
                     if wrote_pending {
-                        remove_pending_selection(roots);
+                        remove_pending_selection(roots, &config.context.scope().space_id);
                     }
                     notes_gen.cleanup_empty(roots.private_dir());
                     materials_gen.cleanup_empty(roots.private_dir());
@@ -611,7 +623,7 @@ impl<'a> Worker<'a> {
                     }
                     Err(err) => {
                         if wrote_pending {
-                            remove_pending_selection(roots);
+                            remove_pending_selection(roots, &config.context.scope().space_id);
                         }
                         notes_gen.cleanup_empty(roots.private_dir());
                         materials_gen.cleanup_empty(roots.private_dir());
@@ -636,7 +648,7 @@ impl<'a> Worker<'a> {
             roots.verify_current()?;
             write_record(roots.private_dir(), SELECTION, &selection, MAX_ENTRY_BYTES)
                 .map_err(VaultError::Journal)?;
-            remove_pending_selection(roots);
+            remove_pending_selection(roots, &config.context.scope().space_id);
         }
         let reserved =
             ReservedMaterials::open(roots.private_dir(), &binding).map_err(

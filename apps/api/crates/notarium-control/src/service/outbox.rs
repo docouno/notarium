@@ -95,6 +95,7 @@ pub(super) async fn enqueue_at(
     record.insert(tx).await?;
     if let Transaction::Postgres(pg_tx) = tx {
         let payload = serde_json::to_string(&PgRevocationNotify {
+            version: 1,
             event_id,
             selector,
             authority_version,
@@ -125,7 +126,7 @@ fn parse_revocation_event_row(
     let request = RequestId::parse_v1(&event.event_id)?;
     let envelope: SelectorEnvelope = serde_json::from_str(&event.selector)
         .map_err(|_| invalid(ValidationReason::InvalidState))?;
-    if envelope.version != 1 {
+    if envelope.version != 1 || !envelope.selector.is_v1() {
         return Err(invalid(ValidationReason::InvalidState));
     }
     let canonical =

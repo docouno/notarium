@@ -259,10 +259,19 @@ text_id!(
     FolderId,
     ViewKey,
     RevisionId,
-    ClusterId,
     ChatThreadId,
     PrincipalId
 );
+
+impl SqlColumn for ClusterId {
+    const KIND: Kind = Kind::Text;
+    fn value(&self) -> SqlValue {
+        SqlValue::Text(Some(self.as_str().to_owned()))
+    }
+    fn read(value: SqlValue) -> Result<Self, PortError> {
+        ClusterId::parse_v1(&String::read(value)?).map_err(|_| invalid_row())
+    }
+}
 
 macro_rules! fixed_bytes {
     ($($ty:ty),* $(,)?) => {

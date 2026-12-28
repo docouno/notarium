@@ -352,6 +352,7 @@ struct RepairTurns {
     retry_at: Option<Instant>,
     retry_delay: Duration,
     prefer_sweep: bool,
+    max_dirty_batch: Option<usize>,
 }
 
 impl RepairTurns {
@@ -397,10 +398,14 @@ impl RepairTurns {
         {
             after = std::ops::Bound::Unbounded;
         }
+        let batch_cap = self
+            .max_dirty_batch
+            .unwrap_or(update::REPAIR_CARRIER_PAGE)
+            .clamp(1, update::REPAIR_CARRIER_PAGE);
         let ids: Vec<_> = self
             .ready
             .range((after, std::ops::Bound::Unbounded))
-            .take(update::REPAIR_CARRIER_PAGE)
+            .take(batch_cap)
             .cloned()
             .collect();
         // Keep selected IDs pending until the result arrives. A concurrent edit
@@ -414,6 +419,7 @@ impl RepairTurns {
         selected: Vec<NoteId>,
         changed: &HashSet<NoteId>,
         last: Option<NoteId>,
+        narrowed_batch: Option<std::num::NonZeroU16>,
     ) {
         for id in selected {
             if !changed.contains(&id) {
@@ -421,6 +427,12 @@ impl RepairTurns {
             }
         }
         self.dirty_after = last;
+        if self.ready.is_empty() {
+            self.max_dirty_batch = None;
+        } else if let Some(limit) = narrowed_batch {
+            let clamped = usize::from(limit.get()).clamp(1, update::REPAIR_CARRIER_PAGE);
+            self.max_dirty_batch = Some(self.max_dirty_batch.map_or(clamped, |p| p.min(clamped)));
+        }
     }
 
     fn defer(&mut self, ids: impl Iterator<Item = NoteId>, now: Instant) {
@@ -2063,13 +2075,17 @@ async fn handle_bg_done(
                 was_full_sweep,
                 last_attempted,
                 selected,
+                dirty_max_batch,
                 retry_notes,
                 provider_backoff,
             }) => {
                 if !was_full_sweep {
-                    current
-                        .repairs
-                        .finish_targeted(selected, &dirty.notes, last_attempted);
+                    current.repairs.finish_targeted(
+                        selected,
+                        &dirty.notes,
+                        last_attempted,
+                        dirty_max_batch,
+                    );
                 }
                 current.embedder_last_use = Instant::now();
                 if !missing_folders.is_empty() {

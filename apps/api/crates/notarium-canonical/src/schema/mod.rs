@@ -473,7 +473,7 @@ fn validate_meta_fields(
             format!("schema_version={schema_version}, supported={CANONICAL_SCHEMA_VERSION}"),
         ));
     }
-    let installation_id = InstallationId::parse(installation_raw).map_err(|_| {
+    let installation_id = InstallationId::parse_v1(installation_raw).map_err(|_| {
         internal_not_committed(
             "invalid_installation_id",
             "schema_meta.installation_id malformed",

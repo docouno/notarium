@@ -365,11 +365,12 @@ async fn administration(pg: bool) {
         resource.id
     );
 
+    let rotated_identity = command(&owner, &owner, 5, revision);
     let rotated = provider
         .update_credential(
             ctx.clone(),
             AccountMutation {
-                identity: command(&owner, &owner, 5, revision),
+                identity: rotated_identity.clone(),
                 input: UpdateProviderCredential {
                     id: created.value.id.clone(),
                     expected: created.value.revision,
@@ -576,7 +577,7 @@ async fn administration(pg: bool) {
     );
     let del_cred_identity = command(&owner, &owner, 12, revision);
     let del_cred_input = DeleteProviderCredential {
-        credential: created.value.id,
+        credential: created.value.id.clone(),
         expected: changed_credential_revision(),
     };
     provider
@@ -589,30 +590,108 @@ async fn administration(pg: bool) {
         )
         .await
         .unwrap();
-    // Tampering delete-provider-credential saved.events to empty must fail replay closed.
-    let del_update_sql = if pg {
-        "UPDATE v1_control.control_commands SET safe_result='{\"value\":null,\"events\":[]}' WHERE target='delete-provider-credential'"
+    // Tampering delete-provider-credential saved.events (empty, legacy ID, or mismatched v1 ID)
+    // must fail replay closed with InvalidState.
+    let bogus_v1_event = notarium_core::ids::RequestId::from_bytes([0xee; 16]);
+    let del_sql = if pg {
+        "UPDATE v1_control.control_commands SET safe_result=$1 WHERE target='delete-provider-credential'"
     } else {
-        "UPDATE control_commands SET safe_result='{\"value\":null,\"events\":[]}' WHERE target='delete-provider-credential'"
+        "UPDATE control_commands SET safe_result=$1 WHERE target='delete-provider-credential'"
     };
-    fixture.observer.execute(del_update_sql).await;
-    let del_tampered = provider
-        .delete_credential(
+    for (case_label, safe_result_json) in [
+        ("empty events", "{\"value\":null,\"events\":[]}".to_string()),
+        (
+            "legacy 12-char RequestId event",
+            "{\"value\":null,\"events\":[\"abcdefghijkl\"]}".to_string(),
+        ),
+        (
+            "mismatched v1 RequestId event",
+            format!("{{\"value\":null,\"events\":[\"{bogus_v1_event}\"]}}"),
+        ),
+    ] {
+        fixture
+            .observer
+            .execute_with_arg(del_sql, &safe_result_json)
+            .await;
+        let del_tampered = provider
+            .delete_credential(
+                ctx.clone(),
+                AccountMutation {
+                    identity: del_cred_identity.clone(),
+                    input: del_cred_input.clone(),
+                },
+            )
+            .await
+            .expect_err(&format!(
+                "delete-provider-credential replay with {case_label} must fail closed"
+            ));
+        assert!(
+            matches!(
+                del_tampered,
+                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                    if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState
+            ),
+            "expected InvalidState on delete-provider-credential replay ({case_label}), got {del_tampered:?}"
+        );
+    }
+    // Tampering a revoking sibling (`update-provider-credential`) saved.events must also fail closed.
+    let upd_sql = if pg {
+        "UPDATE v1_control.control_commands SET safe_result=replace(safe_result, '\"events\":[', $1) WHERE target='update-provider-credential'"
+    } else {
+        "UPDATE control_commands SET safe_result=replace(safe_result, '\"events\":[', $1) WHERE target='update-provider-credential'"
+    };
+    let injected_prefix = format!("\"events\":[\"{bogus_v1_event}\",");
+    fixture
+        .observer
+        .execute_with_arg(upd_sql, &injected_prefix)
+        .await;
+    let upd_tampered = provider
+        .update_credential(
             ctx.clone(),
             AccountMutation {
-                identity: del_cred_identity,
-                input: del_cred_input,
+                identity: rotated_identity,
+                input: UpdateProviderCredential {
+                    id: created.value.id.clone(),
+                    expected: created.value.revision,
+                    name: "Primary credential".into(),
+                    injection: created.value.injection.clone(),
+                    secret: Some(SecretString::new("rotated-secret".into())),
+                    limits: created.value.limits,
+                    disabled: false,
+                },
             },
         )
         .await
-        .expect_err("delete-provider-credential replay with empty events must fail closed");
+        .expect_err("update-provider-credential replay with tampered events must fail closed");
     assert!(
         matches!(
-            del_tampered,
+            upd_tampered,
             PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
                 if diagnostic.reason == notarium_core::error::ValidationReason::InvalidState
         ),
-        "expected InvalidState on delete-provider-credential replay with empty events, got {del_tampered:?}"
+        "expected InvalidState on update-provider-credential replay with tampered events, got {upd_tampered:?}"
+    );
+    // Reject legacy non-v1 CredentialId on v1 provider boundaries.
+    let legacy_cred = notarium_core::ids::CredentialId::parse("abcdefghijkl").unwrap();
+    let legacy_err = provider
+        .delete_credential(
+            ctx.clone(),
+            AccountMutation {
+                identity: command(&owner, &owner, 19, revision),
+                input: DeleteProviderCredential {
+                    credential: legacy_cred,
+                    expected: changed_credential_revision(),
+                },
+            },
+        )
+        .await
+        .expect_err("legacy CredentialId must be rejected on delete_credential");
+    assert!(
+        matches!(
+            legacy_err,
+            PortError::Domain(DomainError::ValidationFailed { .. })
+        ),
+        "expected ValidationFailed for legacy CredentialId, got {legacy_err:?}"
     );
     assert!(
         provider

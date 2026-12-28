@@ -1085,12 +1085,16 @@ async fn dropped_bind_response_recovers_seamlessly_and_persists_selection() {
         .expect("vault-selection.json must be updated to the rebound vault");
     assert_eq!(saved.root, other);
     assert_eq!(saved.root_identity, active_binding.root_identity);
+    let pending_name = format!(
+        "vault-selection-pending-{}.json",
+        fixture.scope.space_id.as_str()
+    );
     assert!(
         !fixture
             .roots
             .data_root()
             .root()
-            .join("vault-selection-pending.json")
+            .join(&pending_name)
             .exists(),
         "pending rebind intent must be removed after selection commit"
     );
@@ -1106,13 +1110,12 @@ async fn reconcile_saved_vault_heals_first_bind_and_deleted_prior_root_crash() {
         .data_root()
         .root()
         .join("vault-selection.json");
-    let pending_path = fixture
-        .roots
-        .data_root()
-        .root()
-        .join("vault-selection-pending.json");
+    let pending_path = fixture.roots.data_root().root().join(format!(
+        "vault-selection-pending-{}.json",
+        fixture.scope.space_id.as_str()
+    ));
 
-    // 1. First-bind crash: SQL committed binding A and vault-selection-pending.json
+    // 1. First-bind crash: SQL committed binding A and per-Space pending file
     //    was written, but process died before vault-selection.json was persisted.
     let worker = fixture.start().await;
     worker.shutdown().await.unwrap();
@@ -1206,7 +1209,17 @@ async fn reconcile_saved_vault_heals_first_bind_and_deleted_prior_root_crash() {
         Some(saved_b.clone())
     );
 
-    // Reopening with the recovered path B starts cleanly without replace_binding.
+    // 3. Per-Space pending isolation: an unrelated Space's pending file must
+    //    NOT be clobbered or deleted when Space A reconciles or starts.
+    let other_space_pending = fixture.roots.data_root().root().join(format!(
+        "vault-selection-pending-{}.json",
+        notarium_core::ids::SpaceId::from_bytes([0xde; 16]).as_str()
+    ));
+    let sentinel = br#"{"generation":99,"sentinel":"other-space"}"#;
+    fs::write(&other_space_pending, sentinel).unwrap();
+
+    // Reopening with the recovered path B starts cleanly without replace_binding
+    // and leaves the other Space's pending intent intact.
     let recovered_roots = Arc::new(
         ValidatedRoots::open(fixture.roots.data_root(), Some(&healed_rebind.root)).unwrap(),
     );
@@ -1214,7 +1227,7 @@ async fn reconcile_saved_vault_heals_first_bind_and_deleted_prior_root_crash() {
         recovered_roots,
         fixture.store.clone(),
         VaultConfig {
-            context: ctx,
+            context: ctx.clone(),
             owned_abilities: vec![],
             live_collaboration: None,
             replace_binding: false,
@@ -1223,5 +1236,23 @@ async fn reconcile_saved_vault_heals_first_bind_and_deleted_prior_root_crash() {
     .await
     .expect("resuming healed vault B must succeed without replace_binding");
     resumed.shutdown().await.unwrap();
+    assert_eq!(
+        fs::read(&other_space_pending).unwrap(),
+        sentinel,
+        "bind/start of one Space must never clobber or delete another Space's pending file"
+    );
+
+    // 4. `vault_binding_consistent` must honor cancellation and deadline budgets.
+    let cancelled_ctx = ctx;
+    cancelled_ctx.budget.cancellation.cancel();
+    let cancel_err = fixture
+        .store
+        .vault_binding_consistent(&cancelled_ctx)
+        .await
+        .expect_err("cancelled budget must interrupt vault_binding_consistent");
+    assert!(
+        matches!(cancel_err, PortError::Cancelled(_)),
+        "expected Cancelled from vault_binding_consistent, got {cancel_err:?}"
+    );
     fixture.runtime.shutdown().await.unwrap();
 }

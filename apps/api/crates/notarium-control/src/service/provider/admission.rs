@@ -782,11 +782,11 @@ impl ProviderService {
             credential: snapshot
                 .credential
                 .as_ref()
-                .map(|row| CredentialId::parse(&row.id))
+                .map(|row| CredentialId::parse_v1(&row.id))
                 .transpose()?,
             credential_version,
         };
-        selectors.extend(revocation_scope.selectors(&ProviderResourceId::parse(&resource.id)?));
+        selectors.extend(revocation_scope.selectors(&ProviderResourceId::parse_v1(&resource.id)?));
         let expires_at_ms = crate::service::sessions::credential_expiry(
             tx,
             auth.credential().ok_or(DomainError::AuthenticationFailed)?,
@@ -832,7 +832,7 @@ impl ProviderService {
         if encrypted.len() > 16 {
             return Err(invalid(ValidationReason::InvalidLimit));
         }
-        let id = ProviderResourceId::parse(&snapshot.resource.id)?;
+        let id = ProviderResourceId::parse_v1(&snapshot.resource.id)?;
         let mut names = Vec::with_capacity(encrypted.len());
         let mut batch = Vec::with_capacity(encrypted.len() + 1);
         for (name, ciphertext) in encrypted {
@@ -847,7 +847,7 @@ impl ProviderService {
             let mut inject: CredentialInjection = parse_closed(&credential.injection)?;
             injection(&mut inject)?;
             batch.push((
-                EnvelopeAddress::credential(&CredentialId::parse(&credential.id)?),
+                EnvelopeAddress::credential(&CredentialId::parse_v1(&credential.id)?),
                 credential.secret.clone(),
             ));
             Some(inject)

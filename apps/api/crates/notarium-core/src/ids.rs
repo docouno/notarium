@@ -40,6 +40,9 @@ macro_rules! ids {
                 if valid_v1(value, Self::PREFIX) { Ok(Self(value.to_owned())) }
                 else { Err(DomainError::validation(ValidationReason::InvalidId)) }
             }
+            pub fn is_v1(&self) -> bool {
+                valid_v1(&self.0, Self::PREFIX)
+            }
             pub fn parse(value: &str) -> DomainResult<Self> {
                 if valid_v1(value, Self::PREFIX) || valid_legacy(value) $(|| $legacy(value))? {
                     Ok(Self(value.to_owned()))

@@ -31,7 +31,7 @@ impl Scratch {
     fn path(&self, space: u32, seq: u64) -> PathBuf {
         self.0
             .join(format!("{space}"))
-            .join(format!("fast_index_{seq}.mmap"))
+            .join(format!("fast_index_{seq}_{space:032x}.mmap"))
     }
 }
 

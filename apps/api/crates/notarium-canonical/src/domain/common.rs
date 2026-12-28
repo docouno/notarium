@@ -999,6 +999,7 @@ pub(crate) fn validate_confirmable_mutation_identity(
     identity: &CommandIdentity,
 ) -> Result<(), PortError> {
     ctx.scope().check(&identity.scope)?;
+    notarium_core::ids::CommandKey::parse_v1(identity.key.as_str())?;
     if identity.actor != *ctx.auth().principal() {
         return Err(DomainError::validation(ValidationReason::InvalidAuthority).into());
     }

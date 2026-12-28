@@ -202,6 +202,44 @@ impl CanonicalStore {
                 Box::pin(async move {
                     let space =
                         crate::blobs::lock_and_check_space_tx(&inner, tx, &current, epoch).await?;
+                    let out_of_bounds: bool = match tx {
+                        BackendConn::Sqlite(conn) => {
+                            sqlx::query_scalar::<_, i64>(
+                                "SELECT EXISTS (SELECT 1 FROM pending_purges
+                                 WHERE space_id = ? AND phase <> 'completed'
+                                   AND (history_incarnation <> ? OR canonical_seq > ?))",
+                            )
+                            .bind(current.space_id.as_str())
+                            .bind(current.incarnation.as_bytes().as_slice())
+                            .bind(space.last_seq.get() as i64)
+                            .fetch_one(&mut **conn)
+                            .await
+                            .map_err(|err| {
+                                internal_not_committed(
+                                    "sqlite_check_pending_purge_bounds",
+                                    err.to_string(),
+                                )
+                            })? != 0
+                        }
+                        BackendConn::Postgres(conn) => sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS (SELECT 1 FROM pending_purges
+                             WHERE space_id = $1 AND phase <> 'completed'
+                               AND (history_incarnation <> $2 OR canonical_seq > $3))",
+                        )
+                        .bind(current.space_id.as_str())
+                        .bind(current.incarnation.as_bytes().as_slice())
+                        .bind(space.last_seq.get() as i64)
+                        .fetch_one(&mut **conn)
+                        .await
+                        .map_err(|err| {
+                            crate::runtime::pg_read_error("pg_check_pending_purge_bounds", err)
+                        })?,
+                    };
+                    if out_of_bounds {
+                        return Err(crate::writer::replay::corrupt_replayed_target(
+                            "incomplete pending purge outside current history scope or sequence head",
+                        ));
+                    }
                     let pending = has_incomplete_pending_purges_tx(tx, &current.space_id).await?;
                     Ok((space.last_seq, pending))
                 })
@@ -225,9 +263,11 @@ impl CanonicalStore {
         macro_rules! page {
             ($range:literal) => {
                 concat!(
-                    "SELECT purge_id, actor_id, idempotency_key, command_hash, old_note_id, new_note_id,
-                            retirement_ids_json, sanitized_response_msgpack, canonical_seq
-                     FROM pending_purges WHERE space_id=$1 AND phase ", $range,
+                    "SELECT purge_id, actor_id, idempotency_key, command_hash, old_note_id,
+                            new_note_id, new_note_rev_id, retirement_ids_json,
+                            sanitized_response_msgpack, canonical_seq
+                     FROM pending_purges WHERE space_id=$1 AND phase ",
+                    $range,
                     " 'completed' AND history_incarnation=$2 AND canonical_seq<=$3
                      ORDER BY phase LIMIT 32"
                 )
@@ -239,6 +279,7 @@ impl CanonicalStore {
             String,
             Vec<u8>,
             String,
+            Option<String>,
             Option<String>,
             String,
             Vec<u8>,
@@ -284,6 +325,7 @@ impl CanonicalStore {
                                 cmd_hash,
                                 old_note,
                                 new_note,
+                                new_note_rev_id,
                                 retirements,
                                 pending_response,
                                 seq,
@@ -296,6 +338,15 @@ impl CanonicalStore {
                                         "invalid old_note_id",
                                     )
                                 })?;
+                                let new_note_id =
+                                    new_note.as_deref().map(NoteId::parse).transpose().map_err(
+                                        |_| {
+                                            internal_not_committed(
+                                                "corrupt_pending_purge_note",
+                                                "invalid new_note_id",
+                                            )
+                                        },
+                                    )?;
                                 let retirement_ids: Vec<String> =
                                     serde_json::from_str(&retirements).map_err(|err| {
                                         internal_not_committed(
@@ -317,7 +368,8 @@ impl CanonicalStore {
                                     &idempotency_key,
                                     &cmd_hash,
                                     &old_note_id,
-                                    new_note.is_some(),
+                                    new_note_id.as_ref(),
+                                    new_note_rev_id.as_deref(),
                                     canonical_seq,
                                     &pending_response,
                                 )
@@ -1625,14 +1677,15 @@ async fn verify_recovery_pending_purge_receipt_tx(
     idempotency_key: &str,
     command_hash: &[u8],
     old_note_id: &NoteId,
-    is_mint_and_purge: bool,
+    new_note_id: Option<&NoteId>,
+    new_note_rev_id: Option<&str>,
     canonical_seq: SpaceSeq,
     pending_response: &[u8],
 ) -> Result<(), PortError> {
-    type RecoveryReceiptRow = (i64, Vec<u8>, String, Vec<u8>);
+    type RecoveryReceiptRow = (i64, Vec<u8>, String, Vec<u8>, Option<String>);
     let row: Option<RecoveryReceiptRow> = match tx {
         BackendConn::Sqlite(conn) => sqlx::query_as(
-            "SELECT canonical_seq, command_hash, status, sanitized_envelope_msgpack
+            "SELECT canonical_seq, command_hash, status, sanitized_envelope_msgpack, response_payload_id
              FROM command_receipts
              WHERE space_id = ? AND history_incarnation = ? AND actor_id = ? AND idempotency_key = ?",
         )
@@ -1644,7 +1697,7 @@ async fn verify_recovery_pending_purge_receipt_tx(
         .await
         .map_err(|err| internal_not_committed("sqlite_recovery_purge_receipt", err.to_string()))?,
         BackendConn::Postgres(conn) => sqlx::query_as(
-            "SELECT canonical_seq, command_hash, status, sanitized_envelope_msgpack
+            "SELECT canonical_seq, command_hash, status, sanitized_envelope_msgpack, response_payload_id
              FROM command_receipts
              WHERE space_id = $1 AND history_incarnation = $2 AND actor_id = $3 AND idempotency_key = $4",
         )
@@ -1656,7 +1709,8 @@ async fn verify_recovery_pending_purge_receipt_tx(
         .await
         .map_err(|err| crate::runtime::pg_read_error("pg_recovery_purge_receipt", err))?,
     };
-    let Some((receipt_seq_raw, receipt_hash, status, receipt_sanitized)) = row else {
+    let Some((receipt_seq_raw, receipt_hash, status, receipt_sanitized, response_payload_id)) = row
+    else {
         return Err(crate::writer::replay::corrupt_replayed_target(
             "pending purge missing matching command receipt",
         ));
@@ -1672,24 +1726,116 @@ async fn verify_recovery_pending_purge_receipt_tx(
             "incomplete pending purge references already completed command receipt",
         ));
     }
-    if pending_response != receipt_sanitized.as_slice() {
-        return Err(crate::writer::replay::corrupt_replayed_target(
-            "pending purge response does not match command receipt",
-        ));
-    }
-    if is_mint_and_purge {
-        let stored: StoredCommittedMintAndPurgeV1 = crate::codec::decode_msgpack_bounded(
-            pending_response,
+    if let Some(expected_new_note) = new_note_id {
+        let sanitized: StoredCommittedMintAndPurgeV1 = crate::codec::decode_msgpack_bounded(
+            &receipt_sanitized,
             crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
         )
         .map_err(|err| internal_not_committed("decode_recovery_purge_receipt", err.to_string()))?;
-        crate::writer::replay::verify_receipt_token(&stored.receipt, scope, canonical_seq)?;
-        if stored.old_note != *old_note_id {
+        crate::writer::replay::verify_receipt_token(&sanitized.receipt, scope, canonical_seq)?;
+        if sanitized.old_note != *old_note_id
+            || sanitized.new_note.note != *expected_new_note
+            || sanitized.new_note.revision != RevisionId::from_bytes([0u8; 16])
+        {
             return Err(crate::writer::replay::corrupt_replayed_target(
-                "recovery pending mint-and-purge response note mismatch",
+                "recovery sanitized mint-and-purge receipt mismatch",
             ));
         }
+        let detail_row: Option<(String, i64, i32, Option<Vec<u8>>)> = match response_payload_id
+            .as_deref()
+        {
+            Some(payload_id) => match tx {
+                BackendConn::Sqlite(conn) => sqlx::query_as(
+                    "SELECT codec, created_seq, CAST(erased_by_purge AS INTEGER), effect_msgpack
+                     FROM change_payloads
+                     WHERE space_id = ? AND payload_id = ?",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(payload_id)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| {
+                    internal_not_committed("sqlite_recovery_purge_detail", err.to_string())
+                })?,
+                BackendConn::Postgres(conn) => sqlx::query_as(
+                    "SELECT codec, created_seq, CAST(erased_by_purge AS INTEGER), effect_msgpack
+                     FROM change_payloads
+                     WHERE space_id = $1 AND payload_id = $2",
+                )
+                .bind(scope.space_id.as_str())
+                .bind(payload_id)
+                .fetch_optional(&mut **conn)
+                .await
+                .map_err(|err| crate::runtime::pg_read_error("pg_recovery_purge_detail", err))?,
+            },
+            None => None,
+        };
+        match (response_payload_id.as_deref(), detail_row) {
+            (Some(_), Some((codec, created_seq_raw, 0, Some(detail_bytes)))) => {
+                if codec != "receipt_detail_v1"
+                    || crate::codec::i64_to_space_seq(created_seq_raw)? != canonical_seq
+                    || pending_response != detail_bytes.as_slice()
+                {
+                    return Err(crate::writer::replay::corrupt_replayed_target(
+                        "pending mint-and-purge response does not match receipt detail",
+                    ));
+                }
+                let stored: StoredCommittedMintAndPurgeV1 = crate::codec::decode_msgpack_bounded(
+                    pending_response,
+                    crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
+                )
+                .map_err(|err| {
+                    internal_not_committed("decode_recovery_purge_receipt", err.to_string())
+                })?;
+                crate::writer::replay::verify_receipt_token(&stored.receipt, scope, canonical_seq)?;
+                if stored.old_note != *old_note_id
+                    || stored.new_note.note != *expected_new_note
+                    || new_note_rev_id != Some(stored.new_note.revision.as_str())
+                {
+                    return Err(crate::writer::replay::corrupt_replayed_target(
+                        "recovery pending mint-and-purge detail mismatch",
+                    ));
+                }
+            }
+            (Some(_), Some((codec, created_seq_raw, 1, None))) => {
+                if codec != "receipt_detail_v1"
+                    || crate::codec::i64_to_space_seq(created_seq_raw)? != canonical_seq
+                    || !pending_response.is_empty()
+                    || new_note_rev_id.is_some()
+                    || !is_note_purge_fenced_tx(tx, &scope.space_id, expected_new_note.as_str())
+                        .await?
+                {
+                    return Err(crate::writer::replay::corrupt_replayed_target(
+                        "recovery scrubbed mint-and-purge detail inconsistent with purge fence",
+                    ));
+                }
+            }
+            (None, None) => {
+                if !pending_response.is_empty()
+                    || new_note_rev_id.is_some()
+                    || !is_note_purge_fenced_tx(tx, &scope.space_id, expected_new_note.as_str())
+                        .await?
+                {
+                    return Err(crate::writer::replay::corrupt_replayed_target(
+                        "recovery pending mint-and-purge missing receipt detail for live successor",
+                    ));
+                }
+            }
+            _ => {
+                return Err(crate::writer::replay::corrupt_replayed_target(
+                    "recovery pending mint-and-purge receipt detail row is corrupt or missing",
+                ));
+            }
+        }
     } else {
+        if new_note_rev_id.is_some()
+            || response_payload_id.is_some()
+            || pending_response != receipt_sanitized.as_slice()
+        {
+            return Err(crate::writer::replay::corrupt_replayed_target(
+                "pending purge response does not match command receipt",
+            ));
+        }
         let stored: StoredCommittedNoteRevV1 = crate::codec::decode_msgpack_bounded(
             pending_response,
             crate::codec::MAX_COMMAND_OUTCOME_DECODE_BYTES,
@@ -2613,7 +2759,9 @@ async fn load_pending_purge_for_idempotency(
                 if receipt.status == "completed" {
                     pending_taint.discard();
                     receipt.pending_taint.discard();
-                    return Ok(None);
+                    return Err(crate::writer::replay::corrupt_replayed_target(
+                        "incomplete pending purge references already completed command receipt",
+                    ));
                 }
                 if receipt.canonical_seq != canonical_seq {
                     pending_taint.discard();
@@ -2710,6 +2858,43 @@ async fn distinct_rank_incarnations_tx(
     }
 }
 
+async fn require_retirements_completed_tx(
+    tx: &mut BackendConn<'_>,
+    space_id: &SpaceId,
+    purge_id: &str,
+) -> Result<(), PortError> {
+    let has_incomplete_retirements: bool = match tx {
+        BackendConn::Sqlite(conn) => {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS (SELECT 1 FROM blob_retirements
+                 WHERE space_id = ? AND purge_id = ? AND status <> 'completed')",
+            )
+            .bind(space_id.as_str())
+            .bind(purge_id)
+            .fetch_one(&mut **conn)
+            .await
+            .map_err(|err| crate::codec::sql_not_committed("sqlite_check_purge_retirements", err))?
+                != 0
+        }
+        BackendConn::Postgres(conn) => sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM blob_retirements
+             WHERE space_id = $1 AND purge_id = $2 AND status <> 'completed')",
+        )
+        .bind(space_id.as_str())
+        .bind(purge_id)
+        .fetch_one(&mut **conn)
+        .await
+        .map_err(|err| crate::codec::sql_not_committed("pg_check_purge_retirements", err))?,
+    };
+    if has_incomplete_retirements {
+        return Err(internal_not_committed(
+            "incomplete_purge_retirements",
+            "cannot complete pending purge while blob retirements remain pending",
+        ));
+    }
+    Ok(())
+}
+
 async fn mark_pending_purge_cas_retired(
     store: &CanonicalStore,
     scope: &HistoryScope,
@@ -2725,38 +2910,7 @@ async fn mark_pending_purge_cas_retired(
         .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
                 crate::blobs::lock_and_check_space_tx(&inner, tx, &scope_cl, epoch).await?;
-                let has_incomplete_retirements: bool = match tx {
-                    BackendConn::Sqlite(conn) => {
-                        sqlx::query_scalar::<_, i64>(
-                            "SELECT EXISTS (SELECT 1 FROM blob_retirements
-                         WHERE space_id = ? AND purge_id = ? AND status <> 'completed')",
-                        )
-                        .bind(scope_cl.space_id.as_str())
-                        .bind(&purge_cl)
-                        .fetch_one(&mut **conn)
-                        .await
-                        .map_err(|err| {
-                            crate::codec::sql_not_committed("sqlite_check_purge_retirements", err)
-                        })? != 0
-                    }
-                    BackendConn::Postgres(conn) => sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS (SELECT 1 FROM blob_retirements
-                         WHERE space_id = $1 AND purge_id = $2 AND status <> 'completed')",
-                    )
-                    .bind(scope_cl.space_id.as_str())
-                    .bind(&purge_cl)
-                    .fetch_one(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        crate::codec::sql_not_committed("pg_check_purge_retirements", err)
-                    })?,
-                };
-                if has_incomplete_retirements {
-                    return Err(internal_not_committed(
-                        "incomplete_purge_retirements",
-                        "cannot complete pending purge while blob retirements remain pending",
-                    ));
-                }
+                require_retirements_completed_tx(tx, &scope_cl.space_id, &purge_cl).await?;
                 match tx {
                     BackendConn::Sqlite(conn) => {
                         sqlx::query(
@@ -2815,36 +2969,7 @@ async fn mark_pending_purge_completed_tx(
         .with_write_tx_for_space(Some(scope.space_id.clone()), |tx| {
             Box::pin(async move {
                 crate::blobs::lock_and_check_space_tx(&inner, tx, &scope_cl, epoch).await?;
-                let has_incomplete_retirements: bool = match tx {
-                    BackendConn::Sqlite(conn) => sqlx::query_scalar::<_, i64>(
-                        "SELECT EXISTS (SELECT 1 FROM blob_retirements
-                         WHERE space_id = ? AND purge_id = ? AND status <> 'completed')",
-                    )
-                    .bind(scope_cl.space_id.as_str())
-                    .bind(&purge_cl)
-                    .fetch_one(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        crate::codec::sql_not_committed("sqlite_check_purge_retirements", err)
-                    })? != 0,
-                    BackendConn::Postgres(conn) => sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS (SELECT 1 FROM blob_retirements
-                         WHERE space_id = $1 AND purge_id = $2 AND status <> 'completed')",
-                    )
-                    .bind(scope_cl.space_id.as_str())
-                    .bind(&purge_cl)
-                    .fetch_one(&mut **conn)
-                    .await
-                    .map_err(|err| {
-                        crate::codec::sql_not_committed("pg_check_purge_retirements", err)
-                    })?,
-                };
-                if has_incomplete_retirements {
-                    return Err(internal_not_committed(
-                        "incomplete_purge_retirements",
-                        "cannot complete pending purge while blob retirements remain pending",
-                    ));
-                }
+                require_retirements_completed_tx(tx, &scope_cl.space_id, &purge_cl).await?;
                 match tx {
                     BackendConn::Sqlite(conn) => {
                         sqlx::query(

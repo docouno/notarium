@@ -465,6 +465,7 @@ async fn submit_tx(
             },
             format: content::BodyFormat::Plain,
             proposal: None,
+            verified_model_blob: None,
             staged,
             receipt_kind: UserInputReceipt::Submission,
             boundary,

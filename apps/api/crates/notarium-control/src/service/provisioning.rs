@@ -123,7 +123,7 @@ impl ControlOperationsRow {
         let invalid_state = || invalid(ValidationReason::InvalidState);
         if self.kind != kind
             || self.command_key != self.operation_id
-            || RequestId::parse(&self.operation_id).is_err()
+            || RequestId::parse_v1(&self.operation_id).is_err()
             || self.payload_hash != blake3::hash(self.payload.as_bytes()).as_bytes()
         {
             return Err(invalid_state());
@@ -526,7 +526,7 @@ impl ControlService {
             let Some(pending) = pending else {
                 break;
             };
-            self.finish_space_operation(budget, &RequestId::parse(&pending.operation_id)?)
+            self.finish_space_operation(budget, &RequestId::parse_v1(&pending.operation_id)?)
                 .await?;
         }
         Ok(())

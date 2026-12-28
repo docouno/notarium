@@ -82,8 +82,8 @@ impl ControlService {
         };
         Ok(AgentCallInfo {
             start: BeginAgentCall {
-                call: RequestId::parse(&row.call_id)?,
-                request: RequestId::parse(&row.request_id)?,
+                call: RequestId::parse_v1(&row.call_id)?,
+                request: RequestId::parse_v1(&row.request_id)?,
                 episode: row
                     .episode_id
                     .as_deref()

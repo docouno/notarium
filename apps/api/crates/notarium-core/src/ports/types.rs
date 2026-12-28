@@ -1811,6 +1811,13 @@ pub struct GraphQuery {
 }
 impl GraphQuery {
     pub fn validate(&self) -> DomainResult<()> {
+        if let GraphTier::Lens {
+            cluster: Some(id), ..
+        } = &self.tier
+            && !id.is_v1()
+        {
+            return Err(DomainError::validation(ValidationReason::InvalidId));
+        }
         if matches!(self.tier,GraphTier::Neighborhood{hops,..} if !(1..=2).contains(&hops)) {
             return Err(DomainError::validation(ValidationReason::InvalidLimit));
         }

@@ -458,6 +458,7 @@ pub const CANONICAL_TABLES: &[TableSpec] = &[
         indexes: &[
             "idx_blob_retirements_recovery",
             "idx_blob_retirements_pending_live",
+            "idx_blob_retirements_purge_status",
         ],
         history_incarnation: HistoryIncarnationPolicy::RebindOnRestore,
     },

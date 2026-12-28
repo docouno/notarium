@@ -1645,6 +1645,8 @@ async fn reject_broken_operations(
     let mut mismatch = receipt.clone();
     let TargetRecord::ControlCommands {
         command_key,
+        expected,
+        result_revision,
         safe_result: Some(raw),
         ..
     } = &mut mismatch
@@ -1657,7 +1659,26 @@ async fn reject_broken_operations(
             saved["value"]["space"] = serde_json::json!(SpaceId::from_bytes([99; 16]));
             *raw = saved.to_string();
         }
-        "change-space-lifecycle" => *command_key = CommandKey::from_bytes([99; 16]).to_string(),
+        "change-space-lifecycle" => {
+            // Changing command_key without updating the bound revocation event ID
+            // is caught immediately at row validation during append.
+            let mut bad_key = receipt.clone();
+            if let TargetRecord::ControlCommands { command_key, .. } = &mut bad_key {
+                *command_key = CommandKey::from_bytes([99; 16]).to_string();
+            }
+            let mut bad_import = fixture
+                .store
+                .begin_target_import(restore_ctx())
+                .await
+                .unwrap();
+            assert_invalid_state(bad_import.append(&[bad_key]).await.unwrap_err());
+            // Shifting both expected and result_revision keeps the row
+            // self-consistent so cross-page finish() binding catches the
+            // mismatch against control_operations.
+            let _ = command_key;
+            *expected += 1;
+            *result_revision = result_revision.map(|r| r + 1);
+        }
         "create-account" => return,
         _ => unreachable!(),
     }

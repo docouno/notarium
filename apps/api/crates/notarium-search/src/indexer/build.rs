@@ -19,7 +19,7 @@ use notarium_core::{
     error::{CommitEffect, PortError},
     ids::{ChatThreadId, ContentDigest, FolderId, NoteId, ThreadEntrySeq},
     model::Lifecycle,
-    ports::{CallBudget, Cancellation, PageLimit},
+    ports::{Cancellation, PageLimit},
     receipt::ChangeCursor,
 };
 use std::{
@@ -655,8 +655,10 @@ async fn seed_notes(
         let before = folders.len();
         let mut prepared = Vec::with_capacity(page.notes.len());
         for note in page.notes {
-            if let Some(content) = prepare_note(cx, &note) {
-                prepared.push((content, note.title, folders.insert(note.parent_folder_id)?));
+            let title = note.title;
+            let parent = note.parent_folder_id;
+            if let Some(content) = prepare_note(cx, note.document) {
+                prepared.push((content, title, folders.insert(parent)?));
             }
         }
         let needs_folders = folders.len() != before;
@@ -707,15 +709,15 @@ fn smaller_page(size: usize) -> usize {
 // truncated tails or exceeding the canonical batch memory bound.
 pub(super) async fn selected_notes(
     services: &Services,
-    budget: CallBudget,
+    clock: &Clock,
     cutoff: &ChangeCursor,
     ids: &[NoteId],
+    max_batch: &mut usize,
 ) -> Result<Vec<(NoteId, Option<SearchIndexedNote>)>, IndexError> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let clock = Clock::new(&budget)?;
-    let mut limit = ids.len();
+    let mut limit = (*max_batch).clamp(1, ids.len());
     loop {
         let batch = &ids[..limit.min(ids.len())];
         match services
@@ -734,6 +736,7 @@ pub(super) async fn selected_notes(
                 if failure.effect() == CommitEffect::NotCommitted && batch.len() > 1 =>
             {
                 limit = smaller_page(batch.len());
+                *max_batch = limit;
             }
             result => {
                 let fetched = result?;
@@ -897,13 +900,14 @@ pub(super) async fn chat_page_until(
     Ok((page.entries, page.next_before))
 }
 
-pub(super) fn prepare_note(cx: &Context<'_>, note: &SearchIndexedNote) -> Option<SearchContent> {
-    if note.document.lifecycle() != Lifecycle::Active
-        || note.document.class() == DocClass::EncryptedNote
-    {
+pub(super) fn prepare_note(
+    cx: &Context<'_>,
+    document: notarium_core::classes::ClassifiedDocument,
+) -> Option<SearchContent> {
+    if document.lifecycle() != Lifecycle::Active || document.class() == DocClass::EncryptedNote {
         return None;
     }
-    ClassEgressFence::index_for_search(note.document.clone(), &cx.services.authority).ok()
+    ClassEgressFence::index_for_search(document, &cx.services.authority).ok()
 }
 
 pub(super) fn save_new_folders(

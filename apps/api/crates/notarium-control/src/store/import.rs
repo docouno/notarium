@@ -269,7 +269,7 @@ impl TargetImport {
                             if *epoch_version != 1 || state != "migrating" {
                                 return Err(invalid(ValidationReason::InvalidState));
                             }
-                            InstallationId::parse(installation_id)?;
+                            InstallationId::parse_v1(installation_id)?;
                         }
                     }
                     if !has_epoch

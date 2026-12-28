@@ -97,7 +97,7 @@ impl Partition<'_> {
 mod tests {
     use super::*;
     use notarium_control::store::TargetTable;
-    use notarium_core::ids::{ChatThreadId, ContentDigest};
+    use notarium_core::ids::{ChatThreadId, ContentDigest, ProviderResourceId, RequestId};
 
     fn fixture() -> Connection {
         let db = trusted(false).unwrap();
@@ -159,19 +159,31 @@ mod tests {
     #[test]
     fn telemetry_links_are_optional_but_must_preserve_the_owner() {
         let db = fixture();
-        db.execute_batch(
-            "INSERT INTO agent_sessions VALUES ('legacySess01','legacyUser01',NULL,NULL,NULL,0);
-             INSERT INTO agent_calls VALUES
-               ('legacyCall01','legacyUser01','legacyUser01',NULL,'internal','legacyReq001',
+        let call_id = RequestId::from_bytes([1; 16]);
+        let req_id = RequestId::from_bytes([2; 16]);
+        let retr_id = RequestId::from_bytes([3; 16]);
+        db.execute(
+            "INSERT INTO agent_sessions VALUES ('legacySess01','legacyUser01',NULL,NULL,NULL,0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_calls VALUES
+               (?1,'legacyUser01','legacyUser01',NULL,'internal',?2,
                 'legacySess01','search','read','control',0,NULL,NULL,NULL,NULL,0,NULL,'null',
-                zeroblob(32),1,1,0,0);",
+                zeroblob(32),1,1,0,0)",
+            [call_id.as_str(), req_id.as_str()],
         )
         .unwrap();
         db.execute(
             "INSERT INTO agent_retrievals VALUES
-               ('legacyRetr01','legacyUser01','legacyUser01',NULL,'legacyCall01','search',
-                '\"exact\"',?1,'[]',0,NULL,1)",
-            [serde_json::to_string(&ContentDigest::from_bytes([0; 32])).unwrap()],
+               (?1,'legacyUser01','legacyUser01',NULL,?2,'search',
+                '\"exact\"',?3,'[]',0,NULL,1)",
+            [
+                retr_id.as_str(),
+                call_id.as_str(),
+                &serde_json::to_string(&ContentDigest::from_bytes([0; 32])).unwrap(),
+            ],
         )
         .unwrap();
         check_changes(
@@ -194,16 +206,30 @@ mod tests {
     #[test]
     fn non_revoked_space_and_project_attachments_cannot_overlap() {
         let db = fixture();
-        db.execute_batch(
+        let res_id = ProviderResourceId::from_bytes([1; 16]);
+        let att_space = RequestId::from_bytes([1; 16]);
+        let att_project = RequestId::from_bytes([2; 16]);
+        db.execute(
             r#"INSERT INTO provider_resources VALUES
-                 ('legacyRes001','legacyUser01','provider','openai-compatible','https://provider.example/v1',
-                  '{}',NULL,1,1,NULL,'{"version":1,"total_ms":30000}',NULL,NULL,NULL,1);
-               INSERT INTO provider_attachments VALUES
-                 ('legacyLink01','legacyRes001','space',NULL,'legacySpace1',NULL,
-                  1,NULL,'revoked','{"classes":["user-doc"]}',NULL,1),
-                 ('legacyLink02','legacyRes001','project',NULL,'legacySpace1','legacyProj01',
-                  1,NULL,'approved','{"classes":["user-doc"]}',NULL,1);"#,
-        ).unwrap();
+                 (?1,'legacyUser01','provider','openai-compatible','https://provider.example/v1',
+                  '{}',NULL,1,1,NULL,'{"version":1,"total_ms":30000}',NULL,NULL,NULL,1)"#,
+            [res_id.as_str()],
+        )
+        .unwrap();
+        db.execute(
+            r#"INSERT INTO provider_attachments VALUES
+                 (?1,?2,'space',NULL,'legacySpace1',NULL,
+                  1,NULL,'revoked','{"classes":["user-doc"]}',NULL,1)"#,
+            [att_space.as_str(), res_id.as_str()],
+        )
+        .unwrap();
+        db.execute(
+            r#"INSERT INTO provider_attachments VALUES
+                 (?1,?2,'project',NULL,'legacySpace1','legacyProj01',
+                  1,NULL,'approved','{"classes":["user-doc"]}',NULL,1)"#,
+            [att_project.as_str(), res_id.as_str()],
+        )
+        .unwrap();
         check_changes(
             &db,
             &[

@@ -558,6 +558,32 @@ pub(super) async fn handle(
                 .await);
         }
     };
+    if replayed {
+        let route_valid = match (name, &route.target) {
+            (ToolName::RememberAboutUser, MemoryTarget::User { owner }) => {
+                args.user_target(call)
+                    .ok()
+                    .is_some_and(|expected| expected == route.target)
+                    && owner == call.auth.principal()
+                    && call.auth.spaces().contains_key(&route.scope.space_id)
+            }
+            (ToolName::RememberAboutProject, MemoryTarget::Project { folder }) => {
+                args.project.is_some()
+                    && folder.space_id == route.scope.space_id
+                    && call.auth.spaces().contains_key(&route.scope.space_id)
+            }
+            _ => false,
+        };
+        if !route_valid {
+            return Err(call
+                .settle_pre_commit_error_delta(
+                    pre_commit,
+                    None,
+                    invalid(ValidationReason::InvalidState),
+                )
+                .await);
+        }
+    }
     let required_project = match &route.target {
         MemoryTarget::User { .. } => super::RequiredProjectScope::SpaceWide,
         MemoryTarget::Project { folder } => super::RequiredProjectScope::Project(&folder.folder_id),

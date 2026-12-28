@@ -204,6 +204,7 @@ async fn build_ability_scan_plan(
     target_scope: AbilityTargetScope,
     system_only: bool,
     include_instance: bool,
+    err_witnesses: &mut AbilityErrorWitnesses,
 ) -> Result<AbilityScanPlan, PortError> {
     let AbilityTargetScope {
         explicit_space_id,
@@ -253,7 +254,9 @@ async fn build_ability_scan_plan(
 
     let mut bound_scopes = Vec::with_capacity(bound_ids.len());
     for space_id in bound_ids {
-        if let Some(ctx) = cached_space_ctx(call, &space_id, &mut space_cache).await? {
+        if let Some(ctx) =
+            cached_space_ctx(call, &space_id, &mut space_cache, Some(err_witnesses)).await?
+        {
             bound_scopes.push(ctx.scope().clone());
         }
     }
@@ -517,6 +520,16 @@ impl AbilityErrorWitnesses {
             self.system_ability = true;
         }
     }
+
+    fn merge_from(&mut self, other: Self) {
+        self.observed_scopes.extend(other.observed_scopes);
+        for (key, value) in other.observed_notes {
+            self.observed_notes.entry(key).or_insert(value);
+        }
+        self.skill_spaces.extend(other.skill_spaces);
+        self.system_ability |= other.system_ability;
+        self.foreign_incarnation_mismatch |= other.foreign_incarnation_mismatch;
+    }
 }
 
 fn is_incarnation_mismatch(err: &PortError) -> bool {
@@ -534,7 +547,7 @@ async fn settle_foreign_incarnation_mismatch(
     err_witnesses: &mut AbilityErrorWitnesses,
     err: PortError,
 ) -> PortError {
-    if !call.is_in_app() {
+    if !call.is_in_app() || call.has_personal_source_mismatch() {
         return err;
     }
     let space_id = space_ctx.scope().space_id.clone();
@@ -577,6 +590,10 @@ impl AbilityErrorWitnesses {
             if !notarium_core::auth::PendingTaint::commits_on_error(&error) {
                 call.rollback_egress(checkpoint);
             }
+            return Ok(error);
+        }
+        if call.has_personal_source_mismatch() && is_incarnation_mismatch(&error) {
+            call.rollback_egress(checkpoint);
             return Ok(error);
         }
         let is_keeper = matches!(call.auth.kind(), PrincipalKind::Keeper(_));
@@ -670,12 +687,14 @@ async fn witness_scanned_instance_space(
     call: &ToolCallContext<'_>,
     space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
     inst_id: &SpaceId,
-    err_witnesses: Option<&mut AbilityErrorWitnesses>,
+    mut err_witnesses: Option<&mut AbilityErrorWitnesses>,
 ) -> Result<bool, PortError> {
     if !call.is_in_app() || !call.auth.is_instance_space(inst_id) {
         return Ok(false);
     }
-    let Some(inst_ctx) = cached_space_ctx(call, inst_id, space_cache).await? else {
+    let Some(inst_ctx) =
+        cached_space_ctx(call, inst_id, space_cache, err_witnesses.as_deref_mut()).await?
+    else {
         return Ok(false);
     };
     match call.provider_selection(&inst_ctx).await {
@@ -707,7 +726,9 @@ async fn scan_instance_abilities_with_witness(
     inst_id: &SpaceId,
     mut err_witnesses: Option<&mut AbilityErrorWitnesses>,
 ) -> Result<Vec<AbilitySummary>, PortError> {
-    let Some(ctx) = cached_space_ctx(call, inst_id, space_cache).await? else {
+    let Some(ctx) =
+        cached_space_ctx(call, inst_id, space_cache, err_witnesses.as_deref_mut()).await?
+    else {
         return Ok(Vec::new());
     };
     if let Some(w) = err_witnesses.as_deref_mut() {
@@ -783,7 +804,7 @@ async fn admit_and_witness_foreign_ability_target(
         };
         scope
     } else {
-        match resolve_ability_space_by_id(call, space_id, err_witnesses).await {
+        match resolve_ability_space_by_id(call, space_id, Some(err_witnesses)).await {
             Ok(ctx) => {
                 space_cache.insert(space_id.clone(), Some(ctx.clone()));
                 ctx
@@ -868,25 +889,37 @@ fn check_static_foreign_ability_space_id(
 async fn confine_ability_space_history(
     call: &ToolCallContext<'_>,
     history: HistoryScope,
-    err_witnesses: &mut AbilityErrorWitnesses,
+    err_witnesses: Option<&mut AbilityErrorWitnesses>,
 ) -> Result<SpaceContext, PortError> {
     require_static_foreign_ability_grant(call, &history.space_id)?;
     let non_primary = call.is_in_app() && is_non_primary_ability_space(call, &history.space_id);
     match call.confined_space(history.clone()).await {
         Ok(ctx) => Ok(ctx),
         Err(err) if is_incarnation_mismatch(&err) && non_primary => {
+            if call.has_personal_source_mismatch() {
+                return Err(err);
+            }
+            let Some(witnesses) = err_witnesses else {
+                return Err(DomainError::ResourceNotFound.into());
+            };
             match session::space(call, &history.space_id).await {
                 Ok(fresh_ctx) => {
                     let mut tmp_cache = std::collections::HashMap::new();
                     tmp_cache.insert(history.space_id.clone(), Some(fresh_ctx.clone()));
-                    Err(settle_foreign_incarnation_mismatch(
+                    Err(Box::pin(settle_foreign_incarnation_mismatch(
                         call,
                         &fresh_ctx,
                         &mut tmp_cache,
-                        err_witnesses,
+                        witnesses,
                         err,
-                    )
+                    ))
                     .await)
+                }
+                Err(refresh_err)
+                    if is_incarnation_mismatch(&refresh_err)
+                        && call.has_personal_source_mismatch() =>
+                {
+                    Err(refresh_err)
                 }
                 Err(refresh_err)
                     if corpus::hidden(&refresh_err) || is_incarnation_mismatch(&refresh_err) =>
@@ -894,14 +927,18 @@ async fn confine_ability_space_history(
                     Err(DomainError::ResourceNotFound.into())
                 }
                 Err(refresh_err) => {
-                    err_witnesses.record_skill_space(call, &history.space_id);
+                    witnesses.record_skill_space(call, &history.space_id);
                     Err(refresh_err)
                 }
             }
         }
         Err(err) => {
-            if non_primary && !corpus::hidden(&err) {
-                err_witnesses.record_skill_space(call, &history.space_id);
+            if non_primary
+                && !corpus::hidden(&err)
+                && !call.has_personal_source_mismatch()
+                && let Some(witnesses) = err_witnesses
+            {
+                witnesses.record_skill_space(call, &history.space_id);
             }
             Err(err)
         }
@@ -911,20 +948,29 @@ async fn confine_ability_space_history(
 async fn resolve_ability_space_by_id(
     call: &ToolCallContext<'_>,
     id: &SpaceId,
-    err_witnesses: &mut AbilityErrorWitnesses,
+    err_witnesses: Option<&mut AbilityErrorWitnesses>,
 ) -> Result<SpaceContext, PortError> {
     require_static_foreign_ability_grant(call, id)?;
     let non_primary = call.is_in_app() && is_non_primary_ability_space(call, id);
     let live = match session::readable_space(call, id).await {
         Ok(live) => live,
         Err(err) => {
-            if non_primary && !corpus::hidden(&err) {
-                err_witnesses.record_skill_space(call, id);
+            if non_primary
+                && !corpus::hidden(&err)
+                && !call.has_personal_source_mismatch()
+                && let Some(witnesses) = err_witnesses
+            {
+                witnesses.record_skill_space(call, id);
             }
             return Err(err);
         }
     };
-    confine_ability_space_history(call, live.history, err_witnesses).await
+    Box::pin(confine_ability_space_history(
+        call,
+        live.history,
+        err_witnesses,
+    ))
+    .await
 }
 
 async fn resolve_ability_space_by_slug(
@@ -933,7 +979,7 @@ async fn resolve_ability_space_by_slug(
     err_witnesses: &mut AbilityErrorWitnesses,
 ) -> Result<SpaceContext, PortError> {
     let history = session::space_history_by_slug(call, space_slug).await?;
-    confine_ability_space_history(call, history, err_witnesses).await
+    confine_ability_space_history(call, history, Some(err_witnesses)).await
 }
 
 async fn resolve_ability_explicit_space(
@@ -944,7 +990,7 @@ async fn resolve_ability_explicit_space(
     if let Ok(id) = SpaceId::parse(value)
         && call.auth.spaces().contains_key(&id)
     {
-        resolve_ability_space_by_id(call, &id, err_witnesses).await
+        resolve_ability_space_by_id(call, &id, Some(err_witnesses)).await
     } else {
         check_static_foreign_ability_space_id(call, value)?;
         resolve_ability_space_by_slug(call, value, err_witnesses).await
@@ -1002,7 +1048,9 @@ async fn load_episode_for_ability(
         {
             diagnostics.push(EpisodeDiagnostic::ProjectUnavailable);
             None
-        } else if let Some(space_ctx) = cached_space_ctx(call, &hint.space_id, space_cache).await? {
+        } else if let Some(space_ctx) =
+            cached_space_ctx(call, &hint.space_id, space_cache, Some(err_witnesses)).await?
+        {
             err_witnesses.record_observed_scope(call, &space_ctx, None, Some(&hint.folder_id));
             match session::project_for_folder_in(call, &space_ctx, &hint).await {
                 Ok(_) => Some(hint),
@@ -1386,7 +1434,7 @@ async fn resolve_ability_target_scope(
         && !is_foreign_non_instance(call, &proj.space_id)
         && !call.auth.is_instance_space(&proj.space_id)
     {
-        let scope = cached_space_ctx(call, &proj.space_id, &mut space_cache)
+        let scope = cached_space_ctx(call, &proj.space_id, &mut space_cache, Some(err_witnesses))
             .await?
             .ok_or(DomainError::ResourceNotFound)?;
         err_witnesses.record_observed_scope(call, &scope, None, Some(&proj.folder_id));
@@ -1754,7 +1802,8 @@ async fn collect_candidates_in_scope(
                 continue;
             };
             let space_id = meta.reference().space_id.clone();
-            let cached = cached_space_ctx(call, &space_id, &mut space_cache).await?;
+            let cached =
+                cached_space_ctx(call, &space_id, &mut space_cache, Some(err_witnesses)).await?;
             let Some(scope) = cached else {
                 continue;
             };
@@ -1852,12 +1901,25 @@ async fn list_with_project(
                             .is_some_and(|pin| pin != space_id)))
         };
         let resolved_explicit_space = if let Some(sp) = args.space.as_deref() {
-            let resolved_space =
-                resolve_ability_explicit_space(call, sp, &mut err_witnesses).await?;
+            // Check cross-Space cursor compatibility BEFORE confining the
+            // target Space so an incompatible cursor never touches provider
+            // selection or records foreign witnesses for Space B.
+            let resolved_space = if let Ok(id) = SpaceId::parse(sp)
+                && call.auth.spaces().contains_key(&id)
+            {
+                if cross_space_mismatch(&id) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                resolve_ability_space_by_id(call, &id, Some(&mut err_witnesses)).await?
+            } else {
+                check_static_foreign_ability_space_id(call, sp)?;
+                let history = session::space_history_by_slug(call, sp).await?;
+                if cross_space_mismatch(&history.space_id) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                confine_ability_space_history(call, history, Some(&mut err_witnesses)).await?
+            };
             let space_id = resolved_space.scope().space_id.clone();
-            if cross_space_mismatch(&space_id) {
-                return Err(DomainError::ResourceNotFound.into());
-            }
             preloaded_explicit_space = Some(resolved_space);
             Some(space_id)
         } else {
@@ -1921,7 +1983,11 @@ async fn list_with_project(
             {
                 explicit.clone()
             } else {
-                resolve_ability_space_by_slug(call, space_slug, &mut err_witnesses).await?
+                let history = session::space_history_by_slug(call, space_slug).await?;
+                if cross_space_mismatch(&history.space_id) {
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                confine_ability_space_history(call, history, Some(&mut err_witnesses)).await?
             };
             let space_id = resolved_space.scope().space_id.clone();
             if cross_space_mismatch(&space_id) {
@@ -2067,8 +2133,14 @@ async fn list_with_project(
             args.scope,
             None | Some(ScopeFilter::Instance) | Some(ScopeFilter::System)
         );
-    let mut plan =
-        build_ability_scan_plan(call, target_scope, system_only, include_instance).await?;
+    let mut plan = build_ability_scan_plan(
+        call,
+        target_scope,
+        system_only,
+        include_instance,
+        &mut err_witnesses,
+    )
+    .await?;
     let current_default_space = plan.default_space.clone();
     let bound_scopes = plan.bound_scopes.clone();
 
@@ -2289,7 +2361,14 @@ async fn list_with_project(
                 || async {
                     if let Some(meta) = &item.metadata {
                         let space_id = &meta.reference().space_id;
-                        let Some(scope) = cached_space_ctx(call, space_id, &mut space_cache).await? else {
+                        let Some(scope) = cached_space_ctx(
+                            call,
+                            space_id,
+                            &mut space_cache,
+                            Some(&mut err_witnesses),
+                        )
+                        .await?
+                        else {
                             return Ok(None);
                         };
                         corpus::note_metadata(call, &scope, meta).await?;
@@ -2351,8 +2430,13 @@ async fn list_with_project(
                     }
                     if let Some(meta) = &winner.metadata {
                         let space_id = &meta.reference().space_id;
-                        let Some(scope) =
-                            cached_space_ctx(call, space_id, &mut space_cache).await?
+                        let Some(scope) = cached_space_ctx(
+                            call,
+                            space_id,
+                            &mut space_cache,
+                            Some(&mut err_witnesses),
+                        )
+                        .await?
                         else {
                             return Err(DomainError::ResourceNotFound.into());
                         };
@@ -2532,15 +2616,26 @@ pub(super) async fn parse_explicit_identity_scoped(
                 .flatten()
         });
         if let Some(space_id) = target_space {
-            let scanned_instance = std::sync::Mutex::new(None::<SpaceContext>);
+            let collected_witnesses = std::sync::Mutex::new(AbilityErrorWitnesses::default());
             let summary = Box::pin(scoped_note_identity(
                 call.registry,
                 |candidate_space| {
                     let candidate_space = candidate_space.clone();
-                    let scanned_instance = &scanned_instance;
+                    let collected_witnesses = &collected_witnesses;
                     async move {
                         if call.is_in_app() {
-                            match session::space(call, &candidate_space).await {
+                            let mut local_witnesses = AbilityErrorWitnesses::default();
+                            let resolved = resolve_ability_space_by_id(
+                                call,
+                                &candidate_space,
+                                Some(&mut local_witnesses),
+                            )
+                            .await;
+                            collected_witnesses
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner())
+                                .merge_from(local_witnesses);
+                            match resolved {
                                 Ok(ctx) => {
                                     if call.auth.is_instance_space(&candidate_space) {
                                         if ctx.auth().spaces().get(&candidate_space).is_none_or(
@@ -2548,10 +2643,19 @@ pub(super) async fn parse_explicit_identity_scoped(
                                         ) {
                                             return Ok(None);
                                         }
-                                        *scanned_instance
-                                            .lock()
-                                            .unwrap_or_else(|err| err.into_inner()) =
-                                            Some(ctx.clone());
+                                        {
+                                            let mut witnesses = collected_witnesses
+                                                .lock()
+                                                .unwrap_or_else(|err| err.into_inner());
+                                            witnesses.record_observed_scope(
+                                                call,
+                                                &ctx,
+                                                Some(DocClass::Skill),
+                                                None,
+                                            );
+                                            witnesses
+                                                .record_skill_space(call, &ctx.scope().space_id);
+                                        }
                                         call.witness_foreign_space_error(
                                             &candidate_space,
                                             super::ForeignSpaceWitnessKind::Skill,
@@ -2573,13 +2677,12 @@ pub(super) async fn parse_explicit_identity_scoped(
                 |id| allow_any_project || project.is_some_and(|p| &p.folder_id == id),
             ))
             .await;
-            if let Some(inst_ctx) = scanned_instance
-                .into_inner()
-                .unwrap_or_else(|err| err.into_inner())
-                && let Some(witnesses) = err_witnesses
-            {
-                witnesses.record_observed_scope(call, &inst_ctx, Some(DocClass::Skill), None);
-                witnesses.record_skill_space(call, &inst_ctx.scope().space_id);
+            if let Some(witnesses) = err_witnesses {
+                witnesses.merge_from(
+                    collected_witnesses
+                        .into_inner()
+                        .unwrap_or_else(|err| err.into_inner()),
+                );
             }
             let summary = summary?.ok_or(DomainError::ResourceNotFound)?;
             return Ok(Some(ExplicitAbility::Loaded(Box::new(summary))));
@@ -2819,7 +2922,7 @@ async fn resolve_ability(
     }
 
     let wanted = normalize_ability_name(selector)?;
-    let plan = build_ability_scan_plan(call, target_scope, false, true).await?;
+    let plan = build_ability_scan_plan(call, target_scope, false, true, err_witnesses).await?;
     let (candidates, project, mut space_cache) =
         collect_candidates_in_scope(call, plan, false, false, err_witnesses).await?;
     let matches: Vec<AbilitySummary> = candidates
@@ -2897,7 +3000,7 @@ async fn read_ability_body(
         AbilityIdentity::Note { note } => {
             let ctx = match err_witnesses.as_deref_mut() {
                 Some(witnesses) => {
-                    resolve_ability_space_by_id(call, &note.space_id, witnesses).await?
+                    resolve_ability_space_by_id(call, &note.space_id, Some(witnesses)).await?
                 }
                 None => session::space(call, &note.space_id).await?,
             };
@@ -2984,6 +3087,7 @@ async fn cached_space_ctx(
     call: &ToolCallContext<'_>,
     space_id: &SpaceId,
     space_cache: &mut std::collections::HashMap<SpaceId, Option<SpaceContext>>,
+    err_witnesses: Option<&mut AbilityErrorWitnesses>,
 ) -> Result<Option<SpaceContext>, PortError> {
     if let Some(entry) = space_cache.get(space_id) {
         return entry
@@ -2991,7 +3095,7 @@ async fn cached_space_ctx(
             .map(|scope| call.refresh_space(scope))
             .transpose();
     }
-    let fetched = match session::space(call, space_id).await {
+    let fetched = match Box::pin(resolve_ability_space_by_id(call, space_id, err_witnesses)).await {
         Ok(scope) => Some(scope),
         Err(err) if corpus::hidden(&err) => None,
         Err(err) => return Err(err),
@@ -3032,10 +3136,18 @@ async fn witness_ambiguous_abilities(
     let mut verified_spaces = Vec::with_capacity(by_space.len());
     for (space_id, space_candidates) in by_space {
         call.invalidate_provider_selection(&space_id);
-        let Some(scope) = cached_space_ctx(call, &space_id, space_cache).await? else {
+        let Some(scope) =
+            cached_space_ctx(call, &space_id, space_cache, err_witnesses.as_deref_mut()).await?
+        else {
             return Ok(false);
         };
-        let scope = match call.confine_scope(scope).await {
+        let scope = match confine_ability_space_history(
+            call,
+            scope.scope().clone(),
+            err_witnesses.as_deref_mut(),
+        )
+        .await
+        {
             Ok(confined) => confined,
             Err(err) if corpus::hidden(&err) => return Ok(false),
             Err(err) => return Err(err),
@@ -3158,7 +3270,7 @@ async fn record_omitted_skill_metadata(
                     return Ok(false);
                 };
                 let Some(primary_ctx) =
-                    cached_space_ctx(call, &iap.primary_space, space_cache).await?
+                    cached_space_ctx(call, &iap.primary_space, space_cache, None).await?
                 else {
                     return Ok(false);
                 };
@@ -3181,7 +3293,7 @@ async fn record_omitted_skill_metadata(
             let Some(meta) = &skill.metadata else {
                 return Ok(false);
             };
-            let Some(ctx) = cached_space_ctx(call, &note.space_id, space_cache).await? else {
+            let Some(ctx) = cached_space_ctx(call, &note.space_id, space_cache, None).await? else {
                 return Ok(false);
             };
             match corpus::note_metadata(call, &ctx, meta).await {
@@ -3354,8 +3466,13 @@ where
                                 )
                                 .await?;
                             }
-                            let Some(ctx) =
-                                cached_space_ctx(call, &space, &mut in_app_space_cache).await?
+                            let Some(ctx) = cached_space_ctx(
+                                call,
+                                &space,
+                                &mut in_app_space_cache,
+                                err_witnesses.as_deref_mut(),
+                            )
+                            .await?
                             else {
                                 continue;
                             };
@@ -3490,9 +3607,13 @@ where
                                     continue;
                                 };
                                 let space_id = meta.reference().space_id.clone();
-                                let Some(refreshed) =
-                                    cached_space_ctx(call, &space_id, &mut in_app_space_cache)
-                                        .await?
+                                let Some(refreshed) = cached_space_ctx(
+                                    call,
+                                    &space_id,
+                                    &mut in_app_space_cache,
+                                    err_witnesses.as_deref_mut(),
+                                )
+                                .await?
                                 else {
                                     continue;
                                 };
@@ -4230,7 +4351,9 @@ async fn load_pinned_role_snapshot(
                 }
                 return Err(DomainError::ResourceNotFound.into());
             }
-            let ctx = session::space(call, &note.space_id).await?;
+            let ctx =
+                resolve_ability_space_by_id(call, &note.space_id, err_witnesses.as_deref_mut())
+                    .await?;
             let role_project = match &role.scope {
                 AbilityScope::Project(project) => Some(&project.folder_id),
                 AbilityScope::Space(_) | AbilityScope::Instance | AbilityScope::System => None,
@@ -4238,7 +4361,7 @@ async fn load_pinned_role_snapshot(
             if let Some(witnesses) = err_witnesses.as_deref_mut() {
                 witnesses.record_observed_scope(call, &ctx, Some(DocClass::Skill), role_project);
             }
-            let snapshot = call
+            let snapshot = match call
                 .registry
                 .engine
                 .get_note(
@@ -4249,7 +4372,30 @@ async fn load_pinned_role_snapshot(
                         causal: CausalBasis::Await(Default::default()),
                     },
                 )
-                .await?;
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(err)
+                    if is_incarnation_mismatch(&err)
+                        && call.is_in_app()
+                        && is_non_primary_ability_space(call, &note.space_id) =>
+                {
+                    if let Some(witnesses) = err_witnesses.as_deref_mut() {
+                        let mut tmp_cache = std::collections::HashMap::new();
+                        tmp_cache.insert(note.space_id.clone(), Some(ctx.clone()));
+                        return Err(settle_foreign_incarnation_mismatch(
+                            call,
+                            &ctx,
+                            &mut tmp_cache,
+                            witnesses,
+                            err,
+                        )
+                        .await);
+                    }
+                    return Err(DomainError::ResourceNotFound.into());
+                }
+                Err(err) => return Err(err),
+            };
             let metadata = snapshot.document.metadata();
             if snapshot.document.reference() != note
                 || snapshot.document.revision() != &role.revision

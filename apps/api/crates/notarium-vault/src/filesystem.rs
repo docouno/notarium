@@ -34,7 +34,7 @@ use windows as platform;
 
 pub(crate) use recovery::CaptureCleanup;
 pub(crate) fn open_private_state_dir(parent: &Dir, name: &str) -> io::Result<Dir> {
-    let dir = roots::open_or_create_private_dir(parent, OsStr::new(name))?;
+    let (dir, _) = roots::open_or_create_private_dir(parent, OsStr::new(name))?;
     platform::verify_private_dir(&dir)?;
     Ok(dir)
 }
@@ -63,28 +63,15 @@ impl PreparedGenerationDir {
         let space = open_private_state_dir(private, &space_dir)?;
         let space_identity = platform::directory_identity(&space)?;
         let gen_name = OsStr::new(&generation_dir);
-        let (dir, created) = roots::open_or_create_private_dir_with_created(&space, gen_name)?;
+        let (dir, created) = roots::open_or_create_private_dir(&space, gen_name)?;
         let generation_identity = match platform::verify_private_dir(&dir)
             .and_then(|()| platform::directory_identity(&dir))
         {
             Ok(identity) => identity,
             Err(error) => {
-                if created {
-                    let same_entry = match (
-                        platform::directory_identity(&dir),
-                        platform::open_child_dir(&space, gen_name).and_then(|current| {
-                            platform::require_same_mount(&space, &current)?;
-                            platform::directory_identity(&current)
-                        }),
-                    ) {
-                        (Ok(opened), Ok(current)) => opened == current,
-                        _ => false,
-                    };
+                if created && let Ok(opened_id) = platform::directory_identity(&dir) {
                     drop(dir);
-                    if same_entry {
-                        let _ = space.remove_dir(gen_name);
-                        let _ = sync_dir(&space);
-                    }
+                    let _ = roots::remove_verified_empty_dir(&space, gen_name, opened_id);
                 }
                 return Err(error);
             }
@@ -128,18 +115,11 @@ impl PreparedGenerationDir {
         {
             return;
         }
-        let Ok(dir) = platform::open_child_dir(&space, OsStr::new(&self.generation_dir)) else {
-            return;
-        };
-        if platform::require_same_mount(&space, &dir).is_err()
-            || platform::directory_identity(&dir).ok() != Some(self.generation_identity)
-        {
-            return;
-        }
-        drop(dir);
-        if space.remove_dir(&self.generation_dir).is_ok() {
-            let _ = sync_dir(&space);
-        }
+        let _ = roots::remove_verified_empty_dir(
+            &space,
+            OsStr::new(&self.generation_dir),
+            self.generation_identity,
+        );
     }
 }
 pub use roots::{ValidatedRoots, platform_data_root};

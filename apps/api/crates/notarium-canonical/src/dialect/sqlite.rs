@@ -359,7 +359,7 @@ pub async fn observe_sqlite_canonical_witness(
     let Ok(epoch_version) = u32::try_from(epoch_raw) else {
         return MarkerObservation::Invalid;
     };
-    let Ok(installation_id) = InstallationId::parse(&installation_raw) else {
+    let Ok(installation_id) = InstallationId::parse_v1(&installation_raw) else {
         return MarkerObservation::Invalid;
     };
     let state = match state_raw.as_str() {

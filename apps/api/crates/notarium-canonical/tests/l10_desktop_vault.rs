@@ -5329,11 +5329,273 @@ async fn ensure_suffix_replay_rejects_tampered_revision_parent_and_incarnation()
     .unwrap();
     drop(conn);
     let replayed = store
-        .create_note_at(ctx, cmd)
+        .create_note_at(ctx.clone(), cmd)
         .await
         .expect("EnsureSuffix replay with intact revision metadata must succeed");
     assert!(replayed.replayed);
     assert_eq!(replayed.value, created.value);
 
+    // 4. `NoteDestination::Existing` replay must ALSO run
+    //    `verify_placement_replay_revision_tx` and reject tampered revision metadata.
+    let existing_note_id = NoteId::from_bytes([0x62; 16]);
+    let existing_cmd = mutation(
+        &ctx,
+        CreateNoteAt {
+            folder_page: false,
+            note: existing_note_id,
+            destination: NoteDestination::Existing(None),
+            slug: "placed-existing".into(),
+            class: DocClass::UserDoc,
+            carrier: "# Placed Existing\n".into(),
+        },
+    );
+    let existing_created = store
+        .create_note_at(ctx.clone(), existing_cmd.clone())
+        .await
+        .expect("initial Existing create_note_at must succeed");
+    assert!(!existing_created.replayed);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let orig_existing_meta: Vec<u8> = conn
+        .query_row(
+            "SELECT metadata_msgpack FROM revisions WHERE space_id = ?1 AND rev_id = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                existing_created.value.revision.as_str()
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut env =
+        notarium_canonical::codec::RevisionMetadataEnvelope::decode(&orig_existing_meta).unwrap();
+    if let notarium_canonical::codec::RevisionMetadataPayload::Note(ref mut note_meta) = env.payload
+    {
+        note_meta.parent_folder_id = FolderId::from_bytes([0xee; 16]);
+    } else {
+        panic!("expected Note revision metadata");
+    }
+    conn.execute(
+        "UPDATE revisions SET metadata_msgpack = ?3 WHERE space_id = ?1 AND rev_id = ?2",
+        rusqlite::params![
+            ctx.scope().space_id.as_str(),
+            existing_created.value.revision.as_str(),
+            env.encode().unwrap().as_slice()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    let existing_err = store.create_note_at(ctx, existing_cmd).await.expect_err(
+        "Existing create_note_at replay with tampered parent_folder_id must fail closed",
+    );
+    assert!(
+        matches!(existing_err, PortError::Internal(_)),
+        "expected Internal on Existing replay parent mismatch, got {existing_err:?}"
+    );
+
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_mint_and_purge_recovers_live_and_scrubbed_and_rejects_out_of_bounds() {
+    let root = TempDataRoot::new("mint-and-purge-recovery");
+    let config = CanonicalConfig::local_default(sample_installation_id(33), root.data_root());
+    let (store, runtime) = CanonicalRuntime::open(config.clone()).await.unwrap();
+    let ctx = seed_space(&store).await;
+    let armor = include_str!("../../notarium-syntax/tests/fixtures/age-v1.asc");
+    let encrypted =
+        format!("---\nclass: encrypted-note\n---\n\n\x60\x60\x60age\n{armor}\x60\x60\x60\n");
+
+    // 1. Live-successor recovery: interrupt mint_and_purge right after Step 1
+    //    (pending_purges has full detail bytes with live new_note_rev while
+    //    command_receipts.sanitized_envelope_msgpack has zeroed RevisionId).
+    //    Reopening CanonicalRuntime must recover and complete the pending purge.
+    let old_live = store
+        .create_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(70),
+                    parent: None,
+                    slug: "mint-recover-live".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Recover Live\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let new_live_id = sample_note_id(71);
+    let mint_live_cmd = mutation(
+        &ctx,
+        MintAndPurge {
+            old_note: old_live.value.note.clone(),
+            expected_revision: old_live.value.revision.clone(),
+            new_note: new_live_id.clone(),
+            new_slug: Some("mint-recover-live-enc".into()),
+            encrypted_carrier: encrypted.clone(),
+        },
+    );
+    store
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = store
+        .mint_and_purge(ctx.clone(), mint_live_cmd.clone())
+        .await
+        .expect_err("simulated crash after Step 1 must interrupt mint_and_purge");
+    runtime.shutdown().await.unwrap();
+
+    let (store2, runtime2) = CanonicalRuntime::open(config.clone()).await.expect(
+        "CanonicalRuntime::open must recover interrupted mint_and_purge with live successor",
+    );
+    let replayed_live = store2
+        .mint_and_purge(ctx.clone(), mint_live_cmd)
+        .await
+        .expect("replaying recovered mint_and_purge must succeed");
+    assert!(replayed_live.replayed);
+    assert_eq!(replayed_live.value.new_note.note, new_live_id);
+    assert_ne!(
+        replayed_live.value.new_note.revision,
+        notarium_core::ids::RevisionId::from_bytes([0u8; 16])
+    );
+
+    // 2. Step 5c scrubbed-successor recovery: interrupt mint_and_purge #2, then
+    //    purge its successor (scrubbing command_receipts.response_payload_id,
+    //    pending_purges.sanitized_response_msgpack, and new_note_rev_id), then
+    //    reopen CanonicalRuntime; recovery must still complete cleanly.
+    let old_scrub = store2
+        .create_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(72),
+                    parent: None,
+                    slug: "mint-recover-scrub".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Recover Scrub\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let new_scrub_id = sample_note_id(73);
+    let mint_scrub_cmd = mutation(
+        &ctx,
+        MintAndPurge {
+            old_note: old_scrub.value.note.clone(),
+            expected_revision: old_scrub.value.revision.clone(),
+            new_note: new_scrub_id.clone(),
+            new_slug: Some("mint-recover-scrub-enc".into()),
+            encrypted_carrier: encrypted.clone(),
+        },
+    );
+    store2
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = store2
+        .mint_and_purge(ctx.clone(), mint_scrub_cmd.clone())
+        .await
+        .expect_err("simulated crash after Step 1 must interrupt second mint_and_purge");
+    let _ = store2
+        .delete_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                DeleteNote {
+                    note: new_scrub_id.clone(),
+                    disposition: notarium_core::ports::DeleteDisposition::Purge,
+                },
+            ),
+        )
+        .await
+        .expect("purging successor note must succeed and scrub Step 5c receipt");
+    runtime2.shutdown().await.unwrap();
+
+    let (store3, runtime3) = CanonicalRuntime::open(config.clone())
+        .await
+        .expect("CanonicalRuntime::open must recover interrupted mint_and_purge after Step 5c successor scrub");
+
+    // 3. Out-of-bounds pending_purges (canonical_seq > space.last_seq) must fail
+    //    recovery BEFORE `RetirementSelection::All` retires its pending blobs.
+    let old_oob = store3
+        .create_note(
+            ctx.clone(),
+            mutation(
+                &ctx,
+                CreateNote {
+                    folder_page: false,
+                    note: sample_note_id(74),
+                    parent: None,
+                    slug: "mint-oob".into(),
+                    class: DocClass::UserDoc,
+                    carrier: "# Out Of Bounds\n".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let oob_purge = mutation(
+        &ctx,
+        DeleteNote {
+            note: old_oob.value.note.clone(),
+            disposition: notarium_core::ports::DeleteDisposition::Purge,
+        },
+    );
+    store3
+        .writer_faults()
+        .unwrap()
+        .drop_commit_response_once
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = store3
+        .delete_note(ctx.clone(), oob_purge.clone())
+        .await
+        .expect_err("simulated crash after Step 1 must leave pending_purges row");
+    runtime3.shutdown().await.unwrap();
+
+    let db_path = root.data_root().canonical();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let updated = conn
+        .execute(
+            "UPDATE pending_purges SET canonical_seq = canonical_seq + 100
+             WHERE space_id = ?1 AND idempotency_key = ?2",
+            rusqlite::params![
+                ctx.scope().space_id.as_str(),
+                oob_purge.identity.key.as_str()
+            ],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    drop(conn);
+
+    let oob_err = match CanonicalRuntime::open(config).await {
+        Ok((_, rt)) => {
+            rt.shutdown().await.unwrap();
+            panic!("out-of-bounds pending_purges row must fail recovery closed");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        matches!(oob_err, PortError::Internal(_)),
+        "expected Internal on out-of-bounds pending_purges row, got {oob_err:?}"
+    );
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let pending_blobs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM blob_retirements
+             WHERE space_id = ?1 AND status <> 'completed'
+               AND purge_id = (SELECT purge_id FROM pending_purges WHERE space_id = ?1 AND idempotency_key = ?2)",
+            rusqlite::params![ctx.scope().space_id.as_str(), oob_purge.identity.key.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        pending_blobs >= 1,
+        "out-of-bounds pending_purges must fail BEFORE RetirementSelection::All retires its blobs"
+    );
 }

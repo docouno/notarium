@@ -541,7 +541,7 @@ async fn narrow_auth_for_provider_tx(
         default_model: resource
             .default_model
             .as_deref()
-            .and_then(|value| ModelProfileId::parse(value).ok()),
+            .and_then(|value| ModelProfileId::parse_v1(value).ok()),
         runtime_epochs: runtime_epochs(&resource, credential.as_ref())?,
         completion: CompletionModelLimits {
             max_input_tokens: loaded.model.max_input_tokens,
@@ -555,7 +555,7 @@ async fn narrow_auth_for_provider_tx(
             credential: resource
                 .credential_id
                 .as_deref()
-                .map(CredentialId::parse)
+                .map(CredentialId::parse_v1)
                 .transpose()?,
             credential_version: credential.as_ref().map_or(0, |row| row.revision as u64),
         },
@@ -666,7 +666,7 @@ fn finish_search_candidate(
         credential: row.credential_runtime_epoch.map(epoch).transpose()?,
     };
     Ok(Some(ResolvedSearchEmbeddingModel {
-        provider: ProviderResourceId::parse(&row.resource_id)?,
+        provider: ProviderResourceId::parse_v1(&row.resource_id)?,
         model: loaded.model.id,
         dimension,
         max_input_tokens: loaded.model.max_input_tokens,
@@ -1031,7 +1031,7 @@ pub(super) async fn policy(
     }
     Ok(PolicyAdmission {
         policy: ProviderPolicy {
-            provider: ProviderResourceId::parse(&resource.id)?,
+            provider: ProviderResourceId::parse_v1(&resource.id)?,
             audience,
             allowed_classes,
         },
@@ -1564,7 +1564,7 @@ impl ProviderService {
                 let owner_auth_version = rows!(tx,(i64,),fetch_optional,"SELECT auth_version FROM users WHERE user_id=$1 AND disabled_at IS NULL","SELECT auth_version FROM v1_control.users WHERE user_id=$1 AND disabled_at IS NULL";&resource.owner_id)?.ok_or_else(unavailable)?.0;
                 let credential=credential_for_selection(tx,&resource).await.map_err(unavailable_if_missing)?;
                 let credential_epoch=credential.as_ref().map(|row| row.consent_epoch);
-                let model_id=model_id.or_else(||resource.default_model.as_deref().and_then(|value|ModelProfileId::parse(value).ok())).ok_or_else(unavailable)?;
+                let model_id=model_id.or_else(||resource.default_model.as_deref().and_then(|value|ModelProfileId::parse_v1(value).ok())).ok_or_else(unavailable)?;
                 let loaded=model_info(&model_read(tx,&resource.id,model_id.as_str()).await.map_err(unavailable_if_missing)?)?;
                 if !matches_preference_kind(&loaded.model.kind, request.kind) {
                     return Err(unavailable());
@@ -1591,7 +1591,7 @@ impl ProviderService {
                     owner: PrincipalId::parse(&resource.owner_id)?,
                     owner_version: owner_auth_version as u64,
                     resource_version: resource.revision as u64,
-                    credential: resource.credential_id.as_deref().map(CredentialId::parse).transpose()?,
+                    credential: resource.credential_id.as_deref().map(CredentialId::parse_v1).transpose()?,
                     credential_version: credential.as_ref().map_or(0, |row| row.revision as u64),
                 };
                 Ok(ProviderSelection{
@@ -1626,13 +1626,13 @@ impl ProviderService {
                     return Err(invalid(ValidationReason::BudgetExceeded));
                 }
                 if candidates.len() == 1 {
-                    let id = ProviderResourceId::parse(&candidates[0].0)?;
+                    let id = ProviderResourceId::parse_v1(&candidates[0].0)?;
                     return admit_candidate(tx.inner_mut(), id, Some(model)).await;
                 }
                 let mut admitted: Option<ProviderSelection> = None;
                 let mut saw_consent_required = false;
                 for (raw_id,) in candidates {
-                    let id = ProviderResourceId::parse(&raw_id)?;
+                    let id = ProviderResourceId::parse_v1(&raw_id)?;
                     match admit_candidate(tx.inner_mut(), id, Some(model.clone())).await {
                         Ok(selection) => {
                             if admitted.is_some() {
@@ -1661,8 +1661,8 @@ impl ProviderService {
                 }
             } else {
                 let preferred=self.preference(tx.inner_mut(),&auth,&space.space.id,request.project.as_ref(),wanted_kind).await?;
-                let id = ProviderResourceId::parse(&preferred.resource_id)?;
-                let model_id = ModelProfileId::parse(&preferred.model_id)?;
+                let id = ProviderResourceId::parse_v1(&preferred.resource_id)?;
+                let model_id = ModelProfileId::parse_v1(&preferred.model_id)?;
                 admit_candidate(tx.inner_mut(), id, Some(model_id)).await
             }
         },CommitEffect::NotCommitted).await?;
@@ -1778,36 +1778,28 @@ impl ProviderService {
             ),
         };
         let command = Command::new(request.identity, "set-provider-preference", &input)?;
+        ProviderResourceId::parse_v1(input.resource.as_str())?;
+        ModelProfileId::parse_v1(input.model.as_str())?;
         let auth = ctx.auth().clone();
-        let auth_replay = auth.clone();
-        let auth_fresh = auth.clone();
-        let target_space_replay = target_space.clone();
-        let target_space_fresh = target_space;
+        let auth_check = auth.clone();
         let expected_input = input.clone();
         let clock = self.control.clock.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate_replay_authorized(
+        self.mutate_inner(
             ctx,
             command,
-            move |tx, _, saved: &SetProviderPreference| {
+            super::super::authority::ManagerScope::Full,
+            move |tx, _, replayed: Option<&SetProviderPreference>| {
                 Box::pin(async move {
-                    if let Some(space_id) = &target_space_replay {
+                    if let Some(space_id) = &target_space {
                         super::super::spaces::admission(tx, space_id, true).await?;
-                        check_member(tx, &auth_replay, space_id).await?;
-                        require_owner(tx, &auth_replay, space_id).await?;
+                        check_member(tx, &auth_check, space_id).await?;
+                        require_owner(tx, &auth_check, space_id).await?;
                     }
-                    if saved != &expected_input {
+                    if let Some(saved) = replayed
+                        && saved != &expected_input
+                    {
                         return Err(invalid(ValidationReason::InvalidState));
-                    }
-                    Ok(())
-                })
-            },
-            move |tx, _| {
-                Box::pin(async move {
-                    if let Some(space_id) = &target_space_fresh {
-                        super::super::spaces::admission(tx, space_id, true).await?;
-                        check_member(tx, &auth_fresh, space_id).await?;
-                        require_owner(tx, &auth_fresh, space_id).await?;
                     }
                     Ok(())
                 })

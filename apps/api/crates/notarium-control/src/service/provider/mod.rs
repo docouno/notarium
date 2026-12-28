@@ -168,48 +168,31 @@ impl ProviderService {
             + Send
             + 'a,
     {
-        self.mutate_authorized_inner(
+        self.mutate_inner(
             ctx,
             command,
-            false,
-            |_, _| Box::pin(async { Ok(()) }),
+            ManagerScope::Full,
+            |_, _, _| Box::pin(async { Ok(()) }),
             apply,
         )
     }
-    fn mutate_authorized_scoped<'a, T, A, F>(
+    async fn mutate_inner<'a, T, A, F>(
         &'a self,
         ctx: AccountContext,
         command: Command,
+        scope: ManagerScope,
         authorize: A,
-        apply: F,
-    ) -> impl std::future::Future<Output = Result<ControlCommit<T>, PortError>> + Send + 'a
-    where
-        T: Serialize + DeserializeOwned + Send + Sync + 'static,
-        A: for<'tx> FnOnce(&'tx mut Transaction, &'tx UsersRow) -> PortFuture<'tx, ()> + Send + 'a,
-        F: for<'tx> FnOnce(
-                &'tx mut Transaction,
-                &'tx UsersRow,
-                i64,
-            ) -> PortFuture<'tx, (T, Vec<(RevocationSelector, i64)>)>
-            + Send
-            + 'a,
-    {
-        self.mutate_authorized_inner(ctx, command, true, authorize, apply)
-    }
-    async fn mutate_replay_authorized<'a, T, AR, AF, F>(
-        &'a self,
-        ctx: AccountContext,
-        command: Command,
-        authorize_replay: AR,
-        authorize_fresh: AF,
         apply: F,
     ) -> Result<ControlCommit<T>, PortError>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
-        AR: for<'tx> FnOnce(&'tx mut Transaction, &'tx UsersRow, &'tx T) -> PortFuture<'tx, ()>
+        A: for<'tx> FnOnce(
+                &'tx mut Transaction,
+                &'tx UsersRow,
+                Option<&'tx T>,
+            ) -> PortFuture<'tx, ()>
             + Send
             + 'a,
-        AF: for<'tx> FnOnce(&'tx mut Transaction, &'tx UsersRow) -> PortFuture<'tx, ()> + Send + 'a,
         F: for<'tx> FnOnce(
                 &'tx mut Transaction,
                 &'tx UsersRow,
@@ -227,28 +210,24 @@ impl ProviderService {
                 async {
                     let (_, owner) = self
                         .control
-                        .manager_impl(
-                            tx.inner_mut(),
-                            ctx.auth(),
-                            ctx.auth().principal(),
-                            ManagerScope::Full,
-                        )
+                        .manager_impl(tx.inner_mut(), ctx.auth(), ctx.auth().principal(), scope)
                         .await?;
                     if let Some((revision, saved)) = command.replay::<T>(tx.inner_mut()).await? {
-                        authorize_replay(tx.inner_mut(), &owner, &saved.value).await?;
+                        authorize(tx.inner_mut(), &owner, Some(&saved.value)).await?;
                         return Ok((revision, saved, Vec::new(), true));
                     }
-                    authorize_fresh(tx.inner_mut(), &owner).await?;
+                    authorize(tx.inner_mut(), &owner, None).await?;
                     expect_revision(&owner, command.identity.expected)?;
                     let now = self.control.clock.now_ms()?;
                     let (value, selectors) = apply(tx.inner_mut(), &owner, now).await?;
                     let revision = next(owner.revision)?;
                     execute!(tx.inner_mut(), "UPDATE users SET revision=$1 WHERE user_id=$2", "UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&owner.user_id)?;
-                    let mut events = Vec::new();
-                    for (selector, version) in selectors {
+                    let mut events = Vec::with_capacity(selectors.len());
+                    for (idx, (selector, version)) in selectors.into_iter().enumerate() {
                         events.push(
-                            super::outbox::enqueue(
+                            super::outbox::enqueue_at(
                                 tx.inner_mut(),
+                                command.revocation_event_id(idx),
                                 selector,
                                 RevocationReason::PermissionChanged,
                                 version,
@@ -266,73 +245,6 @@ impl ProviderService {
                 CommitEffect::NotCommitted,
             )
             .await?;
-        if replayed {
-            budget.rollback_tx(tx).await;
-        } else {
-            self.control
-                .commit_revocations(tx, &budget, &enqueued)
-                .await?;
-        }
-        self.control
-            .flush_pending_events(&budget, &saved.events, &enqueued)
-            .await?;
-        Ok(ControlCommit {
-            revision,
-            value: saved.value,
-            replayed,
-        })
-    }
-    async fn mutate_authorized_inner<T, A, F>(
-        &self,
-        ctx: AccountContext,
-        command: Command,
-        scoped: bool,
-        authorize: A,
-        apply: F,
-    ) -> Result<ControlCommit<T>, PortError>
-    where
-        T: Serialize + DeserializeOwned + Send + 'static,
-        A: for<'tx> FnOnce(&'tx mut Transaction, &'tx UsersRow) -> PortFuture<'tx, ()> + Send,
-        F: for<'tx> FnOnce(
-                &'tx mut Transaction,
-                &'tx UsersRow,
-                i64,
-            ) -> PortFuture<'tx, (T, Vec<(RevocationSelector, i64)>)>
-            + Send,
-    {
-        ctx.auth().authorize_human_management()?;
-        command.require(ctx.auth().principal(), ctx.auth().principal())?;
-        let budget = OperationBudget::new(ctx.budget.clone());
-        let mut tx = self.control.store.write(budget.clone()).await?;
-        let (revision, saved, enqueued, replayed) = budget.run(async {
-            let scope = if scoped {
-                ManagerScope::TargetScoped
-            } else {
-                ManagerScope::Full
-            };
-            let (_, owner) = self
-                .control
-                .manager_impl(tx.inner_mut(), ctx.auth(), ctx.auth().principal(), scope)
-                .await?;
-            authorize(tx.inner_mut(), &owner).await?;
-            if let Some((revision, saved)) = command.replay::<T>(tx.inner_mut()).await? {
-                return Ok((revision, saved, Vec::new(), true));
-            }
-            expect_revision(&owner, command.identity.expected)?;
-            let now = self.control.clock.now_ms()?;
-            let (value, selectors) = apply(tx.inner_mut(), &owner, now).await?;
-            let revision = next(owner.revision)?;
-            execute!(tx.inner_mut(), "UPDATE users SET revision=$1 WHERE user_id=$2", "UPDATE v1_control.users SET revision=$1 WHERE user_id=$2";revision,&owner.user_id)?;
-            let mut events = Vec::new();
-            for (selector, version) in selectors {
-                events.push(super::outbox::enqueue(tx.inner_mut(), selector, RevocationReason::PermissionChanged, version, now).await?);
-            }
-            let revision = notarium_core::ids::ControlRevision::new(revision as u64)?;
-            let enqueued = events.clone();
-            let saved = SavedResult { value, events };
-            command.save(tx.inner_mut(), revision, &saved, now).await?;
-            Ok((revision, saved, enqueued, false))
-        }, CommitEffect::NotCommitted).await?;
         if replayed {
             budget.rollback_tx(tx).await;
         } else {

@@ -19086,41 +19086,52 @@ async fn incarnation_destination_and_ability_regressions(
         );
         let inst_ref = AbilityIdentity::Note {
             note: notarium_core::model::NoteRef {
-                space_id: inst_space_id,
+                space_id: inst_space_id.clone(),
                 note_id: scoped_note(15, 4),
             },
         }
         .mute_key();
-        let (inst_err, inst_egress) = *inst_reg
-            .call_personal_tool_with_egress_for_test(
-                McpInvocationContext {
-                    account: AccountContext::new(case.run(PROPOSAL), budget()),
-                    target: EgressTarget::InAppProvider {
-                        provider: foreign_prov.resource.id.clone(),
-                        model: foreign_prov.model.clone(),
-                        primary_project: None,
-                    },
-                    request_key: scoped_key(15, 4),
-                },
-                binding.clone(),
-                "get_ability",
-                json!({"ref": inst_ref}),
-            )
-            .await
-            .err()
-            .expect("personal get_ability on explicit Instance ref with swapped primary incarnation must fail");
-        assert!(
-            matches!(
-                inst_err,
-                PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
-                    if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+        for (args, key_byte, label) in [
+            (json!({"ref": inst_ref}), 4u8, "implicit space"),
+            (
+                json!({"ref": inst_ref, "space": inst_space_id.as_str()}),
+                5u8,
+                "explicit Instance space",
             ),
-            "expected HistoryIncarnationMismatch on personal get_ability Instance ref, got {inst_err:?}"
-        );
-        assert!(
-            inst_egress.is_empty(),
-            "stale primary personal get_ability on Instance ref must emit empty egress: {inst_egress:?}"
-        );
+        ] {
+            let (inst_err, inst_egress) = *inst_reg
+                .call_personal_tool_with_egress_for_test(
+                    McpInvocationContext {
+                        account: AccountContext::new(case.run(PROPOSAL), budget()),
+                        target: EgressTarget::InAppProvider {
+                            provider: foreign_prov.resource.id.clone(),
+                            model: foreign_prov.model.clone(),
+                            primary_project: None,
+                        },
+                        request_key: scoped_key(15, key_byte),
+                    },
+                    binding.clone(),
+                    "get_ability",
+                    args,
+                )
+                .await
+                .err()
+                .expect(
+                    "personal get_ability on explicit Instance ref with swapped primary incarnation must fail",
+                );
+            assert!(
+                matches!(
+                    inst_err,
+                    PortError::Domain(DomainError::ValidationFailed { ref diagnostic })
+                        if diagnostic.reason == ValidationReason::HistoryIncarnationMismatch
+                ),
+                "expected HistoryIncarnationMismatch on personal get_ability Instance ref ({label}), got {inst_err:?}"
+            );
+            assert!(
+                inst_egress.is_empty(),
+                "stale primary personal get_ability on Instance ref ({label}) must emit empty egress: {inst_egress:?}"
+            );
+        }
         assert_eq!(
             inst_selects.load(Ordering::SeqCst),
             0,
@@ -19764,11 +19775,32 @@ async fn incarnation_destination_and_ability_regressions(
         .await
         .unwrap();
     let slug12_human = AccountContext::new(slug12_owner.auth().clone(), budget());
+    // Seed 2 project abilities in `twelveslugab/sub` so cursor continuation
+    // and `get_ability` are exercised alongside single-page `list_abilities`.
+    for i in 0u8..2u8 {
+        let _ = reuse_reg
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: slug12_human.clone(),
+                    target: EgressTarget::ExternalMcp,
+                    request_key: scoped_key(15, 240 + i),
+                },
+                "create_ability",
+                json!({
+                    "kind": "skill",
+                    "scope": {"kind": "project", "project": "twelveslugab/sub"},
+                    "name": format!("slug12-skill-{i}"),
+                    "instructions": format!("Twelve-char slug skill {i}")
+                }),
+            )
+            .await
+            .unwrap();
+    }
     reuse_list_spaces.store(0, Ordering::SeqCst);
-    let _ = reuse_reg
+    let page1 = reuse_reg
         .call_tool_with_egress_for_test(
             McpInvocationContext {
-                account: slug12_human,
+                account: slug12_human.clone(),
                 target: EgressTarget::ExternalMcp,
                 request_key: scoped_key(15, 208),
             },
@@ -19776,7 +19808,8 @@ async fn incarnation_destination_and_ability_regressions(
             json!({
                 "space": "twelveslugab",
                 "project": "twelveslugab/sub",
-                "scope": "project"
+                "scope": "project",
+                "limit": 1
             }),
         )
         .await
@@ -19786,7 +19819,78 @@ async fn incarnation_destination_and_ability_regressions(
         1,
         "12-char Space slug with matching project handle must call list_spaces only once"
     );
+    let next_cursor = page1.structured_content["nextCursor"]
+        .as_str()
+        .expect("2 project abilities with limit=1 must yield nextCursor");
+    let page2 = reuse_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: slug12_human.clone(),
+                target: EgressTarget::ExternalMcp,
+                request_key: scoped_key(15, 209),
+            },
+            "list_abilities",
+            json!({
+                "space": "twelveslugab",
+                "project": "twelveslugab/sub",
+                "scope": "project",
+                "limit": 1,
+                "cursor": next_cursor
+            }),
+        )
+        .await
+        .expect("cursor continuation on true 12-char Space slug must succeed");
+    assert_eq!(
+        page2.structured_content["items"].as_array().unwrap().len(),
+        1
+    );
+    let got_slug12 = reuse_reg
+        .call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: slug12_human,
+                target: EgressTarget::ExternalMcp,
+                request_key: scoped_key(15, 226),
+            },
+            "get_ability",
+            json!({
+                "ref": "slug12-skill-0",
+                "space": "twelveslugab",
+                "project": "twelveslugab/sub"
+            }),
+        )
+        .await
+        .expect("get_ability with true 12-char Space slug must succeed");
+    assert_eq!(
+        got_slug12.structured_content["name"],
+        json!("slug12-skill-0")
+    );
 
+    Box::pin(ability_fault_and_cursor_regressions(
+        case,
+        foreign_prov,
+        &shared_space_id,
+        &shared_slug,
+        &shared_work_handle,
+    ))
+    .await;
+    Box::pin(create_replay_and_conflict_regressions(
+        case,
+        peer,
+        &work_handle,
+    ))
+    .await;
+    Box::pin(link_narrowing_and_hidden_source_regressions(case, peer)).await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn ability_fault_and_cursor_regressions(
+    case: &Case<'_>,
+    foreign_prov: &LoopbackProvider,
+    shared_space_id: &SpaceId,
+    shared_slug: &str,
+    shared_work_handle: &str,
+) {
+    let fixture = case.fixture;
     // 6. `ability_tools`: foreign `get_ability(ref="note:<B>:<N>")` hitting
     //    `resolve_ability_space_by_id` `BudgetExceeded` and foreign `list_abilities`
     //    hitting `confine_ability_space_history` `BudgetExceeded` must witness
@@ -19842,7 +19946,7 @@ async fn incarnation_destination_and_ability_regressions(
             "get_ability: expected BudgetExceeded, got {get_err:?}"
         );
         assert!(
-            get_egress.skill_spaces.contains(&shared_space_id),
+            get_egress.skill_spaces.contains(shared_space_id),
             "get_ability: foreign SpaceBudget must witness shared Space in skill_spaces: {get_egress:?}"
         );
 
@@ -19881,7 +19985,7 @@ async fn incarnation_destination_and_ability_regressions(
             "list_abilities: expected BudgetExceeded, got {list_err:?}"
         );
         assert!(
-            list_egress.skill_spaces.contains(&shared_space_id),
+            list_egress.skill_spaces.contains(shared_space_id),
             "list_abilities: foreign BudgetExceeded must witness shared Space in skill_spaces: {list_egress:?}"
         );
 
@@ -19960,14 +20064,162 @@ async fn incarnation_destination_and_ability_regressions(
             "transient foreign HistoryIncarnationMismatch with live Space-wide Skill consent must settle with skill_spaces witness, got {inc_once_err:?}"
         );
         assert!(
-            inc_once_egress.skill_spaces.contains(&shared_space_id),
+            inc_once_egress.skill_spaces.contains(shared_space_id),
             "transient foreign HistoryIncarnationMismatch must witness shared Space in skill_spaces: {inc_once_egress:?}"
         );
-    }
 
-    // 7. `create.rs` late purge of a trashed replay target during receipt
-    //    hydration (`result()`) must fail closed with `ResourceNotFound` instead
-    //    of returning a stale created receipt.
+        // 6b. Incompatible cross-Space `list_abilities` cursor (cursor issued for
+        //     primary Space, caller passes foreign `space = shared_slug`) must
+        //     fail closed BEFORE confining Space B (zero egress / zero taint even
+        //     when Space B would fail with `SpaceBudgetOnCall`).
+        let cross_calls = Arc::new(AtomicUsize::new(0));
+        let cross_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cross_reg = make_settlement_reg(
+            fixture,
+            Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+            super::boundary_invariants::settlement_catalog(
+                fixture,
+                SettlementFault::SpaceBudgetOnCall {
+                    space: shared_space_id.clone(),
+                    target_call: 0,
+                    calls: cross_calls.clone(),
+                    fired: cross_fired.clone(),
+                },
+            ),
+        );
+        let page_a = cross_reg
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 227),
+                },
+                "list_abilities",
+                json!({"space": case.slug, "limit": 1}),
+            )
+            .await
+            .expect("initial page on primary Space must succeed");
+        let cursor_a = page_a.structured_content["nextCursor"]
+            .as_str()
+            .expect("primary Space list_abilities with limit=1 must yield nextCursor");
+        let (cross_err, cross_egress) = *cross_reg
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: foreign_prov.resource.id.clone(),
+                        model: foreign_prov.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 228),
+                },
+                "list_abilities",
+                json!({"space": shared_slug, "cursor": cursor_a, "limit": 1}),
+            )
+            .await
+            .err()
+            .expect("cross-Space cursor mismatch must fail closed");
+        assert_eq!(cross_err, PortError::Domain(DomainError::ResourceNotFound));
+        assert!(
+            cross_egress.is_empty(),
+            "incompatible cross-Space cursor must emit zero egress: {cross_egress:?}"
+        );
+        assert_eq!(
+            cross_calls.load(Ordering::SeqCst),
+            0,
+            "cross-Space cursor check must reject BEFORE probing Space B"
+        );
+        assert!(!cross_fired.load(Ordering::SeqCst));
+
+        // 6c. Cold `Instance` Space `BudgetExceeded` on `list_abilities(scope=instance)`
+        //     (`build_ability_scan_plan`) and bare NoteId `get_ability`
+        //     (`parse_explicit_identity_scoped`) must route through
+        //     `resolve_ability_space_by_id` and record `skill_spaces(Instance)`.
+        let inst_space_id = case
+            .scope
+            .auth()
+            .instance_space()
+            .expect("fixture must have Instance Space")
+            .clone();
+        for (tool, args, key_byte, label) in [
+            (
+                "list_abilities",
+                json!({"scope": "instance"}),
+                229u8,
+                "list_abilities(scope=instance)",
+            ),
+            (
+                "get_ability",
+                json!({"ref": scoped_note(15, 61)}),
+                230u8,
+                "get_ability(bare NoteId)",
+            ),
+        ] {
+            let inst_calls = Arc::new(AtomicUsize::new(0));
+            let inst_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cold_inst_reg = make_settlement_reg(
+                fixture,
+                Arc::new(ControlPlane::new(foreign_prov.provider.clone())),
+                super::boundary_invariants::settlement_catalog(
+                    fixture,
+                    SettlementFault::SpaceBudgetOnCall {
+                        space: inst_space_id.clone(),
+                        target_call: 0,
+                        calls: inst_calls,
+                        fired: inst_fired.clone(),
+                    },
+                ),
+            );
+            let (inst_err, inst_egress) = *cold_inst_reg
+                .call_tool_with_egress_for_test(
+                    McpInvocationContext {
+                        account: AccountContext::new(case.run(PROPOSAL), budget()),
+                        target: EgressTarget::InAppProvider {
+                            provider: foreign_prov.resource.id.clone(),
+                            model: foreign_prov.model.clone(),
+                            primary_project: None,
+                        },
+                        request_key: scoped_key(15, key_byte),
+                    },
+                    tool,
+                    args,
+                )
+                .await
+                .err()
+                .expect("cold Instance SpaceBudget must fail");
+            assert!(
+                inst_fired.load(Ordering::SeqCst),
+                "{label}: fault must fire"
+            );
+            assert_eq!(
+                inst_err,
+                PortError::Domain(DomainError::validation(ValidationReason::BudgetExceeded)),
+                "{label}: expected BudgetExceeded, got {inst_err:?}"
+            );
+            assert!(
+                inst_egress.skill_spaces.contains(&inst_space_id),
+                "{label}: cold Instance BudgetExceeded must witness Instance Space in skill_spaces: {inst_egress:?}"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn create_replay_and_conflict_regressions(
+    case: &Case<'_>,
+    peer: &FolderRef,
+    work_handle: &str,
+) {
+    let fixture = case.fixture;
+    // 7. `create.rs`:
+    //    (7a) Late purge of a trashed replay target INSIDE created-note metadata
+    //         read (`pause_note_metadata_for(created_note_id)` — strictly AFTER
+    //         `verify_committed_create_targets` and right before `result()`'s
+    //         final trashed-target check) must fail closed with `ResourceNotFound`.
     {
         let late_trashed = scoped_note(15, 70);
         case.note(
@@ -19993,12 +20245,18 @@ async fn incarnation_destination_and_ability_regressions(
             },
             request_key: first_key.clone(),
         };
-        let _ = case
+        let initial_created = case
             .local
             .registry
             .call_tool_with_egress_for_test(first_ctx.clone(), "create_note", late_args.clone())
             .await
             .expect("initial create_note with live link target must succeed");
+        let created_note_id = NoteId::parse_v1(
+            initial_created.structured_content["noteId"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         let mut trash_t = mutation(
             &case.scope,
             DeleteNote {
@@ -20013,7 +20271,7 @@ async fn incarnation_destination_and_ability_regressions(
             .await
             .unwrap();
 
-        let (entered, resume) = fixture.projections.pause_after_note_write();
+        let (entered, resume) = fixture.projections.pause_note_metadata_for(created_note_id);
         let replay_fut =
             case.local
                 .registry
@@ -20040,26 +20298,240 @@ async fn incarnation_destination_and_ability_regressions(
         });
         let (late_err, late_egress) = *replay_res
             .err()
-            .expect("create_note replay whose trashed target is purged during receipt hydration must fail closed");
+            .expect("create_note replay whose trashed target is purged during receipt metadata read must fail closed");
         assert_eq!(
             late_err,
             PortError::Domain(DomainError::ResourceNotFound),
             "late-purged trashed replay target must fail ResourceNotFound, got {late_err:?}"
         );
         assert!(late_egress.is_empty());
-    }
 
-    // 8. `links.rs` `link_many`: when source `S` disappears before canonical
-    //    `link_many` (`hidden_err == true`) while target `T` remains live and
-    //    confirmed, `link_many` must preserve `T`'s note witness and clear
-    //    `folders` rather than discarding `T` due to `S`'s unavailability.
+        // (7b) `create_note` PathConflict with two targets [A, B] where B is
+        //      deleted after write failure while A remains live must return
+        //      `ResourceNotFound` AND preserve A's confirmed egress witness
+        //      (while stripping B).
+        let target_a = scoped_note(15, 71);
+        let target_b = scoped_note(15, 72);
+        case.note(peer, target_a.clone(), "conflict-tgt-a", DocClass::UserDoc)
+            .await;
+        case.note(peer, target_b.clone(), "conflict-tgt-b", DocClass::UserDoc)
+            .await;
+        let _ = case
+            .local
+            .registry
+            .call_tool_with_egress_for_test(
+                McpInvocationContext {
+                    account: AccountContext::new(case.run(PROPOSAL), budget()),
+                    target: EgressTarget::InAppProvider {
+                        provider: case.local.resource.id.clone(),
+                        model: case.local.model.clone(),
+                        primary_project: None,
+                    },
+                    request_key: scoped_key(15, 231),
+                },
+                "create_note",
+                json!({
+                    "project": work_handle,
+                    "title": "Existing Conflict Slug",
+                    "fileName": "existing-conflict-slug",
+                    "body": "Initial"
+                }),
+            )
+            .await
+            .expect("seed existing slug for PathConflict test");
+        let (entered_pc, resume_pc) = fixture.projections.pause_before_note_write();
+        let pc_fut = case.local.registry.call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(case.run(PROPOSAL), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(15, 232),
+            },
+            "create_note",
+            json!({
+                "project": work_handle,
+                "title": "Existing Conflict Slug",
+                "fileName": "existing-conflict-slug",
+                "body": "Duplicate",
+                "links": [
+                    {"relation": "references", "to": target_a},
+                    {"relation": "references", "to": target_b}
+                ]
+            }),
+        );
+        let (pc_res, ()) = tokio::join!(pc_fut, async {
+            tokio::time::timeout(budget().remaining, entered_pc)
+                .await
+                .unwrap()
+                .unwrap();
+            for (disp, k) in [
+                (DeleteDisposition::Trash, 233u8),
+                (DeleteDisposition::Purge, 234u8),
+            ] {
+                let mut del_b = mutation(
+                    &case.scope,
+                    DeleteNote {
+                        note: target_b.clone(),
+                        disposition: disp,
+                    },
+                );
+                del_b.identity.key = scoped_key(15, k);
+                fixture
+                    .canonical
+                    .delete_note(case.scope.clone(), del_b)
+                    .await
+                    .unwrap();
+            }
+            resume_pc.send(()).unwrap();
+        });
+        let (pc_err, pc_egress) = *pc_res
+            .err()
+            .expect("PathConflict with deleted target B must fail ResourceNotFound");
+        assert_eq!(pc_err, PortError::Domain(DomainError::ResourceNotFound));
+        assert!(
+            pc_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == target_a),
+            "confirmed live target A must be preserved when B disappears on PathConflict: {pc_egress:?}"
+        );
+        assert!(
+            !pc_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == target_b),
+            "deleted target B must be stripped from egress: {pc_egress:?}"
+        );
+
+        // (7c) `create_notes` (`create_draft`) failed-item with a trashed replay
+        //      target: after `prepare_links_journaled` records the trashed target
+        //      and `execute` fails with `SpaceReadOnly` (folder locked), a
+        //      subsequent `Purge` of the trashed target before batch settlement
+        //      must collapse that item's error from `space_read_only` to
+        //      `resource_not_found`.
+        let batch_tr = scoped_note(15, 73);
+        case.note(peer, batch_tr.clone(), "batch-tr-tgt", DocClass::UserDoc)
+            .await;
+        let batch_tr_args = json!({
+            "project": work_handle,
+            "notes": [
+                {
+                    "title": "Batch Trashed Item",
+                    "body": "Body",
+                    "links": [{"relation": "references", "to": batch_tr}]
+                }
+            ]
+        });
+        let batch_tr_key = scoped_key(15, 236);
+        let batch_tr_ctx = McpInvocationContext {
+            account: AccountContext::new(case.run(PROPOSAL), budget()),
+            target: EgressTarget::InAppProvider {
+                provider: case.local.resource.id.clone(),
+                model: case.local.model.clone(),
+                primary_project: None,
+            },
+            request_key: batch_tr_key,
+        };
+        let work_folder_ref = case.folder("work").await;
+        // First call commits cleanly so `create_link_targets` (referencing `batch_tr`)
+        // is durably journaled for replay.
+        let first_batch_out = case
+            .local
+            .registry
+            .call_tool_with_egress_for_test(
+                batch_tr_ctx.clone(),
+                "create_notes",
+                batch_tr_args.clone(),
+            )
+            .await
+            .expect("initial create_notes must succeed");
+        assert_eq!(
+            first_batch_out.structured_content["results"][0]["ok"],
+            json!(true)
+        );
+        // Trash `batch_tr` so the retry records a trashed replay target in `create_draft`,
+        // then pause right before `create_note_at`, lock `work` (triggering `SpaceReadOnly`
+        // during canonical replay authorization) AND purge `batch_tr` before batch settlement.
+        let mut trash_bt = mutation(
+            &case.scope,
+            DeleteNote {
+                note: batch_tr.clone(),
+                disposition: DeleteDisposition::Trash,
+            },
+        );
+        trash_bt.identity.key = scoped_key(15, 237);
+        fixture
+            .canonical
+            .delete_note(case.scope.clone(), trash_bt)
+            .await
+            .unwrap();
+        let (entered_tr_purge, resume_tr_purge) = fixture.projections.pause_before_note_write();
+        let retry_batch_fut = case.local.registry.call_tool_with_egress_for_test(
+            batch_tr_ctx,
+            "create_notes",
+            batch_tr_args,
+        );
+        let (retry_batch_res, ()) = tokio::join!(retry_batch_fut, async {
+            tokio::time::timeout(budget().remaining, entered_tr_purge)
+                .await
+                .unwrap()
+                .unwrap();
+            case.set_lock(&work_folder_ref, true).await;
+            let mut purge_bt = mutation(
+                &case.scope,
+                DeleteNote {
+                    note: batch_tr.clone(),
+                    disposition: DeleteDisposition::Purge,
+                },
+            );
+            purge_bt.identity.key = scoped_key(15, 238);
+            fixture
+                .canonical
+                .delete_note(case.scope.clone(), purge_bt)
+                .await
+                .unwrap();
+            resume_tr_purge.send(()).unwrap();
+        });
+        case.set_lock(&work_folder_ref, false).await;
+        let retry_batch_out =
+            retry_batch_res.expect("retry create_notes returns structured result");
+        assert_eq!(
+            retry_batch_out.structured_content["results"][0]["ok"],
+            json!(false)
+        );
+        assert_eq!(
+            retry_batch_out.structured_content["results"][0]["error"],
+            json!("resource_not_found"),
+            "purged trashed replay target in failed create_notes draft must collapse space_read_only to resource_not_found: {:?}",
+            retry_batch_out.structured_content
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn link_narrowing_and_hidden_source_regressions(case: &Case<'_>, peer: &FolderRef) {
+    let fixture = case.fixture;
+    // 8. `links.rs` `link_many` and single `link` across distinct projects (`work` -> `peer`):
+    //    when source `S` in `work` disappears AND provider access narrows to `peer`
+    //    (target `T`'s project) at the write fence, BOTH `link_many` and single `link`
+    //    must preserve `T`'s confirmed live witness and clear folder witnesses.
     {
+        let work_folder = case.folder("work").await;
         let lm_src = scoped_note(15, 75);
         let lm_dst = scoped_note(15, 76);
-        case.note(peer, lm_src.clone(), "lm-hidden-src", DocClass::UserDoc)
-            .await;
+        case.note(
+            &work_folder,
+            lm_src.clone(),
+            "lm-hidden-src",
+            DocClass::UserDoc,
+        )
+        .await;
         case.note(peer, lm_dst.clone(), "lm-live-dst", DocClass::UserDoc)
             .await;
+        let (po_reg, po_flip) = registry_with_project_only_flip(fixture, &case.local, peer.clone());
         let (entered, resume) = fixture.projections.pause_before_note_write();
         let lm_ctx = McpInvocationContext {
             account: AccountContext::new(case.run(PROPOSAL), budget()),
@@ -20070,7 +20542,7 @@ async fn incarnation_destination_and_ability_regressions(
             },
             request_key: scoped_key(15, 220),
         };
-        let lm_fut = case.local.registry.call_tool_with_egress_for_test(
+        let lm_fut = po_reg.call_tool_with_egress_for_test(
             lm_ctx,
             "link_many",
             json!({"links": [{"from": lm_src, "relation": "references", "to": lm_dst}]}),
@@ -20098,6 +20570,7 @@ async fn incarnation_destination_and_ability_regressions(
                     .await
                     .unwrap();
             }
+            po_flip.store(true, Ordering::SeqCst);
             resume.send(()).unwrap();
         });
         let lm_out =
@@ -20113,13 +20586,60 @@ async fn incarnation_destination_and_ability_regressions(
                 .notes
                 .iter()
                 .any(|w| w.reference.note_id == lm_dst),
-            "link_many hidden source must preserve confirmed live target witness: {:?}",
+            "link_many cross-project hidden source + peer narrowing must preserve confirmed live target witness: {:?}",
             lm_out.egress
         );
         assert!(
             lm_out.egress.folders.is_empty(),
             "link_many hidden source must clear folder witnesses: {:?}",
             lm_out.egress
+        );
+
+        // Single `link` write-fence narrowing to `peer` (target project) must
+        // behave identically to `link_many` and preserve `T`'s confirmed witness.
+        let single_src = scoped_note(15, 77);
+        case.note(
+            &work_folder,
+            single_src.clone(),
+            "single-narrow-src",
+            DocClass::UserDoc,
+        )
+        .await;
+        let (po_single_reg, po_single_flip, _, restrict_on_fence) =
+            registry_with_fault_flips(fixture, &case.local, peer.clone());
+        let (entered_s, resume_s) = fixture.projections.pause_note_metadata_for(lm_dst.clone());
+        let single_fut = po_single_reg.call_tool_with_egress_for_test(
+            McpInvocationContext {
+                account: AccountContext::new(case.run(PROPOSAL), budget()),
+                target: EgressTarget::InAppProvider {
+                    provider: case.local.resource.id.clone(),
+                    model: case.local.model.clone(),
+                    primary_project: None,
+                },
+                request_key: scoped_key(15, 235),
+            },
+            "link",
+            json!({"from": single_src, "relation": "references", "to": lm_dst}),
+        );
+        let (single_res, ()) = tokio::join!(single_fut, async {
+            tokio::time::timeout(budget().remaining, entered_s)
+                .await
+                .unwrap()
+                .unwrap();
+            po_single_flip.store(true, Ordering::SeqCst);
+            restrict_on_fence.store(true, Ordering::SeqCst);
+            resume_s.send(()).unwrap();
+        });
+        let (single_err, single_egress) = *single_res.err().expect(
+            "single link narrowed to target project at write fence must fail ResourceNotFound",
+        );
+        assert_eq!(single_err, PortError::Domain(DomainError::ResourceNotFound));
+        assert!(
+            single_egress
+                .notes
+                .iter()
+                .any(|w| w.reference.note_id == lm_dst),
+            "single link narrowed to target project at write fence must preserve confirmed live target witness: {single_egress:?}"
         );
     }
 }

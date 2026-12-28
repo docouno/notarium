@@ -227,8 +227,10 @@ pub(super) async fn load_clusters(
             };
             let bitmap = Bitmap::try_deserialize::<Portable>(&row.members_roaring)
                 .ok_or_else(invalid_cluster)?;
-            if bitmap.cardinality() != row.member_count
+            if !row.cluster_id.is_v1()
+                || bitmap.cardinality() != row.member_count
                 || bitmap.get_serialized_size_in_bytes::<Portable>() != row.members_roaring.len()
+                || bitmap.maximum().is_some_and(|max| max >= node_count)
             {
                 return Err(invalid_cluster());
             }
@@ -241,7 +243,8 @@ pub(super) async fn load_clusters(
             }
             let bitmap = Bitmap::try_deserialize::<Portable>(&row.members_roaring)
                 .ok_or_else(invalid_cluster)?;
-            if bitmap.cardinality() != row.member_count
+            if !row.cluster_id.is_v1()
+                || bitmap.cardinality() != row.member_count
                 || bitmap.get_serialized_size_in_bytes::<Portable>() != row.members_roaring.len()
                 || members.insert(row.cluster_id.clone(), bitmap).is_some()
             {

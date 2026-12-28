@@ -544,15 +544,72 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
     let principal_selector = RevocationSelector::Principal(boot.account.id.clone());
     let pool = connect_listener_pool("auth_pg_revocation_listener_reject_legacy").await;
 
-    // 1. Live NOTIFY with legacy 12-char, legacy 16-hex event_id, or authority_version = 0
+    // 1. Live NOTIFY with legacy 12-char, legacy 16-hex event_id, authority_version = 0
+    //    (with a valid v1 RequestId), missing/wrong schema version, or legacy selector ID
     //    must fail closed and increment listener_failures.
-    for (label, event_id, authority_version) in [
-        ("legacy 12-char NOTIFY", "abcdefghijkl", 1u64),
-        ("legacy 16-hex NOTIFY", "0123456789abcdef", 1u64),
+    let valid_v1_event_id = RequestId::from_bytes([0x01; 16]).to_string();
+    let legacy_cred_selector = RevocationSelector::Credential(
+        notarium_core::ids::CredentialId::parse("abcdefghijkl").unwrap(),
+    );
+    for (label, payload) in [
         (
-            "authority_version=0 NOTIFY",
-            "req_01010101010101010101010101010101",
-            0u64,
+            "legacy 12-char NOTIFY",
+            serde_json::json!({
+                "version": 1,
+                "event_id": "abcdefghijkl",
+                "selector": &principal_selector,
+                "authority_version": 1u64,
+                "reason": "permission_changed",
+            }),
+        ),
+        (
+            "legacy 16-hex NOTIFY",
+            serde_json::json!({
+                "version": 1,
+                "event_id": "0123456789abcdef",
+                "selector": &principal_selector,
+                "authority_version": 1u64,
+                "reason": "permission_changed",
+            }),
+        ),
+        (
+            "authority_version=0 NOTIFY with valid v1 event_id",
+            serde_json::json!({
+                "version": 1,
+                "event_id": &valid_v1_event_id,
+                "selector": &principal_selector,
+                "authority_version": 0u64,
+                "reason": "permission_changed",
+            }),
+        ),
+        (
+            "unsupported schema version=2 NOTIFY",
+            serde_json::json!({
+                "version": 2,
+                "event_id": &valid_v1_event_id,
+                "selector": &principal_selector,
+                "authority_version": 1u64,
+                "reason": "permission_changed",
+            }),
+        ),
+        (
+            "missing schema version NOTIFY",
+            serde_json::json!({
+                "event_id": &valid_v1_event_id,
+                "selector": &principal_selector,
+                "authority_version": 1u64,
+                "reason": "permission_changed",
+            }),
+        ),
+        (
+            "legacy CredentialId selector NOTIFY",
+            serde_json::json!({
+                "version": 1,
+                "event_id": &valid_v1_event_id,
+                "selector": &legacy_cred_selector,
+                "authority_version": 1u64,
+                "reason": "credential_revoked",
+            }),
         ),
     ] {
         let secondary = CancellationRegistry::new();
@@ -569,13 +626,7 @@ async fn postgres_revocation_listener_rejects_legacy_event_ids_and_zero_version_
             &format!("{label} initial health"),
         )
         .await;
-        let payload = serde_json::json!({
-            "event_id": event_id,
-            "selector": principal_selector,
-            "authority_version": authority_version,
-            "reason": "permission_changed",
-        })
-        .to_string();
+        let payload = payload.to_string();
         sqlx::query("SELECT pg_notify($1, $2)")
             .bind(REVOCATION_PG_CHANNEL)
             .bind(&payload)

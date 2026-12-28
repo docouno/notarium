@@ -369,7 +369,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             ..
         } => {
             PrincipalId::parse(owner_id)?;
-            ProviderResourceId::parse(resource_id)?;
+            ProviderResourceId::parse_v1(resource_id)?;
             if !matches!(model_kind.as_str(), "completion" | "embedding") || *revision < 0 {
                 return Err(invalid(ValidationReason::InvalidState));
             }
@@ -457,8 +457,8 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             redacted,
             ..
         } => {
-            RequestId::parse(call_id)?;
-            RequestId::parse(request_id)?;
+            RequestId::parse_v1(call_id)?;
+            RequestId::parse_v1(request_id)?;
             PrincipalId::parse(principal)?;
             if let Some(agent) = agent {
                 AgentRunId::parse(agent)?;
@@ -497,7 +497,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             created_at,
             expires_at,
         } => {
-            RequestId::parse(call_id)?;
+            RequestId::parse_v1(call_id)?;
             let value: AgentCallDetail = parse(payload)?;
             if value.resources.len() > 200
                 || value.counters.len() > 200
@@ -521,13 +521,13 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             top_score,
             ..
         } => {
-            RequestId::parse(retrieval_id)?;
+            RequestId::parse_v1(retrieval_id)?;
             PrincipalId::parse(principal)?;
             if let Some(agent) = agent {
                 AgentRunId::parse(agent)?;
             }
             if let Some(call) = call_id {
-                RequestId::parse(call)?;
+                RequestId::parse_v1(call)?;
             }
             parse::<RetrievalKind>(query_summary)?;
             parse::<ContentDigest>(filters)?;
@@ -658,7 +658,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
             owner_call,
             ..
         } => {
-            notarium_core::ids::CommandKey::parse(request_key)?;
+            notarium_core::ids::CommandKey::parse_v1(request_key)?;
             if actor.is_empty()
                 || actor.len() > 512
                 || operation.is_empty()
@@ -675,7 +675,7 @@ pub(super) fn validate(record: &TargetRecord) -> Result<(), PortError> {
                     if call_id.len() > 256 {
                         return Err(invalid(ValidationReason::InvalidState));
                     }
-                    notarium_core::ids::RequestId::parse(call_id)?;
+                    notarium_core::ids::RequestId::parse_v1(call_id)?;
                 }
                 ("shared" | "committed", None) => {}
                 _ => return Err(invalid(ValidationReason::InvalidState)),

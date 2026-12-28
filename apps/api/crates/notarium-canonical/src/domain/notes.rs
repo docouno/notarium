@@ -585,14 +585,14 @@ fn create_note_at_fields_identity(
             .with_ability_scope(expected_scope)
             .with_confirmed_chat_step(ctx, "create_note");
     match resolved {
-        super::folder_paths::ResolvedNoteDestination::Existing(_) => unbound.for_create(
+        super::folder_paths::ResolvedNoteDestination::Existing(_) => unbound.for_create_at(
             ctx.auth(),
             note,
             Some(base_opt.as_ref().unwrap_or(root)),
             class,
         ),
         super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. } => {
-            unbound.for_create_at(ctx.auth(), note, class)
+            unbound.for_create_at(ctx.auth(), note, None, class)
         }
     }
 }
@@ -3264,10 +3264,10 @@ fn move_note_to_identity(
             .with_confirmed_chat_step(ctx, "move_note");
     match resolved {
         super::folder_paths::ResolvedNoteDestination::Existing(_) => {
-            unbound.for_move(ctx.auth(), note, Some(base_opt.as_ref().unwrap_or(root)))
+            unbound.for_move_at(ctx.auth(), note, Some(base_opt.as_ref().unwrap_or(root)))
         }
         super::folder_paths::ResolvedNoteDestination::EnsureSuffix { .. } => {
-            unbound.for_move_at(ctx.auth(), note)
+            unbound.for_move_at(ctx.auth(), note, None)
         }
     }
 }

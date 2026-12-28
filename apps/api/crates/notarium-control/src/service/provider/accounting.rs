@@ -64,7 +64,7 @@ pub(super) async fn existing(
             return Err(DomainError::IdempotencyKeyReused.into());
         }
         return Err(DomainError::ProviderCallAlreadyStarted {
-            call: RequestId::parse(&row.call_id)?,
+            call: RequestId::parse_v1(&row.call_id)?,
             state: state(&row.delivery_state)?,
         }
         .into());
@@ -84,7 +84,7 @@ pub(super) async fn existing_read(
             return Err(DomainError::IdempotencyKeyReused.into());
         }
         return Err(DomainError::ProviderCallAlreadyStarted {
-            call: RequestId::parse(&row.call_id)?,
+            call: RequestId::parse_v1(&row.call_id)?,
             state: state(&row.delivery_state)?,
         }
         .into());
@@ -108,7 +108,7 @@ pub(super) async fn reserve(
         tx,
         &row.principal,
         &row.scope_id,
-        &CommandKey::parse(&row.intent_key)?,
+        &CommandKey::parse_v1(&row.intent_key)?,
         hash,
     )
     .await?;
@@ -289,12 +289,12 @@ pub(super) fn status(row: &ProviderCallLogRow) -> Result<ProviderCallStatus, Por
         })
         .transpose()?;
     Ok(ProviderCallStatus {
-        id: RequestId::parse(&row.call_id)?,
-        resource: ProviderResourceId::parse(&row.resource_id)?,
+        id: RequestId::parse_v1(&row.call_id)?,
+        resource: ProviderResourceId::parse_v1(&row.resource_id)?,
         model: row
             .model_id
             .as_deref()
-            .map(ModelProfileId::parse)
+            .map(ModelProfileId::parse_v1)
             .transpose()?,
         state: state(&row.delivery_state)?,
         outcome,

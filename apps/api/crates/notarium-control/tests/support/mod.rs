@@ -917,6 +917,17 @@ impl Observer {
             }
         }
     }
+    #[allow(dead_code)]
+    pub async fn execute_with_arg(&mut self, sql: &'static str, arg: &str) {
+        match self {
+            Self::Sqlite(c) => {
+                sqlx::query(sql).bind(arg).execute(c).await.unwrap();
+            }
+            Self::Postgres(c) => {
+                sqlx::query(sql).bind(arg).execute(c).await.unwrap();
+            }
+        }
+    }
     pub async fn count(&mut self, sql: &'static str) -> i64 {
         match self {
             Self::Sqlite(c) => sqlx::query_scalar(sql).fetch_one(c).await.unwrap(),

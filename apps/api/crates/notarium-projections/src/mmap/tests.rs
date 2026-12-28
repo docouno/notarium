@@ -50,7 +50,13 @@ impl Fixture {
             })
             .unwrap();
         builder
-            .publish(&self.0.join("private").join("fast_index_6.mmap"), identity)
+            .publish(
+                &self
+                    .0
+                    .join("private")
+                    .join("fast_index_6_0123456789abcdef0123456789abcdef.mmap"),
+                identity,
+            )
             .unwrap()
     }
 }

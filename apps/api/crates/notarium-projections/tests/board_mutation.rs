@@ -74,8 +74,7 @@ fn find_checkpoint_file(
         let name = entry.file_name();
         let name = name.to_str()?;
         let rest = name.strip_prefix(&prefix)?;
-        let matches = rest == ".mmap"
-            || (rest.starts_with('_') && rest.ends_with(".mmap") && rest.len() == 1 + 32 + 5);
+        let matches = rest.starts_with('_') && rest.ends_with(".mmap") && rest.len() == 1 + 32 + 5;
         matches.then(|| entry.path())
     })
 }

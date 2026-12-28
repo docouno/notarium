@@ -248,6 +248,13 @@ impl ControlService {
                 let auth = self.revalidate(tx.inner_mut(), ctx.auth()).await?;
                 let key = scope_key(&owner, &scope)?;
                 Self::context_scope_grant_ok(&auth, &scope, &key)?;
+                let expected_changed = expected.checked_next()?;
+                if saved.value.scope != scope
+                    || saved.value.revision != expected_changed
+                    || !saved.events.is_empty()
+                {
+                    return Err(invalid(ValidationReason::InvalidState));
+                }
                 return Ok((revision, saved, true));
             }
             let key = scope_key(&owner, &scope)?;

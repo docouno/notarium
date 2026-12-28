@@ -347,6 +347,8 @@ impl ProviderService {
         request: AccountMutation<RequestProviderAttachment>,
     ) -> Result<ControlCommit<ProviderAttachmentInfo>, PortError> {
         let input = request.input;
+        RequestId::parse_v1(input.id.as_str())?;
+        ProviderResourceId::parse_v1(input.resource.as_str())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         self.management_scoped(&ctx).await?;
         let catalog_precheck = self.target_catalog(&ctx, &input.target).await;
@@ -367,19 +369,22 @@ impl ProviderService {
         let auth = ctx.auth().clone();
         let auth_check = auth.clone();
         let target_check = input.target.clone();
+        let expected_id = input.id.clone();
+        let expected_resource = input.resource.clone();
         let activates_personal = matches!(target_check, ProviderAttachmentTarget::Personal { .. })
             && catalog_precheck
                 .as_ref()
                 .is_ok_and(|c| c.space.kind == SpaceKind::Personal);
         let clock = self.control.clock.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate_authorized_scoped(
+        self.mutate_inner(
             ctx,
             command,
-            move |tx, owner| {
+            super::super::authority::ManagerScope::TargetScoped,
+            move |tx, owner, replayed: Option<&ProviderAttachmentInfo>| {
                 Box::pin(async move {
                     let space_id = target_space(&target_check);
-                    if activates_personal {
+                    if replayed.is_none() && activates_personal {
                         admission(tx, space_id, true).await?;
                     } else {
                         lock_space_read(tx, space_id).await?;
@@ -391,6 +396,13 @@ impl ProviderService {
                     } = &target_check
                     {
                         owned(&owner.user_id, target_owner.as_str())?;
+                    }
+                    if let Some(saved) = replayed
+                        && (saved.id != expected_id
+                            || saved.resource != expected_resource
+                            || saved.target != target_check)
+                    {
+                        return Err(invalid(ValidationReason::InvalidState));
                     }
                     Ok(())
                 })
@@ -468,6 +480,7 @@ impl ProviderService {
         request: AccountMutation<ApproveProviderAttachment>,
     ) -> Result<ControlCommit<ProviderAttachmentInfo>, PortError> {
         let input = request.input;
+        RequestId::parse_v1(input.id.as_str())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         self.management(&ctx).await?;
         let observed = self
@@ -495,8 +508,8 @@ impl ProviderService {
             ),
         )?;
         let auth = ctx.auth().clone();
-        let auth_replay = auth.clone();
-        let auth_fresh = auth.clone();
+        let auth_check = auth.clone();
+        let expected_id = input.id.clone();
         let fresh_check = prechecked
             .as_ref()
             .map(|(_, target, catalog)| {
@@ -513,40 +526,34 @@ impl ProviderService {
             .map_err(Clone::clone);
         let clock = self.control.clock.clone();
         ctx.budget = budget.context(ctx.budget.request.clone());
-        self.mutate_replay_authorized(
+        self.mutate_inner(
             ctx,
             command,
-            move |tx, owner, saved: &ProviderAttachmentInfo| {
+            super::super::authority::ManagerScope::Full,
+            move |tx, owner, replayed: Option<&ProviderAttachmentInfo>| {
                 Box::pin(async move {
-                    let target = &saved.target;
-                    lock_space_read(tx, target_space(target)).await?;
-                    check_member_for_target(tx, &auth_replay, target).await?;
-                    match target {
-                        ProviderAttachmentTarget::Personal {
-                            owner: target_owner,
-                            ..
-                        } => owned(&owner.user_id, target_owner.as_str())?,
-                        _ => require_owner(tx, &auth_replay, target_space(target)).await?,
-                    }
-                    Ok(())
-                })
-            },
-            move |tx, owner| {
-                Box::pin(async move {
-                    let (target_check, activates_shared) = fresh_check?;
-                    let space_id = target_space(&target_check);
+                    let (target, activates_shared) = match replayed {
+                        Some(saved) => {
+                            if saved.id != expected_id {
+                                return Err(invalid(ValidationReason::InvalidState));
+                            }
+                            (saved.target.clone(), false)
+                        }
+                        None => fresh_check?,
+                    };
+                    let space_id = target_space(&target);
                     if activates_shared {
                         admission(tx, space_id, true).await?;
                     } else {
                         lock_space_read(tx, space_id).await?;
                     }
-                    check_member_for_target(tx, &auth_fresh, &target_check).await?;
-                    match &target_check {
+                    check_member_for_target(tx, &auth_check, &target).await?;
+                    match &target {
                         ProviderAttachmentTarget::Personal {
                             owner: target_owner,
                             ..
                         } => owned(&owner.user_id, target_owner.as_str())?,
-                        _ => require_owner(tx, &auth_fresh, target_space(&target_check)).await?,
+                        _ => require_owner(tx, &auth_check, target_space(&target)).await?,
                     }
                     Ok(())
                 })
@@ -597,7 +604,7 @@ impl ProviderService {
                     execute!(tx,"UPDATE provider_attachments SET state='approved',revision=$1 WHERE id=$2","UPDATE v1_control.provider_attachments SET state='approved',revision=$1 WHERE id=$2";row.revision,&row.id)?;
                     let resource_rev = bump(tx, &resource).await?;
                     let mut selectors = vec![(
-                        RevocationSelector::ProviderResource(ProviderResourceId::parse(
+                        RevocationSelector::ProviderResource(ProviderResourceId::parse_v1(
                             &resource.id,
                         )?),
                         resource_rev,
@@ -617,6 +624,7 @@ impl ProviderService {
         request: AccountMutation<RevokeProviderAttachment>,
     ) -> Result<ControlCommit<()>, PortError> {
         let input = request.input;
+        RequestId::parse_v1(input.id.as_str())?;
         let budget = OperationBudget::new(ctx.budget.clone());
         self.management(&ctx).await?;
         let prechecked = match self
@@ -635,55 +643,40 @@ impl ProviderService {
             (&input.id, input.expected),
         )?;
         let auth = ctx.auth().clone();
-        let auth_replay = auth.clone();
-        let auth_fresh = auth.clone();
+        let auth_check = auth.clone();
         let fresh_check = prechecked
             .as_ref()
             .map(|(row, target)| (row.resource_id.clone(), target.clone()))
             .map_err(Clone::clone);
         ctx.budget = budget.context(ctx.budget.request.clone());
         let commit = self
-            .mutate_replay_authorized(
+            .mutate_inner(
                 ctx,
                 command,
-                move |tx, owner, saved: &RevokedAttachmentReplay| {
+                super::super::authority::ManagerScope::Full,
+                move |tx, owner, replayed: Option<&RevokedAttachmentReplay>| {
                     Box::pin(async move {
-                        let (target, resource_owner) = (
-                            saved.target.clone(),
-                            saved.resource_owner.to_string(),
-                        );
+                        let (target, resource_owner) = match replayed {
+                            Some(saved) => (saved.target.clone(), saved.resource_owner.to_string()),
+                            None => {
+                                let (resource_id_check, target_check) = fresh_check?;
+                                lock_space_read(tx, target_space(&target_check)).await?;
+                                let res = resource(tx, &resource_id_check).await?;
+                                (target_check, res.owner_id)
+                            }
+                        };
                         if resource_owner != owner.user_id {
-                            lock_space_read(tx, target_space(&target)).await?;
+                            if replayed.is_some() {
+                                lock_space_read(tx, target_space(&target)).await?;
+                            }
                             match &target {
                                 ProviderAttachmentTarget::Personal {
                                     owner: target_owner,
                                     ..
                                 } => owned(&owner.user_id, target_owner.as_str())?,
                                 _ => {
-                                    check_member(tx, &auth_replay, target_space(&target)).await?;
-                                    require_owner(tx, &auth_replay, target_space(&target)).await?;
-                                }
-                            }
-                        }
-                        Ok(())
-                    })
-                },
-                move |tx, owner| {
-                    Box::pin(async move {
-                        let (resource_id_check, target_check) = fresh_check?;
-                        lock_space_read(tx, target_space(&target_check)).await?;
-                        let resource = resource(tx, &resource_id_check).await?;
-                        if resource.owner_id != owner.user_id {
-                            match &target_check {
-                                ProviderAttachmentTarget::Personal {
-                                    owner: target_owner,
-                                    ..
-                                } => owned(&owner.user_id, target_owner.as_str())?,
-                                _ => {
-                                    check_member(tx, &auth_fresh, target_space(&target_check))
-                                        .await?;
-                                    require_owner(tx, &auth_fresh, target_space(&target_check))
-                                        .await?;
+                                    check_member(tx, &auth_check, target_space(&target)).await?;
+                                    require_owner(tx, &auth_check, target_space(&target)).await?;
                                 }
                             }
                         }
@@ -717,7 +710,7 @@ impl ProviderService {
                         Ok((
                             replay,
                             vec![(
-                                RevocationSelector::ProviderResource(ProviderResourceId::parse(
+                                RevocationSelector::ProviderResource(ProviderResourceId::parse_v1(
                                     &resource.id,
                                 )?),
                                 resource_rev,
